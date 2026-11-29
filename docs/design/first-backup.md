@@ -142,7 +142,8 @@ backup offline. It reads files only: it opens no transport and no socket.
 - It reads regular files only, and no more of one than a backup can hold: a
   directory, a FIFO or a device is refused before it is opened, and a file longer
   than the longer kind of backup is refused after one byte past that length. The
-  same goes for a metadata file, up to 1 MiB.
+  same goes for a metadata file, up to 1 MiB. The file is checked again once it is
+  open, and it is opened without waiting, so nothing swapped in between is read.
 - For a `.dbh` it skips the 256-byte header unread, takes each table in file order,
   swaps the bytes of each word back to wire order, and requires the second half of
   every table from 0x40 up to be all 0xFF. That blank half is what this tool writes.
@@ -162,17 +163,20 @@ backup offline. It reads files only: it opens no transport and no socket.
   agree with the file. A metadata file that does not agree is named in the error.
   One that is there and cannot be read (it is not text, not a regular file, too
   long, or a link whose target is gone) is an error as well. It is never taken for
-  an absent one.
+  an absent one. A hash in the metadata is 64 hex digits in either case; anything
+  else is an error that says which hash.
 - An id the metadata gives the backup (`id`, or `backup_id` beside a copy) has to be
   the file's name without its extension. Metadata for another backup is refused.
 - The outcome is one line: `meta absent`, `meta file-hash-only` (the hash matched and
   the metadata lists no tables) or `meta matches` (the hash and every table matched).
   With `--require-meta`, anything but `meta matches` is an error.
-- If the metadata states the header the backup carries, that is printed too (`meta
-  header simulator`, `unit` or `none`), and it has to go with the file: a `.dbh`
-  always has a header and a `.wire` never does. If two metadata files each state a
-  header, they have to state the same one. The command does not read the header to
-  check whose it is; it reports what the metadata says.
+- Whenever there is metadata, a second line says which header it states the backup
+  carries: `meta header simulator`, `unit` or `none`, or `meta header unstated` for
+  metadata that does not say (older metadata, and the one beside an off-site copy).
+  The daemon reads metadata that does not say as `simulator`. A stated header has to
+  go with the file: a `.dbh` always has a header and a `.wire` never does. If two
+  metadata files each state a header, they have to state the same one. The command
+  does not read the header to check whose it is; it reports what the metadata says.
 - A comparison is by table id. A table that only one of two lists has, or that
   either list has twice, counts as differing.
 - A table that is all zeros is a warning, or an error with `--strict`. On a real unit

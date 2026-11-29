@@ -393,7 +393,116 @@ fn the_metadata_beside_a_backup_is_checked_against_it() -> TestResult {
     meta(&meta_json(&image, &tables))?;
     let output = verify(&path)?;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stdout(&output).ends_with("meta matches\n"));
+    assert!(stdout(&output).ends_with("meta matches\nmeta header unstated\n"));
+
+    let mut in_upper_case: serde_json::Value = serde_json::from_str(&meta_json(&image, &tables))?;
+    in_upper_case["sha256"] = serde_json::json!(sha256(&image).to_uppercase());
+    for entry in in_upper_case
+        .get_mut("tables")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("no table list")?
+    {
+        let digits = entry["sha256"].as_str().ok_or("no digest")?.to_uppercase();
+        entry["sha256"] = serde_json::json!(digits);
+    }
+    meta(&in_upper_case.to_string())?;
+    let output = verify(&path)?;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a digest is the same digest in either case: {}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).ends_with("meta matches\nmeta header unstated\n"));
+
+    let one_short = sha256(&image).get(1..).ok_or("empty digest")?.to_string();
+    let not_hex = format!("g{one_short}");
+    let one_more = format!("{}0", sha256(&image));
+    let twice = format!("{0}{0}", sha256(&image));
+    for (not_a_digest, names) in [
+        (one_short.as_str(), ""),
+        (one_more.as_str(), ""),
+        (twice.as_str(), ""),
+        (not_hex.as_str(), "'g'"),
+        ("", ""),
+        (not_hex.replace('g', "x").as_str(), "'x'"),
+    ] {
+        meta(&serde_json::json!({"sha256": not_a_digest}).to_string())?;
+        let output = verify(&path)?;
+        assert_eq!(output.status.code(), Some(1), "{not_a_digest:?}");
+        let why = stderr(&output);
+        let why = why
+            .split_once(": its sha256 is not 64 hex digits: ")
+            .map(|(_, why)| why)
+            .ok_or("the file's hash is not named as the trouble")?;
+        assert!(
+            why.len() > 1 && why.contains(names),
+            "the reason is given, with the character that is not a hex digit: {why}"
+        );
+
+        let mut in_a_table: serde_json::Value = serde_json::from_str(&meta_json(&image, &tables))?;
+        let names = in_a_table
+            .get_mut("tables")
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|listed| {
+                listed
+                    .iter_mut()
+                    .find(|entry| entry["table"] == u64::from(CALLER_ID_NAMES))
+            })
+            .ok_or("the names table is not listed")?;
+        names["sha256"] = serde_json::json!(not_a_digest);
+        meta(&in_a_table.to_string())?;
+        let output = verify(&path)?;
+        assert_eq!(output.status.code(), Some(1), "{not_a_digest:?}");
+        assert!(
+            stderr(&output).ends_with(&format!(
+                ": the sha256 of table {CALLER_ID_NAMES:#04x} is not 64 hex digits: {why}"
+            )),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    let last_digit_changed = |digits: &str| -> Result<String, &'static str> {
+        let (all_but_the_last, last) = digits.split_at_checked(63).ok_or("short digest")?;
+        Ok(format!(
+            "{all_but_the_last}{}",
+            if last == "0" { "1" } else { "0" }
+        ))
+    };
+    for name in ["a.meta", "a.meta.json"] {
+        let nearly = serde_json::json!({"sha256": last_digit_changed(&sha256(&image))?});
+        let beside = files.put(name, nearly.to_string().as_bytes())?;
+        let output = verify(&path)?;
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert!(
+            stderr(&output).ends_with(": it has a different whole-file sha256\n"),
+            "a hash that differs only in its last digit is a different hash: {}",
+            stderr(&output)
+        );
+        std::fs::remove_file(beside)?;
+    }
+    let mut one_table_nearly: serde_json::Value =
+        serde_json::from_str(&meta_json(&image, &tables))?;
+    let names = one_table_nearly
+        .get_mut("tables")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|listed| {
+            listed
+                .iter_mut()
+                .find(|entry| entry["table"] == u64::from(CALLER_ID_NAMES))
+        })
+        .ok_or("the names table is not listed")?;
+    let nearly = last_digit_changed(names["sha256"].as_str().ok_or("no digest")?)?;
+    names["sha256"] = serde_json::json!(nearly);
+    meta(&one_table_nearly.to_string())?;
+    let output = verify(&path)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).ends_with(&format!(": it differs for tables {CALLER_ID_NAMES:#04x}\n")),
+        "{}",
+        stderr(&output)
+    );
 
     for lists_no_tables in [
         serde_json::json!({"sha256": sha256(&image)}),
@@ -403,7 +512,7 @@ fn the_metadata_beside_a_backup_is_checked_against_it() -> TestResult {
         let output = verify(&path)?;
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         assert!(
-            stdout(&output).ends_with("meta file-hash-only\n"),
+            stdout(&output).ends_with("meta file-hash-only\nmeta header unstated\n"),
             "{lists_no_tables}"
         );
     }
@@ -511,7 +620,7 @@ fn the_metadata_beside_an_off_site_copy_is_checked_too() -> TestResult {
     beside_a_copy(serde_json::json!({"backup_id": "copy", "sha256": sha256(&image)}).to_string())?;
     let output = verify(&path)?;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stdout(&output).ends_with("meta file-hash-only\n"));
+    assert!(stdout(&output).ends_with("meta file-hash-only\nmeta header unstated\n"));
 
     let disagrees = |name: &str| {
         format!(
@@ -548,7 +657,7 @@ fn the_metadata_beside_an_off_site_copy_is_checked_too() -> TestResult {
     files.put("copy.meta", meta_json(&image, &tables).as_bytes())?;
     let output = verify(&path)?;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stdout(&output).ends_with("meta matches\n"));
+    assert!(stdout(&output).ends_with("meta matches\nmeta header unstated\n"));
     Ok(())
 }
 
@@ -581,6 +690,11 @@ fn a_file_named_as_a_backup_must_hash_to_its_name() -> TestResult {
         .ok_or("empty names table")? ^= 0x80;
     let damaged = files.put(&format!("{id}.wire"), &wire_file(&changed)?)?;
     not_its_name(&verify(&damaged)?, id);
+
+    let last_digit = if id.ends_with('0') { "1" } else { "0" };
+    let all_but_the_last = format!("{}{last_digit}", id.get(..15).ok_or("short id")?);
+    let nearly = files.put(&format!("{all_but_the_last}.wire"), &image)?;
+    not_its_name(&verify(&nearly)?, &all_but_the_last);
 
     let first_digit = if id.starts_with('0') { "1" } else { "0" };
     let another_id = format!("{first_digit}{}", id.get(1..).ok_or("short id")?);
@@ -687,9 +801,16 @@ fn metadata_that_is_there_and_cannot_be_read_is_an_error_and_never_absent() -> T
         cannot_read(&beside, "it is not text (not UTF-8 from byte 2)")?;
         std::fs::remove_file(&beside)?;
 
-        std::os::unix::fs::symlink(files.dir.path().join("gone"), &beside)?;
-        cannot_read(&beside, "NotFound")?;
-        std::fs::remove_file(&beside)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(files.dir.path().join("gone"), &beside)?;
+            cannot_read(&beside, "it is a link, and what it links to is not there")?;
+            std::fs::remove_file(&beside)?;
+
+            nix::unistd::mkfifo(&beside, nix::sys::stat::Mode::S_IRWXU)?;
+            cannot_read(&beside, "it is not a regular file")?;
+            std::fs::remove_file(&beside)?;
+        }
 
         std::fs::create_dir(&beside)?;
         cannot_read(&beside, "it is not a regular file")?;
@@ -727,6 +848,25 @@ fn a_path_that_is_not_a_regular_file_or_is_too_long_is_refused_unread() -> TestR
         );
     }
 
+    #[cfg(unix)]
+    {
+        let a_link_to_nothing = files.dir.path().join("link.wire");
+        std::os::unix::fs::symlink(files.dir.path().join("gone"), &a_link_to_nothing)?;
+        rejected(
+            &verify(&a_link_to_nothing)?,
+            &format!(
+                "cannot read {}: it is a link, and what it links to is not there",
+                a_link_to_nothing.display()
+            ),
+        );
+        let a_fifo = files.dir.path().join("fifo.wire");
+        nix::unistd::mkfifo(&a_fifo, nix::sys::stat::Mode::S_IRWXU)?;
+        rejected(
+            &verify(&a_fifo)?,
+            &format!("cannot read {}: it is not a regular file", a_fifo.display()),
+        );
+    }
+
     let longer_than_any_backup = files.put("big.wire", &vec![0u8; 60_693])?;
     rejected(
         &verify(&longer_than_any_backup)?,
@@ -752,7 +892,7 @@ fn require_meta_fails_unless_the_metadata_confirms_every_table() -> TestResult {
     let not_confirmed = |output: &Output, meta: &str| {
         assert_eq!(output.status.code(), Some(1), "{meta}");
         assert!(
-            stdout(output).ends_with(&format!("meta {meta}\n")),
+            stdout(output).contains(&format!("\nmeta {meta}\n")),
             "the file is still listed: {}",
             stdout(output)
         );
@@ -783,7 +923,7 @@ fn require_meta_fails_unless_the_metadata_confirms_every_table() -> TestResult {
     files.put("a.meta", meta_json(&image, &tables).as_bytes())?;
     let output = required()?;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stdout(&output).ends_with("meta matches\n"));
+    assert!(stdout(&output).ends_with("meta matches\nmeta header unstated\n"));
 
     let other = files.put("b.wire", &image)?;
     let second_unconfirmed = run(
@@ -896,7 +1036,19 @@ fn the_header_the_metadata_states_is_printed_and_must_go_with_the_file() -> Test
     )?;
     let unstated = verify(&wire_path)?;
     assert_eq!(unstated.status.code(), Some(0));
-    assert!(!stdout(&unstated).contains("meta header"));
+    assert!(
+        stdout(&unstated).ends_with("meta file-hash-only\nmeta header unstated\n"),
+        "metadata that states no header says so: {}",
+        stdout(&unstated)
+    );
+
+    std::fs::remove_file(files.dir.path().join("a.meta"))?;
+    let no_metadata = verify(&wire_path)?;
+    assert!(stdout(&no_metadata).ends_with("meta absent\n"));
+    assert!(
+        !stdout(&no_metadata).contains("meta header"),
+        "with no metadata there is nothing to state a header"
+    );
     Ok(())
 }
 
