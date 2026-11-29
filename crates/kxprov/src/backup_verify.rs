@@ -812,8 +812,76 @@ pub fn refuse_all_zero(verified: &Verified) -> Result<(), VerifyError> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_within;
+    use super::{read_within, Sha256Sum};
     use std::io::Read;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_digest_is_exactly_64_hex_digits_in_either_case() -> TestResult {
+        let digest = Sha256Sum::of(b"any bytes");
+        let digits = digest.to_string();
+        assert_eq!(digits.len(), 64);
+        assert_eq!(Sha256Sum::from_hex(&digits)?, digest);
+        assert_eq!(Sha256Sum::from_hex(&digits.to_uppercase())?, digest);
+        assert_eq!(Sha256Sum::from_hex(&digits)?.as_bytes(), digest.as_bytes());
+
+        let one_short = digits.get(1..).ok_or("empty digest")?;
+        let one_more = format!("{digits}0");
+        let two_more = format!("{digits}00");
+        let twice = format!("{digits}{digits}");
+        let not_hex = format!("{one_short}g");
+        for not_a_digest in [
+            one_short,
+            one_more.as_str(),
+            two_more.as_str(),
+            twice.as_str(),
+            not_hex.as_str(),
+            "",
+        ] {
+            assert!(
+                Sha256Sum::from_hex(not_a_digest).is_err(),
+                "{} digits were read as a digest",
+                not_a_digest.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_with_no_writer_is_opened_at_once() -> TestResult {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const AT_ONCE: Duration = Duration::from_secs(5);
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)?;
+
+        let (opened, when_opened) = mpsc::channel();
+        let to_open = fifo.clone();
+        let opening = std::thread::spawn(move || {
+            let sent = opened.send(
+                super::open_without_waiting(&to_open)
+                    .and_then(|file| file.metadata())
+                    .map(|open_file| open_file.is_file()),
+            );
+            drop(sent);
+        });
+        let outcome = when_opened.recv_timeout(AT_ONCE);
+        if outcome.is_err() {
+            let a_writer_lets_the_open_end = std::fs::OpenOptions::new().write(true).open(&fifo);
+            drop(a_writer_lets_the_open_end);
+        }
+        drop(opening.join());
+        let is_a_regular_file = outcome.map_err(|_| "the open waited for a writer")??;
+        assert!(
+            !is_a_regular_file,
+            "and the open file is seen for what it is"
+        );
+        Ok(())
+    }
 
     /// A source that counts what it is asked for, and ends well past the limit so that a
     /// read that does not stop at the limit still ends.

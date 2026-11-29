@@ -417,8 +417,12 @@ fn the_metadata_beside_a_backup_is_checked_against_it() -> TestResult {
 
     let one_short = sha256(&image).get(1..).ok_or("empty digest")?.to_string();
     let not_hex = format!("g{one_short}");
+    let one_more = format!("{}0", sha256(&image));
+    let twice = format!("{0}{0}", sha256(&image));
     for (not_a_digest, names) in [
         (one_short.as_str(), ""),
+        (one_more.as_str(), ""),
+        (twice.as_str(), ""),
         (not_hex.as_str(), "'g'"),
         ("", ""),
         (not_hex.replace('g', "x").as_str(), "'x'"),
@@ -458,6 +462,47 @@ fn the_metadata_beside_a_backup_is_checked_against_it() -> TestResult {
             stderr(&output)
         );
     }
+
+    let last_digit_changed = |digits: &str| -> Result<String, &'static str> {
+        let (all_but_the_last, last) = digits.split_at_checked(63).ok_or("short digest")?;
+        Ok(format!(
+            "{all_but_the_last}{}",
+            if last == "0" { "1" } else { "0" }
+        ))
+    };
+    for name in ["a.meta", "a.meta.json"] {
+        let nearly = serde_json::json!({"sha256": last_digit_changed(&sha256(&image))?});
+        let beside = files.put(name, nearly.to_string().as_bytes())?;
+        let output = verify(&path)?;
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert!(
+            stderr(&output).ends_with(": it has a different whole-file sha256\n"),
+            "a hash that differs only in its last digit is a different hash: {}",
+            stderr(&output)
+        );
+        std::fs::remove_file(beside)?;
+    }
+    let mut one_table_nearly: serde_json::Value =
+        serde_json::from_str(&meta_json(&image, &tables))?;
+    let names = one_table_nearly
+        .get_mut("tables")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|listed| {
+            listed
+                .iter_mut()
+                .find(|entry| entry["table"] == u64::from(CALLER_ID_NAMES))
+        })
+        .ok_or("the names table is not listed")?;
+    let nearly = last_digit_changed(names["sha256"].as_str().ok_or("no digest")?)?;
+    names["sha256"] = serde_json::json!(nearly);
+    meta(&one_table_nearly.to_string())?;
+    let output = verify(&path)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).ends_with(&format!(": it differs for tables {CALLER_ID_NAMES:#04x}\n")),
+        "{}",
+        stderr(&output)
+    );
 
     for lists_no_tables in [
         serde_json::json!({"sha256": sha256(&image)}),
