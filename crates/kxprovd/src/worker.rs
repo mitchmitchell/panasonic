@@ -849,10 +849,21 @@ mod backup_job_tests {
         Ok(())
     }
 
+    static WAITS_OF_THE_READ_THAT_GAVE_UP: std::sync::Mutex<Vec<u64>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn remember_the_wait(ms: u64) {
+        WAITS_OF_THE_READ_THAT_GAVE_UP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ms);
+    }
+
     #[tokio::test]
     async fn three_transient_failures_give_up_and_leave_no_file_behind() -> TestResult {
         let tmp = tempfile::tempdir()?;
-        let ctx = ctx(&tmp)?;
+        let mut ctx = ctx(&tmp)?;
+        ctx.read_backoff = remember_the_wait;
         simulator(&ctx, |pbx| {
             for _ in 0..NAKS_THAT_FAIL_EVERY_ATTEMPT {
                 pbx.inject(Fault::Nak);
@@ -879,6 +890,11 @@ mod backup_job_tests {
             .filter_map(|rest| rest.split(' ').next())
             .collect();
         assert_eq!(waited_before, ["0", "2000", "5000"], "{logs}");
+        let waited = WAITS_OF_THE_READ_THAT_GAVE_UP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(waited, kxtd1232::attempts::BACKOFF_MS);
         assert!(files(ctx.backups.dir())?.is_empty());
         assert!(partials(&ctx)?.is_empty());
         Ok(())
