@@ -362,6 +362,10 @@ struct ProbeExitSignal {
 /// any more, so the fast-fail latch that a timed-out (abandoned) probe left
 /// behind is cleared too. An abandoned probe's [`DiskProbeLiveGuard`] skips
 /// that clear because the store already stopped counting it as live.
+///
+/// Lock order: `drop` takes `fast_fail_until` first and then
+/// `exit_signal.lock`. Never take `fast_fail_until` (for example through
+/// `latch_probe_fast_fail`) while holding `exit_signal.lock`.
 struct ProbeThreadSlotGuard {
     alive: Arc<AtomicUsize>,
     exit_signal: Arc<ProbeExitSignal>,
@@ -1028,8 +1032,8 @@ impl TokenStore {
     /// between attempts as a parameter.
     ///
     /// Once `cancel` is set the probe has been abandoned and nobody is
-    /// waiting for its result, so the loop stops at the next attempt or
-    /// pause instead of sleeping out its remaining retries.
+    /// waiting for its result, so the loop stops at the next pause instead
+    /// of sleeping out its remaining retries.
     fn read_tokens_until_deadline_with_pause(
         path: &Path,
         deadline: Instant,
