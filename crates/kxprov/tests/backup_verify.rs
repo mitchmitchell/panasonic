@@ -294,7 +294,8 @@ fn a_damaged_dbh_file_is_rejected() -> TestResult {
     rejected(
         &verify(&files.put("half.dbh", &not_blank)?)?,
         &format!(
-            "the second half of table {:#04x} is not blank at byte 60691",
+            "table {:#04x} does not have the blank second half this tool writes: byte 60691 \
+             of the file is not 0xFF",
             last.id
         ),
     );
@@ -438,8 +439,46 @@ fn the_metadata_beside_a_backup_is_checked_against_it() -> TestResult {
         meta(not_metadata)?;
         let output = verify(&path)?;
         assert_eq!(output.status.code(), Some(1), "{not_metadata}");
-        assert!(stderr(&output).contains("the metadata beside the file: "));
+        assert!(
+            stderr(&output).contains(&format!(
+                "the metadata in {}: it ",
+                path.with_extension("meta").display()
+            )),
+            "{}",
+            stderr(&output)
+        );
     }
+    let mut twice: serde_json::Value = serde_json::from_str(&meta_json(&image, &tables))?;
+    let listed = twice
+        .get_mut("tables")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("no table list")?;
+    let again = listed
+        .iter()
+        .find(|entry| entry["table"] == u64::from(CALLER_ID_NAMES))
+        .cloned()
+        .ok_or("the names table is not listed")?;
+    listed.push(again);
+    meta(&twice.to_string())?;
+    let output = verify(&path)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains(&format!("it differs for tables {CALLER_ID_NAMES:#04x}\n")),
+        "a table listed twice: {}",
+        stderr(&output)
+    );
+
+    let mut out_of_order: serde_json::Value = serde_json::from_str(&meta_json(&image, &tables))?;
+    out_of_order
+        .get_mut("tables")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("no table list")?
+        .reverse();
+    meta(&out_of_order.to_string())?;
+    let output = verify(&path)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("its tables are not in table order"));
+
     meta("{\n  \"sha256\": oops\n}")?;
     let output = verify(&path)?;
     assert!(
@@ -463,10 +502,16 @@ fn the_metadata_beside_an_off_site_copy_is_checked_too() -> TestResult {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stdout(&output).ends_with("meta file-hash-only\n"));
 
+    let disagrees = |name: &str| {
+        format!(
+            "the metadata in {}: it has a different whole-file sha256\n",
+            files.dir.path().join(name).display()
+        )
+    };
     beside_a_copy(serde_json::json!({"backup_id": "x", "sha256": sha256(b"another")}).to_string())?;
     let output = verify(&path)?;
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("different whole-file sha256"));
+    assert!(stderr(&output).ends_with(&disagrees("copy.meta.json")));
 
     files.put("copy.meta", meta_json(&image, &tables).as_bytes())?;
     let output = verify(&path)?;
@@ -475,10 +520,166 @@ fn the_metadata_beside_an_off_site_copy_is_checked_too() -> TestResult {
         Some(1),
         "both are there, and the copy's own still disagrees"
     );
+    assert!(stderr(&output).ends_with(&disagrees("copy.meta.json")));
+
     beside_a_copy(serde_json::json!({"backup_id": "x", "sha256": sha256(&image)}).to_string())?;
+    files.put("copy.meta", meta_json(b"another", &tables).as_bytes())?;
+    let output = verify(&path)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).ends_with(&disagrees("copy.meta")),
+        "the file that disagrees is the one named: {}",
+        stderr(&output)
+    );
+
+    files.put("copy.meta", meta_json(&image, &tables).as_bytes())?;
     let output = verify(&path)?;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stdout(&output).ends_with("meta matches\n"));
+    Ok(())
+}
+
+#[test]
+fn require_meta_fails_unless_the_metadata_confirms_every_table() -> TestResult {
+    let files = Files::new()?;
+    let tables = filled_tables();
+    let image = wire_file(&tables)?;
+    let path = files.put("a.wire", &image)?;
+    let required = || run(&["backup", "verify", "--require-meta"], &[&path]);
+    let not_confirmed = |output: &Output, meta: &str| {
+        assert_eq!(output.status.code(), Some(1), "{meta}");
+        assert!(
+            stdout(output).ends_with(&format!("meta {meta}\n")),
+            "the file is still listed: {}",
+            stdout(output)
+        );
+        assert!(
+            stderr(output).ends_with(&format!(
+                "the metadata beside the file does not confirm every table: meta {meta}\n"
+            )),
+            "{}",
+            stderr(output)
+        );
+    };
+
+    not_confirmed(&required()?, "absent");
+    assert_eq!(
+        verify(&path)?.status.code(),
+        Some(0),
+        "not without the flag"
+    );
+
+    files.put(
+        "a.meta",
+        serde_json::json!({"sha256": sha256(&image)})
+            .to_string()
+            .as_bytes(),
+    )?;
+    not_confirmed(&required()?, "file-hash-only");
+
+    files.put("a.meta", meta_json(&image, &tables).as_bytes())?;
+    let output = required()?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).ends_with("meta matches\n"));
+
+    let other = files.put("b.wire", &image)?;
+    let second_unconfirmed = run(
+        &["backup", "verify", "--require-meta"],
+        &[&path, Path::new("--against"), &other],
+    )?;
+    assert_eq!(
+        second_unconfirmed.status.code(),
+        Some(1),
+        "the rule is for each file checked"
+    );
+    assert!(stdout(&second_unconfirmed).ends_with("against meta absent\n"));
+    Ok(())
+}
+
+#[test]
+fn the_header_the_metadata_states_is_printed_and_must_go_with_the_file() -> TestResult {
+    let files = Files::new()?;
+    let tables = filled_tables();
+    let wire = wire_file(&tables)?;
+    let dbh = dbh_file(&tables)?;
+    let wire_path = files.put("a.wire", &wire)?;
+    let dbh_path = files.put("b.dbh", &dbh)?;
+    let states = |name: &str, file: &[u8], header: serde_json::Value| {
+        files.put(
+            name,
+            serde_json::json!({"sha256": sha256(file), "header": header})
+                .to_string()
+                .as_bytes(),
+        )
+    };
+
+    for (meta, file, path, header) in [
+        ("a.meta", &wire, &wire_path, "none"),
+        ("b.meta", &dbh, &dbh_path, "simulator"),
+        ("b.meta", &dbh, &dbh_path, "unit"),
+    ] {
+        states(meta, file, serde_json::json!(header))?;
+        let output = verify(path)?;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(
+            stdout(&output).ends_with(&format!("meta file-hash-only\nmeta header {header}\n")),
+            "{}",
+            stdout(&output)
+        );
+    }
+    let both = verify_against(&wire_path, &dbh_path)?;
+    assert!(
+        stdout(&both).contains("\nagainst meta header unit\nagainst identical\n"),
+        "{}",
+        stdout(&both)
+    );
+    let beside_a_copy = files.put(
+        "b.meta.json",
+        serde_json::json!({"sha256": sha256(&dbh)})
+            .to_string()
+            .as_bytes(),
+    )?;
+    let with_both = verify(&dbh_path)?;
+    assert!(
+        stdout(&with_both).ends_with("meta file-hash-only\nmeta header unit\n"),
+        "a second metadata file that states no header does not take the first one's away: {}",
+        stdout(&with_both)
+    );
+    std::fs::remove_file(beside_a_copy)?;
+
+    for (meta, file, path, header, kind) in [
+        ("a.meta", &wire, &wire_path, "simulator", "wire"),
+        ("a.meta", &wire, &wire_path, "unit", "wire"),
+        ("b.meta", &dbh, &dbh_path, "none", "dbh"),
+    ] {
+        states(meta, file, serde_json::json!(header))?;
+        let output = verify(path)?;
+        assert_eq!(output.status.code(), Some(1), "{header} beside a {kind}");
+        assert!(
+            stderr(&output).ends_with(&format!(
+                ": it states header {header}, which does not go with a {kind} file\n"
+            )),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    for not_a_header in [serde_json::json!("other"), serde_json::json!(5)] {
+        states("a.meta", &wire, not_a_header)?;
+        let output = verify(&wire_path)?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).ends_with(": its header is not one of simulator, unit, none\n"));
+    }
+
+    files.put(
+        "a.meta",
+        serde_json::json!({"sha256": sha256(&wire)})
+            .to_string()
+            .as_bytes(),
+    )?;
+    let unstated = verify(&wire_path)?;
+    assert_eq!(unstated.status.code(), Some(0));
+    assert!(!stdout(&unstated).contains("meta header"));
     Ok(())
 }
 
@@ -497,6 +698,16 @@ fn a_table_that_only_one_backup_lists_counts_as_differing() -> TestResult {
     let mut without_the_first = whole.clone();
     let first = without_the_first.tables.remove(0);
     assert_eq!(differing_tables(&whole, &without_the_first), [first.table]);
+
+    let mut with_one_twice = whole.clone();
+    with_one_twice.tables.push(first.clone());
+    assert_eq!(differing_tables(&whole, &with_one_twice), [first.table]);
+    assert_eq!(differing_tables(&with_one_twice, &whole), [first.table]);
+    assert_eq!(
+        differing_tables(&with_one_twice, &with_one_twice),
+        [first.table],
+        "a list with a table twice is not the same as anything, itself included"
+    );
     Ok(())
 }
 

@@ -133,23 +133,34 @@ A caller-ID table that is missing or short is an error, not a digest of what is 
 
 ## Checking a backup: `kxprov backup verify`
 
-`kxprov backup verify <file> [--against <file>] [--strict]` checks a backup offline. It
-reads files only: it opens no transport and no socket.
+`kxprov backup verify <file> [--against <file>] [--strict] [--require-meta]` checks a
+backup offline. It reads files only: it opens no transport and no socket.
 
 - It accepts a `.wire` image or a `.dbh` file, told apart by content: a file that
   starts as a wire image does is one, and anything else has to be exactly the length
-  of a `.dbh`. A file that is neither is refused as neither, with its length. For a
-  `.dbh` it skips the 256-byte header unread, takes each table in file order, swaps the bytes of each word back to
-  wire order, and requires the second half of every table from 0x40 up to be all 0xFF.
+  of a `.dbh`. A file that is neither is refused as neither, with its length.
+- For a `.dbh` it skips the 256-byte header unread, takes each table in file order,
+  swaps the bytes of each word back to wire order, and requires the second half of
+  every table from 0x40 up to be all 0xFF. That blank half is what this tool writes.
+  It is an observation about the format, not a rule of it, so a file from elsewhere
+  might hold something there. Such a file is refused, and the message says it lacks
+  the blank second half this tool writes, not that it is damaged.
 - It requires all 75 tables, each at its full wire length, and nothing after the last.
 - It prints one line per table (`0x24 <length> <sha256>`), then the file's kind,
   length and SHA-256. It never prints a byte of a table's content.
 - If a `.meta` file sits beside the backup, the whole-file hash and every listed table
   must match it. Beside an off-site copy the daemon writes `<id>.meta.json`, which
   holds the whole-file hash only; that is checked too. If both are there, both must
-  agree with the file.
-- A comparison is by table id, so a table that only one of two lists has counts as
-  differing.
+  agree with the file. A metadata file that does not agree is named in the error.
+- The outcome is one line: `meta absent`, `meta file-hash-only` (the hash matched and
+  the metadata lists no tables) or `meta matches` (the hash and every table matched).
+  With `--require-meta`, anything but `meta matches` is an error.
+- If the metadata states the header the backup carries, that is printed too (`meta
+  header simulator`, `unit` or `none`), and it has to go with the file: a `.dbh`
+  always has a header and a `.wire` never does. The command does not read the
+  header to check whose it is; it reports what the metadata says.
+- A comparison is by table id. A table that only one of two lists has, or that
+  either list has twice, counts as differing.
 - A table that is all zeros is a warning, or an error with `--strict`.
 - With `--against`, the second file gets the same checks and the two table lists are
   compared. Exit 0 if they are identical; otherwise the differing table ids are
@@ -163,7 +174,9 @@ assembly and for this command.
 
 A full backup counts as verified only when both of these hold:
 
-1. `kxprov backup verify` passes on it.
+1. `kxprov backup verify --require-meta` passes on it. `--require-meta` is what makes
+   the per-table list the daemon recorded at the time of the read count: without
+   it, a backup with no metadata beside it passes on what the file itself holds.
 2. A second `backup_now` taken straight afterwards has the same table list:
    `kxprov backup verify A --against B` exits 0.
 

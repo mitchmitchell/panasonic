@@ -7,7 +7,7 @@ use kxtd1232::dbh_image::{self, DbhImageError};
 use kxtd1232::tables::TABLES;
 use kxtd1232::wire_image::{self, full_table, TableImageError, WireImageError, MAGIC};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -72,12 +72,13 @@ pub enum VerifyError {
         dbh: usize,
     },
     Table(TableImageError),
-    /// The metadata beside the file could not be parsed.
-    MetaUnreadable(String),
-    /// The metadata beside the file describes a different whole-file hash.
-    MetaFileHash,
-    /// The metadata beside the file describes these tables differently.
-    MetaTables(Vec<u8>),
+    /// The metadata file at `path` does not agree with the backup beside it.
+    Meta {
+        path: PathBuf,
+        why: MetaMismatch,
+    },
+    /// `--require-meta`, and the metadata beside the file confirmed no more than this.
+    MetaNotConfirmed(MetaCheck),
     /// `--strict`, and these tables are all zeros.
     AllZero(Vec<u8>),
 }
@@ -102,19 +103,46 @@ impl fmt::Display for VerifyError {
                  does, and a .DBH file is {dbh} bytes, this is {got}"
             ),
             Self::Table(e) => write!(f, "{e}"),
-            Self::MetaUnreadable(why) => write!(f, "the metadata beside the file: {why}"),
-            Self::MetaFileHash => write!(
+            Self::Meta { path, why } => write!(f, "the metadata in {}: {why}", path.display()),
+            Self::MetaNotConfirmed(found) => write!(
                 f,
-                "the metadata beside the file has a different whole-file sha256"
-            ),
-            Self::MetaTables(tables) => write!(
-                f,
-                "the metadata beside the file differs for tables {}",
-                table_ids(tables)
+                "the metadata beside the file does not confirm every table: meta {}",
+                found.name()
             ),
             Self::AllZero(tables) => {
                 write!(f, "tables that are all zeros: {}", table_ids(tables))
             }
+        }
+    }
+}
+
+/// Why a metadata file does not agree with the backup beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MetaMismatch {
+    /// It could not be read as the daemon's metadata. The text says why.
+    Unreadable(String),
+    /// It describes a different whole-file hash.
+    FileHash,
+    /// It describes these tables differently.
+    Tables(Vec<u8>),
+    /// It states a header that a file of this kind cannot carry: a `.DBH` file always
+    /// has one, a wire image never does.
+    Header { stated: HeaderKind, kind: Kind },
+}
+
+impl fmt::Display for MetaMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable(why) => write!(f, "{why}"),
+            Self::FileHash => write!(f, "it has a different whole-file sha256"),
+            Self::Tables(tables) => write!(f, "it differs for tables {}", table_ids(tables)),
+            Self::Header { stated, kind } => write!(
+                f,
+                "it states header {}, which does not go with a {} file",
+                stated.name(),
+                kind.name()
+            ),
         }
     }
 }
@@ -129,9 +157,8 @@ impl std::error::Error for VerifyError {
             Self::Dbh(e) => e.source(),
             Self::Table(e) => e.source(),
             Self::NeitherKind { .. }
-            | Self::MetaUnreadable(_)
-            | Self::MetaFileHash
-            | Self::MetaTables(_)
+            | Self::Meta { .. }
+            | Self::MetaNotConfirmed(_)
             | Self::AllZero(_) => None,
         }
     }
@@ -206,29 +233,36 @@ pub fn verify_file(path: &Path) -> Result<Verified, VerifyError> {
     verify(&file)
 }
 
-/// The ids of the tables that two lists describe differently, ascending: a different
-/// length or hash, or a table only one of the lists has.
+/// Every entry of a list under its table id, in the order listed.
+fn by_id(tables: &[TableDigest]) -> BTreeMap<u8, Vec<&TableDigest>> {
+    let mut found: BTreeMap<u8, Vec<&TableDigest>> = BTreeMap::new();
+    for entry in tables {
+        found.entry(entry.table).or_default().push(entry);
+    }
+    found
+}
+
+/// The ids of the tables that two lists describe differently, ascending. A table is
+/// the same in both only if each list has it exactly once and the two entries are
+/// equal. So a different length or hash, a table only one list has, and a table either
+/// list has twice all count as differing.
 fn differing(one: &[TableDigest], other: &[TableDigest]) -> Vec<u8> {
-    let by_id = |tables: &[TableDigest]| -> BTreeMap<u8, TableDigest> {
-        tables
-            .iter()
-            .map(|entry| (entry.table, entry.clone()))
-            .collect()
-    };
     let (in_one, in_other) = (by_id(one), by_id(other));
-    let mut differing: Vec<u8> = in_one
-        .keys()
-        .chain(in_other.keys())
-        .filter(|id| in_one.get(id) != in_other.get(id))
-        .copied()
-        .collect();
-    differing.sort_unstable();
-    differing.dedup();
-    differing
+    let same = |id: &u8| {
+        matches!(
+            (
+                in_one.get(id).map(Vec::as_slice),
+                in_other.get(id).map(Vec::as_slice)
+            ),
+            (Some([a]), Some([b])) if a == b
+        )
+    };
+    let ids: BTreeSet<u8> = in_one.keys().chain(in_other.keys()).copied().collect();
+    ids.into_iter().filter(|id| !same(id)).collect()
 }
 
 /// The ids of the tables that differ between two backups, in table order. A table that
-/// only one of the two has counts as differing.
+/// only one of the two has, or that either has twice, counts as differing.
 pub fn differing_tables(one: &Verified, other: &Verified) -> Vec<u8> {
     differing(&one.tables, &other.tables)
 }
@@ -257,6 +291,68 @@ impl MetaCheck {
     }
 }
 
+/// The `.DBH` header a backup's metadata says it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderKind {
+    /// A `.DBH` file with the simulator's placeholder header.
+    Simulator,
+    /// A `.DBH` file with the real unit's own header.
+    Unit,
+    /// A wire image: no header.
+    None,
+}
+
+impl HeaderKind {
+    const ALL: [Self; 3] = [Self::Simulator, Self::Unit, Self::None];
+
+    /// The word the daemon writes for this in a backup's metadata, which is also the
+    /// word in the command's output. It is part of both formats, so it does not change.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Simulator => "simulator",
+            Self::Unit => "unit",
+            Self::None => "none",
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// Whether a file of `kind` can carry it: a `.DBH` file always has a header, a wire
+    /// image never does.
+    pub fn goes_with(self, kind: Kind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::None, Kind::Wire) | (Self::Simulator | Self::Unit, Kind::Dbh)
+        )
+    }
+}
+
+/// What metadata confirmed about the backup beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetaFound {
+    pub check: MetaCheck,
+    /// The header the metadata says the backup carries, if it says. It has been
+    /// checked against the kind of file.
+    pub header: Option<HeaderKind>,
+}
+
+impl MetaFound {
+    const NOTHING: Self = Self {
+        check: MetaCheck::Absent,
+        header: None,
+    };
+
+    /// The most that this and `other` confirmed between them.
+    fn with(self, other: Self) -> Self {
+        Self {
+            check: self.check.max(other.check),
+            header: self.header.or(other.header),
+        }
+    }
+}
+
 fn meta_table(entry: &serde_json::Value) -> Option<TableDigest> {
     Some(TableDigest {
         table: u8::try_from(entry.get("table")?.as_u64()?).ok()?,
@@ -265,16 +361,32 @@ fn meta_table(entry: &serde_json::Value) -> Option<TableDigest> {
     })
 }
 
+/// The header the metadata states, if it states one, checked against the kind of file.
+fn stated_header(meta: &serde_json::Value, kind: Kind) -> Result<Option<HeaderKind>, MetaMismatch> {
+    let Some(stated) = meta.get("header") else {
+        return Ok(None);
+    };
+    let stated = stated.as_str().and_then(HeaderKind::named).ok_or_else(|| {
+        MetaMismatch::Unreadable("its header is not one of simulator, unit, none".to_string())
+    })?;
+    if stated.goes_with(kind) {
+        Ok(Some(stated))
+    } else {
+        Err(MetaMismatch::Header { stated, kind })
+    }
+}
+
 /// Compares a checked backup with the text of the metadata the daemon wrote for it.
 ///
 /// # Errors
 ///
-/// [`VerifyError::MetaUnreadable`] for text that is not that metadata,
-/// [`VerifyError::MetaFileHash`] for a different whole-file hash, and
-/// [`VerifyError::MetaTables`] naming each table whose length or hash differs, or which
-/// only one of the two lists has.
-pub fn check_meta(verified: &Verified, meta: &str) -> Result<MetaCheck, VerifyError> {
-    let unreadable = |why: &str| VerifyError::MetaUnreadable(why.to_string());
+/// - [`MetaMismatch::Unreadable`]: the text is not that metadata.
+/// - [`MetaMismatch::FileHash`]: a different whole-file hash.
+/// - [`MetaMismatch::Header`]: a stated header that a file of this kind cannot carry.
+/// - [`MetaMismatch::Tables`]: names each table whose length or hash differs, which
+///   only one of the two lists has, or which the metadata lists twice.
+pub fn check_meta(verified: &Verified, meta: &str) -> Result<MetaFound, MetaMismatch> {
+    let unreadable = |why: &str| MetaMismatch::Unreadable(why.to_string());
     let meta: serde_json::Value = serde_json::from_str(meta).map_err(|e| {
         unreadable(&format!(
             "it is not JSON (line {}, column {})",
@@ -287,16 +399,18 @@ pub fn check_meta(verified: &Verified, meta: &str) -> Result<MetaCheck, VerifyEr
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| unreadable("it has no sha256"))?;
     if file_sha256 != verified.file_sha256 {
-        return Err(VerifyError::MetaFileHash);
+        return Err(MetaMismatch::FileHash);
     }
+    let header = stated_header(&meta, verified.kind)?;
+    let found = |check: MetaCheck| MetaFound { check, header };
     let listed = match meta.get("tables") {
-        None => return Ok(MetaCheck::FileHashOnly),
+        None => return Ok(found(MetaCheck::FileHashOnly)),
         Some(tables) => tables
             .as_array()
             .ok_or_else(|| unreadable("its tables are not a list"))?,
     };
     if listed.is_empty() {
-        return Ok(MetaCheck::FileHashOnly);
+        return Ok(found(MetaCheck::FileHashOnly));
     }
     let listed: Vec<TableDigest> = listed
         .iter()
@@ -304,29 +418,32 @@ pub fn check_meta(verified: &Verified, meta: &str) -> Result<MetaCheck, VerifyEr
         .collect::<Option<_>>()
         .ok_or_else(|| unreadable("a table entry lacks its id, length or sha256"))?;
     if listed == verified.tables {
-        return Ok(MetaCheck::Matches);
+        return Ok(found(MetaCheck::Matches));
     }
     let differing = differing(&verified.tables, &listed);
     if differing.is_empty() {
-        Err(unreadable(
-            "its tables are not each listed once, in table order",
-        ))
+        Err(unreadable("its tables are not in table order"))
     } else {
-        Err(VerifyError::MetaTables(differing))
+        Err(MetaMismatch::Tables(differing))
     }
 }
 
 /// Compares a checked backup with the metadata beside it: the daemon's `<name>.meta`,
 /// and the `<name>.meta.json` that goes with an off-site copy and holds the whole-file
-/// hash only. Every one that is there must agree, and the answer is the most that any
-/// of them confirmed.
-pub fn check_meta_beside(path: &Path, verified: &Verified) -> Result<MetaCheck, VerifyError> {
-    let mut confirmed = MetaCheck::Absent;
+/// hash only. Every one that is there must agree, and the answer is the most that they
+/// confirmed between them.
+///
+/// # Errors
+///
+/// [`VerifyError::Meta`] names the metadata file that does not agree and says why.
+/// [`VerifyError::Read`] is a metadata file that is there and could not be read.
+pub fn check_meta_beside(path: &Path, verified: &Verified) -> Result<MetaFound, VerifyError> {
+    let mut confirmed = MetaFound::NOTHING;
     for extension in META_EXTENSIONS {
         let beside = path.with_extension(extension);
-        let found = match std::fs::read_to_string(&beside) {
-            Ok(meta) => check_meta(verified, &meta)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => MetaCheck::Absent,
+        let text = match std::fs::read_to_string(&beside) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(VerifyError::Read {
                     path: beside,
@@ -334,9 +451,31 @@ pub fn check_meta_beside(path: &Path, verified: &Verified) -> Result<MetaCheck, 
                 })
             }
         };
-        confirmed = confirmed.max(found);
+        let found =
+            check_meta(verified, &text).map_err(|why| VerifyError::Meta { path: beside, why })?;
+        confirmed = confirmed.with(found);
     }
     Ok(confirmed)
+}
+
+/// The lines `backup verify` prints for what the metadata confirmed: `meta <outcome>`,
+/// then `meta header <kind>` if the metadata states the header.
+pub fn meta_lines(found: MetaFound) -> Vec<String> {
+    let mut lines = vec![format!("meta {}", found.check.name())];
+    if let Some(header) = found.header {
+        lines.push(format!("meta header {}", header.name()));
+    }
+    lines
+}
+
+/// The `--require-meta` rule: the metadata beside the file must confirm every table.
+pub fn require_every_table_confirmed(found: MetaFound) -> Result<(), VerifyError> {
+    match found.check {
+        MetaCheck::Matches => Ok(()),
+        MetaCheck::Absent | MetaCheck::FileHashOnly => {
+            Err(VerifyError::MetaNotConfirmed(found.check))
+        }
+    }
 }
 
 /// The lines `backup verify` prints for one file: a line per table, then the file.

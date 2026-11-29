@@ -35,7 +35,8 @@ impl fmt::Display for DbhImageError {
             }
             Self::SecondHalfNotBlank { table, at } => write!(
                 f,
-                "the second half of table {table:#04x} is not blank at byte {at}"
+                "table {table:#04x} does not have the blank second half this tool writes: \
+                 byte {at} of the file is not 0xFF"
             ),
         }
     }

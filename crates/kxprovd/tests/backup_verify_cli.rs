@@ -5,7 +5,7 @@ mod common;
 use kxprov_api::{
     resolve_profile_data_dir, ApiClient, GoliathCopyStatus, Profile, RequestBody, ResponseResult,
 };
-use kxprovd::backup::{image_from_wire, table_manifest, BackupMeta, BackupStore};
+use kxprovd::backup::{image_from_wire, table_manifest, BackupHeader, BackupMeta, BackupStore};
 use kxprovd::goliath::GoliathQueue;
 use kxtd1232_sim::synthetic_db;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,13 @@ fn verify(file: &Path, against: Option<&Path>) -> std::io::Result<Output> {
         command.arg("--against").arg(other);
     }
     command.output()
+}
+
+fn verify_requiring_meta(file: &Path) -> std::io::Result<Output> {
+    std::process::Command::new(common::kxprov_binary())
+        .args(["backup", "verify", "--require-meta"])
+        .arg(file)
+        .output()
 }
 
 fn stdout(output: &Output) -> String {
@@ -109,18 +116,24 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
         after_the_tables,
         [
             format!("file dbh {} {}", meta.bytes, meta.sha256).as_str(),
-            "meta matches"
+            "meta matches",
+            "meta header simulator"
         ]
     );
+    let required = verify_requiring_meta(&meta.path)?;
+    assert_eq!(required.status.code(), Some(0), "{required:?}");
 
     let again = verify(&meta.path, Some(&meta.path))?;
     assert_eq!(again.status.code(), Some(0), "{again:?}");
-    assert!(stdout(&again).ends_with("against meta matches\nagainst identical\n"));
+    assert!(stdout(&again)
+        .ends_with("against meta matches\nagainst meta header simulator\nagainst identical\n"));
 
     let (headerless, copies) = headerless_backup_of_the_simulator(tmp.path())?;
     let across_kinds = verify(&meta.path, Some(&headerless.path))?;
     assert_eq!(across_kinds.status.code(), Some(0), "{across_kinds:?}");
-    assert!(stdout(&across_kinds).ends_with("against meta matches\nagainst identical\n"));
+    let headerless_and_identical =
+        "against meta matches\nagainst meta header none\nagainst identical\n";
+    assert!(stdout(&across_kinds).ends_with(headerless_and_identical));
     assert!(stdout(&across_kinds).contains("\nagainst file wire "));
 
     let copy = off_site_copy(&copies, &headerless).await?;
@@ -130,6 +143,27 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
         stdout(&of_the_copy).contains("\nmeta file-hash-only\n"),
         "the metadata beside an off-site copy holds the whole-file hash only: {of_the_copy:?}"
     );
-    assert!(stdout(&of_the_copy).ends_with("against meta matches\nagainst identical\n"));
+    assert!(stdout(&of_the_copy).ends_with(headerless_and_identical));
+    let copy_required = verify_requiring_meta(&copy)?;
+    assert_eq!(
+        copy_required.status.code(),
+        Some(1),
+        "the metadata beside a copy lists no tables: {copy_required:?}"
+    );
+
+    let as_the_unit = BackupMeta {
+        header: BackupHeader::Unit,
+        ..meta.clone()
+    };
+    std::fs::write(
+        backups.join(format!("{}.meta", meta.id)),
+        serde_json::to_vec(&as_the_unit)?,
+    )?;
+    let of_the_unit = verify(&meta.path, None)?;
+    assert_eq!(of_the_unit.status.code(), Some(0), "{of_the_unit:?}");
+    assert!(
+        stdout(&of_the_unit).ends_with("meta matches\nmeta header unit\n"),
+        "the word is the one the daemon writes: {of_the_unit:?}"
+    );
     Ok(())
 }

@@ -7,8 +7,8 @@
 
 use clap::Parser;
 use kxprov::backup_verify::{
-    check_meta_beside, differing_tables, manifest_lines, refuse_all_zero, table_ids, verify_file,
-    Verified, VerifyError,
+    check_meta_beside, differing_tables, manifest_lines, meta_lines, refuse_all_zero,
+    require_every_table_confirmed, table_ids, verify_file, Verified, VerifyError,
 };
 use kxprov::cli::{
     BackupCommand, Cli, Command, ModeCommand, SimMarkCommand, TokenCommand, TransportKind,
@@ -175,17 +175,27 @@ fn command(c: &mut Client<SimTransport>, cmd: &Command) -> Result<(), CliError> 
     Ok(())
 }
 
+/// The two rules `backup verify` applies only when asked.
+#[derive(Clone, Copy)]
+struct VerifyRules {
+    strict: bool,
+    require_meta: bool,
+}
+
 /// Runs every check `backup verify` makes on one file. A table that is all zeros is a
 /// warning on stderr unless `strict`.
 fn verified_backup(
     path: &std::path::Path,
-    strict: bool,
-    said: impl Fn(&Verified, &str),
+    rules: VerifyRules,
+    said: impl Fn(&Verified, &[String]),
 ) -> Result<Verified, CliError> {
     let verified = verify_file(path)?;
     let meta = check_meta_beside(path, &verified)?;
-    said(&verified, meta.name());
-    if strict {
+    said(&verified, &meta_lines(meta));
+    if rules.require_meta {
+        require_every_table_confirmed(meta)?;
+    }
+    if rules.strict {
         refuse_all_zero(&verified)?;
     } else if !verified.all_zero.is_empty() {
         eprintln!(
@@ -202,24 +212,30 @@ fn backup(cmd: &BackupCommand) -> Result<(), CliError> {
         file,
         against,
         strict,
+        require_meta,
     } = cmd;
-    let first = verified_backup(file, *strict, |verified, meta| {
-        for line in manifest_lines(verified) {
+    let rules = VerifyRules {
+        strict: *strict,
+        require_meta: *require_meta,
+    };
+    let first = verified_backup(file, rules, |verified, meta| {
+        for line in manifest_lines(verified).iter().chain(meta) {
             println!("{line}");
         }
-        println!("meta {meta}");
     })?;
     let Some(against) = against else {
         return Ok(());
     };
-    let second = verified_backup(against, *strict, |verified, meta| {
+    let second = verified_backup(against, rules, |verified, meta| {
         println!(
             "against file {} {} {}",
             verified.kind.name(),
             verified.file_bytes,
             verified.file_sha256
         );
-        println!("against meta {meta}");
+        for line in meta {
+            println!("against {line}");
+        }
     })?;
     let differing = differing_tables(&first, &second);
     if differing.is_empty() {
