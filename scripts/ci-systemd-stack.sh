@@ -10,7 +10,7 @@ if [[ "${ID:-}" != "ubuntu" ]]; then
   exit 1
 fi
 if [[ "$(ps -p 1 -o comm= 2>/dev/null || true)" != "systemd" ]]; then
-  echo "ci-systemd-stack requires systemd as PID 1 (ubuntu-latest GitHub Actions)" >&2
+  echo "ci-systemd-stack requires systemd as PID 1 (ubuntu-24.04 GitHub Actions)" >&2
   exit 1
 fi
 
