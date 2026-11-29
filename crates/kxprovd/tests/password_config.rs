@@ -125,7 +125,7 @@ fn a_password_file_that_is_not_text_stops_the_daemon_without_showing_its_bytes()
 }
 
 #[test]
-fn a_password_file_that_is_not_there_is_an_io_error() -> TestResult {
+fn a_password_file_that_is_not_there_is_refused_by_name() -> TestResult {
     let dir = tempfile::tempdir()?;
     let cfg = etc(dir.path(), b"0000")?;
     std::fs::remove_file(password_path(dir.path()))?;
@@ -133,8 +133,69 @@ fn a_password_file_that_is_not_there_is_an_io_error() -> TestResult {
         return Err("a daemon would start with no password file".into());
     };
     assert!(
-        matches!(&refused, ConfigError::Io(error) if error.kind() == std::io::ErrorKind::NotFound),
+        matches!(
+            &refused,
+            ConfigError::PasswordUnreadable { path, kind: std::io::ErrorKind::NotFound }
+                if *path == password_path(dir.path())
+        ),
         "{refused:?}"
+    );
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "password file {}: it cannot be read (NotFound)",
+            password_path(dir.path()).display()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_password_path_that_is_not_a_regular_file_is_refused_before_it_is_opened() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let cfg = etc(dir.path(), b"0000")?;
+    let pass = password_path(dir.path());
+    let not_a_file = |refused: Result<Config, ConfigError>| match refused {
+        Err(ConfigError::PasswordNotAFile { path }) => path == password_path(dir.path()),
+        Ok(_) | Err(_) => false,
+    };
+
+    std::fs::remove_file(&pass)?;
+    std::fs::create_dir(&pass)?;
+    assert!(not_a_file(Config::load_from_etc(&cfg)), "a directory");
+    std::fs::remove_dir(&pass)?;
+
+    nix::unistd::mkfifo(&pass, nix::sys::stat::Mode::S_IRWXU)?;
+    assert!(
+        not_a_file(Config::load_from_etc(&cfg)),
+        "a FIFO, which a read would wait on for ever"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_password_file_is_read_no_further_than_its_limit() -> TestResult {
+    const LIMIT: usize = 1024;
+    let dir = tempfile::tempdir()?;
+    let at_the_limit = Config::load_from_etc(etc(dir.path(), &vec![b'a'; LIMIT])?)?;
+    assert_eq!(at_the_limit.password.len(), LIMIT);
+
+    let Err(refused) = Config::load_from_etc(etc(dir.path(), &vec![b'a'; LIMIT + 1])?) else {
+        return Err("a password file longer than the limit was loaded".into());
+    };
+    assert!(
+        matches!(
+            &refused,
+            ConfigError::PasswordTooLong { path, limit: LIMIT } if *path == password_path(dir.path())
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "password file {}: it is longer than 1024 bytes",
+            password_path(dir.path()).display()
+        )
     );
     Ok(())
 }

@@ -332,6 +332,81 @@ pub enum ConfigError {
     /// The password file is not text. Nothing of what it holds is in the error.
     #[error("password file {}: it is not text (UTF-8)", .path.display())]
     PasswordNotText { path: PathBuf },
+    /// The password file is not there or cannot be read.
+    #[error("password file {}: it cannot be read ({kind:?})", .path.display())]
+    PasswordUnreadable {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+    /// The password path is a directory, a FIFO, a device or anything else that is not
+    /// a regular file. It is refused before it is opened: reading one may never end.
+    #[error("password file {}: it is not a regular file", .path.display())]
+    PasswordNotAFile { path: PathBuf },
+    /// The password file is longer than `limit` bytes, which is the most that is read.
+    #[error("password file {}: it is longer than {limit} bytes", .path.display())]
+    PasswordTooLong { path: PathBuf, limit: usize },
+}
+
+/// The most of a password file that is read. A password is one short line; this is far
+/// more than one holds.
+const PASSWORD_FILE_LIMIT: usize = 1024;
+
+/// What `kxprovd --check-config` reports about a config the daemon would start with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigCheck {
+    /// Whether the password differs from what a version that trimmed the password file
+    /// loaded. It differs when the file has a space at either edge of the password,
+    /// which that version took off and this one sends.
+    pub password_differs_from_trimmed: bool,
+}
+
+/// The password a password file holds, and whether trimming the file would have given
+/// another.
+struct LoadedPassword {
+    password: String,
+    differs_from_trimmed: bool,
+}
+
+/// Reads and checks a password file: a regular file of at most [`PASSWORD_FILE_LIMIT`]
+/// bytes of text, holding a password a sign-on can send and at most one line end.
+fn load_password(path: &Path) -> Result<LoadedPassword, ConfigError> {
+    use std::io::Read;
+    let unreadable = |error: std::io::Error| ConfigError::PasswordUnreadable {
+        path: path.to_path_buf(),
+        kind: error.kind(),
+    };
+    if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
+        return Err(ConfigError::PasswordNotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let one_past = u64::try_from(PASSWORD_FILE_LIMIT)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(unreadable)?
+        .take(one_past)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() > PASSWORD_FILE_LIMIT {
+        return Err(ConfigError::PasswordTooLong {
+            path: path.to_path_buf(),
+            limit: PASSWORD_FILE_LIMIT,
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|_| ConfigError::PasswordNotText {
+        path: path.to_path_buf(),
+    })?;
+    let password = password_in(&text);
+    kxtd1232::session::check_password(password).map_err(|rule| ConfigError::Password {
+        path: path.to_path_buf(),
+        rule,
+    })?;
+    Ok(LoadedPassword {
+        password: password.to_string(),
+        differs_from_trimmed: password != text.trim(),
+    })
 }
 
 /// The password as its file holds it, without the line end that closes the file: one
@@ -365,19 +440,24 @@ impl Config {
     }
 
     pub fn load_from_etc(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let raw = std::fs::read(path.as_ref())?;
+        Self::load_and_check(path.as_ref()).map(|(config, _)| config)
+    }
+
+    /// Loads the config exactly as [`Self::load_from_etc`] does and reports on it. It
+    /// reads files and does nothing else: no directory is made, no socket is bound and
+    /// no device is opened.
+    pub fn check_etc(path: impl AsRef<Path>) -> Result<ConfigCheck, ConfigError> {
+        Self::load_and_check(path.as_ref()).map(|(_, check)| check)
+    }
+
+    fn load_and_check(path: &Path) -> Result<(Self, ConfigCheck), ConfigError> {
+        let raw = std::fs::read(path)?;
         let file: EtcConfigFile = serde_json::from_slice(&raw)?;
-        let password_file =
-            String::from_utf8(std::fs::read(&file.password_path)?).map_err(|_| {
-                ConfigError::PasswordNotText {
-                    path: file.password_path.clone(),
-                }
-            })?;
-        let password = password_in(&password_file);
-        kxtd1232::session::check_password(password).map_err(|rule| ConfigError::Password {
-            path: file.password_path.clone(),
-            rule,
-        })?;
+        let loaded = load_password(&file.password_path)?;
+        let check = ConfigCheck {
+            password_differs_from_trimmed: loaded.differs_from_trimmed,
+        };
+        let password = loaded.password;
         let transport = match file.transport {
             TransportKindWire::Sim => TransportKind::Sim,
             TransportKindWire::Serial => TransportKind::Serial,
@@ -414,7 +494,7 @@ impl Config {
             provision_root,
             data_dir,
             socket_path: file.socket_path,
-            password: password.to_string(),
+            password,
             gates: file.gates,
             peer_policy: PeerPolicy::new(gateway_uid, file.admin_uid),
             goliath_target,
@@ -437,7 +517,7 @@ impl Config {
             smdr: file.smdr,
         };
         cfg.validate()?;
-        Ok(cfg)
+        Ok((cfg, check))
     }
 
     #[cfg(any(test, feature = "test-util"))]
