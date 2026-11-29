@@ -611,6 +611,46 @@ fn on_the_simulator_a_backup_with_the_units_own_header_counts_for_nothing() -> T
 }
 
 #[test]
+fn an_apply_on_the_simulator_is_gated_on_the_simulators_own_backups() -> TestResult {
+    let tail = simulator_header_tail()?;
+    for profile in [Profile::Prod, Profile::Sim] {
+        let fx = fixture()?;
+        assert_eq!(fx.config.transport, TransportKind::Sim);
+        save(
+            &fx,
+            &db_marked(1)?,
+            Some(&the_units_own(&tail)),
+            OperationalMode::Testing,
+        )?;
+        let with_only_a_units_backup = apply_with_no_plan(&fx, profile);
+        assert!(
+            matches!(
+                with_only_a_units_backup,
+                Err(ApplyError::Backup(BackupError::NoSimulatorHeader))
+            ),
+            "{profile:?}: {with_only_a_units_backup:?}"
+        );
+
+        save(&fx, &db_marked(2)?, Some(&tail), OperationalMode::Testing)?;
+        let with_one_of_its_own = apply_with_no_plan(&fx, profile);
+        assert!(
+            matches!(with_one_of_its_own, Err(ApplyError::Plan(_))),
+            "{profile:?}: past the backup gate, and stopped only by there being no plan: \
+             {with_one_of_its_own:?}"
+        );
+    }
+
+    let fx = fixture()?;
+    save(&fx, &db_marked(1)?, Some(&tail), OperationalMode::Testing)?;
+    let with_only_its_own = apply_with_no_plan(&fx, Profile::Prod);
+    assert!(
+        matches!(with_only_its_own, Err(ApplyError::Plan(_))),
+        "{with_only_its_own:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_backup_taken_on_the_simulator_never_gets_the_units_header() -> TestResult {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
