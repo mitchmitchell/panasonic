@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 fn atomic_temp_path(dir: &Path, base: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
-    let _ = getrandom::fill(&mut rnd);
+    crate::discard::fill_atomic_temp_nonce(&mut rnd);
     dir.join(format!(
         ".{}.tmp.{}.{}",
         base,
@@ -46,7 +46,11 @@ fn directory_sync_outcome(synced: std::io::Result<()>, need: DirectorySync) -> s
 }
 
 fn sync_dir(dir: &Path, need: DirectorySync) -> std::io::Result<()> {
-    directory_sync_outcome(File::open(dir).and_then(|d| d.sync_all()), need)
+    let synced = File::open(dir).and_then(|mut dir| dir.make_durable());
+    if synced.is_ok() {
+        observed::directory_synced(dir);
+    }
+    directory_sync_outcome(synced, need)
 }
 
 /// A file that can be made durable. Tests put a recording stand-in behind it, so a
@@ -154,6 +158,8 @@ mod observed {
     pub(super) fn created(_path: &Path, _file: &File) {}
 
     pub(super) fn synced(_path: &Path) {}
+
+    pub(super) fn directory_synced(_dir: &Path) {}
 }
 
 /// What the writers here did, for tests that pin the mode at creation and the sync.
@@ -176,6 +182,7 @@ pub mod observed {
     pub const REMEMBERED: usize = 4096;
 
     static WRITTEN: Mutex<VecDeque<Written>> = Mutex::new(VecDeque::new());
+    static DIRECTORIES: Mutex<VecDeque<PathBuf>> = Mutex::new(VecDeque::new());
 
     fn mode(file: &File) -> Option<u32> {
         use std::os::unix::fs::PermissionsExt;
@@ -201,6 +208,24 @@ pub mod observed {
         if let Some(last) = written.iter_mut().rev().find(|w| w.path == path) {
             last.synced = true;
         }
+    }
+
+    pub(super) fn directory_synced(dir: &Path) {
+        let mut directories = DIRECTORIES.lock().unwrap_or_else(PoisonError::into_inner);
+        if directories.len() >= REMEMBERED {
+            directories.pop_front();
+        }
+        directories.push_back(dir.to_path_buf());
+    }
+
+    /// How many times `dir` itself was synced after a write into it.
+    pub fn directory_syncs(dir: &Path) -> usize {
+        DIRECTORIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|synced| synced.as_path() == dir)
+            .count()
     }
 
     /// Every write recorded so far for a file under `dir`, oldest first.
@@ -243,6 +268,7 @@ mod private_file_tests {
     use std::os::unix::fs::PermissionsExt;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type Writer = fn(&std::path::Path, &[u8]) -> std::io::Result<()>;
 
     #[derive(Default)]
     struct Recording {
@@ -386,6 +412,64 @@ mod private_file_tests {
         for written in seen {
             assert_eq!(written.mode_at_creation, Some(PRIVATE_MODE), "{written:?}");
             assert!(written.synced, "{written:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_writer_syncs_the_directory_it_wrote_into() -> TestResult {
+        let writers: [(&str, Writer); 3] = [
+            ("write", write),
+            ("write_committed", write_committed),
+            ("create_private", create_private),
+        ];
+        for (name, writer) in writers {
+            let dir = tempfile::tempdir()?;
+            assert_eq!(observed::directory_syncs(dir.path()), 0, "{name}");
+            writer(&dir.path().join("file"), b"data")?;
+            assert_eq!(observed::directory_syncs(dir.path()), 1, "{name}");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    mod on_linux {
+        use super::super::Durable;
+        use super::TestResult;
+
+        const NULL_DEVICE: &str = "/dev/null";
+        const NO_SYNC_ON_THE_NULL_DEVICE_REASON: &str = "Linux has no sync for the null \
+            device and answers one with EINVAL, so an error here shows that a file is made \
+            durable by asking the operating system and not by doing nothing";
+
+        #[test]
+        fn a_file_is_made_durable_by_the_operating_systems_sync() -> TestResult {
+            let mut cannot_be_synced = std::fs::OpenOptions::new().write(true).open(NULL_DEVICE)?;
+            assert_eq!(
+                cannot_be_synced.make_durable().err().map(|e| e.kind()),
+                Some(std::io::ErrorKind::InvalidInput),
+                "{NO_SYNC_ON_THE_NULL_DEVICE_REASON}"
+            );
+            let dir = tempfile::tempdir()?;
+            let mut can_be_synced = std::fs::File::create(dir.path().join("file"))?;
+            can_be_synced.make_durable()?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_write_that_cannot_replace_its_target_leaves_no_temporary_file() -> TestResult {
+        let writers: [Writer; 2] = [write, write_committed];
+        for writer in writers {
+            let dir = tempfile::tempdir()?;
+            let taken = dir.path().join("backup.meta");
+            std::fs::create_dir(&taken)?;
+            assert!(writer(&taken, b"{}").is_err());
+            let left: Vec<_> = std::fs::read_dir(dir.path())?
+                .map(|entry| entry.map(|e| e.file_name()))
+                .collect::<Result<_, _>>()?;
+            assert_eq!(left, ["backup.meta"]);
+            assert!(taken.is_dir());
         }
         Ok(())
     }

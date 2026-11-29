@@ -51,6 +51,11 @@ pub enum BackupError {
          the simulator's header cannot stand in for one"
     )]
     NoUnitHeader,
+    #[error(
+        "no backup was made on the simulator; on the simulator transport a backup with a \
+         real unit's header is not used"
+    )]
+    NoSimulatorHeader,
 }
 
 /// Whether a backup carries a `.DBH` header, and whose.
@@ -62,7 +67,8 @@ pub enum BackupHeader {
     /// real unit's header.
     #[default]
     Simulator,
-    /// A `.dbh` file with the real unit's own header.
+    /// A `.dbh` file of the real unit: its own header, and tables read from it over the
+    /// serial transport.
     Unit,
     /// A `.wire` file of raw tables. No write may take a header from it.
     None,
@@ -77,12 +83,18 @@ impl BackupHeader {
         }
     }
 
-    /// Whether a backup with this header may supply a header, or stand as the backup a
-    /// write needs, on `line`. On the serial transport only the unit's own header may.
-    fn serves(self, line: TransportKind) -> bool {
+    /// Whose header this is when it is used on `line`, or `None` if it may not be used
+    /// there, either to supply a header or to stand as the backup a write needs. A header
+    /// is used only on the kind of line it came from: the unit's own on the serial
+    /// transport, the simulator's on the simulator. So a backup taken on one never
+    /// carries, or is recorded as having, the header of the other.
+    fn source_on(self, line: TransportKind) -> Option<HeaderSource> {
         match (self, line) {
-            (Self::Unit, _) | (Self::Simulator, TransportKind::Sim) => true,
-            (Self::Simulator, TransportKind::Serial) | (Self::None, _) => false,
+            (Self::Unit, TransportKind::Serial) => Some(HeaderSource::Unit),
+            (Self::Simulator, TransportKind::Sim) => Some(HeaderSource::Simulator),
+            (Self::Unit, TransportKind::Sim)
+            | (Self::Simulator, TransportKind::Serial)
+            | (Self::None, _) => None,
         }
     }
 }
@@ -277,40 +289,48 @@ impl BackupStore {
         Ok(out)
     }
 
-    /// The latest backup whose header may be used on `line`.
-    fn latest_header_for(&self, line: TransportKind) -> Result<BackupMeta, BackupError> {
+    /// The latest backup whose header may be used on `line`, with whose header it is.
+    fn latest_header_for(
+        &self,
+        line: TransportKind,
+    ) -> Result<(BackupMeta, HeaderSource), BackupError> {
         let list = self.list()?;
         let none_at_all = list.is_empty();
         let only_the_wrong_header = list.iter().any(|meta| meta.header.is_present());
         list.into_iter()
-            .find(|meta| meta.header.serves(line))
+            .find_map(|meta| {
+                let source = meta.header.source_on(line)?;
+                Some((meta, source))
+            })
             .ok_or(if none_at_all {
                 BackupError::NoBackupForWrite
             } else if only_the_wrong_header {
-                BackupError::NoUnitHeader
+                match line {
+                    TransportKind::Serial => BackupError::NoUnitHeader,
+                    TransportKind::Sim => BackupError::NoSimulatorHeader,
+                }
             } else {
                 BackupError::HeaderlessOnly
             })
     }
 
     /// Header bytes 0x1E–0xFF from the latest backup whose header may be used on `line`.
-    /// A headerless backup is never a source, however recent it is, and on the serial
-    /// transport neither is a backup made with the simulator's header.
+    /// A headerless backup is never a source, however recent it is. Neither is a backup
+    /// made with the simulator's header on the serial transport, nor one with the unit's
+    /// own header on the simulator.
     pub fn header_tail_from_backup(&self, line: TransportKind) -> Result<HeaderTail, BackupError> {
-        let latest = self.latest_header_for(line)?;
+        let (latest, source) = self.latest_header_for(line)?;
         let data = std::fs::read(&latest.path)?;
         Ok(HeaderTail {
             bytes: dbh::copy_header_tail_from_dbh(&data)?,
-            source: match latest.header {
-                BackupHeader::Unit => HeaderSource::Unit,
-                BackupHeader::Simulator | BackupHeader::None => HeaderSource::Simulator,
-            },
+            source,
         })
     }
 
     /// Header tail for a write: from a backup whose header may be used on this
     /// transport, or, on the simulator, from its upload image. On the serial transport
-    /// nothing but a backup with the unit's own header may supply it.
+    /// nothing but a backup with the unit's own header may supply it, and on the
+    /// simulator the unit's header is never used.
     pub fn pre_write_header_tail(
         &self,
         transport: &AnyTransport,
@@ -328,6 +348,11 @@ impl BackupStore {
 
     /// Header tail for taking a backup. `None` means the backup will be headerless: the
     /// serial transport with no backup that has the unit's own header.
+    ///
+    /// The three errors turned into `None` are the ones the serial transport can give.
+    /// `NoSimulatorHeader` is not among them because it cannot arrive here: on the
+    /// simulator `pre_write_header_tail` answers every error with the simulator's own
+    /// header.
     pub fn backup_header_tail(
         &self,
         transport: &AnyTransport,
@@ -344,9 +369,10 @@ impl BackupStore {
     }
 
     /// Pre-write backup gate for a write on `line`. A write never proceeds when no
-    /// backup has a header that may be used there: only headerless backups, or, on the
-    /// serial transport, only backups made with the simulator's header. On the prod
-    /// profile it also needs a backup to exist (v2.9).
+    /// backup has a header that may be used there: only headerless backups, or only
+    /// backups from the other kind of line (the simulator's on the serial transport, the
+    /// unit's on the simulator). On the prod profile it also needs a backup to exist
+    /// (v2.9).
     pub fn require_backup_for_write(
         &self,
         profile: Profile,
@@ -505,8 +531,8 @@ impl BackupStore {
             let Some(old) = list.pop() else {
                 break;
             };
-            crate::atomic_write::remove_if_present(&old.path);
-            crate::atomic_write::remove_if_present(&self.dir.join(format!("{}.meta", old.id)));
+            let meta_path = self.dir.join(format!("{}.meta", old.id));
+            crate::discard::remove_pruned_backup_pair_best_effort(&old.path, &meta_path);
         }
         Ok(())
     }
@@ -675,6 +701,14 @@ mod save_tests {
             Err(BackupError::IdInUse { id: in_use }) if in_use == id
         ));
         Ok(())
+    }
+
+    #[test]
+    fn the_wait_between_attempts_lasts_as_long_as_it_is_asked_to() {
+        const ASKED_MS: u64 = 40;
+        let began = std::time::Instant::now();
+        super::wait_between_attempts(ASKED_MS);
+        assert!(began.elapsed() >= std::time::Duration::from_millis(ASKED_MS));
     }
 
     #[test]
