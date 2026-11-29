@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 fn atomic_temp_path(dir: &Path, base: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
-    let _ = getrandom::fill(&mut rnd);
+    crate::discard::fill_atomic_temp_nonce(&mut rnd);
     dir.join(format!(
         ".{}.tmp.{}.{}",
         base,

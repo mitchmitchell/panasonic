@@ -505,8 +505,8 @@ impl BackupStore {
             let Some(old) = list.pop() else {
                 break;
             };
-            crate::atomic_write::remove_if_present(&old.path);
-            crate::atomic_write::remove_if_present(&self.dir.join(format!("{}.meta", old.id)));
+            let meta_path = self.dir.join(format!("{}.meta", old.id));
+            crate::discard::remove_pruned_backup_pair_best_effort(&old.path, &meta_path);
         }
         Ok(())
     }
