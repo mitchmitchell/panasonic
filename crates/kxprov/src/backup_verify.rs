@@ -44,12 +44,43 @@ impl Kind {
     }
 }
 
+/// A SHA-256, held as its 32 bytes and shown as 64 lower-case hex digits. Two are equal
+/// when their bytes are, whatever case either was written in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Sha256Sum([u8; 32]);
+
+impl Sha256Sum {
+    /// The SHA-256 of `bytes`.
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+
+    /// Reads exactly 64 hex digits, in either case. Anything else is `None`.
+    pub fn from_hex(digits: &str) -> Option<Self> {
+        let mut sum = [0u8; 32];
+        hex::decode_to_slice(digits, &mut sum).ok()?;
+        Some(Self(sum))
+    }
+}
+
+impl fmt::Display for Sha256Sum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", hex::encode(self.0))
+    }
+}
+
+impl fmt::Debug for Sha256Sum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
 /// One table of a backup: never its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableDigest {
     pub table: u8,
     pub bytes: usize,
-    pub sha256: String,
+    pub sha256: Sha256Sum,
 }
 
 /// What a backup file holds, by digest.
@@ -57,7 +88,7 @@ pub struct TableDigest {
 pub struct Verified {
     pub kind: Kind,
     pub file_bytes: usize,
-    pub file_sha256: String,
+    pub file_sha256: Sha256Sum,
     /// Every table, in table order.
     pub tables: Vec<TableDigest>,
     /// Tables whose every byte is zero.
@@ -81,6 +112,10 @@ pub enum VerifyError {
     TooLong {
         path: PathBuf,
         limit: usize,
+    },
+    /// The path is a link, and what it links to is not there.
+    TargetGone {
+        path: PathBuf,
     },
     /// A metadata file is not text: its bytes stop being UTF-8 at `valid_up_to`.
     NotText {
@@ -134,6 +169,11 @@ impl fmt::Display for VerifyError {
             Self::TooLong { path, limit } => write!(
                 f,
                 "cannot read {}: it is longer than {limit} bytes",
+                path.display()
+            ),
+            Self::TargetGone { path } => write!(
+                f,
+                "cannot read {}: it is a link, and what it links to is not there",
                 path.display()
             ),
             Self::NotText { path, valid_up_to } => write!(
@@ -227,6 +267,7 @@ impl std::error::Error for VerifyError {
             Self::Table(e) => e.source(),
             Self::NotAFile { .. }
             | Self::TooLong { .. }
+            | Self::TargetGone { .. }
             | Self::NotText { .. }
             | Self::NeitherKind { .. }
             | Self::NotItsName { .. }
@@ -235,10 +276,6 @@ impl std::error::Error for VerifyError {
             | Self::AllZero(_) => None,
         }
     }
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 /// Why a file that does not start as a wire image does is not a `.DBH` file either.
@@ -285,13 +322,13 @@ pub fn verify(file: &[u8]) -> Result<Verified, VerifyError> {
         tables.push(TableDigest {
             table: spec.id,
             bytes: bytes.len(),
-            sha256: sha256(bytes),
+            sha256: Sha256Sum::of(bytes),
         });
     }
     Ok(Verified {
         kind,
         file_bytes: file.len(),
-        file_sha256: sha256(file),
+        file_sha256: Sha256Sum::of(file),
         tables,
         all_zero,
     })
@@ -319,12 +356,46 @@ fn longest_backup() -> usize {
     dbh_image::file_len().max(wire_image::encoded_len())
 }
 
+/// Reads `from` to its end, if that is within `limit` bytes; `None` if there is more.
+/// It never asks `from` for more than one byte past `limit`.
+fn read_within(from: impl Read, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let one_past = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    from.take(one_past).read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= limit).then_some(bytes))
+}
+
+/// Opens a file for reading without waiting for anything: a FIFO with no writer is
+/// opened at once, where a plain open would wait for one.
+#[cfg(unix)]
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+fn is_a_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|at_the_path| at_the_path.file_type().is_symlink())
+}
+
 /// Reads a regular file that is at most `limit` bytes long, and no more than one byte
 /// past that of a longer one.
+///
+/// The path is checked before it is opened, so that a device is never opened at all,
+/// and the open file is checked again, so that nothing swapped in between the two is
+/// read.
 ///
 /// # Errors
 ///
 /// - [`VerifyError::Read`]: the file is not there or cannot be read.
+/// - [`VerifyError::TargetGone`]: the path is a link to something that is not there.
 /// - [`VerifyError::NotAFile`]: the path is not a regular file.
 /// - [`VerifyError::TooLong`]: the file is longer than `limit` bytes.
 fn read_at_most(path: &Path, limit: usize) -> Result<Vec<u8>, VerifyError> {
@@ -332,25 +403,31 @@ fn read_at_most(path: &Path, limit: usize) -> Result<Vec<u8>, VerifyError> {
         path: path.to_path_buf(),
         error,
     };
-    if !std::fs::metadata(path).map_err(cannot)?.is_file() {
-        return Err(VerifyError::NotAFile {
-            path: path.to_path_buf(),
-        });
+    let not_a_file = || VerifyError::NotAFile {
+        path: path.to_path_buf(),
+    };
+    let at_the_path = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound && is_a_link(path) {
+            VerifyError::TargetGone {
+                path: path.to_path_buf(),
+            }
+        } else {
+            cannot(error)
+        }
+    })?;
+    if !at_the_path.is_file() {
+        return Err(not_a_file());
     }
-    let one_past = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
+    let opened = open_without_waiting(path).map_err(cannot)?;
+    if !opened.metadata().map_err(cannot)?.is_file() {
+        return Err(not_a_file());
+    }
+    read_within(opened, limit)
         .map_err(cannot)?
-        .take(one_past)
-        .read_to_end(&mut bytes)
-        .map_err(cannot)?;
-    if bytes.len() > limit {
-        return Err(VerifyError::TooLong {
+        .ok_or_else(|| VerifyError::TooLong {
             path: path.to_path_buf(),
             limit,
-        });
-    }
-    Ok(bytes)
+        })
 }
 
 /// Reads the text of a metadata file, or `None` if nothing at all is at `path`. A
@@ -393,7 +470,7 @@ pub fn verify_file(path: &Path) -> Result<Verified, VerifyError> {
     let file = read_at_most(path, longest_backup())?;
     let verified = verify(&file)?;
     let named = name_of(path);
-    if is_a_backup_id(&named) && !verified.file_sha256.starts_with(&named) {
+    if is_a_backup_id(&named) && !verified.file_sha256.to_string().starts_with(&named) {
         return Err(VerifyError::NotItsName { id: named });
     }
     Ok(verified)
@@ -526,11 +603,35 @@ impl MetaFound {
     }
 }
 
-fn meta_table(entry: &serde_json::Value) -> Option<TableDigest> {
-    Some(TableDigest {
-        table: u8::try_from(entry.get("table")?.as_u64()?).ok()?,
-        bytes: usize::try_from(entry.get("bytes")?.as_u64()?).ok()?,
-        sha256: entry.get("sha256")?.as_str()?.to_string(),
+/// One entry of the metadata's table list.
+///
+/// # Errors
+///
+/// [`MetaMismatch::Unreadable`] for an entry without its id, length or SHA-256, and,
+/// naming the table, for a SHA-256 that is not 64 hex digits.
+fn meta_table(entry: &serde_json::Value) -> Result<TableDigest, MetaMismatch> {
+    let lacks =
+        || MetaMismatch::Unreadable("a table entry lacks its id, length or sha256".to_string());
+    let number = |key: &str| entry.get(key).and_then(serde_json::Value::as_u64);
+    let table = number("table")
+        .and_then(|id| u8::try_from(id).ok())
+        .ok_or_else(lacks)?;
+    let bytes = number("bytes")
+        .and_then(|length| usize::try_from(length).ok())
+        .ok_or_else(lacks)?;
+    let digits = entry
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(lacks)?;
+    let sha256 = Sha256Sum::from_hex(digits).ok_or_else(|| {
+        MetaMismatch::Unreadable(format!(
+            "the sha256 of table {table:#04x} is not 64 hex digits"
+        ))
+    })?;
+    Ok(TableDigest {
+        table,
+        bytes,
+        sha256,
     })
 }
 
@@ -589,6 +690,8 @@ pub fn check_meta(verified: &Verified, named: &str, meta: &str) -> Result<MetaFo
         .get("sha256")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| unreadable("it has no sha256"))?;
+    let file_sha256 = Sha256Sum::from_hex(file_sha256)
+        .ok_or_else(|| unreadable("its sha256 is not 64 hex digits"))?;
     if file_sha256 != verified.file_sha256 {
         return Err(MetaMismatch::FileHash);
     }
@@ -604,11 +707,7 @@ pub fn check_meta(verified: &Verified, named: &str, meta: &str) -> Result<MetaFo
     if listed.is_empty() {
         return Ok(found(MetaCheck::FileHashOnly));
     }
-    let listed: Vec<TableDigest> = listed
-        .iter()
-        .map(meta_table)
-        .collect::<Option<_>>()
-        .ok_or_else(|| unreadable("a table entry lacks its id, length or sha256"))?;
+    let listed: Vec<TableDigest> = listed.iter().map(meta_table).collect::<Result<_, _>>()?;
     if listed == verified.tables {
         return Ok(found(MetaCheck::Matches));
     }
@@ -646,12 +745,19 @@ pub fn check_meta_beside(path: &Path, verified: &Verified) -> Result<MetaFound, 
     Ok(confirmed)
 }
 
+/// The word for metadata that is there and does not say which header the backup
+/// carries. It is part of the output format, so it does not change.
+const HEADER_UNSTATED: &str = "unstated";
+
 /// The lines `backup verify` prints for what the metadata confirmed: `meta <outcome>`,
-/// then `meta header <kind>` if the metadata states the header.
+/// and, if there is metadata, `meta header <kind>`. Metadata that does not state the
+/// header gives `meta header unstated`, so that a missing line is never read as an
+/// answer.
 pub fn meta_lines(found: MetaFound) -> Vec<String> {
     let mut lines = vec![format!("meta {}", found.check.name())];
-    if let Some(header) = found.header {
-        lines.push(format!("meta header {}", header.name()));
+    if found.check != MetaCheck::Absent {
+        let header = found.header.map_or(HEADER_UNSTATED, HeaderKind::name);
+        lines.push(format!("meta header {header}"));
     }
     lines
 }
@@ -688,5 +794,48 @@ pub fn refuse_all_zero(verified: &Verified) -> Result<(), VerifyError> {
         Ok(())
     } else {
         Err(VerifyError::AllZero(verified.all_zero.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_within;
+    use std::io::Read;
+
+    /// A source that counts what it is asked for, and ends well past the limit so that a
+    /// read that does not stop at the limit still ends.
+    struct Counted {
+        left: usize,
+        served: usize,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            let now = into.len().min(self.left);
+            into.iter_mut().take(now).for_each(|byte| *byte = 0);
+            self.left -= now;
+            self.served += now;
+            Ok(now)
+        }
+    }
+
+    #[test]
+    fn no_more_than_one_byte_past_the_limit_is_ever_read() -> std::io::Result<()> {
+        const LIMIT: usize = 1000;
+        let mut far_longer = Counted {
+            left: 100 * LIMIT,
+            served: 0,
+        };
+        assert_eq!(read_within(&mut far_longer, LIMIT)?, None);
+        assert_eq!(far_longer.served, LIMIT + 1);
+
+        let exactly = vec![7u8; LIMIT];
+        assert_eq!(
+            read_within(exactly.as_slice(), LIMIT)?,
+            Some(exactly.clone())
+        );
+        assert_eq!(read_within(exactly.as_slice(), LIMIT - 1)?, None);
+        assert_eq!(read_within(std::io::empty(), 0)?, Some(Vec::new()));
+        Ok(())
     }
 }

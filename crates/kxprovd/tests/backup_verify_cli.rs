@@ -183,7 +183,7 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
     let of_the_copy = verify(&copy, Some(&headerless.path))?;
     assert_eq!(of_the_copy.status.code(), Some(0), "{of_the_copy:?}");
     assert!(
-        stdout(&of_the_copy).contains("\nmeta file-hash-only\n"),
+        stdout(&of_the_copy).contains("\nmeta file-hash-only\nmeta header unstated\n"),
         "the metadata beside an off-site copy holds the whole-file hash only: {of_the_copy:?}"
     );
     assert!(stdout(&of_the_copy).ends_with(headerless_and_identical));
