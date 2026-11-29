@@ -434,6 +434,90 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for PlanError {}
+
+/// A change list that cannot be used. Carries positions only, never table contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangeError {
+    /// The list holds no change.
+    Empty,
+    /// Change `at` names a table that is not in the table spec.
+    UnknownTable { at: usize, table: u8 },
+    /// Change `at`: `before` and `after` differ in length.
+    LengthMismatch {
+        at: usize,
+        before: usize,
+        after: usize,
+    },
+    /// Change `at` covers no bytes.
+    EmptySpan { at: usize },
+    /// Change `at` runs past the end of the table's wire image.
+    SpanOutsideTable { at: usize, table: u8, size: usize },
+    /// Change `at`: `before` equals `after`.
+    NoChange { at: usize },
+    /// Changes `first` and `second` (positions in the list as given, `first < second`)
+    /// cover the same byte of `table`.
+    Overlap {
+        table: u8,
+        first: usize,
+        second: usize,
+    },
+    /// The image passed to `patches` is not the table's wire size.
+    BaseSize {
+        table: u8,
+        expected: usize,
+        got: usize,
+    },
+    /// The table no longer holds the `before` bytes of the change at `offset`.
+    Stale { table: u8, offset: usize },
+}
+
+impl fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "change list is empty"),
+            Self::UnknownTable { at, table } => {
+                write!(
+                    f,
+                    "change {at}: table {table:#04x} is not in the table spec"
+                )
+            }
+            Self::LengthMismatch { at, before, after } => write!(
+                f,
+                "change {at}: before is {before} bytes but after is {after}"
+            ),
+            Self::EmptySpan { at } => write!(f, "change {at}: covers no bytes"),
+            Self::SpanOutsideTable { at, table, size } => write!(
+                f,
+                "change {at}: runs past the end of table {table:#04x} ({size} bytes)"
+            ),
+            Self::NoChange { at } => write!(f, "change {at}: before equals after"),
+            Self::Overlap {
+                table,
+                first,
+                second,
+            } => write!(
+                f,
+                "changes {first} and {second} overlap in table {table:#04x}"
+            ),
+            Self::BaseSize {
+                table,
+                expected,
+                got,
+            } => write!(
+                f,
+                "table {table:#04x} image is {got} bytes, expected {expected}"
+            ),
+            Self::Stale { table, offset } => write!(
+                f,
+                "table {table:#04x} changed since the edit was made (offset {offset:#06x})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ChangeError {}
+
 impl std::error::Error for LoginFailure {}
 
 impl std::error::Error for Error {
