@@ -45,6 +45,9 @@ impl std::error::Error for DbhImageError {}
 
 /// Every table in the order a `.DBH` file holds them: the directory tables in
 /// ascending order, then the three after them.
+///
+/// The never-written ids are left out of the directory tables as a second guard:
+/// [`TABLES`] lists none of them today, so that filter removes nothing.
 pub fn file_order() -> impl Iterator<Item = &'static TableSpec> {
     let in_directory =
         |spec: &&TableSpec| spec.id <= LAST_DIRECTORY_TABLE && !NEVER_WRITTEN.contains(&spec.id);

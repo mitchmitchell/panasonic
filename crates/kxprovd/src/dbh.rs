@@ -9,9 +9,9 @@ use thiserror::Error;
 
 pub const DBH_SIZE: usize = 60_692;
 pub const HEADER_TAIL_START: usize = 0x1E;
-pub const HEADER_TAIL_LEN: usize = 0x100 - HEADER_TAIL_START;
+pub const HEADER_TAIL_LEN: usize = dbh_image::HEADER_LEN - HEADER_TAIL_START;
 
-const LABEL: &[u8; 30] = b"SYNTHETIC KX-TD1232 BACKUP    ";
+const LABEL: &[u8; HEADER_TAIL_START] = b"SYNTHETIC KX-TD1232 BACKUP    ";
 
 #[derive(Debug, Error)]
 pub enum DbhError {
@@ -30,13 +30,13 @@ pub fn copy_header_tail_from_dbh(dbh: &[u8]) -> Result<[u8; HEADER_TAIL_LEN], Db
         return Err(DbhError::Size(dbh.len()));
     }
     let mut tail = [0u8; HEADER_TAIL_LEN];
-    tail.copy_from_slice(&dbh[HEADER_TAIL_START..0x100]);
+    tail.copy_from_slice(&dbh[HEADER_TAIL_START..dbh_image::HEADER_LEN]);
     Ok(tail)
 }
 
-fn write_header_prefix(out: &mut [u8; 256], tail: &[u8; HEADER_TAIL_LEN]) {
-    out[..30].copy_from_slice(LABEL);
-    out[0x1E..0x100].copy_from_slice(tail);
+fn write_header_prefix(out: &mut [u8; dbh_image::HEADER_LEN], tail: &[u8; HEADER_TAIL_LEN]) {
+    out[..HEADER_TAIL_START].copy_from_slice(LABEL);
+    out[HEADER_TAIL_START..].copy_from_slice(tail);
 }
 
 /// Build a full `.DBH` from wire images and a runtime header tail (0x1E–0xFF).
@@ -44,7 +44,7 @@ pub fn assemble_with_tail(
     wire_by_table: &std::collections::HashMap<u8, Vec<u8>>,
     header_tail: &[u8; HEADER_TAIL_LEN],
 ) -> Result<Vec<u8>, DbhError> {
-    let mut header = [0u8; 256];
+    let mut header = [0u8; dbh_image::HEADER_LEN];
     write_header_prefix(&mut header, header_tail);
 
     let mut out = Vec::with_capacity(DBH_SIZE);
@@ -143,7 +143,7 @@ mod wrong_length_tests {
         kxtd1232::dbh_image, so a change to the order, the byte swap or the blank half shows";
 
     #[test]
-    fn the_file_assembled_from_a_patterned_database_has_not_changed() {
+    fn the_file_assembled_from_a_patterned_database_has_not_changed() -> Result<(), DbhError> {
         use sha2::{Digest, Sha256};
         let mut db = synthetic_db();
         for (id, bytes) in db.iter_mut() {
@@ -151,12 +151,13 @@ mod wrong_length_tests {
                 *byte = id.wrapping_mul(31).wrapping_add(i as u8);
             }
         }
-        let file = assemble_with_tail(&db, &TAIL).unwrap_or_default();
+        let file = assemble_with_tail(&db, &TAIL)?;
         assert_eq!(
             hex::encode(Sha256::digest(&file)),
             PATTERNED_FILE_SHA256,
             "{PATTERNED_FILE_REASON}"
         );
+        Ok(())
     }
 
     #[test]

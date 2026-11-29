@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-const META_EXTENSION: &str = "meta";
+/// The metadata the daemon writes beside a backup, and the one it writes beside an
+/// off-site copy. Each is looked for beside the file being checked.
+const META_EXTENSIONS: [&str; 2] = ["meta", "meta.json"];
 
 /// Which of the two backup formats a file is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The word for this kind in the command's output. It is part of the output
+    /// format, so it does not change.
     pub fn name(self) -> &'static str {
         match self {
             Self::Wire => "wire",
@@ -61,6 +65,12 @@ pub enum VerifyError {
     },
     Wire(WireImageError),
     Dbh(DbhImageError),
+    /// The file is neither kind of backup: it does not start as a wire image does, and
+    /// it is `got` bytes where a `.DBH` file is `dbh`.
+    NeitherKind {
+        got: usize,
+        dbh: usize,
+    },
     Table(TableImageError),
     /// The metadata beside the file could not be parsed.
     MetaUnreadable(String),
@@ -86,6 +96,11 @@ impl fmt::Display for VerifyError {
             }
             Self::Wire(e) => write!(f, "{e}"),
             Self::Dbh(e) => write!(f, "{e}"),
+            Self::NeitherKind { got, dbh } => write!(
+                f,
+                "neither a wire image nor a .DBH file: it does not start as a wire image \
+                 does, and a .DBH file is {dbh} bytes, this is {got}"
+            ),
             Self::Table(e) => write!(f, "{e}"),
             Self::MetaUnreadable(why) => write!(f, "the metadata beside the file: {why}"),
             Self::MetaFileHash => write!(
@@ -104,10 +119,38 @@ impl fmt::Display for VerifyError {
     }
 }
 
-impl std::error::Error for VerifyError {}
+impl std::error::Error for VerifyError {
+    /// The error underneath. The three format errors are shown as themselves, so what
+    /// lies beneath this one is what lies beneath them.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { error, .. } => Some(error),
+            Self::Wire(e) => e.source(),
+            Self::Dbh(e) => e.source(),
+            Self::Table(e) => e.source(),
+            Self::NeitherKind { .. }
+            | Self::MetaUnreadable(_)
+            | Self::MetaFileHash
+            | Self::MetaTables(_)
+            | Self::AllZero(_) => None,
+        }
+    }
+}
 
 fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+/// Why a file that does not start as a wire image does is not a `.DBH` file either.
+/// Length is all there is to know a `.DBH` file by, so a wrong length means the file
+/// may be neither kind.
+fn not_a_dbh(error: DbhImageError) -> VerifyError {
+    match error {
+        DbhImageError::WrongLength { got, expected } => {
+            VerifyError::NeitherKind { got, dbh: expected }
+        }
+        other => VerifyError::Dbh(other),
+    }
 }
 
 /// Checks the bytes of a backup file: a wire image if it starts with the wire image's
@@ -115,9 +158,13 @@ fn sha256(bytes: &[u8]) -> String {
 ///
 /// # Errors
 ///
-/// The format's own error for a file that is cut short, has a table missing, out of
-/// order or of the wrong length, has bytes after the last table, or (`.DBH`) has a
-/// second half that is not blank.
+/// - [`VerifyError::NeitherKind`]: the file does not start as a wire image does and is
+///   not the length of a `.DBH` file. A `.DBH` file has nothing else to know it by, so
+///   one that is cut short or has a table missing is reported this way too, and so is
+///   a wire image cut off inside its first bytes.
+/// - Otherwise the format's own error: a wire image that is cut short, has a table
+///   missing, out of order or of the wrong length, or has bytes after the last table;
+///   a `.DBH` file with a second half that is not blank.
 pub fn verify(file: &[u8]) -> Result<Verified, VerifyError> {
     let (kind, found): (Kind, BTreeMap<u8, Vec<u8>>) = if file.starts_with(MAGIC) {
         (
@@ -125,10 +172,7 @@ pub fn verify(file: &[u8]) -> Result<Verified, VerifyError> {
             wire_image::decode(file).map_err(VerifyError::Wire)?,
         )
     } else {
-        (
-            Kind::Dbh,
-            dbh_image::tables(file).map_err(VerifyError::Dbh)?,
-        )
+        (Kind::Dbh, dbh_image::tables(file).map_err(not_a_dbh)?)
     };
     let mut tables = Vec::with_capacity(TABLES.len());
     let mut all_zero = Vec::new();
@@ -162,18 +206,35 @@ pub fn verify_file(path: &Path) -> Result<Verified, VerifyError> {
     verify(&file)
 }
 
-/// The ids of the tables that differ between two backups, in table order.
-pub fn differing_tables(one: &Verified, other: &Verified) -> Vec<u8> {
-    one.tables
-        .iter()
-        .zip(&other.tables)
-        .filter(|(a, b)| a != b)
-        .map(|(a, _)| a.table)
-        .collect()
+/// The ids of the tables that two lists describe differently, ascending: a different
+/// length or hash, or a table only one of the lists has.
+fn differing(one: &[TableDigest], other: &[TableDigest]) -> Vec<u8> {
+    let by_id = |tables: &[TableDigest]| -> BTreeMap<u8, TableDigest> {
+        tables
+            .iter()
+            .map(|entry| (entry.table, entry.clone()))
+            .collect()
+    };
+    let (in_one, in_other) = (by_id(one), by_id(other));
+    let mut differing: Vec<u8> = in_one
+        .keys()
+        .chain(in_other.keys())
+        .filter(|id| in_one.get(id) != in_other.get(id))
+        .copied()
+        .collect();
+    differing.sort_unstable();
+    differing.dedup();
+    differing
 }
 
-/// What the metadata beside a backup file said.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The ids of the tables that differ between two backups, in table order. A table that
+/// only one of the two has counts as differing.
+pub fn differing_tables(one: &Verified, other: &Verified) -> Vec<u8> {
+    differing(&one.tables, &other.tables)
+}
+
+/// What the metadata beside a backup file said, from least confirmed to most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MetaCheck {
     /// No metadata file beside the backup.
     Absent,
@@ -185,6 +246,8 @@ pub enum MetaCheck {
 }
 
 impl MetaCheck {
+    /// The word for this outcome in the command's output. It is part of the output
+    /// format, so it does not change.
     pub fn name(self) -> &'static str {
         match self {
             Self::Absent => "absent",
@@ -212,8 +275,13 @@ fn meta_table(entry: &serde_json::Value) -> Option<TableDigest> {
 /// only one of the two lists has.
 pub fn check_meta(verified: &Verified, meta: &str) -> Result<MetaCheck, VerifyError> {
     let unreadable = |why: &str| VerifyError::MetaUnreadable(why.to_string());
-    let meta: serde_json::Value =
-        serde_json::from_str(meta).map_err(|_| unreadable("it is not JSON"))?;
+    let meta: serde_json::Value = serde_json::from_str(meta).map_err(|e| {
+        unreadable(&format!(
+            "it is not JSON (line {}, column {})",
+            e.line(),
+            e.column()
+        ))
+    })?;
     let file_sha256 = meta
         .get("sha256")
         .and_then(serde_json::Value::as_str)
@@ -238,21 +306,7 @@ pub fn check_meta(verified: &Verified, meta: &str) -> Result<MetaCheck, VerifyEr
     if listed == verified.tables {
         return Ok(MetaCheck::Matches);
     }
-    let by_id = |tables: &[TableDigest]| -> BTreeMap<u8, TableDigest> {
-        tables
-            .iter()
-            .map(|entry| (entry.table, entry.clone()))
-            .collect()
-    };
-    let (in_file, in_meta) = (by_id(&verified.tables), by_id(&listed));
-    let mut differing: Vec<u8> = in_file
-        .keys()
-        .chain(in_meta.keys())
-        .filter(|id| in_file.get(id) != in_meta.get(id))
-        .copied()
-        .collect();
-    differing.sort_unstable();
-    differing.dedup();
+    let differing = differing(&verified.tables, &listed);
     if differing.is_empty() {
         Err(unreadable(
             "its tables are not each listed once, in table order",
@@ -262,17 +316,27 @@ pub fn check_meta(verified: &Verified, meta: &str) -> Result<MetaCheck, VerifyEr
     }
 }
 
-/// Compares a checked backup with the metadata file beside it, if there is one.
+/// Compares a checked backup with the metadata beside it: the daemon's `<name>.meta`,
+/// and the `<name>.meta.json` that goes with an off-site copy and holds the whole-file
+/// hash only. Every one that is there must agree, and the answer is the most that any
+/// of them confirmed.
 pub fn check_meta_beside(path: &Path, verified: &Verified) -> Result<MetaCheck, VerifyError> {
-    let beside = path.with_extension(META_EXTENSION);
-    match std::fs::read_to_string(&beside) {
-        Ok(meta) => check_meta(verified, &meta),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(MetaCheck::Absent),
-        Err(error) => Err(VerifyError::Read {
-            path: beside,
-            error,
-        }),
+    let mut confirmed = MetaCheck::Absent;
+    for extension in META_EXTENSIONS {
+        let beside = path.with_extension(extension);
+        let found = match std::fs::read_to_string(&beside) {
+            Ok(meta) => check_meta(verified, &meta)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => MetaCheck::Absent,
+            Err(error) => {
+                return Err(VerifyError::Read {
+                    path: beside,
+                    error,
+                })
+            }
+        };
+        confirmed = confirmed.max(found);
     }
+    Ok(confirmed)
 }
 
 /// The lines `backup verify` prints for one file: a line per table, then the file.

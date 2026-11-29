@@ -300,6 +300,22 @@ fn a_damaged_dbh_file_is_rejected() -> TestResult {
     );
 
     rejected(&verify(&files.put("empty.dbh", b"")?)?, "this is 0");
+    let cut_inside_its_first_bytes = wire_file(&tables)?;
+    let cut_inside_its_first_bytes = cut_inside_its_first_bytes.get(..4).ok_or("empty")?;
+    for (name, bytes) in [
+        ("cut.wire", cut_inside_its_first_bytes),
+        ("empty", b"".as_slice()),
+        ("cut-again.dbh", cut),
+    ] {
+        rejected(
+            &verify(&files.put(name, bytes)?)?,
+            &format!(
+                "neither a wire image nor a .DBH file: it does not start as a wire image \
+                 does, and a .DBH file is 60692 bytes, this is {}",
+                bytes.len()
+            ),
+        );
+    }
     rejected(
         &verify(&files.dir.path().join("no-such-file.wire"))?,
         "cannot read",
@@ -424,6 +440,80 @@ fn the_metadata_beside_a_backup_is_checked_against_it() -> TestResult {
         assert_eq!(output.status.code(), Some(1), "{not_metadata}");
         assert!(stderr(&output).contains("the metadata beside the file: "));
     }
+    meta("{\n  \"sha256\": oops\n}")?;
+    let output = verify(&path)?;
+    assert!(
+        stderr(&output).contains("it is not JSON (line 2, column 13)"),
+        "{}",
+        stderr(&output)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_metadata_beside_an_off_site_copy_is_checked_too() -> TestResult {
+    let files = Files::new()?;
+    let tables = filled_tables();
+    let image = dbh_file(&tables)?;
+    let path = files.put("copy.dbh", &image)?;
+    let beside_a_copy = |text: String| files.put("copy.meta.json", text.as_bytes());
+
+    beside_a_copy(serde_json::json!({"backup_id": "x", "sha256": sha256(&image)}).to_string())?;
+    let output = verify(&path)?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).ends_with("meta file-hash-only\n"));
+
+    beside_a_copy(serde_json::json!({"backup_id": "x", "sha256": sha256(b"another")}).to_string())?;
+    let output = verify(&path)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("different whole-file sha256"));
+
+    files.put("copy.meta", meta_json(&image, &tables).as_bytes())?;
+    let output = verify(&path)?;
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "both are there, and the copy's own still disagrees"
+    );
+    beside_a_copy(serde_json::json!({"backup_id": "x", "sha256": sha256(&image)}).to_string())?;
+    let output = verify(&path)?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).ends_with("meta matches\n"));
+    Ok(())
+}
+
+#[test]
+fn a_table_that_only_one_backup_lists_counts_as_differing() -> TestResult {
+    use kxprov::backup_verify::{differing_tables, verify as verify_bytes};
+    let tables = filled_tables();
+    let whole = verify_bytes(&wire_file(&tables)?)?;
+    assert!(differing_tables(&whole, &whole).is_empty());
+
+    let mut shorter = whole.clone();
+    let dropped = shorter.tables.pop().ok_or("no tables")?;
+    assert_eq!(differing_tables(&whole, &shorter), [dropped.table]);
+    assert_eq!(differing_tables(&shorter, &whole), [dropped.table]);
+
+    let mut without_the_first = whole.clone();
+    let first = without_the_first.tables.remove(0);
+    assert_eq!(differing_tables(&whole, &without_the_first), [first.table]);
+    Ok(())
+}
+
+#[test]
+fn a_file_that_cannot_be_read_keeps_the_error_that_stopped_it() -> TestResult {
+    use kxprov::backup_verify::{verify_file, VerifyError};
+    use std::error::Error;
+    let files = Files::new()?;
+    let Err(failed) = verify_file(&files.dir.path().join("absent.wire")) else {
+        return Err("a file that is not there was verified".into());
+    };
+    assert!(matches!(failed, VerifyError::Read { .. }));
+    let beneath = failed.source().ok_or("the error beneath is lost")?;
+    let beneath = beneath
+        .downcast_ref::<std::io::Error>()
+        .ok_or("the error beneath is not the io error")?;
+    assert_eq!(beneath.kind(), std::io::ErrorKind::NotFound);
     Ok(())
 }
 

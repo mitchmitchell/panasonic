@@ -136,14 +136,20 @@ A caller-ID table that is missing or short is an error, not a digest of what is 
 `kxprov backup verify <file> [--against <file>] [--strict]` checks a backup offline. It
 reads files only: it opens no transport and no socket.
 
-- It accepts a `.wire` image or a `.dbh` file. For a `.dbh` it skips the 256-byte
-  header unread, takes each table in file order, swaps the bytes of each word back to
+- It accepts a `.wire` image or a `.dbh` file, told apart by content: a file that
+  starts as a wire image does is one, and anything else has to be exactly the length
+  of a `.dbh`. A file that is neither is refused as neither, with its length. For a
+  `.dbh` it skips the 256-byte header unread, takes each table in file order, swaps the bytes of each word back to
   wire order, and requires the second half of every table from 0x40 up to be all 0xFF.
 - It requires all 75 tables, each at its full wire length, and nothing after the last.
 - It prints one line per table (`0x24 <length> <sha256>`), then the file's kind,
   length and SHA-256. It never prints a byte of a table's content.
 - If a `.meta` file sits beside the backup, the whole-file hash and every listed table
-  must match it.
+  must match it. Beside an off-site copy the daemon writes `<id>.meta.json`, which
+  holds the whole-file hash only; that is checked too. If both are there, both must
+  agree with the file.
+- A comparison is by table id, so a table that only one of two lists has counts as
+  differing.
 - A table that is all zeros is a warning, or an error with `--strict`.
 - With `--against`, the second file gets the same checks and the two table lists are
   compared. Exit 0 if they are identical; otherwise the differing table ids are

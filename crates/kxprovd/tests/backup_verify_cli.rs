@@ -2,12 +2,15 @@
 
 mod common;
 
-use kxprov_api::{resolve_profile_data_dir, ApiClient, Profile, RequestBody, ResponseResult};
+use kxprov_api::{
+    resolve_profile_data_dir, ApiClient, GoliathCopyStatus, Profile, RequestBody, ResponseResult,
+};
 use kxprovd::backup::{image_from_wire, table_manifest, BackupMeta, BackupStore};
 use kxprovd::goliath::GoliathQueue;
 use kxtd1232_sim::synthetic_db;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::time::{Duration, Instant};
 
 type TestError = Box<dyn std::error::Error>;
 type TestResult = Result<(), TestError>;
@@ -50,12 +53,30 @@ fn saved_meta(backups: &Path, id: &str) -> Result<BackupMeta, TestError> {
     Ok(serde_json::from_slice(&text)?)
 }
 
-fn headerless_copy_of_the_simulator(dir: &Path) -> Result<PathBuf, TestError> {
+fn headerless_backup_of_the_simulator(dir: &Path) -> Result<(BackupMeta, GoliathQueue), TestError> {
     let store = BackupStore::new(dir.join("headerless"))?;
-    let goliath = GoliathQueue::new(dir.join("headerless-copies"))?;
+    let copies = GoliathQueue::new(dir.join("headerless-copies"))?;
     let image = image_from_wire(&synthetic_db(), None)?;
-    let meta = store.save_verified(&image, &goliath, None, kxprov_api::OperationalMode::Testing)?;
-    Ok(meta.path)
+    let meta = store.save_verified(&image, &copies, None, kxprov_api::OperationalMode::Testing)?;
+    Ok((meta, copies))
+}
+
+const COPY_WAIT: Duration = Duration::from_secs(10);
+const COPY_POLL: Duration = Duration::from_millis(25);
+
+async fn off_site_copy(copies: &GoliathQueue, meta: &BackupMeta) -> Result<PathBuf, TestError> {
+    let deadline = Instant::now() + COPY_WAIT;
+    while Instant::now() < deadline {
+        match copies.status(&meta.id) {
+            GoliathCopyStatus::Ok => {
+                let name = meta.path.file_name().ok_or("the backup has no file name")?;
+                return Ok(copies.target().join(name));
+            }
+            GoliathCopyStatus::Failed => return Err("the off-site copy failed".into()),
+            GoliathCopyStatus::Pending => tokio::time::sleep(COPY_POLL).await,
+        }
+    }
+    Err("the off-site copy did not finish".into())
 }
 
 #[tokio::test]
@@ -96,10 +117,19 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
     assert_eq!(again.status.code(), Some(0), "{again:?}");
     assert!(stdout(&again).ends_with("against meta matches\nagainst identical\n"));
 
-    let headerless = headerless_copy_of_the_simulator(tmp.path())?;
-    let across_kinds = verify(&meta.path, Some(&headerless))?;
+    let (headerless, copies) = headerless_backup_of_the_simulator(tmp.path())?;
+    let across_kinds = verify(&meta.path, Some(&headerless.path))?;
     assert_eq!(across_kinds.status.code(), Some(0), "{across_kinds:?}");
     assert!(stdout(&across_kinds).ends_with("against meta matches\nagainst identical\n"));
     assert!(stdout(&across_kinds).contains("\nagainst file wire "));
+
+    let copy = off_site_copy(&copies, &headerless).await?;
+    let of_the_copy = verify(&copy, Some(&headerless.path))?;
+    assert_eq!(of_the_copy.status.code(), Some(0), "{of_the_copy:?}");
+    assert!(
+        stdout(&of_the_copy).contains("\nmeta file-hash-only\n"),
+        "the metadata beside an off-site copy holds the whole-file hash only: {of_the_copy:?}"
+    );
+    assert!(stdout(&of_the_copy).ends_with("against meta matches\nagainst identical\n"));
     Ok(())
 }
