@@ -19,6 +19,8 @@
 - The file holds the password and at most one line end after it: LF, CR LF, or CR. That line end is taken off. Nothing else is: a space at either edge is part of the password, so the file must not hold a stray one.
 - A password is not empty and holds printable ASCII only (0x20–0x7E). `kxtd1232::session::check_password` is the one rule. The daemon applies it when it loads the file and refuses to start if the file does not pass; the sign-on applies it again before it cycles DTR or sends anything.
 - The error names the file and the rule. It never holds anything the file holds.
+- The file has to be a regular file of at most 1024 bytes. A directory, a FIFO or a device is refused before it is opened.
+- `kxprovd --check-config` loads the config as a start would, starts nothing, and says whether the password differs from what a version that trimmed the file loaded. `deploy/systemd/upgrade.md` has the order to follow on a host.
 - The password never goes in this repo, its issues or its logs.
 
 ## Sign-on sequence
