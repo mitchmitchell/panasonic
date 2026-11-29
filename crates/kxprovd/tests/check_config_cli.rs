@@ -237,19 +237,21 @@ fn the_config_file_is_the_one_the_argument_names_then_the_variable_then_the_defa
     );
 
     let by_default = run(&["--check-config".into()], None)?;
-    let (said, expected) = match by_default.status.code() {
-        Some(0) => (
-            stdout(&by_default),
-            format!("config ok: {DEFAULT_CONFIG} (from the default)\n"),
-        ),
-        _ => (
-            stderr(&by_default),
-            format!("kxprovd: config check failed: config file {DEFAULT_CONFIG}: "),
-        ),
+    let failed = "kxprovd: config check failed: ";
+    let the_default_was_read = match by_default.status.code() {
+        Some(0) => stdout(&by_default)
+            .starts_with(&format!("config ok: {DEFAULT_CONFIG} (from the default)\n")),
+        _ => match stderr(&by_default)
+            .strip_prefix(failed)
+            .and_then(|why| why.strip_prefix("config file "))
+        {
+            Some(about_the_config_file) => about_the_config_file.starts_with(DEFAULT_CONFIG),
+            None => stderr(&by_default).starts_with(failed),
+        },
     };
     assert!(
-        said.starts_with(&expected),
-        "with neither, the default path is the one read: {said}"
+        the_default_was_read,
+        "with neither, the default path is the one read, whatever this host has there: {by_default:?}"
     );
     Ok(())
 }

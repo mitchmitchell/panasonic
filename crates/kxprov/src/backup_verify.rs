@@ -376,21 +376,21 @@ fn longest_backup() -> usize {
 /// - [`VerifyError::NotAFile`]: the path is not a regular file.
 /// - [`VerifyError::TooLong`]: the file is longer than `limit` bytes.
 fn read_at_most(path: &Path, limit: usize) -> Result<Vec<u8>, VerifyError> {
-    let path = || path.to_path_buf();
-    read_regular_file(&path(), limit).map_err(|refused| match refused {
-        ReadRefused::TargetGone => VerifyError::TargetGone { path: path() },
-        ReadRefused::NotAFile => VerifyError::NotAFile { path: path() },
+    let owned = || path.to_path_buf();
+    read_regular_file(path, limit).map_err(|refused| match refused {
+        ReadRefused::TargetGone => VerifyError::TargetGone { path: owned() },
+        ReadRefused::NotAFile => VerifyError::NotAFile { path: owned() },
         ReadRefused::TooLong { limit } => VerifyError::TooLong {
-            path: path(),
+            path: owned(),
             limit,
         },
         ReadRefused::Unreadable(error) => VerifyError::Read {
-            path: path(),
+            path: owned(),
             error,
         },
-        other => VerifyError::Read {
-            path: path(),
-            error: std::io::Error::other(other.to_string()),
+        not_yet_known => VerifyError::Read {
+            path: owned(),
+            error: std::io::Error::other(not_yet_known.to_string()),
         },
     })
 }

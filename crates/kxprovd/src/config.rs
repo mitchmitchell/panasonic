@@ -386,15 +386,27 @@ struct LoadedPassword {
     differs_from_trimmed: bool,
 }
 
+/// A reason a file cannot be read that has no io error of its own, as one: a link to
+/// nothing today, and whatever [`ReadRefused`] gains later.
+fn as_io_error(refused: &ReadRefused) -> std::io::Error {
+    std::io::Error::other(refused.to_string())
+}
+
+/// A link to nothing is reported as a file that cannot be read, with that as the
+/// reason.
 fn password_refused(path: &Path, refused: ReadRefused) -> ConfigError {
     let path = path.to_path_buf();
     match refused {
         ReadRefused::NotAFile => ConfigError::PasswordNotAFile { path },
         ReadRefused::TooLong { limit } => ConfigError::PasswordTooLong { path, limit },
         ReadRefused::Unreadable(source) => ConfigError::PasswordUnreadable { path, source },
-        other => ConfigError::PasswordUnreadable {
+        ReadRefused::TargetGone => ConfigError::PasswordUnreadable {
             path,
-            source: std::io::Error::other(other.to_string()),
+            source: as_io_error(&ReadRefused::TargetGone),
+        },
+        not_yet_known => ConfigError::PasswordUnreadable {
+            path,
+            source: as_io_error(&not_yet_known),
         },
     }
 }
@@ -405,9 +417,13 @@ fn config_refused(path: &Path, refused: ReadRefused) -> ConfigError {
         ReadRefused::NotAFile => ConfigError::ConfigNotAFile { path },
         ReadRefused::TooLong { limit } => ConfigError::ConfigTooLong { path, limit },
         ReadRefused::Unreadable(source) => ConfigError::ConfigUnreadable { path, source },
-        other => ConfigError::ConfigUnreadable {
+        ReadRefused::TargetGone => ConfigError::ConfigUnreadable {
             path,
-            source: std::io::Error::other(other.to_string()),
+            source: as_io_error(&ReadRefused::TargetGone),
+        },
+        not_yet_known => ConfigError::ConfigUnreadable {
+            path,
+            source: as_io_error(&not_yet_known),
         },
     }
 }
