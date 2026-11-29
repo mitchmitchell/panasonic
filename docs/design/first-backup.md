@@ -1,0 +1,139 @@
+# The first backup of a real unit
+
+Issues #126 to #129 (R1 to R4 of the 2026-11-28 handoff). This covers what the daemon
+does when it backs up a unit for which it has no `.DBH` header yet, and what a backup
+may then be used for.
+
+## Two kinds of backup, and whose header
+
+| | With a header | Headerless |
+|---|---|---|
+| File | `<id>.dbh` | `<id>.wire` |
+| `header` in `<id>.meta` | `simulator` or `unit`: whose header and whose tables | `none` |
+| Can the switch to Production read its caller-ID digest | Yes | Yes |
+
+Every backup with a header records whose header it has. Metadata written before that
+was recorded reads as `simulator`: until now a backup could only be taken through the
+simulator, so no earlier `.dbh` can hold a real unit's header.
+
+A header is used only on the kind of line it came from. Which backup may supply a
+header, or stand as the backup a write needs, depends on the transport:
+
+| Transport | A header may come from | So a backup taken there is |
+|---|---|---|
+| Simulator | The newest backup made on the simulator, else the simulator's own placeholder. Never a backup with a unit's header | A `.dbh` recorded as `simulator` |
+| Serial | Only a backup with the unit's own header | A `.wire`, until such a backup exists; then a `.dbh` recorded as `unit` |
+
+So `unit` in the metadata always means both: the unit's own header, and tables read from
+the unit over the serial transport. A backup taken on the simulator is never recorded as
+`unit`, whatever else is in the directory.
+
+The daemon never makes up a header. No placeholder, zeros or simulator header is ever
+combined with tables read from a real unit, including a simulator header sitting in a
+`.dbh` that an earlier simulator run left in the same directory. The header bytes for a
+real unit come from outside the repository (an operator-supplied file, or a PBX upload
+command once it is specified). Neither is implemented here, so every serial backup is
+headerless for now, and nothing turns a `.wire` into a `.dbh`.
+
+## The wire image
+
+A headerless backup is exactly what was read:
+
+1. The eight bytes `KXWIRE1\n`.
+2. Every table in `kxtd1232::tables::TABLES` order. Each is one byte of table id, four
+   bytes of length (little-endian), then the table's bytes as read.
+
+`kxtd1232::wire_image` encodes and decodes it. Decoding refuses a wrong first eight
+bytes, a table out of order, a table that is not its full length, an image that ends
+early, and bytes after the last table.
+
+## The manifest
+
+Every backup's `<id>.meta` lists each table in table order with its id, its length and
+the SHA-256 of its bytes, next to the SHA-256 of the whole file. Before a headerless
+backup is saved, the image is decoded again and its tables are checked against the
+manifest. Metadata written before this field existed has an empty list.
+
+## A table of the wrong length
+
+A table that is missing, or is not `TableSpec::wire_bytes()` long, fails the backup.
+The error names the table, the length expected and the length found. Nothing is
+filled in with zeros, for either kind of backup.
+
+## Retries
+
+The read goes through `kxtd1232::attempts::read_tables`: up to three whole attempts,
+with 2 s and then 5 s between them, each a fresh sign-on. A transient failure (a
+time-out, a garbled reply, a read NAK with code 02) uses up an attempt. A definitive
+failure (wrong password, another terminal connected, any sign-on failure after XON)
+ends the backup at once, so a password is never sent twice. Each failed attempt is
+logged with its number, where it failed and why. The error for a read that gave up
+keeps the error that ended the last attempt as its source.
+
+## Files
+
+The temporary file, the backup and its metadata are created with mode 0600, written,
+synced, and (where one file replaces another) renamed, after which the directory is
+synced. The mode does not depend on the process umask. For these files a directory
+sync that fails is an error, because the job is about to report the backup as saved.
+The one exception is a filesystem that answers a directory sync with `EINVAL` because
+it has none to do. If anything fails after the temporary file exists, the file is
+removed before the job reports the error. Only a file the failing step itself created
+is ever removed. Journal replay at the next start remains the backstop for a crash.
+
+A write can fail after its file is already in place, because the directory sync comes
+after the rename or the create. So a failed job leaves nothing of its own behind
+whichever step failed:
+
+- The temporary file is removed again if its directory cannot be synced.
+- A first save that fails takes back both its metadata and its image, the metadata
+  first, so a backup is never listed without its image. That holds when the image
+  could not be made durable, when the metadata could not be written, and when the
+  metadata was in place but could not be made durable.
+
+A backup's id is the start of its image's SHA-256, so a second backup of an unchanged
+unit has the same id and the same file name. The image already saved is then left as
+it is, and only the metadata is replaced. If that metadata cannot be written, nothing
+is removed: the earlier image is still there, with its earlier metadata, or with the
+new metadata if the failure came after that was in place. A file under that name whose
+content does not hash to the name is a damaged copy and is replaced.
+
+The off-site copy keeps the backup's file name, so a `.wire` backup is copied as
+`.wire`.
+
+## What a headerless backup blocks
+
+`BackupStore::require_backup_for_write` needs a backup whose header may be used on the
+transport in question. When the only backups are headerless it refuses on every
+profile (`HeaderlessOnly`). It also refuses when the only headers are from the other
+kind of line: the simulator's on the serial transport (`NoUnitHeader`), or a unit's on
+the simulator (`NoSimulatorHeader`). `run_apply` checks it before it looks at
+the plan. `header_tail_from_backup` and `pre_write_header_tail` skip the same backups,
+however recent they are.
+
+On the simulator transport this has one consequence that is meant. With an empty store
+a write to the simulator is allowed off the prod profile, because only the prod profile
+needs a backup to exist. In a profile whose directory holds only backups of the real
+unit, headerless or with the unit's header, the same write is refused, although the
+simulator could still supply its own header for it. The test profile gets there after
+live tests over the serial line and a switch back to the simulator. The refusal says
+that the directory holds a real unit's backups. There are two ways out, and the first
+is the better one:
+
+1. Give the simulator a data directory of its own.
+2. Take one backup on the simulator. It is recorded as `simulator` and serves the
+   simulator from then on. But pruning keeps the newest backups whatever they are, so
+   simulator backups taken in a directory of real ones can in time push the real ones
+   out (#137).
+
+The caller-ID digest is computed from the wire bytes of tables 0x24 and 0x25 only,
+never from the image, so it is the same for a `.dbh` and a `.wire` backup of the same
+tables, and the switch to Production may read it from a headerless Production backup.
+A caller-ID table that is missing or short is an error, not a digest of what is left.
+
+## How long a full backup takes
+
+At the default timing the client waits `quiet_ms` (500 ms) after every reply and
+`presend_quiet_ms` (100 ms) before every request, so a full read of all 75 tables
+takes a few minutes on a real line. The tests that run a whole backup over a
+pseudo-terminal shorten both.

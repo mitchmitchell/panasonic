@@ -96,6 +96,8 @@ pub fn write_testing_mode_backup_meta(backups_dir: &Path, digest: &str) {
         path: backups_dir.join(format!("{id}.dbh")),
         caller_id_digest: Some(digest.into()),
         operational_mode: Some(OperationalMode::Testing),
+        header: kxprovd::backup::BackupHeader::Simulator,
+        tables: Vec::new(),
     };
     std::fs::write(
         backups_dir.join(format!("{id}.meta")),
@@ -116,6 +118,8 @@ pub fn write_prod_mode_backup_meta(backups_dir: &Path, digest: &str) {
         path: backups_dir.join(format!("{id}.dbh")),
         caller_id_digest: Some(digest.into()),
         operational_mode: Some(OperationalMode::Production),
+        header: kxprovd::backup::BackupHeader::Simulator,
+        tables: Vec::new(),
     };
     std::fs::write(
         backups_dir.join(format!("{id}.meta")),

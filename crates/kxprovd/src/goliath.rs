@@ -43,7 +43,13 @@ impl GoliathQueue {
             let result = if fail {
                 false
             } else {
-                copy_one(&target, &id, &src, &sha)
+                match copy_one(&target, &id, &src, &sha) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(error_kind = ?e.kind(), "off-site backup copy failed");
+                        false
+                    }
+                }
             };
             let mut st = state.lock().expect("goliath lock");
             st.insert(
@@ -71,16 +77,24 @@ impl GoliathQueue {
     }
 }
 
-fn copy_one(target: &std::path::Path, id: &str, src: &std::path::Path, sha256: &str) -> bool {
-    let dst_dbh = target.join(format!("{id}.dbh"));
-    let dst_meta = target.join(format!("{id}.meta.json"));
-    if std::fs::copy(src, &dst_dbh).is_err() {
-        return false;
-    }
+fn copy_one(
+    target: &std::path::Path,
+    id: &str,
+    src: &std::path::Path,
+    sha256: &str,
+) -> std::io::Result<()> {
+    let name = src
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let data = std::fs::read(src)?;
+    crate::atomic_write::write_committed(&target.join(name), &data)?;
     let meta = serde_json::json!({
         "backup_id": id,
         "sha256": sha256,
         "profile": "sim",
     });
-    std::fs::write(dst_meta, meta.to_string()).is_ok()
+    crate::atomic_write::write_committed(
+        &target.join(format!("{id}.meta.json")),
+        meta.to_string().as_bytes(),
+    )
 }

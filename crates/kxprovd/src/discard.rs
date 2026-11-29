@@ -19,11 +19,6 @@ pub fn fill_atomic_temp_nonce(out: &mut [u8; 8]) {
     let _ = getrandom::fill(out);
 }
 
-/// Parent-directory fsync after rename is best-effort on some filesystems.
-pub fn sync_opened_parent_dir_best_effort(dir: &std::fs::File) {
-    let _ = dir.sync_all();
-}
-
 /// After successful table I/O the port lease ends on drop; END BINARY is session hygiene.
 pub fn end_kxtd_session_binary<T: kxtd1232::Transport>(client: &mut Client<T>) {
     let _ = client.end_binary();

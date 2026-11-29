@@ -25,6 +25,7 @@ pub mod session;
 pub mod signon;
 pub mod smdr;
 pub mod tables;
+pub mod wire_image;
 
 pub use changes::{Change, ChangeList};
 pub use client::{

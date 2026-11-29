@@ -6,7 +6,8 @@ use crate::backup::{BackupError, BackupStore};
 use crate::config::Config;
 use crate::time::now_ms;
 use crate::transport::open;
-use kxtd1232::tables::spec;
+use kxtd1232::tables::{spec, TABLES};
+use kxtd1232::wire_image::{full_table, TableImageError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ pub enum TransitionError {
     NoDigest,
     #[error("could not persist transition block: {0}")]
     BlockPersist(String),
+    #[error("caller-ID table: {0}")]
+    Table(#[from] TableImageError),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -118,14 +121,19 @@ impl TransitionBlockStore {
     }
 }
 
-pub fn caller_id_wire_digest(wire: &std::collections::HashMap<u8, Vec<u8>>) -> String {
+/// The digest of the caller-ID tables, from their wire bytes only. A table that is
+/// absent or not its full wire length is an error, never left out of the digest.
+pub fn caller_id_wire_digest(
+    wire: &std::collections::HashMap<u8, Vec<u8>>,
+) -> Result<String, TableImageError> {
     let mut h = Sha256::new();
-    for t in CALLER_ID_TABLES {
-        if let Some(w) = wire.get(&t) {
-            h.update(w);
-        }
+    for table in TABLES
+        .iter()
+        .filter(|table| CALLER_ID_TABLES.contains(&table.id))
+    {
+        h.update(full_table(table, wire.get(&table.id).map(Vec::as_slice))?);
     }
-    hex::encode(h.finalize())
+    Ok(hex::encode(h.finalize()))
 }
 
 pub fn live_caller_id_digest(
@@ -142,7 +150,7 @@ pub fn live_caller_id_digest(
         wire.insert(t, client.read_table(t)?);
     }
     crate::discard::end_kxtd_session_binary(&mut client);
-    Ok(caller_id_wire_digest(&wire))
+    Ok(caller_id_wire_digest(&wire)?)
 }
 
 /// Prefix of the port-lease holder id for the enter-Production live caller-id check.
@@ -190,7 +198,9 @@ pub fn verify_enter_production_or_block(
                 .map_err(|io| TransitionError::BlockPersist(io.to_string()))?;
             Err(e)
         }
-        Err(e @ TransitionError::Protocol(_)) | Err(e @ TransitionError::Transport(_)) => {
+        Err(e @ TransitionError::Protocol(_))
+        | Err(e @ TransitionError::Transport(_))
+        | Err(e @ TransitionError::Table(_)) => {
             transition
                 .set_blocked("live read failed during transition verify")
                 .map_err(|io| TransitionError::BlockPersist(io.to_string()))?;
