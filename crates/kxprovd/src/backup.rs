@@ -232,7 +232,7 @@ fn failed_in_sign_on(failure: &ReadFailure) -> bool {
         .is_some_and(|attempt| attempt.table.is_none())
 }
 
-const ID_HEX_DIGITS: usize = 16;
+const ID_HEX_DIGITS: usize = kxprov_api::BACKUP_ID_HEX_DIGITS;
 
 /// What is already at a backup's data path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -272,7 +272,10 @@ fn a_damaged_dbh_file_is_rejected() -> TestResult {
 
     let mut long = whole.clone();
     long.push(0xFF);
-    rejected(&verify(&files.put("long.dbh", &long)?)?, "this is 60693");
+    rejected(
+        &verify(&files.put("long.dbh", &long)?)?,
+        "it is longer than 60692 bytes",
+    );
 
     let mut without_first = vec![HEADER_FILL; HEADER_LEN];
     for spec in dbh_image::file_order().skip(1) {
@@ -392,10 +395,18 @@ fn the_metadata_beside_a_backup_is_checked_against_it() -> TestResult {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stdout(&output).ends_with("meta matches\n"));
 
-    meta(&serde_json::json!({"sha256": sha256(&image)}).to_string())?;
-    let output = verify(&path)?;
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stdout(&output).ends_with("meta file-hash-only\n"));
+    for lists_no_tables in [
+        serde_json::json!({"sha256": sha256(&image)}),
+        serde_json::json!({"sha256": sha256(&image), "tables": []}),
+    ] {
+        meta(&lists_no_tables.to_string())?;
+        let output = verify(&path)?;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(
+            stdout(&output).ends_with("meta file-hash-only\n"),
+            "{lists_no_tables}"
+        );
+    }
 
     let mut changed = tables.clone();
     *changed
@@ -651,6 +662,83 @@ fn metadata_that_gives_another_id_is_refused() -> TestResult {
 }
 
 #[test]
+fn metadata_that_is_there_and_cannot_be_read_is_an_error_and_never_absent() -> TestResult {
+    let files = Files::new()?;
+    let tables = filled_tables();
+    let image = wire_file(&tables)?;
+    let path = files.put("a.wire", &image)?;
+    let cannot_read = |beside: &Path, why: &str| -> TestResult {
+        let output = verify(&path)?;
+        assert_eq!(output.status.code(), Some(1), "{why}");
+        assert_eq!(
+            stdout(&output),
+            "",
+            "nothing is listed, and above all not `meta absent`"
+        );
+        assert_eq!(
+            stderr(&output),
+            format!("kxprov: error: cannot read {}: {why}\n", beside.display())
+        );
+        Ok(())
+    };
+
+    for name in ["a.meta", "a.meta.json"] {
+        let beside = files.put(name, &[0xFF, 0xFE, 0x00, 0x80])?;
+        cannot_read(&beside, "InvalidData")?;
+        std::fs::remove_file(&beside)?;
+
+        std::fs::create_dir(&beside)?;
+        cannot_read(&beside, "it is not a regular file")?;
+        std::fs::remove_dir(&beside)?;
+
+        files.put(name, &vec![b' '; (1 << 20) + 1])?;
+        cannot_read(&beside, "it is longer than 1048576 bytes")?;
+        std::fs::remove_file(&beside)?;
+    }
+
+    files.put("a.meta", meta_json(&image, &tables).as_bytes())?;
+    assert_eq!(verify(&path)?.status.code(), Some(0));
+    let unreadable = files.put("a.meta.json", &[0xFF])?;
+    cannot_read(&unreadable, "InvalidData")?;
+    Ok(())
+}
+
+#[test]
+fn a_path_that_is_not_a_regular_file_or_is_too_long_is_refused_unread() -> TestResult {
+    let files = Files::new()?;
+    let a_directory = files.dir.path().join("dir.wire");
+    std::fs::create_dir(&a_directory)?;
+    rejected(
+        &verify(&a_directory)?,
+        &format!(
+            "cannot read {}: it is not a regular file",
+            a_directory.display()
+        ),
+    );
+    let never_ends = Path::new("/dev/zero");
+    if never_ends.exists() {
+        rejected(
+            &verify(never_ends)?,
+            "cannot read /dev/zero: it is not a regular file",
+        );
+    }
+
+    let longer_than_any_backup = files.put("big.wire", &vec![0u8; 60_693])?;
+    rejected(
+        &verify(&longer_than_any_backup)?,
+        &format!(
+            "cannot read {}: it is longer than 60692 bytes",
+            longer_than_any_backup.display()
+        ),
+    );
+    let good = files.put("a.wire", &wire_file(&filled_tables())?)?;
+    let as_the_second = verify_against(&good, &a_directory)?;
+    assert_eq!(as_the_second.status.code(), Some(1));
+    assert!(stderr(&as_the_second).contains("it is not a regular file"));
+    Ok(())
+}
+
+#[test]
 fn require_meta_fails_unless_the_metadata_confirms_every_table() -> TestResult {
     let files = Files::new()?;
     let tables = filled_tables();
@@ -755,6 +843,20 @@ fn the_header_the_metadata_states_is_printed_and_must_go_with_the_file() -> Test
         stdout(&with_both).ends_with("meta file-hash-only\nmeta header unit\n"),
         "a second metadata file that states no header does not take the first one's away: {}",
         stdout(&with_both)
+    );
+    states("b.meta.json", &dbh, serde_json::json!("unit"))?;
+    assert_eq!(verify(&dbh_path)?.status.code(), Some(0), "both say unit");
+    states("b.meta.json", &dbh, serde_json::json!("simulator"))?;
+    let two_headers = verify(&dbh_path)?;
+    assert_eq!(two_headers.status.code(), Some(1));
+    assert!(
+        stderr(&two_headers).ends_with(&format!(
+            "the metadata in {}: it states header simulator, and the other metadata beside \
+             the file states unit\n",
+            beside_a_copy.display()
+        )),
+        "{}",
+        stderr(&two_headers)
     );
     std::fs::remove_file(beside_a_copy)?;
 

@@ -137,6 +137,10 @@ pub struct SetModeResult {
     pub counter: u64,
 }
 
+/// How many hex digits of a backup image's SHA-256 make the backup's id. The id is also
+/// the name of the backup's file, without its extension.
+pub const BACKUP_ID_HEX_DIGITS: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupInfo {
     pub id: String,

@@ -9,6 +9,7 @@ use kxtd1232::wire_image::{self, full_table, TableImageError, WireImageError, MA
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// The metadata the daemon writes beside a backup, and the one it writes beside an
@@ -19,8 +20,9 @@ const META_EXTENSIONS: [&str; 2] = ["meta", "meta.json"];
 /// copier's does.
 const ID_KEYS: [&str; 2] = ["id", "backup_id"];
 
-/// How many hex digits of an image's SHA-256 the daemon names a backup by.
-const ID_HEX_DIGITS: usize = 16;
+/// The most of a metadata file that is read. The daemon's metadata, with all 75 tables
+/// listed, is a few kilobytes.
+const META_LIMIT: usize = 1 << 20;
 
 /// Which of the two backup formats a file is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,16 @@ pub enum VerifyError {
         path: PathBuf,
         error: std::io::Error,
     },
+    /// The path is a directory, a FIFO, a device or anything else that is not a regular
+    /// file. It is refused before it is opened: reading one may never end.
+    NotAFile {
+        path: PathBuf,
+    },
+    /// The file is longer than `limit` bytes, which is the most that is read of it.
+    TooLong {
+        path: PathBuf,
+        limit: usize,
+    },
     Wire(WireImageError),
     Dbh(DbhImageError),
     /// The file is neither kind of backup: it does not start as a wire image does, and
@@ -107,6 +119,18 @@ impl fmt::Display for VerifyError {
             Self::Read { path, error } => {
                 write!(f, "cannot read {}: {:?}", path.display(), error.kind())
             }
+            Self::NotAFile { path } => {
+                write!(
+                    f,
+                    "cannot read {}: it is not a regular file",
+                    path.display()
+                )
+            }
+            Self::TooLong { path, limit } => write!(
+                f,
+                "cannot read {}: it is longer than {limit} bytes",
+                path.display()
+            ),
             Self::Wire(e) => write!(f, "{e}"),
             Self::Dbh(e) => write!(f, "{e}"),
             Self::NeitherKind { got, dbh } => write!(
@@ -148,6 +172,12 @@ pub enum MetaMismatch {
     /// It states a header that a file of this kind cannot carry: a `.DBH` file always
     /// has one, a wire image never does.
     Header { stated: HeaderKind, kind: Kind },
+    /// It states one header and the other metadata file beside the backup states
+    /// another.
+    HeadersDiffer {
+        stated: HeaderKind,
+        other: HeaderKind,
+    },
 }
 
 impl fmt::Display for MetaMismatch {
@@ -166,6 +196,12 @@ impl fmt::Display for MetaMismatch {
                 stated.name(),
                 kind.name()
             ),
+            Self::HeadersDiffer { stated, other } => write!(
+                f,
+                "it states header {}, and the other metadata beside the file states {}",
+                stated.name(),
+                other.name()
+            ),
         }
     }
 }
@@ -179,7 +215,9 @@ impl std::error::Error for VerifyError {
             Self::Wire(e) => e.source(),
             Self::Dbh(e) => e.source(),
             Self::Table(e) => e.source(),
-            Self::NeitherKind { .. }
+            Self::NotAFile { .. }
+            | Self::TooLong { .. }
+            | Self::NeitherKind { .. }
             | Self::NotItsName { .. }
             | Self::Meta { .. }
             | Self::MetaNotConfirmed(_)
@@ -259,10 +297,72 @@ fn name_of(path: &Path) -> String {
 /// Whether a file name is one the daemon gives a backup: the first hex digits of the
 /// image's SHA-256, in lower case.
 fn is_a_backup_id(name: &str) -> bool {
-    name.len() == ID_HEX_DIGITS
+    name.len() == kxprov_api::BACKUP_ID_HEX_DIGITS
         && name
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The length of the longer kind of backup. No backup is longer.
+fn longest_backup() -> usize {
+    dbh_image::file_len().max(wire_image::encoded_len())
+}
+
+/// Reads a regular file that is at most `limit` bytes long, and no more than one byte
+/// past that of a longer one.
+///
+/// # Errors
+///
+/// - [`VerifyError::Read`]: the file is not there or cannot be read.
+/// - [`VerifyError::NotAFile`]: the path is not a regular file.
+/// - [`VerifyError::TooLong`]: the file is longer than `limit` bytes.
+fn read_at_most(path: &Path, limit: usize) -> Result<Vec<u8>, VerifyError> {
+    let cannot = |error: std::io::Error| VerifyError::Read {
+        path: path.to_path_buf(),
+        error,
+    };
+    if !std::fs::metadata(path).map_err(cannot)?.is_file() {
+        return Err(VerifyError::NotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let one_past = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(cannot)?
+        .take(one_past)
+        .read_to_end(&mut bytes)
+        .map_err(cannot)?;
+    if bytes.len() > limit {
+        return Err(VerifyError::TooLong {
+            path: path.to_path_buf(),
+            limit,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Reads the text of a metadata file, or `None` if there is no such file.
+///
+/// # Errors
+///
+/// A metadata file that is there and cannot be read as text is an error, never an
+/// absent one: as [`read_at_most`], and [`VerifyError::Read`] for bytes that are not
+/// UTF-8.
+fn read_meta(path: &Path) -> Result<Option<String>, VerifyError> {
+    let bytes = match read_at_most(path, META_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(VerifyError::Read { error, .. }) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        Err(other) => return Err(other),
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| VerifyError::Read {
+            path: path.to_path_buf(),
+            error: std::io::ErrorKind::InvalidData.into(),
+        })
 }
 
 /// Reads and checks a backup file.
@@ -272,13 +372,12 @@ fn is_a_backup_id(name: &str) -> bool {
 /// As [`verify`], and:
 ///
 /// - [`VerifyError::Read`]: the file is not there or cannot be read.
+/// - [`VerifyError::NotAFile`]: the path is not a regular file.
+/// - [`VerifyError::TooLong`]: the file is longer than any backup.
 /// - [`VerifyError::NotItsName`]: the file is named as a backup id, and its SHA-256
 ///   does not start with that id. A file with any other name is not checked this way.
 pub fn verify_file(path: &Path) -> Result<Verified, VerifyError> {
-    let file = std::fs::read(path).map_err(|error| VerifyError::Read {
-        path: path.to_path_buf(),
-        error,
-    })?;
+    let file = read_at_most(path, longest_backup())?;
     let verified = verify(&file)?;
     let named = name_of(path);
     if is_a_backup_id(&named) && !verified.file_sha256.starts_with(&named) {
@@ -398,11 +497,18 @@ impl MetaFound {
         header: None,
     };
 
-    /// The most that this and `other` confirmed between them.
-    fn with(self, other: Self) -> Self {
-        Self {
-            check: self.check.max(other.check),
-            header: self.header.or(other.header),
+    /// The most that this and `other` confirmed between them. If each states a header,
+    /// the two have to be the same.
+    fn with(self, other: Self) -> Result<Self, MetaMismatch> {
+        match (self.header, other.header) {
+            (Some(first), Some(stated)) if first != stated => Err(MetaMismatch::HeadersDiffer {
+                stated,
+                other: first,
+            }),
+            _ => Ok(Self {
+                check: self.check.max(other.check),
+                header: self.header.or(other.header),
+            }),
         }
     }
 }
@@ -508,25 +614,20 @@ pub fn check_meta(verified: &Verified, named: &str, meta: &str) -> Result<MetaFo
 ///
 /// # Errors
 ///
-/// [`VerifyError::Meta`] names the metadata file that does not agree and says why.
-/// [`VerifyError::Read`] is a metadata file that is there and could not be read.
+/// [`VerifyError::Meta`] names the metadata file that does not agree, with the backup
+/// or with the other metadata file, and says why. A metadata file that is there and
+/// cannot be read is an error too ([`VerifyError::Read`], [`VerifyError::NotAFile`],
+/// [`VerifyError::TooLong`]): it is never taken for an absent one.
 pub fn check_meta_beside(path: &Path, verified: &Verified) -> Result<MetaFound, VerifyError> {
     let mut confirmed = MetaFound::NOTHING;
     for extension in META_EXTENSIONS {
         let beside = path.with_extension(extension);
-        let text = match std::fs::read_to_string(&beside) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(VerifyError::Read {
-                    path: beside,
-                    error,
-                })
-            }
+        let Some(text) = read_meta(&beside)? else {
+            continue;
         };
-        let found = check_meta(verified, &name_of(path), &text)
+        confirmed = check_meta(verified, &name_of(path), &text)
+            .and_then(|found| confirmed.with(found))
             .map_err(|why| VerifyError::Meta { path: beside, why })?;
-        confirmed = confirmed.with(found);
     }
     Ok(confirmed)
 }

@@ -139,6 +139,10 @@ backup offline. It reads files only: it opens no transport and no socket.
 - It accepts a `.wire` image or a `.dbh` file, told apart by content: a file that
   starts as a wire image does is one, and anything else has to be exactly the length
   of a `.dbh`. A file that is neither is refused as neither, with its length.
+- It reads regular files only, and no more of one than a backup can hold: a
+  directory, a FIFO or a device is refused before it is opened, and a file longer
+  than the longer kind of backup is refused after one byte past that length. The
+  same goes for a metadata file, up to 1 MiB.
 - For a `.dbh` it skips the 256-byte header unread, takes each table in file order,
   swaps the bytes of each word back to wire order, and requires the second half of
   every table from 0x40 up to be all 0xFF. That blank half is what this tool writes.
@@ -156,6 +160,8 @@ backup offline. It reads files only: it opens no transport and no socket.
   must match it. Beside an off-site copy the daemon writes `<id>.meta.json`, which
   holds the whole-file hash only; that is checked too. If both are there, both must
   agree with the file. A metadata file that does not agree is named in the error.
+  One that is there and cannot be read (it is not text, not a regular file, or too
+  long) is an error as well. It is never taken for an absent one.
 - An id the metadata gives the backup (`id`, or `backup_id` beside a copy) has to be
   the file's name without its extension. Metadata for another backup is refused.
 - The outcome is one line: `meta absent`, `meta file-hash-only` (the hash matched and
@@ -163,8 +169,9 @@ backup offline. It reads files only: it opens no transport and no socket.
   With `--require-meta`, anything but `meta matches` is an error.
 - If the metadata states the header the backup carries, that is printed too (`meta
   header simulator`, `unit` or `none`), and it has to go with the file: a `.dbh`
-  always has a header and a `.wire` never does. The command does not read the
-  header to check whose it is; it reports what the metadata says.
+  always has a header and a `.wire` never does. If two metadata files each state a
+  header, they have to state the same one. The command does not read the header to
+  check whose it is; it reports what the metadata says.
 - A comparison is by table id. A table that only one of two lists has, or that
   either list has twice, counts as differing.
 - A table that is all zeros is a warning, or an error with `--strict`. On a real unit
