@@ -24,12 +24,17 @@ pub struct Change {
     pub after: Vec<u8>,
 }
 
+impl Change {
+    fn end(&self) -> usize {
+        self.offset.saturating_add(self.before.len())
+    }
+}
+
 /// A validated set of changes: every span lies inside its table and no two overlap.
 /// Because spans cannot overlap, a list is never larger than the tables it edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeList {
-    /// Sorted by `(table, offset)`.
-    changes: Vec<Change>,
+    sorted_by_table_then_offset: Vec<Change>,
 }
 
 impl ChangeList {
@@ -38,70 +43,50 @@ impl ChangeList {
         if changes.is_empty() {
             return Err(ChangeError::Empty);
         }
-        for (at, c) in changes.iter().enumerate() {
-            let spec =
-                tables::spec(c.table).ok_or(ChangeError::UnknownTable { at, table: c.table })?;
-            if c.before.len() != c.after.len() {
-                return Err(ChangeError::LengthMismatch {
-                    at,
-                    before: c.before.len(),
-                    after: c.after.len(),
-                });
-            }
-            if c.before.is_empty() {
-                return Err(ChangeError::EmptySpan { at });
-            }
-            let size = spec.wire_bytes();
-            match c.offset.checked_add(c.before.len()) {
-                Some(end) if end <= size => {}
-                _ => {
-                    return Err(ChangeError::SpanOutsideTable {
-                        at,
-                        table: c.table,
-                        size,
-                    })
-                }
-            }
-            if c.before == c.after {
-                return Err(ChangeError::NoChange { at });
-            }
+        for (at, change) in changes.iter().enumerate() {
+            check_shape(at, change)?;
         }
         changes.sort_by_key(|c| (c.table, c.offset));
         for pair in changes.windows(2) {
-            if let [a, b] = pair {
-                // No overflow: both ends were checked against the table size above.
-                if a.table == b.table && a.offset + a.before.len() > b.offset {
+            if let [earlier, later] = pair {
+                if earlier.table == later.table && earlier.end() > later.offset {
                     return Err(ChangeError::Overlap {
-                        table: b.table,
-                        offset: b.offset,
+                        table: later.table,
+                        offset: later.offset,
                     });
                 }
             }
         }
-        Ok(Self { changes })
+        Ok(Self {
+            sorted_by_table_then_offset: changes,
+        })
     }
 
     /// The changes, sorted by `(table, offset)`.
     pub fn changes(&self) -> &[Change] {
-        &self.changes
+        &self.sorted_by_table_then_offset
     }
 
     /// Ids of the tables this list edits, ascending, each once.
     pub fn tables(&self) -> Vec<u8> {
-        let mut out: Vec<u8> = self.changes.iter().map(|c| c.table).collect();
-        out.dedup();
-        out
+        let mut ids: Vec<u8> = self.changes().iter().map(|c| c.table).collect();
+        ids.dedup();
+        ids
     }
 
     /// Patches for `table`, after checking each change's `before` against `base`, the
     /// table's full wire image as just read. A table this list does not edit gives no
-    /// patches. The first span that no longer matches gives [`ChangeError::Stale`].
+    /// patches and `base` is not looked at. The first span that no longer matches gives
+    /// [`ChangeError::Stale`].
     pub fn patches(&self, table: u8, base: &[u8]) -> Result<Vec<Patch>, ChangeError> {
-        let mut mine = self.changes.iter().filter(|c| c.table == table).peekable();
-        if mine.peek().is_none() {
+        let mut for_table = self
+            .changes()
+            .iter()
+            .filter(|c| c.table == table)
+            .peekable();
+        if for_table.peek().is_none() {
             return Ok(Vec::new());
         }
-        // `new` checked every span against the spec; `base` must be that size too.
         let expected = tables::spec(table).map_or(0, tables::TableSpec::wire_bytes);
         if base.len() != expected {
             return Err(ChangeError::BaseSize {
@@ -110,21 +95,54 @@ impl ChangeList {
                 got: base.len(),
             });
         }
-        let mut out = Vec::new();
-        for c in mine {
-            let end = c.offset + c.before.len();
-            if base.get(c.offset..end) != Some(c.before.as_slice()) {
-                return Err(ChangeError::Stale {
-                    table,
-                    offset: c.offset,
-                });
-            }
-            out.push(Patch {
-                table,
-                offset: c.offset,
-                data: c.after.clone(),
-            });
-        }
-        Ok(out)
+        for_table
+            .map(|change| {
+                if base.get(change.offset..change.end()) == Some(change.before.as_slice()) {
+                    Ok(Patch {
+                        table,
+                        offset: change.offset,
+                        data: change.after.clone(),
+                    })
+                } else {
+                    Err(ChangeError::Stale {
+                        table,
+                        offset: change.offset,
+                    })
+                }
+            })
+            .collect()
     }
+}
+
+fn check_shape(at: usize, change: &Change) -> Result<(), ChangeError> {
+    let spec = tables::spec(change.table).ok_or(ChangeError::UnknownTable {
+        at,
+        table: change.table,
+    })?;
+    if change.before.len() != change.after.len() {
+        return Err(ChangeError::LengthMismatch {
+            at,
+            before: change.before.len(),
+            after: change.after.len(),
+        });
+    }
+    if change.before.is_empty() {
+        return Err(ChangeError::EmptySpan { at });
+    }
+    let size = spec.wire_bytes();
+    let inside = change
+        .offset
+        .checked_add(change.before.len())
+        .is_some_and(|end| end <= size);
+    if !inside {
+        return Err(ChangeError::SpanOutsideTable {
+            at,
+            table: change.table,
+            size,
+        });
+    }
+    if change.before == change.after {
+        return Err(ChangeError::NoChange { at });
+    }
+    Ok(())
 }

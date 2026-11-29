@@ -1,20 +1,27 @@
 //! Change-list tests: shape checks on untrusted input, the stale check, and proof that
 //! the write guards still apply to a plan built from a change list.
 
-#![allow(clippy::unwrap_used)] // tests: a panic is the failure report
-
 use kxtd1232::error::{ChangeError, NotAllowed};
 use kxtd1232::fields::encode_cid_name;
 use kxtd1232::{build_plan, Change, ChangeList, Error, Granularity};
 
-const CID_NUMBERS: u8 = 0x24; // 500 records of 6 bytes
-const CID_NAMES: u8 = 0x25; // 500 records of 16 bytes
-const CID_NAMES_SIZE: usize = 500 * 16;
+type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn cid_names() -> Vec<u8> {
-    (0..500)
-        .flat_map(|_| encode_cid_name("").unwrap())
-        .collect()
+const CID_NUMBERS: u8 = 0x24;
+const CID_NAMES: u8 = 0x25;
+const CID_NAME_BYTES: usize = 16;
+const CID_NAMES_SIZE: usize = 500 * CID_NAME_BYTES;
+const RENAMED_RECORD: usize = 23;
+const RENAMED_OFFSET: usize = RENAMED_RECORD * CID_NAME_BYTES;
+const NOT_IN_SPEC: u8 = 0x0B;
+const NOT_ON_ALLOW_LIST: u8 = 0x07;
+const NOT_ON_ALLOW_LIST_SIZE: usize = 162;
+const HALF_TABLE: u8 = 0x4D;
+const HALF_TABLE_SIZE: usize = 24 * 64;
+
+fn blank_cid_names() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let blank = encode_cid_name("")?;
+    Ok((0..500).flat_map(|_| blank.clone()).collect())
 }
 
 fn change(table: u8, offset: usize, before: &[u8], after: &[u8]) -> Change {
@@ -26,50 +33,66 @@ fn change(table: u8, offset: usize, before: &[u8], after: &[u8]) -> Change {
     }
 }
 
-/// Record 23 of the caller-ID names renamed to HELLO, as an editor would report it.
-fn rename_23(base: &[u8]) -> Change {
-    let hello = encode_cid_name("HELLO").unwrap();
-    change(CID_NAMES, 23 * 16, &base[23 * 16..24 * 16], &hello)
+fn rename_as_an_editor_reports_it(base: &[u8]) -> Result<ChangeList, Box<dyn std::error::Error>> {
+    let seen = &base[RENAMED_OFFSET..RENAMED_OFFSET + CID_NAME_BYTES];
+    let wanted = encode_cid_name("HELLO")?;
+    Ok(ChangeList::new(vec![change(
+        CID_NAMES,
+        RENAMED_OFFSET,
+        seen,
+        &wanted,
+    )])?)
 }
 
 #[test]
-fn valid_list_becomes_a_plan() {
-    let base = cid_names();
-    let list = ChangeList::new(vec![rename_23(&base)]).unwrap();
+fn valid_list_becomes_a_plan() -> TestResult {
+    let base = blank_cid_names()?;
+    let list = rename_as_an_editor_reports_it(&base)?;
     assert_eq!(list.tables(), vec![CID_NAMES]);
-    let patches = list.patches(CID_NAMES, &base).unwrap();
-    let plan = build_plan(CID_NAMES, &base, &patches, Granularity::Chunk).unwrap();
+    let patches = list.patches(CID_NAMES, &base)?;
+    let plan = build_plan(CID_NAMES, &base, &patches, Granularity::Chunk)?;
     assert_eq!(plan.writes.len(), 1);
-    let w = &plan.writes[0];
-    assert_eq!((w.table, w.record, w.word), (CID_NAMES, 20, 0));
-    assert_eq!(plan.changed_bytes(), 5);
+    let frame = &plan.writes[0];
+    assert_eq!((frame.table, frame.record, frame.word), (CID_NAMES, 20, 0));
+    assert_eq!(plan.changed_bytes(), "HELLO".len());
+    Ok(())
 }
 
 #[test]
-fn changes_are_sorted_and_tables_listed_once() {
+fn changes_are_sorted_and_tables_listed_once() -> TestResult {
     let list = ChangeList::new(vec![
         change(CID_NAMES, 32, &[0, 0], &[1, 1]),
         change(CID_NUMBERS, 6, &[0, 0], &[2, 2]),
         change(CID_NAMES, 0, &[0, 0], &[3, 3]),
-    ])
-    .unwrap();
+    ])?;
     assert_eq!(list.tables(), vec![CID_NUMBERS, CID_NAMES]);
     let order: Vec<(u8, usize)> = list.changes().iter().map(|c| (c.table, c.offset)).collect();
     assert_eq!(
         order,
         vec![(CID_NUMBERS, 6), (CID_NAMES, 0), (CID_NAMES, 32)]
     );
+    Ok(())
 }
 
 #[test]
-fn shape_errors_name_the_change() {
-    let ok = change(CID_NAMES, 0, &[0, 0], &[1, 1]);
+fn empty_list_is_refused() {
     assert_eq!(ChangeList::new(vec![]), Err(ChangeError::Empty));
-    // 0x0B is one of the ids the vendor tool never touches; it is not in the spec.
+}
+
+#[test]
+fn unknown_table_is_refused_with_its_position() {
+    let valid = change(CID_NAMES, 0, &[0, 0], &[1, 1]);
     assert_eq!(
-        ChangeList::new(vec![ok.clone(), change(0x0B, 0, &[0], &[1])]),
-        Err(ChangeError::UnknownTable { at: 1, table: 0x0B })
+        ChangeList::new(vec![valid, change(NOT_IN_SPEC, 0, &[0], &[1])]),
+        Err(ChangeError::UnknownTable {
+            at: 1,
+            table: NOT_IN_SPEC
+        })
     );
+}
+
+#[test]
+fn before_and_after_must_be_the_same_length() {
     assert_eq!(
         ChangeList::new(vec![change(CID_NAMES, 0, &[0, 0], &[1])]),
         Err(ChangeError::LengthMismatch {
@@ -78,10 +101,18 @@ fn shape_errors_name_the_change() {
             after: 1
         })
     );
+}
+
+#[test]
+fn empty_span_is_refused() {
     assert_eq!(
         ChangeList::new(vec![change(CID_NAMES, 0, &[], &[])]),
         Err(ChangeError::EmptySpan { at: 0 })
     );
+}
+
+#[test]
+fn change_that_changes_nothing_is_refused() {
     assert_eq!(
         ChangeList::new(vec![change(CID_NAMES, 0, &[7, 7], &[7, 7])]),
         Err(ChangeError::NoChange { at: 0 })
@@ -89,20 +120,13 @@ fn shape_errors_name_the_change() {
 }
 
 #[test]
-fn span_must_lie_inside_the_table() {
-    let outside = ChangeError::SpanOutsideTable {
-        at: 0,
-        table: CID_NAMES,
-        size: CID_NAMES_SIZE,
-    };
-    // The last two bytes are fine; one byte further is not.
-    assert!(ChangeList::new(vec![change(
-        CID_NAMES,
-        CID_NAMES_SIZE - 2,
-        &[0, 0],
-        &[1, 1]
-    )])
-    .is_ok());
+fn last_bytes_of_the_table_are_accepted() {
+    let last_word = change(CID_NAMES, CID_NAMES_SIZE - 2, &[0, 0], &[1, 1]);
+    assert!(ChangeList::new(vec![last_word]).is_ok());
+}
+
+#[test]
+fn span_one_byte_past_the_end_is_refused() {
     assert_eq!(
         ChangeList::new(vec![change(
             CID_NAMES,
@@ -110,24 +134,37 @@ fn span_must_lie_inside_the_table() {
             &[0, 0],
             &[1, 1]
         )]),
-        Err(outside.clone())
-    );
-    // An offset that overflows when the length is added must not panic.
-    assert_eq!(
-        ChangeList::new(vec![change(CID_NAMES, usize::MAX, &[0], &[1])]),
-        Err(outside)
+        Err(ChangeError::SpanOutsideTable {
+            at: 0,
+            table: CID_NAMES,
+            size: CID_NAMES_SIZE
+        })
     );
 }
 
 #[test]
-fn overlapping_changes_are_refused() {
-    // Touching spans are two separate edits.
+fn offset_that_overflows_is_refused_without_panic() {
+    assert_eq!(
+        ChangeList::new(vec![change(CID_NAMES, usize::MAX, &[0], &[1])]),
+        Err(ChangeError::SpanOutsideTable {
+            at: 0,
+            table: CID_NAMES,
+            size: CID_NAMES_SIZE
+        })
+    );
+}
+
+#[test]
+fn touching_spans_are_accepted() {
     assert!(ChangeList::new(vec![
         change(CID_NAMES, 0, &[0; 4], &[1; 4]),
         change(CID_NAMES, 4, &[0; 4], &[1; 4]),
     ])
     .is_ok());
-    // Sharing a byte is not, in either order.
+}
+
+#[test]
+fn spans_sharing_a_byte_are_refused_in_either_order() {
     for (first, second) in [(0, 2), (2, 0)] {
         assert_eq!(
             ChangeList::new(vec![
@@ -140,7 +177,10 @@ fn overlapping_changes_are_refused() {
             })
         );
     }
-    // The same offsets in different tables do not overlap.
+}
+
+#[test]
+fn same_offsets_in_different_tables_do_not_overlap() {
     assert!(ChangeList::new(vec![
         change(CID_NAMES, 0, &[0; 4], &[1; 4]),
         change(CID_NUMBERS, 0, &[0; 4], &[1; 4]),
@@ -149,64 +189,83 @@ fn overlapping_changes_are_refused() {
 }
 
 #[test]
-fn stale_before_is_refused_without_leaking_bytes() {
-    let base = cid_names();
-    let list = ChangeList::new(vec![rename_23(&base)]).unwrap();
-    // Someone else changed the last byte of record 23 after the editor read it.
-    let mut now = base.clone();
-    now[24 * 16 - 1] ^= 0x5A;
-    let err = list.patches(CID_NAMES, &now).unwrap_err();
+fn stale_before_is_refused() -> TestResult {
+    let base = blank_cid_names()?;
+    let list = rename_as_an_editor_reports_it(&base)?;
+    let mut changed_by_someone_else = base.clone();
+    changed_by_someone_else[RENAMED_OFFSET + CID_NAME_BYTES - 1] ^= 0x5A;
     assert_eq!(
-        err,
-        ChangeError::Stale {
+        list.patches(CID_NAMES, &changed_by_someone_else),
+        Err(ChangeError::Stale {
             table: CID_NAMES,
-            offset: 23 * 16
-        }
+            offset: RENAMED_OFFSET
+        })
     );
+    Ok(())
+}
+
+#[test]
+fn stale_message_gives_the_position_and_no_table_bytes() {
+    let stale = ChangeError::Stale {
+        table: CID_NAMES,
+        offset: RENAMED_OFFSET,
+    };
     assert_eq!(
-        err.to_string(),
+        stale.to_string(),
         "table 0x25 changed since the edit was made (offset 0x0170)"
     );
 }
 
 #[test]
-fn base_must_be_the_whole_table() {
-    let base = cid_names();
-    let list = ChangeList::new(vec![rename_23(&base)]).unwrap();
+fn base_must_be_the_whole_table() -> TestResult {
+    let base = blank_cid_names()?;
+    let list = rename_as_an_editor_reports_it(&base)?;
+    let one_record_short = &base[..CID_NAMES_SIZE - CID_NAME_BYTES];
     assert_eq!(
-        list.patches(CID_NAMES, &base[..CID_NAMES_SIZE - 16]),
+        list.patches(CID_NAMES, one_record_short),
         Err(ChangeError::BaseSize {
             table: CID_NAMES,
             expected: CID_NAMES_SIZE,
-            got: CID_NAMES_SIZE - 16
+            got: CID_NAMES_SIZE - CID_NAME_BYTES
         })
     );
+    Ok(())
 }
 
 #[test]
-fn table_without_changes_gives_no_patches() {
-    let base = cid_names();
-    let list = ChangeList::new(vec![rename_23(&base)]).unwrap();
-    // Not consulted, so the image is not checked either.
-    assert_eq!(list.patches(CID_NUMBERS, &[]), Ok(Vec::new()));
+fn table_the_list_does_not_edit_gives_no_patches_and_is_not_checked() -> TestResult {
+    let base = blank_cid_names()?;
+    let list = rename_as_an_editor_reports_it(&base)?;
+    let image_of_the_wrong_size: &[u8] = &[];
+    assert_eq!(
+        list.patches(CID_NUMBERS, image_of_the_wrong_size),
+        Ok(Vec::new())
+    );
+    Ok(())
 }
 
 #[test]
-fn write_guards_still_apply() {
-    // 0x07 is in the spec but not on the write allow-list.
-    let base = vec![0u8; 162];
-    let list = ChangeList::new(vec![change(0x07, 2, &[0, 0], &[0x41, 0x42])]).unwrap();
-    let patches = list.patches(0x07, &base).unwrap();
+fn allow_list_still_refuses_a_plan_from_a_change_list() -> TestResult {
+    let base = vec![0u8; NOT_ON_ALLOW_LIST_SIZE];
+    let list = ChangeList::new(vec![change(NOT_ON_ALLOW_LIST, 2, &[0, 0], &[0x41, 0x42])])?;
+    let patches = list.patches(NOT_ON_ALLOW_LIST, &base)?;
     assert!(matches!(
-        build_plan(0x07, &base, &patches, Granularity::Chunk),
-        Err(Error::NotAllowed(NotAllowed::NotEditable(0x07)))
+        build_plan(NOT_ON_ALLOW_LIST, &base, &patches, Granularity::Chunk),
+        Err(Error::NotAllowed(NotAllowed::NotEditable(
+            NOT_ON_ALLOW_LIST
+        )))
     ));
-    // 0x4D is at or above 0x40: refused by the half-table rule.
-    let base = vec![0u8; 24 * 64];
-    let list = ChangeList::new(vec![change(0x4D, 0, &[0, 0], &[0x08, 0x00])]).unwrap();
-    let patches = list.patches(0x4D, &base).unwrap();
+    Ok(())
+}
+
+#[test]
+fn half_table_rule_still_refuses_a_plan_from_a_change_list() -> TestResult {
+    let base = vec![0u8; HALF_TABLE_SIZE];
+    let list = ChangeList::new(vec![change(HALF_TABLE, 0, &[0, 0], &[0x08, 0x00])])?;
+    let patches = list.patches(HALF_TABLE, &base)?;
     assert!(matches!(
-        build_plan(0x4D, &base, &patches, Granularity::Chunk),
-        Err(Error::NotAllowed(NotAllowed::HalfTable(0x4D)))
+        build_plan(HALF_TABLE, &base, &patches, Granularity::Chunk),
+        Err(Error::NotAllowed(NotAllowed::HalfTable(HALF_TABLE)))
     ));
+    Ok(())
 }
