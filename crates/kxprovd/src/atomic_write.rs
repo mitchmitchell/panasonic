@@ -21,6 +21,23 @@ fn sync_dir(dir: &Path) {
     }
 }
 
+/// A file that can be made durable. Tests put a recording stand-in behind it, so a
+/// write that is never synced fails a test.
+trait Durable: Write {
+    fn make_durable(&mut self) -> std::io::Result<()>;
+}
+
+impl Durable for File {
+    fn make_durable(&mut self) -> std::io::Result<()> {
+        self.sync_all()
+    }
+}
+
+fn write_durably(file: &mut impl Durable, data: &[u8]) -> std::io::Result<()> {
+    file.write_all(data)?;
+    file.make_durable()
+}
+
 fn create_synced(at: &Path, recorded_as: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -31,8 +48,7 @@ fn create_synced(at: &Path, recorded_as: &Path, data: &[u8]) -> std::io::Result<
     }
     let mut f = opts.open(at)?;
     observed::created(recorded_as, &f);
-    f.write_all(data)?;
-    f.sync_all()?;
+    write_durably(&mut f, data)?;
     observed::synced(recorded_as);
     Ok(())
 }
@@ -162,10 +178,63 @@ mod tests {
 
 #[cfg(test)]
 mod private_file_tests {
-    use super::{create_private, observed, remove_if_present, write, PRIVATE_MODE};
+    use super::{
+        create_private, observed, remove_if_present, write, write_durably, Durable, PRIVATE_MODE,
+    };
     use std::os::unix::fs::PermissionsExt;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[derive(Default)]
+    struct Recording {
+        calls: Vec<&'static str>,
+        written: Vec<u8>,
+        sync_fails: bool,
+    }
+
+    impl std::io::Write for Recording {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.calls.push("write");
+            self.written.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Durable for Recording {
+        fn make_durable(&mut self) -> std::io::Result<()> {
+            self.calls.push("sync");
+            if self.sync_fails {
+                return Err(std::io::Error::other("sync refused"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_data_is_written_and_then_synced() -> TestResult {
+        let mut file = Recording::default();
+        write_durably(&mut file, b"image")?;
+        assert_eq!(file.calls, ["write", "sync"]);
+        assert_eq!(file.written, b"image");
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_that_fails_fails_the_write() {
+        let mut file = Recording {
+            sync_fails: true,
+            ..Recording::default()
+        };
+        let failed = write_durably(&mut file, b"image");
+        assert_eq!(
+            failed.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::Other)
+        );
+    }
 
     fn under_a_permissive_umask<T>(run: impl FnOnce() -> T) -> T {
         let permissive = nix::sys::stat::Mode::from_bits_truncate(0o022);
