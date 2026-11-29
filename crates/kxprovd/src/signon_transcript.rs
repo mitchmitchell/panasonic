@@ -799,6 +799,43 @@ mod tests {
     }
 
     #[test]
+    fn the_filter_switches_off_exactly_at_the_mode_start_line() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        let one_read = [
+            &SENTINEL[..4],
+            b"\r\n".as_slice(),
+            MODE_START_LINE,
+            &SENTINEL[..4],
+            b"\r\n".as_slice(),
+        ]
+        .concat();
+        transcript.rx(&one_read);
+        transcript.rx(&SENTINEL[4..8]);
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let from_the_read: Vec<&str> = records(&out)
+            .into_iter()
+            .skip_while(|record| !record.starts_with("rx len="))
+            .collect();
+        assert_eq!(
+            from_the_read,
+            [
+                format!("rx len={}", one_read.len()),
+                "rx_line len=6 data=withheld:4,hex:0d0a".to_string(),
+                format!("rx_line len=8 hex={}", super::hex(MODE_START_LINE)),
+                format!(
+                    "rx_rest len=6 hex={}",
+                    super::hex(&[&SENTINEL[..4], b"\r\n".as_slice()].concat())
+                ),
+                format!("rx len=4 hex={}", super::hex(&SENTINEL[4..8])),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn an_echo_ahead_of_the_mode_start_line_is_still_withheld() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
