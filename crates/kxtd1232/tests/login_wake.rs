@@ -147,6 +147,26 @@ fn line_that_is_not_silent_still_gets_a_dtr_cycle_first() {
 }
 
 #[test]
+fn a_refused_password_cycles_no_dtr_and_sends_nothing() {
+    for refused in ["", "pw\u{11}", "\rpw", "pw\n", "p\u{e4}ss"] {
+        let mut t = ScriptedPbx::silent();
+        t.greets_on_dtr = true;
+        let mut c = client(t);
+        let failed = c.login(refused);
+        assert!(
+            matches!(failed, Err(Error::Login(LoginFailure::InvalidPassword))),
+            "{refused:?}: {failed:?}"
+        );
+        assert!(
+            c.transport().events.is_empty(),
+            "{refused:?}: {:?}",
+            c.transport().events
+        );
+        assert_eq!(c.transport().now, 0, "and it waited for nothing");
+    }
+}
+
+#[test]
 fn every_sign_on_cycles_dtr() {
     let mut t = ScriptedPbx::silent();
     t.greets_on_dtr = true;

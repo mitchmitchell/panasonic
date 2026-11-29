@@ -1,6 +1,6 @@
 import pytest
 
-from panasonic.kxtd1232.session import Login, State
+from panasonic.kxtd1232.session import INVALID_PASSWORD, Login, State
 from panasonic.sim.engine import BANNER  # synthetic placeholder sign-on
 
 
@@ -45,6 +45,13 @@ def test_a_password_holding_a_control_character_is_refused(control):
 def test_a_password_that_is_empty_or_not_ascii_is_refused(password):
     with pytest.raises(ValueError, match="invalid password"):
         Login(password)
+
+
+def test_the_refusal_states_the_rule_in_the_crate_s_words_and_nothing_of_the_password():
+    assert INVALID_PASSWORD == "invalid password: it must be non-empty printable ASCII (0x20-0x7E)"
+    with pytest.raises(ValueError) as refused:
+        Login("s3ntinel\x11")
+    assert str(refused.value) == INVALID_PASSWORD
 
 
 @pytest.mark.parametrize("printable", [chr(code) for code in range(0x20, 0x7F)])

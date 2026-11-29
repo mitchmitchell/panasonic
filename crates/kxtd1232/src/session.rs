@@ -226,6 +226,23 @@ fn may_be_in_a_password(byte: u8) -> bool {
     byte.is_ascii() && !byte.is_ascii_control()
 }
 
+/// Checks that `password` is one a sign-on can send: not empty, and printable ASCII
+/// (0x20–0x7E) only. Nothing is taken off it first: a space at either edge is part of
+/// the password.
+///
+/// This is the one rule. [`Login::with_signon`] applies it to every sign-on, and
+/// whatever loads a password can apply it sooner.
+///
+/// # Errors
+///
+/// [`LoginFailure::InvalidPassword`], which holds nothing of the password.
+pub fn check_password(password: &str) -> Result<(), LoginFailure> {
+    if password.is_empty() || !password.bytes().all(may_be_in_a_password) {
+        return Err(LoginFailure::InvalidPassword);
+    }
+    Ok(())
+}
+
 impl Login {
     /// Login with the placeholder [`SignOn`] text.
     pub fn new(password: &str) -> Result<Self, LoginFailure> {
@@ -234,9 +251,7 @@ impl Login {
 
     /// Login keyed on the given sign-on text (private deployment configuration).
     pub fn with_signon(password: &str, signon: SignOn) -> Result<Self, LoginFailure> {
-        if password.is_empty() || !password.bytes().all(may_be_in_a_password) {
-            return Err(LoginFailure::InvalidPassword);
-        }
+        check_password(password)?;
         // An empty pattern matches every line (every line would look like "in use").
         for (field, v) in [
             ("password_prompt", &signon.password_prompt),
