@@ -141,14 +141,17 @@ mod tests {
 #[cfg(all(test, feature = "inprocess-sim"))]
 mod wrong_length_tests {
     use super::{assemble_with_tail, directory_tables, trailing_tables, DbhError, HEADER_TAIL_LEN};
-    use kxtd1232::wire_image::TableImageError;
     use kxtd1232_sim::synthetic_db;
 
     const TAIL: [u8; HEADER_TAIL_LEN] = [0x5A; HEADER_TAIL_LEN];
 
-    fn table_error(db: &std::collections::HashMap<u8, Vec<u8>>) -> Option<TableImageError> {
+    type TableLengthExpectedAndFound = (u8, usize, Option<usize>);
+
+    fn table_error(
+        db: &std::collections::HashMap<u8, Vec<u8>>,
+    ) -> Option<TableLengthExpectedAndFound> {
         match assemble_with_tail(db, &TAIL) {
-            Err(DbhError::Table(e)) => Some(e),
+            Err(DbhError::Table(e)) => Some((e.table, e.expected, e.got)),
             Ok(_) | Err(_) => None,
         }
     }
@@ -166,14 +169,7 @@ mod wrong_length_tests {
             db.entry(id).and_modify(|bytes| {
                 bytes.pop();
             });
-            assert_eq!(
-                table_error(&db),
-                Some(TableImageError {
-                    table: id,
-                    expected,
-                    got: Some(expected - 1)
-                })
-            );
+            assert_eq!(table_error(&db), Some((id, expected, Some(expected - 1))));
         }
     }
 
@@ -182,14 +178,7 @@ mod wrong_length_tests {
         for id in one_from_each_group() {
             let mut db = synthetic_db();
             let expected = db.remove(&id).map_or(0, |bytes| bytes.len());
-            assert_eq!(
-                table_error(&db),
-                Some(TableImageError {
-                    table: id,
-                    expected,
-                    got: None
-                })
-            );
+            assert_eq!(table_error(&db), Some((id, expected, None)));
         }
     }
 

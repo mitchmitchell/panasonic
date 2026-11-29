@@ -30,6 +30,8 @@ pub struct WorkerCtx {
     pub gates: Arc<RwLock<GateState>>,
     pub transition: TransitionBlockStore,
     pub approvals: ApprovalBook,
+    /// Waits between the attempts of a backup read, in milliseconds.
+    pub read_backoff: fn(u64),
 }
 
 pub async fn run_worker(
@@ -287,7 +289,8 @@ async fn run_backup(
         Err(e) => return failed("backup", e.to_string()),
     };
     let mut client = crate::transport::client(&ctx.config, transport, Access::ReadOnly);
-    let wire = match BackupStore::read_full_backup(&mut client, &pwd) {
+    let wait = ctx.read_backoff;
+    let wire = match BackupStore::read_full_backup(&mut client, &pwd, &mut |ms| wait(ms)) {
         Ok(w) => w,
         Err(e) => return failed("backup", e.to_string()),
     };
@@ -333,7 +336,9 @@ fn commit_backup(
     let image = image_from_wire(wire, header_tail).map_err(|e| ("backup", e.to_string()))?;
     crate::atomic_write::create_private(temp, &image.bytes)
         .map_err(|e| ("io", format!("temp backup write failed: {:?}", e.kind())))?;
-    let digest = Some(crate::transition::caller_id_wire_digest(wire));
+    let digest = crate::transition::caller_id_wire_digest(wire)
+        .map(Some)
+        .map_err(|e| ("backup", e.to_string()))?;
     let saved = ctx
         .backups
         .save_verified(&image, &ctx.goliath, digest, operational_mode);
@@ -546,6 +551,7 @@ mod prod_gate_tests {
             })),
             transition: TransitionBlockStore::new(&data),
             approvals: ApprovalBook::new(&data),
+            read_backoff: |_ms| {},
         }
     }
 
@@ -716,6 +722,7 @@ mod backup_job_tests {
     use super::{commit_backup, run_backup, BackupCommit, JobOutcome, WorkerCtx};
     use crate::atomic_write::{observed, PRIVATE_MODE};
     use crate::backup::{table_manifest, BackupHeader, BackupMeta, DBH_EXTENSION, WIRE_EXTENSION};
+    use crate::transition::caller_id_wire_digest;
     use kxprov_api::OperationalMode;
     use kxtd1232::attempts::MAX_ATTEMPTS;
     use kxtd1232::tables::TABLES;
@@ -731,7 +738,6 @@ mod backup_job_tests {
         so the end-binary that releases a failed attempt takes one too";
 
     fn ctx(tmp: &tempfile::TempDir) -> std::io::Result<WorkerCtx> {
-        crate::backup::skip_read_backoff_in_tests();
         let ctx = test_worker_ctx(tmp, false);
         std::fs::create_dir_all(ctx.config.profile_data_dir())?;
         Ok(ctx)
@@ -835,6 +841,10 @@ mod backup_job_tests {
         assert_eq!(meta.header, BackupHeader::Present);
         assert_eq!(meta.tables, table_manifest(&synthetic_db())?);
         assert_eq!(meta.tables.len(), TABLES.len());
+        assert_eq!(
+            meta.caller_id_digest,
+            Some(caller_id_wire_digest(&synthetic_db())?)
+        );
         assert!(partials(&ctx)?.is_empty());
         Ok(())
     }
@@ -862,11 +872,13 @@ mod backup_job_tests {
             0,
             "{NAK_COUNT_REASON}"
         );
-        assert_eq!(
-            logs.matches(FAILED_ATTEMPT_LINE).count(),
-            MAX_ATTEMPTS as usize,
-            "{logs}"
-        );
+        let waited_before: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains(FAILED_ATTEMPT_LINE))
+            .filter_map(|line| line.split("backoff_ms_before=").nth(1))
+            .filter_map(|rest| rest.split(' ').next())
+            .collect();
+        assert_eq!(waited_before, ["0", "2000", "5000"], "{logs}");
         assert!(files(ctx.backups.dir())?.is_empty());
         assert!(partials(&ctx)?.is_empty());
         Ok(())
@@ -885,7 +897,15 @@ mod backup_job_tests {
         assert_eq!(logs.matches("login failed").count(), 1, "{logs}");
         assert_eq!(logs.matches(FAILED_ATTEMPT_LINE).count(), 1, "{logs}");
         assert!(logs.contains("failed_at=sign-on"), "{logs}");
-        assert!(logs.contains("backup read failed") && logs.contains("attempts=1"));
+        let gave_up: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("backup read failed"))
+            .collect();
+        assert_eq!(gave_up.len(), 1, "{logs}");
+        assert!(
+            gave_up.iter().all(|line| line.contains("attempts=1")),
+            "{logs}"
+        );
         assert!(files(ctx.backups.dir())?.is_empty());
         Ok(())
     }
@@ -1074,7 +1094,10 @@ mod backup_job_tests {
                 .collect();
             assert_eq!(saved, ["meta", "wire"]);
             assert!(partials(&ctx)?.is_empty());
-            assert!(ctx.backups.latest_prod_caller_id_digest().is_some());
+            assert_eq!(
+                ctx.backups.latest_prod_caller_id_digest(),
+                Some(crate::transition::caller_id_wire_digest(&synthetic_db())?)
+            );
             assert!(ctx
                 .backups
                 .require_backup_for_write(kxprov_api::Profile::Prod)

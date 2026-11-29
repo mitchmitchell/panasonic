@@ -37,8 +37,14 @@ pub enum BackupError {
     Table(#[from] TableImageError),
     #[error("wire image: {0}")]
     WireImage(#[from] WireImageError),
-    #[error("read gave up after {attempts} attempts; the last one ended with {last}")]
-    RetriesExhausted { attempts: usize, last: &'static str },
+    #[error("read gave up after {attempts} attempts; the last one ended with {}", last.kind())]
+    RetriesExhausted {
+        attempts: usize,
+        #[source]
+        last: kxtd1232::Error,
+    },
+    #[error("another backup's image is already saved under id {id}")]
+    IdInUse { id: String },
 }
 
 /// Whether a backup carries the unit's `.DBH` header.
@@ -155,6 +161,38 @@ fn failed_in_sign_on(failure: &ReadFailure) -> bool {
         .is_some_and(|attempt| attempt.table.is_none())
 }
 
+const ID_HEX_DIGITS: usize = 16;
+
+/// What is already at a backup's data path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnDisk {
+    Nothing,
+    /// The same image, saved by an earlier backup of an unchanged unit.
+    ThisImage,
+    /// A file whose content does not hash to its own name: not a backup any more.
+    DamagedCopy,
+}
+
+impl OnDisk {
+    /// `found` is the hash of the file at the path of the image with the hash `hash`
+    /// and the id `id`, if there is a file.
+    fn of(found: Option<&str>, hash: &str, id: &str) -> Result<Self, BackupError> {
+        match found {
+            None => Ok(Self::Nothing),
+            Some(found) if found == hash => Ok(Self::ThisImage),
+            Some(found) if found.starts_with(id) => {
+                Err(BackupError::IdInUse { id: id.to_string() })
+            }
+            Some(_) => Ok(Self::DamagedCopy),
+        }
+    }
+}
+
+/// Waits between read attempts, for [`BackupStore::read_full_backup`].
+pub fn wait_between_attempts(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
 pub struct BackupStore {
     dir: PathBuf,
 }
@@ -248,16 +286,9 @@ impl BackupStore {
             .and_then(|m| m.caller_id_digest.clone())
     }
 
-    /// Reads every table, with whole-attempt retries on transient failures.
+    /// Reads every table, with whole-attempt retries on transient failures. `sleep` waits
+    /// between attempts, in milliseconds; the daemon passes [`wait_between_attempts`].
     pub fn read_full_backup(
-        client: &mut Client<AnyTransport>,
-        password: &str,
-    ) -> Result<HashMap<u8, Vec<u8>>, BackupError> {
-        Self::read_full_backup_with(client, password, &mut backoff::wait)
-    }
-
-    /// As [`Self::read_full_backup`], waiting between attempts with `sleep` (milliseconds).
-    pub fn read_full_backup_with(
         client: &mut Client<AnyTransport>,
         password: &str,
         sleep: &mut dyn FnMut(u64),
@@ -285,10 +316,11 @@ impl BackupStore {
                     error_kind = failure.error.kind(),
                     "backup read failed"
                 );
+                let attempts = failure.attempts.len();
                 Err(match failure.disposition() {
                     Disposition::Transient => BackupError::RetriesExhausted {
-                        attempts: failure.attempts.len(),
-                        last: failure.error.kind(),
+                        attempts,
+                        last: failure.error,
                     },
                     Disposition::Definitive => BackupError::Protocol(failure.error),
                 })
@@ -311,6 +343,19 @@ impl BackupStore {
         }
     }
 
+    /// What is at `path` before an image with the hash `hash` and the id `id` is saved.
+    fn on_disk(path: &Path, hash: &str, id: &str) -> Result<OnDisk, BackupError> {
+        match std::fs::read(path) {
+            Ok(found) => OnDisk::of(Some(&hex::encode(Sha256::digest(&found))), hash, id),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::of(None, hash, id),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Saves a verified image and its metadata. An image already saved (a second backup
+    /// of an unchanged unit has the same id) is left as it is, and a failure never
+    /// removes it: only a data file this call created is removed when the metadata
+    /// cannot be written.
     pub fn save_verified(
         &self,
         image: &BackupImage,
@@ -318,15 +363,33 @@ impl BackupStore {
         caller_id_digest: Option<String>,
         operational_mode: OperationalMode,
     ) -> Result<BackupMeta, BackupError> {
+        self.save_with(
+            image,
+            goliath,
+            (caller_id_digest, operational_mode),
+            &crate::atomic_write::write_committed,
+        )
+    }
+
+    fn save_with(
+        &self,
+        image: &BackupImage,
+        goliath: &GoliathQueue,
+        (caller_id_digest, operational_mode): (Option<String>, OperationalMode),
+        write_meta: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+    ) -> Result<BackupMeta, BackupError> {
         Self::verify(image)?;
         let hash = hex::encode(Sha256::digest(&image.bytes));
-        let id = hash[..16].to_string();
+        let id: String = hash.chars().take(ID_HEX_DIGITS).collect();
         let extension = match image.header {
             BackupHeader::Present => DBH_EXTENSION,
             BackupHeader::None => WIRE_EXTENSION,
         };
         let path = self.dir.join(format!("{id}.{extension}"));
-        crate::atomic_write::write(&path, &image.bytes)?;
+        let before = Self::on_disk(&path, &hash, &id)?;
+        if before != OnDisk::ThisImage {
+            crate::atomic_write::write_committed(&path, &image.bytes)?;
+        }
         let meta = BackupMeta {
             id: id.clone(),
             created_at_ms: now_ms(),
@@ -341,9 +404,11 @@ impl BackupStore {
         let meta_path = self.dir.join(format!("{id}.meta"));
         let saved = serde_json::to_vec_pretty(&meta)
             .map_err(BackupError::from)
-            .and_then(|json| Ok(crate::atomic_write::write(&meta_path, &json)?));
+            .and_then(|json| Ok(write_meta(&meta_path, &json)?));
         if let Err(e) = saved {
-            crate::atomic_write::remove_if_present(&path);
+            if before == OnDisk::Nothing {
+                crate::atomic_write::remove_if_present(&path);
+            }
             return Err(e);
         }
         goliath.enqueue_copy(&meta);
@@ -368,39 +433,173 @@ impl BackupStore {
     }
 }
 
-mod backoff {
-    #[cfg(any(test, feature = "test-util"))]
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    #[cfg(any(test, feature = "test-util"))]
-    static SKIPPED: AtomicBool = AtomicBool::new(false);
-
-    /// Makes the wait between read attempts return at once, for tests on the simulator.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn skip_in_tests() {
-        SKIPPED.store(true, Ordering::SeqCst);
-    }
-
-    #[cfg(any(test, feature = "test-util"))]
-    fn skipped() -> bool {
-        SKIPPED.load(Ordering::SeqCst)
-    }
-
-    #[cfg(not(any(test, feature = "test-util")))]
-    fn skipped() -> bool {
-        false
-    }
-
-    pub(super) fn wait(ms: u64) {
-        if !skipped() {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-        }
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-pub use backoff::skip_in_tests as skip_read_backoff_in_tests;
-
 pub fn goliath_status(meta: &BackupMeta, goliath: &GoliathQueue) -> GoliathCopyStatus {
     goliath.status(&meta.id)
+}
+
+#[cfg(all(test, feature = "inprocess-sim"))]
+mod save_tests {
+    use super::{
+        image_from_wire, BackupError, BackupImage, BackupMeta, BackupStore, OnDisk, ID_HEX_DIGITS,
+    };
+    use crate::dbh::HEADER_TAIL_LEN;
+    use crate::goliath::GoliathQueue;
+    use kxprov_api::OperationalMode;
+    use kxtd1232_sim::synthetic_db;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    type TestError = Box<dyn std::error::Error>;
+    type TestResult = Result<(), TestError>;
+
+    const TAIL: [u8; HEADER_TAIL_LEN] = [0x5A; HEADER_TAIL_LEN];
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        store: BackupStore,
+        goliath: GoliathQueue,
+    }
+
+    fn fixture() -> Result<Fixture, TestError> {
+        let dir = tempfile::tempdir()?;
+        Ok(Fixture {
+            store: BackupStore::new(dir.path().join("backups"))?,
+            goliath: GoliathQueue::new(dir.path().join("goliath"))?,
+            _dir: dir,
+        })
+    }
+
+    fn images() -> Result<[BackupImage; 2], TestError> {
+        let db = synthetic_db();
+        Ok([
+            image_from_wire(&db, Some(&TAIL))?,
+            image_from_wire(&db, None)?,
+        ])
+    }
+
+    fn no_room(_path: &Path, _data: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+    }
+
+    fn save(fx: &Fixture, image: &BackupImage) -> Result<BackupMeta, BackupError> {
+        fx.store
+            .save_verified(image, &fx.goliath, None, OperationalMode::Testing)
+    }
+
+    fn save_with_no_room_for_the_metadata(
+        fx: &Fixture,
+        image: &BackupImage,
+    ) -> Result<BackupMeta, BackupError> {
+        fx.store.save_with(
+            image,
+            &fx.goliath,
+            (None, OperationalMode::Production),
+            &no_room,
+        )
+    }
+
+    #[test]
+    fn an_identical_second_save_whose_metadata_fails_leaves_the_first_backup_as_it_was(
+    ) -> TestResult {
+        for image in images()? {
+            let fx = fixture()?;
+            let first = save(&fx, &image)?;
+            let inode = std::fs::metadata(&first.path)?.ino();
+
+            let second = save_with_no_room_for_the_metadata(&fx, &image);
+            assert!(
+                matches!(&second, Err(BackupError::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull),
+                "{second:?}"
+            );
+            assert_eq!(fx.store.list()?, vec![first.clone()]);
+            assert_eq!(std::fs::read(&first.path)?, image.bytes);
+            assert_eq!(std::fs::metadata(&first.path)?.ino(), inode);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_header_source_survives_a_failed_second_save() -> TestResult {
+        let fx = fixture()?;
+        let [with_header, _headerless] = images()?;
+        save(&fx, &with_header)?;
+        assert!(save_with_no_room_for_the_metadata(&fx, &with_header).is_err());
+        assert_eq!(fx.store.header_tail_from_backup()?, TAIL);
+        fx.store
+            .require_backup_for_write(kxprov_api::Profile::Prod)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_save_whose_metadata_fails_removes_the_image_it_created() -> TestResult {
+        for image in images()? {
+            let fx = fixture()?;
+            assert!(save_with_no_room_for_the_metadata(&fx, &image).is_err());
+            assert_eq!(std::fs::read_dir(fx.store.dir())?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_identical_second_save_keeps_the_image_and_replaces_the_metadata() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let first = save(&fx, &image)?;
+        let inode = std::fs::metadata(&first.path)?.ino();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let second = fx.store.save_verified(
+            &image,
+            &fx.goliath,
+            Some("digest".into()),
+            OperationalMode::Production,
+        )?;
+        assert_eq!(second.id, first.id);
+        assert!(second.created_at_ms > first.created_at_ms);
+        assert_eq!(std::fs::metadata(&first.path)?.ino(), inode);
+        assert_eq!(fx.store.list()?, vec![second]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_copy_under_the_same_name_is_replaced_and_then_kept() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save(&fx, &image)?;
+        std::fs::remove_file(fx.store.dir().join(format!("{}.meta", saved.id)))?;
+        std::fs::write(&saved.path, b"cut short")?;
+
+        assert!(save_with_no_room_for_the_metadata(&fx, &image).is_err());
+        assert_eq!(std::fs::read(&saved.path)?, image.bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_on_disk_is_told_apart_by_its_hash() -> TestResult {
+        let hash = "ab".repeat(32);
+        let id: String = hash.chars().take(ID_HEX_DIGITS).collect();
+        let other_image_same_id = format!("{id}{}", "cd".repeat(24));
+        let damaged = "ef".repeat(32);
+        assert_eq!(OnDisk::of(None, &hash, &id)?, OnDisk::Nothing);
+        assert_eq!(OnDisk::of(Some(&hash), &hash, &id)?, OnDisk::ThisImage);
+        assert_eq!(OnDisk::of(Some(&damaged), &hash, &id)?, OnDisk::DamagedCopy);
+        assert!(matches!(
+            OnDisk::of(Some(&other_image_same_id), &hash, &id),
+            Err(BackupError::IdInUse { id: in_use }) if in_use == id
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_that_gave_up_keeps_the_error_that_ended_it() {
+        let gave_up = BackupError::RetriesExhausted {
+            attempts: 3,
+            last: kxtd1232::Error::Timeout,
+        };
+        assert_eq!(
+            gave_up.to_string(),
+            "read gave up after 3 attempts; the last one ended with Timeout"
+        );
+        let source = std::error::Error::source(&gave_up).map(ToString::to_string);
+        assert_eq!(source, Some(kxtd1232::Error::Timeout.to_string()));
+    }
 }

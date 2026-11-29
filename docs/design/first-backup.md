@@ -51,15 +51,26 @@ with 2 s and then 5 s between them, each a fresh sign-on. A transient failure (a
 time-out, a garbled reply, a read NAK with code 02) uses up an attempt. A definitive
 failure (wrong password, another terminal connected, any sign-on failure after XON)
 ends the backup at once, so a password is never sent twice. Each failed attempt is
-logged with its number, where it failed and why.
+logged with its number, where it failed and why. The error for a read that gave up
+keeps the error that ended the last attempt as its source.
 
 ## Files
 
 The temporary file, the backup and its metadata are created with mode 0600, written,
 synced, and (where one file replaces another) renamed, after which the directory is
-synced. The mode does not depend on the process umask. If anything fails after the
-temporary file exists, the file is removed before the job reports the error. Journal
-replay at the next start remains the backstop for a crash.
+synced. The mode does not depend on the process umask. For these files a directory
+sync that fails is an error, because the job is about to report the backup as saved.
+The one exception is a filesystem that answers a directory sync with `EINVAL` because
+it has none to do. If anything fails after the temporary file exists, the file is
+removed before the job reports the error. Only a file the failing step itself created
+is ever removed. Journal replay at the next start remains the backstop for a crash.
+
+A backup's id is the start of its image's SHA-256, so a second backup of an unchanged
+unit has the same id and the same file name. The image already saved is then left as
+it is, and only the metadata is replaced. If that metadata cannot be written, nothing
+is removed: the earlier image and its earlier metadata are both still there. A file
+under that name whose content does not hash to the name is a damaged copy and is
+replaced.
 
 The off-site copy keeps the backup's file name, so a `.wire` backup is copied as
 `.wire`.
@@ -71,8 +82,10 @@ only backups are headerless it refuses on every profile, and `run_apply` checks 
 before it looks at the plan. `header_tail_from_backup` and `pre_write_header_tail`
 skip headerless backups however recent they are.
 
-The caller-ID digest is computed from tables 0x24 and 0x25 only, so the switch to
-Production may read it from a headerless Production backup.
+The caller-ID digest is computed from the wire bytes of tables 0x24 and 0x25 only,
+never from the image, so it is the same for a `.dbh` and a `.wire` backup of the same
+tables, and the switch to Production may read it from a headerless Production backup.
+A caller-ID table that is missing or short is an error, not a digest of what is left.
 
 ## How long a full backup takes
 

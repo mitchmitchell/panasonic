@@ -48,13 +48,10 @@ fn a_missing_table_is_an_error_that_names_it() -> TestResult {
     for id in [first, 0x25, last] {
         let mut tables = tables();
         let expected = tables.remove(&id).ok_or("table")?.len();
+        let error = image(&tables).err().ok_or("no error")?;
         assert_eq!(
-            image(&tables),
-            Err(TableImageError {
-                table: id,
-                expected,
-                got: None
-            })
+            (error.table, error.expected, error.got),
+            (id, expected, None)
         );
     }
     Ok(())
@@ -74,12 +71,8 @@ fn a_table_one_byte_short_or_long_is_an_error_that_names_it() -> TestResult {
         let got = table.len();
         let error = image(&tables).err().ok_or("no error")?;
         assert_eq!(
-            error,
-            TableImageError {
-                table: id,
-                expected,
-                got: Some(got)
-            }
+            (error.table, error.expected, error.got),
+            (id, expected, Some(got))
         );
         let text = error.to_string();
         assert!(text.contains(&format!("{id:#04x}")), "{text}");

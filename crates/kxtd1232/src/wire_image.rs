@@ -16,6 +16,7 @@ const LENGTH_BYTES: usize = 4;
 
 /// A table image that cannot go into a backup: absent, or not its full wire length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TableImageError {
     pub table: u8,
     pub expected: usize,
@@ -84,6 +85,11 @@ impl From<TableImageError> for WireImageError {
 }
 
 /// The bytes of one table, if they are present at the table's full wire length.
+///
+/// # Errors
+///
+/// [`TableImageError`] with `got: None` when `image` is `None`, and with the length
+/// found when it is not `spec.wire_bytes()`.
 pub fn full_table<'a>(
     spec: &TableSpec,
     image: Option<&'a [u8]>,
@@ -105,6 +111,11 @@ pub fn full_table<'a>(
 }
 
 /// Encodes every table in [`TABLES`] order. `table` returns the bytes read for an id.
+///
+/// # Errors
+///
+/// The [`TableImageError`] of the first table, in [`TABLES`] order, that `table` does
+/// not return at its full wire length. Nothing is encoded in that case.
 pub fn encode<'a>(table: impl Fn(u8) -> Option<&'a [u8]>) -> Result<Vec<u8>, TableImageError> {
     let mut out = MAGIC.to_vec();
     for spec in TABLES.iter() {
@@ -122,6 +133,16 @@ pub fn encode<'a>(table: impl Fn(u8) -> Option<&'a [u8]>) -> Result<Vec<u8>, Tab
 }
 
 /// Decodes a wire image into its tables, checking order, lengths and that nothing follows.
+///
+/// # Errors
+///
+/// - [`WireImageError::BadMagic`]: the image does not start with [`MAGIC`].
+/// - [`WireImageError::Truncated`]: the image ends inside a table's id, length or
+///   bytes, or before the last table; `at` is where that table starts.
+/// - [`WireImageError::UnexpectedTable`]: the id at `at` is not the next one in
+///   [`TABLES`] order, so a table is missing, repeated or out of order.
+/// - [`WireImageError::Table`]: a table's length field is not its full wire length.
+/// - [`WireImageError::TrailingBytes`]: bytes follow the last table.
 pub fn decode(image: &[u8]) -> Result<BTreeMap<u8, Vec<u8>>, WireImageError> {
     let mut rest = image
         .strip_prefix(MAGIC.as_slice())
@@ -141,7 +162,7 @@ pub fn decode(image: &[u8]) -> Result<BTreeMap<u8, Vec<u8>>, WireImageError> {
         let (length, after_length) = after_id
             .split_first_chunk::<LENGTH_BYTES>()
             .ok_or(truncated)?;
-        let length = u32::from_le_bytes(*length) as usize;
+        let length = usize::try_from(u32::from_le_bytes(*length)).unwrap_or(usize::MAX);
         if length != spec.wire_bytes() {
             return Err(WireImageError::Table(TableImageError {
                 table: spec.id,

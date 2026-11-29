@@ -10,6 +10,7 @@ use kxprovd::config::Config;
 use kxprovd::dbh::HEADER_TAIL_LEN;
 use kxprovd::goliath::GoliathQueue;
 use kxprovd::plan_store::PlanStore;
+use kxprovd::transition::{caller_id_wire_digest, verify_enter_production, TransitionError};
 use kxprovd::transport::{device_arbiter, open};
 use kxtd1232::tables::TABLES;
 use kxtd1232::wire_image;
@@ -238,6 +239,84 @@ fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestR
     assert!(matches!(
         fx.store.require_backup_for_write(Profile::Prod),
         Err(BackupError::HeaderlessOnly)
+    ));
+    Ok(())
+}
+
+fn save_production(
+    fx: &Fixture,
+    wire: &Wire,
+    header_tail: Option<&[u8; HEADER_TAIL_LEN]>,
+) -> Result<BackupMeta, TestError> {
+    let image = image_from_wire(wire, header_tail)?;
+    let digest = Some(caller_id_wire_digest(wire)?);
+    let meta = fx
+        .store
+        .save_verified(&image, &fx.goliath, digest, OperationalMode::Production)?;
+    std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
+    Ok(meta)
+}
+
+#[test]
+fn the_caller_id_digest_is_of_the_two_tables_only_whichever_kind_of_backup() -> TestResult {
+    use sha2::{Digest, Sha256};
+    let db = synthetic_db();
+    let caller_id_numbers = db.get(&0x24).ok_or("no table 0x24")?;
+    let caller_id_names = db.get(&0x25).ok_or("no table 0x25")?;
+    let of_the_tables = hex::encode(Sha256::digest(
+        [caller_id_numbers.as_slice(), caller_id_names.as_slice()].concat(),
+    ));
+    assert_eq!(caller_id_wire_digest(&db)?, of_the_tables);
+
+    let tail = simulator_header_tail()?;
+    for header_tail in [None, Some(&tail)] {
+        let fx = fixture()?;
+        let meta = save_production(&fx, &db, header_tail)?;
+        assert_eq!(
+            meta.caller_id_digest.as_deref(),
+            Some(of_the_tables.as_str())
+        );
+        assert_ne!(
+            meta.caller_id_digest.as_deref(),
+            Some(meta.sha256.as_str()),
+            "the digest is not of the image"
+        );
+    }
+
+    let mut short = db.clone();
+    short.entry(0x25).and_modify(|bytes| {
+        bytes.pop();
+    });
+    let mut missing = db;
+    missing.remove(&0x24);
+    assert!(caller_id_wire_digest(&short).is_err());
+    assert!(caller_id_wire_digest(&missing).is_err());
+    Ok(())
+}
+
+#[test]
+fn the_switch_to_production_passes_on_a_headerless_production_backup_alone() -> TestResult {
+    let fx = fixture()?;
+    let port = device_arbiter(&fx.config);
+    assert!(matches!(
+        verify_enter_production(&fx.config, &port, &fx.store),
+        Err(TransitionError::NoDigest)
+    ));
+
+    save_production(&fx, &synthetic_db(), None)?;
+    verify_enter_production(&fx.config, &port, &fx.store)?;
+    assert!(matches!(
+        fx.store.require_backup_for_write(Profile::Prod),
+        Err(BackupError::HeaderlessOnly)
+    ));
+
+    let mut other_numbers = synthetic_db();
+    let table = other_numbers.get_mut(&0x24).ok_or("no table 0x24")?;
+    *table.first_mut().ok_or("table 0x24 is empty")? ^= 0x01;
+    save_production(&fx, &other_numbers, None)?;
+    assert!(matches!(
+        verify_enter_production(&fx.config, &port, &fx.store),
+        Err(TransitionError::Mismatch)
     ));
     Ok(())
 }

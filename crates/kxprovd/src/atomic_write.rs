@@ -15,10 +15,38 @@ fn atomic_temp_path(dir: &Path, base: &str) -> PathBuf {
     ))
 }
 
-fn sync_dir(dir: &Path) {
-    if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
-        tracing::warn!(error_kind = ?e.kind(), "directory sync after a durable write failed");
+const NO_DIRECTORY_SYNC_REASON: &str = "some filesystems answer a directory sync with \
+    EINVAL because they have none to do; the file itself is already synced";
+
+/// Whether a write may report success when its directory could not be synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectorySync {
+    /// A failure is logged. State files written this way were never made to fail on it.
+    BestEffort,
+    /// A failure fails the write: the caller is about to report the file as committed.
+    Required,
+}
+
+fn directory_sync_outcome(synced: std::io::Result<()>, need: DirectorySync) -> std::io::Result<()> {
+    match (synced, need) {
+        (Ok(()), _) => Ok(()),
+        (Err(e), _) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            tracing::debug!(
+                reason = NO_DIRECTORY_SYNC_REASON,
+                "directory sync not supported"
+            );
+            Ok(())
+        }
+        (Err(e), DirectorySync::BestEffort) => {
+            tracing::warn!(error_kind = ?e.kind(), "directory sync after a durable write failed");
+            Ok(())
+        }
+        (Err(e), DirectorySync::Required) => Err(e),
     }
+}
+
+fn sync_dir(dir: &Path, need: DirectorySync) -> std::io::Result<()> {
+    directory_sync_outcome(File::open(dir).and_then(|d| d.sync_all()), need)
 }
 
 /// A file that can be made durable. Tests put a recording stand-in behind it, so a
@@ -38,7 +66,8 @@ fn write_durably(file: &mut impl Durable, data: &[u8]) -> std::io::Result<()> {
     file.make_durable()
 }
 
-fn create_synced(at: &Path, recorded_as: &Path, data: &[u8]) -> std::io::Result<()> {
+/// Creates `at` with [`PRIVATE_MODE`]. An error means nothing was created.
+fn open_private(at: &Path, recorded_as: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -46,43 +75,66 @@ fn create_synced(at: &Path, recorded_as: &Path, data: &[u8]) -> std::io::Result<
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(PRIVATE_MODE);
     }
-    let mut f = opts.open(at)?;
-    observed::created(recorded_as, &f);
-    write_durably(&mut f, data)?;
+    let file = opts.open(at)?;
+    observed::created(recorded_as, &file);
+    Ok(file)
+}
+
+/// Fills a file this call created. If that fails the file is removed: it is ours, and
+/// it is not whole.
+fn fill_or_remove(
+    mut file: impl Durable,
+    at: &Path,
+    recorded_as: &Path,
+    data: &[u8],
+) -> std::io::Result<()> {
+    if let Err(e) = write_durably(&mut file, data) {
+        remove_if_present(at);
+        return Err(e);
+    }
     observed::synced(recorded_as);
     Ok(())
+}
+
+fn replace(path: &Path, data: &[u8], need: DirectorySync) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp = atomic_temp_path(dir, base);
+    let file = open_private(&tmp, path)?;
+    fill_or_remove(file, &tmp, path, data)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        remove_if_present(&tmp);
+        return Err(e);
+    }
+    sync_dir(dir, need)
 }
 
 /// The mode every file written here has from the moment it exists.
 pub const PRIVATE_MODE: u32 = 0o600;
 
-/// Replaces `path` with `data`: a private temp file, synced, then renamed over it.
+/// Replaces `path` with `data`: a private temp file, synced, then renamed over it. A
+/// directory sync that fails is logged, as it always was for the state files written
+/// this way.
 pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let tmp = atomic_temp_path(dir, base);
-    if let Err(e) = create_synced(&tmp, path, data).and_then(|()| std::fs::rename(&tmp, path)) {
-        remove_if_present(&tmp);
-        return Err(e);
-    }
-    sync_dir(dir);
-    Ok(())
+    replace(path, data, DirectorySync::BestEffort)
+}
+
+/// As [`write`], for a file the caller is about to report as committed: a directory
+/// sync that fails is an error, because the rename may not survive a crash.
+pub fn write_committed(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    replace(path, data, DirectorySync::Required)
 }
 
 /// Creates `path` with [`PRIVATE_MODE`] from the moment it exists, writes `data` and
-/// syncs it. Fails if the file is already there; a file left half-written is removed.
+/// syncs it and its directory. Fails if anything is already at `path`, and then leaves
+/// it alone; a file this call created and could not fill is removed.
 pub fn create_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    if let Err(e) = create_synced(path, path, data) {
-        if e.kind() != std::io::ErrorKind::AlreadyExists {
-            remove_if_present(path);
-        }
-        return Err(e);
-    }
-    sync_dir(dir);
-    Ok(())
+    let file = open_private(path, path)?;
+    fill_or_remove(file, path, path, data)?;
+    sync_dir(dir, DirectorySync::Required)
 }
 
 /// Removes a file that may not be there. Any other failure is logged, not returned.
@@ -107,6 +159,7 @@ mod observed {
 /// What the writers here did, for tests that pin the mode at creation and the sync.
 #[cfg(any(test, feature = "test-util"))]
 pub mod observed {
+    use std::collections::VecDeque;
     use std::fs::File;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
@@ -118,7 +171,11 @@ pub mod observed {
         pub synced: bool,
     }
 
-    static WRITTEN: Mutex<Vec<Written>> = Mutex::new(Vec::new());
+    /// How many writes are remembered. Older ones are dropped, so a long test run does
+    /// not grow this without limit.
+    pub const REMEMBERED: usize = 4096;
+
+    static WRITTEN: Mutex<VecDeque<Written>> = Mutex::new(VecDeque::new());
 
     fn mode(file: &File) -> Option<u32> {
         use std::os::unix::fs::PermissionsExt;
@@ -128,14 +185,15 @@ pub mod observed {
     }
 
     pub(super) fn created(path: &Path, file: &File) {
-        WRITTEN
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Written {
-                path: path.to_path_buf(),
-                mode_at_creation: mode(file),
-                synced: false,
-            });
+        let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if written.len() >= REMEMBERED {
+            written.pop_front();
+        }
+        written.push_back(Written {
+            path: path.to_path_buf(),
+            mode_at_creation: mode(file),
+            synced: false,
+        });
     }
 
     pub(super) fn synced(path: &Path) {
@@ -179,7 +237,8 @@ mod tests {
 #[cfg(test)]
 mod private_file_tests {
     use super::{
-        create_private, observed, remove_if_present, write, write_durably, Durable, PRIVATE_MODE,
+        create_private, directory_sync_outcome, fill_or_remove, observed, remove_if_present, write,
+        write_committed, write_durably, DirectorySync, Durable, PRIVATE_MODE,
     };
     use std::os::unix::fs::PermissionsExt;
 
@@ -212,6 +271,72 @@ mod private_file_tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn only_a_committed_write_fails_when_its_directory_cannot_be_synced() {
+        let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let unsupported = || Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        for need in [DirectorySync::BestEffort, DirectorySync::Required] {
+            assert!(directory_sync_outcome(Ok(()), need).is_ok());
+            assert!(
+                directory_sync_outcome(unsupported(), need).is_ok(),
+                "{need:?}"
+            );
+        }
+        assert!(directory_sync_outcome(refused(), DirectorySync::BestEffort).is_ok());
+        assert_eq!(
+            directory_sync_outcome(refused(), DirectorySync::Required)
+                .err()
+                .map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn a_committed_write_replaces_the_file_privately() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("backup.meta");
+        write_committed(&path, b"first")?;
+        write_committed(&path, b"second")?;
+        assert_eq!(std::fs::read(&path)?, b"second");
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, PRIVATE_MODE);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_filled_is_removed_and_a_filled_one_is_kept() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("job.partial");
+        std::fs::write(&path, b"")?;
+        let cannot_sync = Recording {
+            sync_fails: true,
+            ..Recording::default()
+        };
+        assert!(fill_or_remove(cannot_sync, &path, &path, b"image").is_err());
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"")?;
+        fill_or_remove(Recording::default(), &path, &path, b"image")?;
+        assert!(path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_removed_when_something_is_already_at_the_path() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let a_directory = dir.path().join("taken");
+        std::fs::create_dir(&a_directory)?;
+        assert!(create_private(&a_directory, b"image").is_err());
+        assert!(a_directory.is_dir());
+
+        let a_link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &a_link)?;
+        assert!(create_private(&a_link, b"image").is_err());
+        assert!(a_link.is_symlink());
+        Ok(())
     }
 
     #[test]
