@@ -779,6 +779,26 @@ mod tests {
     }
 
     #[test]
+    fn the_mode_start_text_with_no_line_end_is_not_an_acceptance() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        transcript.rx(MODE_START.as_bytes());
+        transcript.release_started("text");
+        transcript.rx(&password_line());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains(&format!(
+            "rx_part len={} data=hex:{}",
+            MODE_START.len(),
+            super::hex(MODE_START.as_bytes())
+        )));
+        assert!(out.contains(&echo_withheld()));
+        assert!(!out.contains(&super::hex(SENTINEL)));
+        Ok(())
+    }
+
+    #[test]
     fn an_echo_ahead_of_the_mode_start_line_is_still_withheld() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
