@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use kxprovd::config::Config;
-use kxprovd::signon_transcript::{FILE_MODE, FILE_PREFIX};
+use kxprovd::signon_transcript::{CAPTURE_AFTER_PASSWORD, FILE_MODE, FILE_PREFIX};
 use kxtd1232::error::LoginFailure;
 use kxtd1232::frame::Access;
 use std::io::{Read, Write};
@@ -11,16 +11,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type TestError = Box<dyn std::error::Error>;
 type TestResult = Result<(), TestError>;
 
-const SENTINEL_PASSWORD: &str = "s3ntinel-PW-7781";
+const SENTINEL_PASSWORD: &str = "7781-s3ntinel-PW";
 const BANNER: &str = "<FIXTURE_BANNER>";
 const PROMPT: &str = "<FIXTURE_PROMPT>";
 const MODE_START: &str = "<FIXTURE_MODE_START>";
 const IN_USE: &str = "<FIXTURE_IN_USE>";
+const LATE_LINE: &str = "<FIXTURE_LATE>";
+const LATE_AFTER: Duration = Duration::from_millis(600);
+const BLANK_LINE_AFTER_PROMPT: Duration = Duration::from_millis(8);
 const END_BINARY: [u8; 3] = [0x02, 0x0B, 0x0D];
 const END_BINARY_ACK: [u8; 4] = [0x03, 0x0B, 0x00, 0x0E];
 
@@ -28,6 +31,7 @@ const END_BINARY_ACK: [u8; 4] = [0x03, 0x0B, 0x00, 0x0E];
 enum AfterPassword {
     ModeStart,
     EchoThenSilence,
+    RePromptThenLateLine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +68,10 @@ fn answer(
     match (stage, text) {
         (Stage::Greeting, _) => {
             master.write_all(format!("{BANNER}\r\n{PROMPT}\r\n").as_bytes())?;
+            if after_password == AfterPassword::EchoThenSilence {
+                std::thread::sleep(BLANK_LINE_AFTER_PROMPT);
+                master.write_all(b"\r\n")?;
+            }
             Ok(Stage::Password)
         }
         (Stage::Password, _) => match after_password {
@@ -72,7 +80,11 @@ fn answer(
                 Ok(Stage::Text)
             }
             AfterPassword::EchoThenSilence => {
-                master.write_all(line)?;
+                master.write_all(&[b"\r\n".as_slice(), line].concat())?;
+                Ok(Stage::Silent)
+            }
+            AfterPassword::RePromptThenLateLine => {
+                master.write_all(format!("{PROMPT}\r\n").as_bytes())?;
                 Ok(Stage::Silent)
             }
         },
@@ -104,8 +116,13 @@ fn play_unit(master: std::fs::File, after_password: AfterPassword) -> Unit {
         let mut heard = Vec::new();
         let mut pending: Vec<u8> = Vec::new();
         let mut stage = Stage::Greeting;
+        let mut late_line_at: Option<Instant> = None;
         let mut chunk = [0u8; 256];
         while !stopped.load(Ordering::SeqCst) {
+            if late_line_at.is_some_and(|at| Instant::now() >= at) {
+                late_line_at = None;
+                master.write_all(format!("{LATE_LINE}\r\n").as_bytes())?;
+            }
             match master.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -132,7 +149,14 @@ fn play_unit(master: std::fs::File, after_password: AfterPassword) -> Unit {
                     break;
                 };
                 let line: Vec<u8> = pending.drain(..=lf).collect();
+                let was = stage;
                 stage = answer(&mut master, stage, &line, after_password)?;
+                if after_password == AfterPassword::RePromptThenLateLine
+                    && was == Stage::Password
+                    && stage == Stage::Silent
+                {
+                    late_line_at = Instant::now().checked_add(LATE_AFTER);
+                }
             }
         }
         Ok(heard)
@@ -265,6 +289,44 @@ fn assert_no_password(what: &str, text: &str) {
     );
 }
 
+fn t_us(transcript: &str, needle: &str) -> Result<u128, TestError> {
+    let line = transcript
+        .lines()
+        .find(|l| l.contains(needle))
+        .ok_or_else(|| format!("transcript lacks {needle:?}"))?;
+    let stamp = line
+        .strip_prefix("t_us=")
+        .and_then(|rest| rest.split(' ').next())
+        .ok_or("line has no timestamp")?;
+    Ok(stamp.parse()?)
+}
+
+fn echo_checked(transcript: &str) -> Result<(usize, String), TestError> {
+    let mut withheld = 0;
+    let mut clear = String::new();
+    for line in transcript.lines().filter(|l| l.contains(" rx_checked ")) {
+        let field = |name: &str| {
+            line.split(' ')
+                .find_map(|part| part.strip_prefix(name))
+                .ok_or_else(|| format!("no {name} in {line:?}"))
+        };
+        withheld += field("echo_len=")?.parse::<usize>()?;
+        clear.push_str(field("hex=")?);
+    }
+    Ok((withheld, clear))
+}
+
+fn in_order(transcript: &str, expected: &[&str]) -> TestResult {
+    let mut from = 0;
+    for needle in expected {
+        let at = transcript[from..]
+            .find(needle)
+            .ok_or_else(|| format!("transcript lacks {needle:?} in order"))?;
+        from += at;
+    }
+    Ok(())
+}
+
 fn password_line() -> Vec<u8> {
     format!("{SENTINEL_PASSWORD}\r\n").into_bytes()
 }
@@ -308,13 +370,7 @@ fn a_failed_recorded_sign_on_never_writes_an_echoed_password_anywhere() -> TestR
         "dtr_cycle cycled=true",
         "tx kind=wake len=2 term=crlf",
         &format!("tx kind=password len={} term=crlf", password_line().len()),
-        &format!("rx len={} held=echo_check", password_line().len()),
-        &format!("rx_checked echo_len={} len=0 hex=\n", password_line().len()),
-        "echo_check ended",
-        "step from=WaitEia to=Failed by=silence failure=NoResponseAfterPassword",
-        "release start session=signed_out",
-        "dtr low speed=b0",
-        "release end ok=true",
+        " held=echo_check",
         "lines dsr=",
     ] {
         assert!(
@@ -322,6 +378,23 @@ fn a_failed_recorded_sign_on_never_writes_an_echoed_password_anywhere() -> TestR
             "transcript lacks {expected:?}"
         );
     }
+    in_order(
+        &transcript,
+        &[
+            "echo_check ended",
+            "step from=WaitEia to=Failed by=silence failure=NoResponseAfterPassword",
+            "capture after_password=true",
+            "release start session=signed_out",
+            "dtr low speed=b0",
+            "release end ok=true",
+        ],
+    )?;
+    let listened = t_us(&transcript, "release start")? - t_us(&transcript, "tx kind=password")?;
+    assert!(listened >= CAPTURE_AFTER_PASSWORD.as_micros(), "{listened}");
+    assert_eq!(
+        echo_checked(&transcript)?,
+        (password_line().len(), hex(b"\r\n"))
+    );
     assert!(transcript.contains(&hex(format!("{BANNER}\r\n").as_bytes())));
     assert!(!transcript.contains("tx kind=unannounced"));
 
@@ -374,14 +447,57 @@ fn a_recorded_sign_on_names_each_send_and_ends_hex_in_binary_mode() -> TestResul
         "dtr high speed=9600",
         "release end ok=true",
     ];
-    let mut from = 0;
-    for expected in order {
-        let at = transcript[from..]
-            .find(expected)
-            .ok_or_else(|| format!("transcript lacks {expected:?} in order"))?;
-        from += at;
-    }
+    in_order(&transcript, &order)?;
+    assert!(!transcript.contains("capture after_password"));
     assert!(!transcript.contains(&hex(&END_BINARY_ACK)));
+    Ok(())
+}
+
+#[test]
+fn a_reply_that_ends_the_sign_on_is_followed_by_listening_until_15_s_after_the_password(
+) -> TestResult {
+    let mut bench = bench(true)?;
+    let unit = play_unit(
+        bench.master.take().ok_or("no master")?,
+        AfterPassword::RePromptThenLateLine,
+    );
+    let port = kxprovd::transport::device_arbiter(&bench.cfg);
+    let transport = kxprovd::transport::open(&bench.cfg, &port, "job-signon")?;
+    let mut client = kxprovd::transport::client(&bench.cfg, transport, Access::ReadOnly);
+    let outcome = kxprovd::transport::login(&mut client, &bench.cfg.password);
+    drop(client);
+    let heard = unit.heard()?;
+
+    assert!(matches!(
+        outcome,
+        Err(kxtd1232::Error::Login(LoginFailure::PasswordRejected))
+    ));
+    let mut expected = b"\r\n".to_vec();
+    expected.extend(password_line());
+    assert_eq!(heard, expected, "nothing is sent while listening");
+
+    let transcript = only_transcript(&bench.cfg.data_dir)?;
+    assert_no_password("the transcript", &transcript);
+    let re_prompt = format!(
+        "rx_checked echo_len=0 len={} hex={}",
+        PROMPT.len() + 2,
+        hex(format!("{PROMPT}\r\n").as_bytes())
+    );
+    let late_line = format!("hex={}", hex(format!("{LATE_LINE}\r\n").as_bytes()));
+    in_order(
+        &transcript,
+        &[
+            "tx kind=password len=",
+            &re_prompt,
+            "step from=WaitEia to=Failed by=prompt_line failure=PasswordRejected",
+            "capture after_password=true",
+            &late_line,
+            "release start session=signed_out",
+            "dtr low speed=b0",
+        ],
+    )?;
+    let listened = t_us(&transcript, "release start")? - t_us(&transcript, "tx kind=password")?;
+    assert!(listened >= CAPTURE_AFTER_PASSWORD.as_micros(), "{listened}");
     Ok(())
 }
 

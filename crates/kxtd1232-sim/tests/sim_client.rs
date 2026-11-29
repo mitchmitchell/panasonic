@@ -32,7 +32,7 @@ fn test_login_sends_crlf_once_after_xon() {
     let c = client(Access::ReadOnly);
     let sent = &c.transport().sent;
     assert!(sent.starts_with(b"\r\n0000\r\nECS OF\r\n"));
-    assert_eq!(sent.windows(2).filter(|w| w == b"\r\n").count(), 4); // CRLF, password, ECS OF, PRG
+    assert_eq!(sent.windows(2).filter(|w| w == b"\r\n").count(), 4);
 }
 
 #[test]

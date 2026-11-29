@@ -256,3 +256,39 @@ fn test_step_yields_one_send_at_a_time_and_hides_the_password() {
     assert!(!format!("{password:?}").contains("s3cr3t"));
     assert_eq!(l.step(), None);
 }
+
+#[test]
+fn test_a_due_send_can_be_replaced_or_dropped_before_it_is_confirmed() {
+    use kxtd1232::session::{LineClass, Seen, SendKind};
+    let mut l = Login::new("1234").unwrap();
+    l.push(&[XON]);
+    assert_eq!(l.step().unwrap().seen, Seen::Xon);
+    assert_eq!(l.due(), Some(SendKind::LineStart));
+    l.push(b"Password:\r\n");
+    let replaced = l.step().unwrap();
+    assert_eq!(replaced.seen, Seen::Line(LineClass::Prompt));
+    assert_eq!(replaced.send.unwrap().kind(), SendKind::Password);
+    assert_eq!(l.due(), Some(SendKind::Password));
+    l.push(b"Password:\r\n");
+    let again = l.step().unwrap();
+    assert_eq!(again.send.unwrap().kind(), SendKind::Password);
+    assert_eq!(l.state(), &LoginState::WaitEia);
+    l.sent();
+    assert_eq!(l.due(), None);
+    l.push(b"Password:\r\n");
+    assert_eq!(l.step().unwrap().send, None);
+    assert_eq!(
+        l.state(),
+        &LoginState::Failed(LoginFailure::PasswordRejected)
+    );
+
+    let mut l = Login::new("1234").unwrap();
+    l.push(&[XON]);
+    l.step().unwrap();
+    l.sent();
+    l.push(b"Password:\r\nNG\r\n");
+    assert_eq!(l.step().unwrap().send.unwrap().kind(), SendKind::Password);
+    assert_eq!(l.step().unwrap().send, None);
+    assert_eq!(l.state(), &LoginState::Failed(LoginFailure::Ng));
+    assert_eq!(l.due(), None);
+}

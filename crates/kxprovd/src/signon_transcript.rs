@@ -1,6 +1,5 @@
 use kxtd1232::session::{LoginState, SendKind};
 use kxtd1232::{ModemLines, SignOnNote};
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,6 +14,7 @@ pub const FILE_MODE: u32 = 0o600;
 pub const FORMAT_VERSION: u32 = 1;
 pub const MODEM_POLL: Duration = Duration::from_millis(250);
 pub const CAPTURE_AFTER_DTR_DROP: Duration = Duration::from_secs(2);
+pub const CAPTURE_AFTER_PASSWORD: Duration = Duration::from_secs(15);
 
 const UNANNOUNCED_SEND: &str = "unannounced";
 
@@ -50,11 +50,7 @@ fn terminator(data: &[u8]) -> &'static str {
 }
 
 fn hex(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len() * 2);
-    for byte in data {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    data.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A private record of one serial sign-on and the release that follows it.
@@ -65,6 +61,9 @@ fn hex(data: &[u8]) -> String {
 /// that no echo of it can arrive, a read is recorded as a length, and its bytes are
 /// written only after the client has taken out any that match the sent line, so an echoed
 /// password is never written.
+///
+/// Between the sign-on reaching binary mode and the release starting, nothing is
+/// recorded: that traffic is the session, not the sign-on.
 pub struct SignOnTranscript {
     out: Option<File>,
     name: String,
@@ -72,6 +71,8 @@ pub struct SignOnTranscript {
     announced: Option<SendKind>,
     echo_check: bool,
     binary: bool,
+    releasing: bool,
+    password_sent: Option<Instant>,
     last_modem_poll: Option<Instant>,
 }
 
@@ -82,12 +83,21 @@ impl SignOnTranscript {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("{FILE_PREFIX}{stamp}{FILE_SUFFIX}");
+        let path = dir.join(&name);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(FILE_MODE)
-            .open(dir.join(&name))?;
-        File::open(dir)?.sync_all()?;
+            .open(&path)?;
+        if let Err(e) = File::open(dir).and_then(|dir| dir.sync_all()) {
+            if let Err(left_behind) = std::fs::remove_file(&path) {
+                tracing::warn!(
+                    error_kind = ?left_behind.kind(),
+                    "an empty sign-on transcript could not be removed after its directory failed to sync"
+                );
+            }
+            return Err(e);
+        }
         let mut transcript = Self {
             out: Some(file),
             name,
@@ -95,11 +105,33 @@ impl SignOnTranscript {
             announced: None,
             echo_check: false,
             binary: false,
+            releasing: false,
+            password_sent: None,
             last_modem_poll: None,
         };
         transcript.line(&format!("open version={FORMAT_VERSION}"));
         transcript.sync();
         Ok(transcript)
+    }
+
+    /// False between the sign-on reaching binary mode and the release starting.
+    pub fn recording(&self) -> bool {
+        !self.binary || self.releasing
+    }
+
+    /// How much longer to listen before the release so that the record covers
+    /// [`CAPTURE_AFTER_PASSWORD`] after the password line of a sign-on that failed.
+    pub fn capture_left(&self) -> Option<Duration> {
+        if self.binary {
+            return None;
+        }
+        let left = CAPTURE_AFTER_PASSWORD.saturating_sub(self.password_sent?.elapsed());
+        (!left.is_zero()).then_some(left)
+    }
+
+    pub fn release_started(&mut self, session: &str) {
+        self.releasing = true;
+        self.line(&format!("release start session={session}"));
     }
 
     pub fn file_name(&self) -> &str {
@@ -152,18 +184,33 @@ impl SignOnTranscript {
     }
 
     pub fn tx(&mut self, data: &[u8]) {
-        let kind = self
-            .announced
-            .take()
-            .map_or(UNANNOUNCED_SEND, SendKind::name);
+        let announced = self.announced.take();
+        if announced == Some(SendKind::Password) {
+            self.password_sent = Some(Instant::now());
+        }
+        if !self.recording() {
+            return;
+        }
         self.line(&format!(
-            "tx kind={kind} len={} term={}",
+            "tx kind={} len={} term={}",
+            announced.map_or(UNANNOUNCED_SEND, SendKind::name),
             data.len(),
             terminator(data)
         ));
     }
 
+    pub fn tx_failed(&mut self) {
+        let announced = self.announced.take();
+        self.line(&format!(
+            "tx failed kind={}",
+            announced.map_or(UNANNOUNCED_SEND, SendKind::name)
+        ));
+    }
+
     pub fn rx(&mut self, data: &[u8]) {
+        if !self.recording() {
+            return;
+        }
         if self.echo_check {
             self.line(&format!("rx len={} held=echo_check", data.len()));
         } else if self.binary {
@@ -174,8 +221,10 @@ impl SignOnTranscript {
     }
 
     pub fn modem_poll_due(&self) -> bool {
-        self.last_modem_poll
-            .is_none_or(|last| last.elapsed() >= MODEM_POLL)
+        self.recording()
+            && self
+                .last_modem_poll
+                .is_none_or(|last| last.elapsed() >= MODEM_POLL)
     }
 
     pub fn modem(&mut self, lines: ModemLines) {
@@ -218,7 +267,9 @@ impl SignOnTranscript {
 
 #[cfg(test)]
 mod tests {
-    use super::{terminator, SignOnTranscript, TranscriptSwitch, FILE_MODE};
+    use super::{
+        terminator, SignOnTranscript, TranscriptSwitch, CAPTURE_AFTER_PASSWORD, FILE_MODE,
+    };
     use kxtd1232::error::LoginFailure;
     use kxtd1232::session::{LineClass, LoginState, Seen, SendKind};
     use kxtd1232::{SignOnNote, Trigger};
@@ -330,6 +381,24 @@ mod tests {
     }
 
     #[test]
+    fn a_line_end_read_before_the_password_leaves_does_not_expose_a_later_echo() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path())?;
+        let mut line = SENTINEL.to_vec();
+        line.extend_from_slice(b"\r\n");
+        password_announced(&mut transcript);
+        transcript.rx(b"\r\n");
+        transcript.tx(&line);
+        transcript.rx(&line);
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains("rx len=2 held=echo_check"));
+        assert!(out.contains(&format!("rx len={} held=echo_check", line.len())));
+        assert!(!out.contains(&super::hex(SENTINEL)));
+        assert!(!out.contains(" hex="));
+        Ok(())
+    }
+
+    #[test]
     fn without_the_end_of_the_echo_check_no_read_is_written_in_full() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut transcript = SignOnTranscript::create(dir.path())?;
@@ -365,8 +434,74 @@ mod tests {
             out.contains("step from=WaitEia to=Failed by=silence failure=NoResponseAfterPassword")
         );
         assert!(out.contains("step from=WaitPrgOk to=Binary by=ok_line"));
-        assert!(out.contains("rx len=11 redacted=binary_session"));
+        assert!(!out.contains("rx len=11"));
         assert!(!out.contains(&super::hex(b"table bytes")));
+        Ok(())
+    }
+
+    fn reach_binary(transcript: &mut SignOnTranscript) {
+        transcript.note(&SignOnNote::Step {
+            from: LoginState::WaitPrgOk,
+            to: LoginState::Binary,
+            by: Trigger::Seen(Seen::Line(LineClass::Ok)),
+        });
+    }
+
+    #[test]
+    fn nothing_is_recorded_between_binary_mode_and_the_release() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path())?;
+        assert!(transcript.recording() && transcript.modem_poll_due());
+        reach_binary(&mut transcript);
+        assert!(!transcript.recording() && !transcript.modem_poll_due());
+        transcript.tx(b"\x05\x01frame");
+        transcript.rx(b"session bytes");
+        transcript.release_started("binary");
+        assert!(transcript.recording() && transcript.modem_poll_due());
+        transcript.tx(b"BYE\r\n");
+        transcript.rx(b"OK\r\n");
+        let out = text(&dir, &transcript)?;
+        assert!(!out.contains("len=7") && !out.contains("len=13"));
+        assert!(out.contains("release start session=binary"));
+        assert!(out.contains("tx kind=unannounced len=5 term=crlf"));
+        assert!(out.contains("rx len=4 redacted=binary_session"));
+        assert!(!out.contains(" hex="));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_send_takes_its_announcement_with_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path())?;
+        password_announced(&mut transcript);
+        transcript.tx_failed();
+        transcript.tx(b"BYE\r\n");
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains("tx failed kind=password"));
+        assert!(out.contains("tx kind=unannounced len=5 term=crlf"));
+        assert!(!out.contains("tx kind=password"));
+        assert_eq!(transcript.capture_left(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn the_capture_after_the_password_is_owed_only_to_a_sign_on_that_failed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path())?;
+        assert_eq!(transcript.capture_left(), None);
+        password_announced(&mut transcript);
+        assert_eq!(transcript.capture_left(), None);
+        transcript.tx(b"ignored\r\n");
+        let left = transcript.capture_left().ok_or("no capture owed")?;
+        assert!(left <= CAPTURE_AFTER_PASSWORD);
+        assert!(left > CAPTURE_AFTER_PASSWORD / 2);
+        transcript.password_sent = std::time::Instant::now().checked_sub(CAPTURE_AFTER_PASSWORD);
+        assert_eq!(transcript.capture_left(), None);
+        transcript.tx(b"ignored\r\n");
+        password_announced(&mut transcript);
+        transcript.tx(b"ignored\r\n");
+        reach_binary(&mut transcript);
+        assert_eq!(transcript.capture_left(), None);
         Ok(())
     }
 }

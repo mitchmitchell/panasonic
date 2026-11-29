@@ -2,7 +2,9 @@
 //!
 //! A caller that paces its sends gives received bytes to [`Login::push`] and takes one
 //! [`Step`] at a time from [`Login::step`], so it can wait before each send. [`Login::feed`]
-//! does both without pacing. The waits themselves belong to the caller.
+//! does both without pacing. The waits themselves belong to the caller, and so does the
+//! rule that nothing is sent inside an XOFF window: a send is due until the caller
+//! confirms it with [`Login::sent`].
 
 use crate::error::LoginFailure;
 use crate::signon::SignOn;
@@ -32,8 +34,41 @@ impl LoginState {
         matches!(self, Self::Binary | Self::Failed(_))
     }
 
+    /// The state without any failure detail.
+    pub fn kind(&self) -> StateKind {
+        match self {
+            Self::WaitXon => StateKind::WaitXon,
+            Self::WaitPrompt => StateKind::WaitPrompt,
+            Self::WaitEia => StateKind::WaitEia,
+            Self::WaitEcsOk => StateKind::WaitEcsOk,
+            Self::WaitPrgOk => StateKind::WaitPrgOk,
+            Self::Binary => StateKind::Binary,
+            Self::Failed(_) => StateKind::Failed,
+        }
+    }
+
     /// The state name without any failure detail, for logs and records.
     pub fn name(&self) -> &'static str {
+        self.kind().name()
+    }
+}
+
+/// A [`LoginState`] without its failure detail, so it can be copied into a trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StateKind {
+    #[default]
+    WaitXon,
+    WaitPrompt,
+    WaitEia,
+    WaitEcsOk,
+    WaitPrgOk,
+    Binary,
+    Failed,
+}
+
+impl StateKind {
+    /// The state name, for logs and records.
+    pub fn name(self) -> &'static str {
         match self {
             Self::WaitXon => "WaitXon",
             Self::WaitPrompt => "WaitPrompt",
@@ -41,13 +76,14 @@ impl LoginState {
             Self::WaitEcsOk => "WaitEcsOk",
             Self::WaitPrgOk => "WaitPrgOk",
             Self::Binary => "Binary",
-            Self::Failed(_) => "Failed",
+            Self::Failed => "Failed",
         }
     }
 }
 
 /// What a sign-on send is. A record of the sign-on names the kind and never the bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SendKind {
     /// The CR LF that answers XON.
     LineStart,
@@ -62,6 +98,7 @@ pub enum SendKind {
 }
 
 impl SendKind {
+    /// A short name for records and logs.
     pub fn name(self) -> &'static str {
         match self {
             Self::LineStart => "line_start",
@@ -102,6 +139,7 @@ impl fmt::Debug for LoginSend {
 
 /// How the state machine read one received line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LineClass {
     Blank,
     Prompt,
@@ -113,6 +151,7 @@ pub enum LineClass {
 }
 
 impl LineClass {
+    /// A short name for records and logs.
     pub fn name(self) -> &'static str {
         match self {
             Self::Blank => "blank_line",
@@ -128,6 +167,7 @@ impl LineClass {
 
 /// What one [`Step`] consumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Seen {
     Xon,
     Line(LineClass),
@@ -136,6 +176,7 @@ pub enum Seen {
 }
 
 impl Seen {
+    /// A short name for records and logs.
     pub fn name(self) -> &'static str {
         match self {
             Self::Xon => "xon",
@@ -146,6 +187,10 @@ impl Seen {
 }
 
 /// One event from the received bytes, and the send it calls for, if any.
+///
+/// A send is due, not sent: the caller confirms it with [`Login::sent`] once the bytes
+/// have left. Until then a later step may ask for a different send in its place, or
+/// end the login, and the caller must then not send the earlier one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub seen: Seen,
@@ -161,6 +206,7 @@ pub struct Login {
     buf: Vec<u8>,
     lines: usize,
     signon: SignOn,
+    due: Option<SendKind>,
 }
 
 impl fmt::Debug for Login {
@@ -196,11 +242,22 @@ impl Login {
             buf: Vec::new(),
             lines: 0,
             signon,
+            due: None,
         })
     }
 
     pub fn state(&self) -> &LoginState {
         &self.state
+    }
+
+    /// The kind of the send the last step asked for, until [`Self::sent`] confirms it.
+    pub fn due(&self) -> Option<SendKind> {
+        self.due
+    }
+
+    /// Confirms that the due send has left.
+    pub fn sent(&mut self) {
+        self.due = None;
     }
 
     pub fn wake_pending(&self) -> bool {
@@ -222,6 +279,7 @@ impl Login {
         while let Some(step) = self.step() {
             if let Some(send) = step.send {
                 out.extend_from_slice(send.bytes());
+                self.sent();
             }
         }
         out
@@ -284,6 +342,7 @@ impl Login {
             Some(i) => {
                 self.buf.drain(..=i);
                 self.state = LoginState::WaitPrompt;
+                self.due = Some(SendKind::LineStart);
                 Some(Step {
                     seen: Seen::Xon,
                     send: Some(LoginSend::new(SendKind::LineStart, LINE_END.to_vec())),
@@ -292,8 +351,13 @@ impl Login {
         }
     }
 
-    fn cap(&mut self, failure: LoginFailure) -> Step {
+    fn fail(&mut self, failure: LoginFailure) {
         self.state = LoginState::Failed(failure);
+        self.due = None;
+    }
+
+    fn cap(&mut self, failure: LoginFailure) -> Step {
+        self.fail(failure);
         self.buf.clear();
         Step {
             seen: Seen::Cap,
@@ -321,28 +385,28 @@ impl Login {
 
     fn command(&mut self, next: LoginState, kind: SendKind, text: &[u8]) -> Option<LoginSend> {
         self.state = next;
+        self.due = Some(kind);
         let mut bytes = text.to_vec();
         bytes.extend_from_slice(LINE_END);
         Some(LoginSend::new(kind, bytes))
     }
 
     fn line(&mut self, class: LineClass) -> Option<LoginSend> {
+        let password_due = self.due == Some(SendKind::Password);
         match (&self.state, class) {
             (_, LineClass::Ng) => {
-                self.state = LoginState::Failed(LoginFailure::Ng);
+                self.fail(LoginFailure::Ng);
                 None
             }
             (_, LineClass::InUse) => {
-                self.state = LoginState::Failed(LoginFailure::AnotherTerminal);
+                self.fail(LoginFailure::AnotherTerminal);
                 None
             }
-            (LoginState::WaitPrompt, LineClass::Prompt) => {
-                let password = self.password.clone();
-                self.command(LoginState::WaitEia, SendKind::Password, &password)
-            }
+            (LoginState::WaitPrompt, LineClass::Prompt) => self.password_line(),
+            (LoginState::WaitEia, LineClass::Prompt) if password_due => self.password_line(),
             // Re-prompt: the real wrong-password reply is UNKNOWN (gate G5).
             (LoginState::WaitEia, LineClass::Prompt) => {
-                self.state = LoginState::Failed(LoginFailure::PasswordRejected);
+                self.fail(LoginFailure::PasswordRejected);
                 None
             }
             (LoginState::WaitEia, LineClass::ModeStart) => {
@@ -353,9 +417,15 @@ impl Login {
             }
             (LoginState::WaitPrgOk, LineClass::Ok) => {
                 self.state = LoginState::Binary;
+                self.due = None;
                 None
             }
             _ => None,
         }
+    }
+
+    fn password_line(&mut self) -> Option<LoginSend> {
+        let password = self.password.clone();
+        self.command(LoginState::WaitEia, SendKind::Password, &password)
     }
 }

@@ -1,13 +1,13 @@
 use kxtd1232::client::{SignOnNote, Transport, TransportError, Trigger};
 use kxtd1232::error::LoginFailure;
 use kxtd1232::frame::Access;
-use kxtd1232::session::{LineClass, LoginState, Seen, SendKind};
+use kxtd1232::session::{LineClass, LoginState, Seen, SendKind, StateKind, XOFF, XON};
 use kxtd1232::{Client, Error, SignOn, Timing};
 use kxtd1232_sim::{banner, synthetic_db, Fault, SimPbx, SimTransport, PLACEHOLDER_PASSWORD};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const SENTINEL_PASSWORD: &str = "s3ntinel-PW-7781";
+const SENTINEL_PASSWORD: &str = "7781-s3ntinel-PW";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mute {
@@ -22,6 +22,7 @@ enum Echo {
     Whole,
     UpperCase,
     First(usize),
+    AfterLineEnd,
 }
 
 struct Sent {
@@ -36,6 +37,7 @@ struct Unit {
     muted: bool,
     echo: Echo,
     echo_pending: Option<Vec<u8>>,
+    after_prompt: Vec<(u64, Vec<u8>)>,
     silent_ms: u64,
     announced: Option<SendKind>,
     sent: Vec<Sent>,
@@ -52,6 +54,7 @@ impl Unit {
             muted: mute == Mute::FromStart,
             echo: Echo::None,
             echo_pending: None,
+            after_prompt: Vec::new(),
             silent_ms: 0,
             announced: None,
             sent: Vec::new(),
@@ -97,6 +100,7 @@ impl Transport for Unit {
                 Echo::Whole => Some(data.to_vec()),
                 Echo::UpperCase => Some(data.to_ascii_uppercase()),
                 Echo::First(n) => Some(data[..n.min(data.len())].to_vec()),
+                Echo::AfterLineEnd => Some([b"\r\n".as_slice(), data].concat()),
             };
         }
         let sent = self.sim.send(data);
@@ -119,6 +123,11 @@ impl Transport for Unit {
         let got = self.sim.recv(timeout_ms)?;
         let at_ms = self.now_ms();
         self.arrivals.push((at_ms, got.clone()));
+        if got.ends_with(&prompt_line()) {
+            for (delay_ms, bytes) in std::mem::take(&mut self.after_prompt) {
+                self.sim.inject_inbound_after(delay_ms, bytes);
+            }
+        }
         Ok(got)
     }
 
@@ -138,6 +147,10 @@ impl Transport for Unit {
         }
         self.notes.push(note);
     }
+}
+
+fn prompt_line() -> Vec<u8> {
+    format!("{}\r\n", SignOn::default().password_prompt).into_bytes()
 }
 
 fn client(pbx: SimPbx, mute: Mute) -> Client<Unit> {
@@ -205,7 +218,7 @@ fn silence_after_the_password_is_its_own_failure_after_the_mode_start_wait() {
         waited_after(&mut c, SendKind::Password),
         Some(Timing::default().mode_start_timeout_ms)
     );
-    assert_eq!(c.login_trace().map(|t| t.reached), Some("WaitEia"));
+    assert_eq!(c.login_trace().map(|t| t.reached), Some(StateKind::WaitEia));
     assert!(c.transport().notes.contains(&SignOnNote::Step {
         from: LoginState::WaitEia,
         to: LoginState::Failed(LoginFailure::NoResponseAfterPassword),
@@ -295,7 +308,7 @@ fn happy_path_sends_each_line_once_after_its_settle_wait() -> TestResult {
             (SendKind::Program, b"PRG\r\n".as_slice()),
         ]
     );
-    assert_eq!(c.login_trace().map(|t| t.reached), Some("Binary"));
+    assert_eq!(c.login_trace().map(|t| t.reached), Some(StateKind::Binary));
     let line_start = unit.sent_at(SendKind::LineStart).ok_or("no line start")?;
     let xon = unit.last_arrival_before(line_start).ok_or("no XON")?;
     assert_eq!(line_start - xon, timing.xon_settle_ms);
@@ -467,6 +480,7 @@ fn a_partial_echo_then_silence_keeps_the_check_open_until_the_sign_on_ends() {
         failure(&mut c, SENTINEL_PASSWORD),
         Some(LoginFailure::NoResponseAfterPassword)
     );
+    assert_eq!(c.transport().kinds().len(), 2);
     assert_eq!(
         echo_notes(&c),
         [
@@ -502,4 +516,107 @@ fn the_reply_to_a_wrong_password_is_passed_on_in_full() {
             SignOnNote::EchoCheckEnded,
         ]
     );
+}
+
+fn settling(after_prompt: Vec<(u64, Vec<u8>)>) -> Client<Unit> {
+    let mut unit = Unit::new(SimPbx::default(), Mute::Never);
+    unit.after_prompt = after_prompt;
+    Client::with(unit, Access::ReadOnly, Timing::default())
+}
+
+fn in_settle(bytes: Vec<u8>) -> Vec<(u64, Vec<u8>)> {
+    vec![(Timing::default().prompt_settle_ms / 2, bytes)]
+}
+
+#[test]
+fn an_ng_line_inside_the_prompt_settle_stops_the_password_from_being_sent() {
+    let mut c = settling(in_settle(b"NG\r\n".to_vec()));
+    assert_eq!(
+        failure(&mut c, PLACEHOLDER_PASSWORD),
+        Some(LoginFailure::Ng)
+    );
+    assert_eq!(c.transport().kinds(), [SendKind::LineStart]);
+}
+
+#[test]
+fn the_in_use_line_inside_the_prompt_settle_stops_the_password_from_being_sent() {
+    let in_use = format!("{}\r\n", SignOn::default().in_use).into_bytes();
+    let mut c = settling(in_settle(in_use));
+    assert_eq!(
+        failure(&mut c, PLACEHOLDER_PASSWORD),
+        Some(LoginFailure::AnotherTerminal)
+    );
+    assert_eq!(c.transport().kinds(), [SendKind::LineStart]);
+}
+
+#[test]
+fn a_prompt_resent_inside_the_settle_is_not_a_rejection_and_gets_one_password() -> TestResult {
+    let timing = Timing::default();
+    let mut c = settling(in_settle(banner()));
+    c.login(PLACEHOLDER_PASSWORD)?;
+    let unit = c.transport();
+    assert_eq!(
+        unit.kinds(),
+        [
+            SendKind::LineStart,
+            SendKind::Password,
+            SendKind::EchoOff,
+            SendKind::Program
+        ]
+    );
+    let password = unit.sent_at(SendKind::Password).ok_or("no password")?;
+    let second_prompt = unit.last_arrival_before(password).ok_or("no prompt")?;
+    assert!(password - second_prompt >= timing.prompt_settle_ms);
+    Ok(())
+}
+
+#[test]
+fn an_xoff_inside_the_settle_holds_the_password_until_xon() -> TestResult {
+    let settle = Timing::default().prompt_settle_ms;
+    let xon_after_ms = settle * 8;
+    let mut c = settling(vec![(settle / 2, vec![XOFF]), (xon_after_ms, vec![XON])]);
+    c.login(PLACEHOLDER_PASSWORD)?;
+    let unit = c.transport();
+    let password = unit.sent_at(SendKind::Password).ok_or("no password")?;
+    let xon = unit
+        .arrivals
+        .iter()
+        .filter(|(_, bytes)| bytes == &[XON])
+        .map(|(at, _)| *at)
+        .max()
+        .ok_or("no XON after the XOFF")?;
+    assert_eq!(password, xon);
+    assert_eq!(unit.kinds().len(), 4);
+    Ok(())
+}
+
+#[test]
+fn an_xoff_inside_the_settle_with_no_xon_is_no_xon_and_the_password_is_never_sent() {
+    let mut c = settling(in_settle(vec![XOFF]));
+    assert_eq!(
+        failure(&mut c, PLACEHOLDER_PASSWORD),
+        Some(LoginFailure::NoXon)
+    );
+    assert_eq!(c.transport().kinds(), [SendKind::LineStart]);
+    assert_eq!(c.login_trace().map(|t| t.reached), Some(StateKind::WaitEia));
+}
+
+#[test]
+fn an_echo_that_follows_other_bytes_is_withheld() -> TestResult {
+    let mut unit = Unit::new(SimPbx::new(synthetic_db(), SENTINEL_PASSWORD), Mute::Never);
+    unit.echo = Echo::AfterLineEnd;
+    let mut c = Client::with(unit, Access::ReadOnly, Timing::default());
+    c.login(SENTINEL_PASSWORD)?;
+    assert_eq!(
+        echo_notes(&c),
+        [
+            SignOnNote::EchoChecked {
+                echo: sentinel_line().len(),
+                clear: b"\r\n".to_vec(),
+            },
+            SignOnNote::EchoCheckEnded,
+        ]
+    );
+    assert_notes_hold_no_password(&c);
+    Ok(())
 }

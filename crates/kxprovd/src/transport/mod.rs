@@ -183,7 +183,7 @@ pub fn login(client: &mut Client<AnyTransport>, password: &str) -> Result<(), kx
         tracing::warn!(
             error_kind = e.kind(),
             login_failure,
-            login_state = t.reached,
+            login_state = t.reached.name(),
             signon_transcript = client.transport().signon_recorded(),
             bytes_received = t.bytes_received,
             xon_seen = t.xon_seen,

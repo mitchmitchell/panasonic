@@ -587,6 +587,20 @@ impl ProgrammingLine {
         }
     }
 
+    fn listen(&mut self, period: std::time::Duration) {
+        let start = std::time::Instant::now();
+        loop {
+            let remaining = period.saturating_sub(start.elapsed());
+            let ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            let line_readable =
+                ms > 0 && matches!(self.recv_recorded(ms), Ok(_) | Err(TransportError::Timeout));
+            if !line_readable {
+                std::thread::sleep(period.saturating_sub(start.elapsed()));
+                return;
+            }
+        }
+    }
+
     fn recv_once(&mut self, timeout_ms: u64) -> Result<Vec<u8>, TransportError> {
         let mut reader: &File = self.file.file();
         crate::transport::recv_with_poll(&mut reader, timeout_ms)
@@ -645,11 +659,21 @@ impl ProgrammingLine {
         self.ended = true;
         let mode = self.session;
         self.session = super::SessionMode::SignedOut;
-        self.record(match mode {
-            super::SessionMode::SignedOut => "release start session=signed_out",
-            super::SessionMode::Text => "release start session=text",
-            super::SessionMode::Binary => "release start session=binary",
-        });
+        if let Some(left) = self
+            .transcript
+            .as_ref()
+            .and_then(SignOnTranscript::capture_left)
+        {
+            self.record("capture after_password=true");
+            self.listen(left);
+        }
+        if let Some(transcript) = self.transcript.as_mut() {
+            transcript.release_started(match mode {
+                super::SessionMode::SignedOut => "signed_out",
+                super::SessionMode::Text => "text",
+                super::SessionMode::Binary => "binary",
+            });
+        }
         let released = super::end_session(self, mode, step_timeout);
         self.record(if released.is_ok() {
             "release end ok=true"
@@ -676,6 +700,14 @@ pub(crate) trait HangupLine {
     fn restore_speed(&mut self) -> Result<(), super::DtrError>;
 }
 
+pub(crate) fn release_low_period(recording: bool) -> std::time::Duration {
+    if recording {
+        super::DTR_LOW_PERIOD.max(CAPTURE_AFTER_DTR_DROP)
+    } else {
+        super::DTR_LOW_PERIOD
+    }
+}
+
 pub(crate) fn hang_up_then_restore<L: HangupLine>(
     line: &mut L,
     low_period: std::time::Duration,
@@ -698,20 +730,10 @@ impl HangupLine for ProgrammingLine {
     }
 
     fn hold_low(&mut self, period: std::time::Duration) {
-        if self.transcript.is_none() {
+        if self.transcript.is_some() {
+            self.listen(period);
+        } else {
             std::thread::sleep(period);
-            return;
-        }
-        let start = std::time::Instant::now();
-        loop {
-            let remaining = period.saturating_sub(start.elapsed());
-            let ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
-            let line_readable =
-                ms > 0 && matches!(self.recv_recorded(ms), Ok(_) | Err(TransportError::Timeout));
-            if !line_readable {
-                std::thread::sleep(period.saturating_sub(start.elapsed()));
-                return;
-            }
         }
     }
 
@@ -755,14 +777,18 @@ impl Transport for ProgrammingLine {
         }
         match (&sent, self.transcript.as_mut()) {
             (Ok(()), Some(transcript)) => transcript.tx(data),
-            (Err(_), Some(transcript)) => transcript.event("tx failed"),
+            (Err(_), Some(transcript)) => transcript.tx_failed(),
             (_, None) => {}
         }
         sent
     }
 
     fn recv(&mut self, timeout_ms: u64) -> Result<Vec<u8>, TransportError> {
-        if self.transcript.is_some() {
+        if self
+            .transcript
+            .as_ref()
+            .is_some_and(SignOnTranscript::recording)
+        {
             self.recv_recorded(timeout_ms)
         } else {
             self.recv_once(timeout_ms)
@@ -798,11 +824,7 @@ impl Transport for ProgrammingLine {
 
 impl super::PortRelease for ProgrammingLine {
     fn drop_dtr(&mut self) -> Result<(), super::DtrError> {
-        let low_period = if self.transcript.is_some() {
-            super::DTR_LOW_PERIOD.max(CAPTURE_AFTER_DTR_DROP)
-        } else {
-            super::DTR_LOW_PERIOD
-        };
+        let low_period = release_low_period(self.transcript.is_some());
         hang_up_then_restore(self, low_period)
     }
 }
@@ -976,13 +998,17 @@ fn restore_line_speed(fd: &File, hook: Option<&mut ReadbackHook>) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use super::{hang_up_then_restore, read_slice_ms, HangupLine, SMDR_READ_SLICE_MS};
-    use crate::port::DtrError;
+    use super::{
+        hang_up_then_restore, read_slice_ms, release_low_period, HangupLine, SMDR_READ_SLICE_MS,
+    };
+    use crate::port::{DtrError, DTR_LOW_PERIOD};
+    use crate::signon_transcript::CAPTURE_AFTER_DTR_DROP;
     use std::time::Duration;
 
     #[derive(Default)]
     struct RecordingLine {
         ops: Vec<&'static str>,
+        held: Vec<Duration>,
         fail_flush: bool,
     }
 
@@ -990,6 +1016,11 @@ mod tests {
         fn hang_up(&mut self) -> Result<(), DtrError> {
             self.ops.push("b0_dtr_low");
             Ok(())
+        }
+
+        fn hold_low(&mut self, period: Duration) {
+            self.ops.push("hold_low");
+            self.held.push(period);
         }
 
         fn flush_input(&mut self) -> Result<(), DtrError> {
@@ -1009,8 +1040,23 @@ mod tests {
     #[test]
     fn hangup_flushes_input_before_dtr_rises() {
         let mut line = RecordingLine::default();
-        assert!(hang_up_then_restore(&mut line, Duration::ZERO).is_ok());
-        assert_eq!(line.ops, ["b0_dtr_low", "tciflush", "9600_dtr_high"]);
+        assert!(hang_up_then_restore(&mut line, DTR_LOW_PERIOD).is_ok());
+        assert_eq!(
+            line.ops,
+            ["b0_dtr_low", "hold_low", "tciflush", "9600_dtr_high"]
+        );
+        assert_eq!(line.held, [DTR_LOW_PERIOD]);
+    }
+
+    #[test]
+    fn dtr_stays_low_for_a_second_and_a_half_and_for_two_seconds_when_recording() {
+        assert_eq!(DTR_LOW_PERIOD, Duration::from_millis(1_500));
+        assert_eq!(release_low_period(false), DTR_LOW_PERIOD);
+        assert_eq!(release_low_period(true), CAPTURE_AFTER_DTR_DROP);
+        assert!(CAPTURE_AFTER_DTR_DROP >= DTR_LOW_PERIOD);
+        let mut line = RecordingLine::default();
+        assert!(hang_up_then_restore(&mut line, release_low_period(true)).is_ok());
+        assert_eq!(line.held, [Duration::from_secs(2)]);
     }
 
     #[test]
@@ -1023,7 +1069,7 @@ mod tests {
             hang_up_then_restore(&mut line, Duration::ZERO),
             Err(DtrError::Flush(_))
         ));
-        assert_eq!(line.ops, ["b0_dtr_low", "tciflush"]);
+        assert_eq!(line.ops, ["b0_dtr_low", "hold_low", "tciflush"]);
     }
 
     #[test]

@@ -200,6 +200,20 @@ fn silent_line_gets_exactly_one_crlf_then_times_out_with_a_trace() {
 }
 
 #[test]
+fn a_wake_answered_with_text_but_no_matching_prompt_is_no_prompt_not_no_xon() {
+    let mut t = ScriptedPbx::silent();
+    t.answers_crlf = true;
+    let mut c = Client::with(t, Access::ReadOnly, Timing::default());
+    assert!(matches!(
+        c.login(PASSWORD),
+        Err(Error::Login(LoginFailure::NoPrompt))
+    ));
+    let trace = c.login_trace().unwrap();
+    assert!(!trace.xon_seen && trace.wake_sent);
+    assert_eq!(trace.bytes_received, greeting(false).len());
+}
+
+#[test]
 fn no_crlf_when_the_transport_cannot_cycle_dtr() {
     let mut t = ScriptedPbx::silent();
     t.dtr_control = false;

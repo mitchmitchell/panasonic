@@ -25,11 +25,20 @@ Every line the client sends ends with CR LF, the password line included. The uni
 
 The client never sends an empty CR LF at the password prompt. The unit answers one by sending the banner and the prompt again, and a second prompt after the password line reads as a rejected password.
 
+A send is due until it has left. During a settle wait the client keeps reading, and the state machine sees those bytes before anything is sent:
+
+- `NG` or the in-use line ends the sign-on, and the due send is dropped. The password is not sent.
+- A prompt that arrives again while the password is due is not a rejection. The settle wait starts again and the password is sent once.
+- A prompt that arrives while the CR LF that answers XON is still due replaces it: the password becomes due and the CR LF is never sent.
+- An XOFF holds the due send until XON. If XON does not arrive within `reply_timeout_ms`, the sign-on fails with `NoXon` and the send never leaves.
+
+The single wake is the one send that does not wait for XON: it exists for a line that sent nothing.
+
 Each wait has its own limit in `Timing`, and each has its own failure, so the log says which step stalled:
 
 | Wait | `Timing` field | Default | Failure when it runs out |
 | --- | --- | --- | --- |
-| XON after the DTR edge | `wake_interval_ms`, then the single wake and `prompt_timeout_ms` | 1.5 s | `NoXon` |
+| XON after the DTR edge | `wake_interval_ms`, then the single wake and `prompt_timeout_ms` | 1.5 s | `NoXon` if the line sent nothing at all, `NoPrompt` if it sent anything |
 | Settle before the CR LF | `xon_settle_ms` | 5 ms | none |
 | Password prompt | `prompt_timeout_ms` | 5 s | `NoPrompt` |
 | Settle before the password line | `prompt_settle_ms` | 25 ms | none |
@@ -90,7 +99,9 @@ Only the leased device can cycle DTR, so every sign-on's cycle runs while SMDR i
 
 Sign-on and release share one hold, `DTR_LOW_PERIOD` = 1.5 s. The unit needs about 0.7 s to notice a DTR drop, so the earlier 300 ms hold could end before the unit had seen it (#125).
 
-Release still restores 9600 after the hold, which raises DTR again, so that SMDR resumes on a configured line. Whether release should leave DTR low instead, and let the SMDR resume raise it, is an open question on #125.
+Release ends with DTR high: after the hold it flushes input and restores 9600, so that SMDR resumes on a configured line. This is a decision on #125 (Architect and Reverse Engineer, 2026-11-28), not an open question. Leaving the line at B0 would move the DTR rise into the SMDR resume and change the S5 release contract for no gain at the unit, which sees about 1.5 s low and then high either way.
+
+About 10 s after DTR rises with no sign-on, the unit sends its 17-character modem string. The SMDR reader classifies that line as modem initialisation and skips it, along with the XOFF and XON that come first; `crates/kxprovd/tests/smdr_reader.rs` pins this.
 
 If the input flush fails, the cycle returns `DtrError::Flush` without restoring the speed, so the line stays at B0 with DTR low. Sign-on fails with `LinkDown`. A failed release leaves the line hung up until the next open, which re-applies 9600.
 
@@ -106,9 +117,13 @@ The leased device reads DSR, CTS and DCD with TIOCMGET through `kxprovd-sys` (th
 - The file is `signon-transcript-<nanoseconds>.log` in the profile data directory. It is created with mode `0600` from the moment it exists, and is synced when the sign-on ends and when the release ends.
 - It covers the sign-on and the release that follows: DTR low and high, the input flush, each state step with what triggered it, each send, each read, and DSR/CTS/DCD every 250 ms while the client waits. Timestamps are microseconds on a monotonic clock.
 - A send is recorded as its kind, its length and its line ending (`crlf`, `cr`, `lf` or `none`). No sent byte is ever written, so the password cannot be.
-- A read is recorded as its length and hex, with one exception that keeps an echoed password out. From the moment the password line is announced, a read is first recorded as its length only (`held=echo_check`). The client then compares the received bytes with the line it sent, byte by byte, in either letter case. Bytes that match in order are an echo and are never written; the record has only their count (`echo_len`). Every other byte is written in hex (`rx_checked`). The check ends when the whole line has come back, at the first byte that does not match, or when the sign-on ends, and reads are recorded in full again. So the unit's reply to the password line, whatever it is, is in the record.
-- Once the sign-on reaches binary mode, reads are recorded as lengths only, so table data is not written.
+- A read is recorded as its length and hex, with one exception that keeps an echoed password out. From the moment the password line is announced, a read is first recorded as its length only (`held=echo_check`). The client then looks in the received bytes for the line it sent, in either letter case and wherever it starts. Every run of bytes that matches the start of that line is withheld, whether or not the run goes on to match the whole line; the record has only the count (`echo_len`). Every other byte is written in hex (`rx_checked`). The check ends when the whole line has come back, when the unit answers the password line (the state leaves `WaitEia`), or when the sign-on ends. Reads are then recorded in full again.
+  - The unit's reply to the password line is therefore in the record, less any bytes that happen to match the start of the password line. With a numeric password and a reply in letters, that is nothing.
+  - The check assumes an echo is the sent bytes coming back in order, possibly with XON, XOFF or NUL between them. No capture shows the unit echoing the password at all.
+- After a sign-on that failed once the password line had gone out, the line listens, and sends nothing, until 15 s after that line before it starts the release. A reply that ends the sign-on early, such as a second prompt, is followed by the same 15 s of recording as silence is.
+- Between the sign-on reaching binary mode and the release starting, nothing is recorded: no sends, no reads and no modem-line polls. During the release of a session that reached binary mode, reads are recorded as lengths only, so table data is not written.
 - With a transcript, release listens for 2 s after the DTR drop instead of 1.5 s, and records what arrives.
-- If the file cannot be created or written, the session carries on unrecorded and the daemon logs a warning.
+- If the file cannot be created or written, the session carries on unrecorded and the daemon logs a warning. If its directory cannot be synced after the file is created, the empty file is removed.
+- The file belongs to the daemon user, like the sign-on file, not to root.
 
 The transcript holds the unit's real banner and prompts. It stays on the host: never commit it, attach it to an issue or paste it into a log. The daemon logs only its file name, never its contents, and no API returns it.
