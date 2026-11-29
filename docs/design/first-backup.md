@@ -160,8 +160,9 @@ backup offline. It reads files only: it opens no transport and no socket.
   must match it. Beside an off-site copy the daemon writes `<id>.meta.json`, which
   holds the whole-file hash only; that is checked too. If both are there, both must
   agree with the file. A metadata file that does not agree is named in the error.
-  One that is there and cannot be read (it is not text, not a regular file, or too
-  long) is an error as well. It is never taken for an absent one.
+  One that is there and cannot be read (it is not text, not a regular file, too
+  long, or a link whose target is gone) is an error as well. It is never taken for
+  an absent one.
 - An id the metadata gives the backup (`id`, or `backup_id` beside a copy) has to be
   the file's name without its extension. Metadata for another backup is refused.
 - The outcome is one line: `meta absent`, `meta file-hash-only` (the hash matched and

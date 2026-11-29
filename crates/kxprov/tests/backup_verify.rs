@@ -683,8 +683,12 @@ fn metadata_that_is_there_and_cannot_be_read_is_an_error_and_never_absent() -> T
     };
 
     for name in ["a.meta", "a.meta.json"] {
-        let beside = files.put(name, &[0xFF, 0xFE, 0x00, 0x80])?;
-        cannot_read(&beside, "InvalidData")?;
+        let beside = files.put(name, b"{}\xFF\xFE")?;
+        cannot_read(&beside, "it is not text (not UTF-8 from byte 2)")?;
+        std::fs::remove_file(&beside)?;
+
+        std::os::unix::fs::symlink(files.dir.path().join("gone"), &beside)?;
+        cannot_read(&beside, "NotFound")?;
         std::fs::remove_file(&beside)?;
 
         std::fs::create_dir(&beside)?;
@@ -699,7 +703,7 @@ fn metadata_that_is_there_and_cannot_be_read_is_an_error_and_never_absent() -> T
     files.put("a.meta", meta_json(&image, &tables).as_bytes())?;
     assert_eq!(verify(&path)?.status.code(), Some(0));
     let unreadable = files.put("a.meta.json", &[0xFF])?;
-    cannot_read(&unreadable, "InvalidData")?;
+    cannot_read(&unreadable, "it is not text (not UTF-8 from byte 0)")?;
     Ok(())
 }
 

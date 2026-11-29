@@ -82,6 +82,11 @@ pub enum VerifyError {
         path: PathBuf,
         limit: usize,
     },
+    /// A metadata file is not text: its bytes stop being UTF-8 at `valid_up_to`.
+    NotText {
+        path: PathBuf,
+        valid_up_to: usize,
+    },
     Wire(WireImageError),
     Dbh(DbhImageError),
     /// The file is neither kind of backup: it does not start as a wire image does, and
@@ -129,6 +134,11 @@ impl fmt::Display for VerifyError {
             Self::TooLong { path, limit } => write!(
                 f,
                 "cannot read {}: it is longer than {limit} bytes",
+                path.display()
+            ),
+            Self::NotText { path, valid_up_to } => write!(
+                f,
+                "cannot read {}: it is not text (not UTF-8 from byte {valid_up_to})",
                 path.display()
             ),
             Self::Wire(e) => write!(f, "{e}"),
@@ -217,6 +227,7 @@ impl std::error::Error for VerifyError {
             Self::Table(e) => e.source(),
             Self::NotAFile { .. }
             | Self::TooLong { .. }
+            | Self::NotText { .. }
             | Self::NeitherKind { .. }
             | Self::NotItsName { .. }
             | Self::Meta { .. }
@@ -342,26 +353,28 @@ fn read_at_most(path: &Path, limit: usize) -> Result<Vec<u8>, VerifyError> {
     Ok(bytes)
 }
 
-/// Reads the text of a metadata file, or `None` if there is no such file.
+/// Reads the text of a metadata file, or `None` if nothing at all is at `path`. A
+/// link whose target is gone is something at the path, so it is not `None`.
 ///
 /// # Errors
 ///
 /// A metadata file that is there and cannot be read as text is an error, never an
-/// absent one: as [`read_at_most`], and [`VerifyError::Read`] for bytes that are not
-/// UTF-8.
+/// absent one: as [`read_at_most`], and [`VerifyError::NotText`] for bytes that are
+/// not UTF-8.
 fn read_meta(path: &Path) -> Result<Option<String>, VerifyError> {
-    let bytes = match read_at_most(path, META_LIMIT) {
-        Ok(bytes) => bytes,
-        Err(VerifyError::Read { error, .. }) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None)
-        }
-        Err(other) => return Err(other),
-    };
+    let nothing_there = matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    if nothing_there {
+        return Ok(None);
+    }
+    let bytes = read_at_most(path, META_LIMIT)?;
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|_| VerifyError::Read {
+        .map_err(|error| VerifyError::NotText {
             path: path.to_path_buf(),
-            error: std::io::ErrorKind::InvalidData.into(),
+            valid_up_to: error.utf8_error().valid_up_to(),
         })
 }
 
@@ -617,7 +630,8 @@ pub fn check_meta(verified: &Verified, named: &str, meta: &str) -> Result<MetaFo
 /// [`VerifyError::Meta`] names the metadata file that does not agree, with the backup
 /// or with the other metadata file, and says why. A metadata file that is there and
 /// cannot be read is an error too ([`VerifyError::Read`], [`VerifyError::NotAFile`],
-/// [`VerifyError::TooLong`]): it is never taken for an absent one.
+/// [`VerifyError::TooLong`], [`VerifyError::NotText`]): it is never taken for an absent
+/// one.
 pub fn check_meta_beside(path: &Path, verified: &Verified) -> Result<MetaFound, VerifyError> {
     let mut confirmed = MetaFound::NOTHING;
     for extension in META_EXTENSIONS {
