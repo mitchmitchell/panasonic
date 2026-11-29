@@ -92,6 +92,49 @@ fn nak_then_success_reads_every_table_on_attempt_two() {
     assert_eq!(write_commands(&c), 0);
 }
 
+fn read_commands(c: &Client<DtrSim>) -> usize {
+    c.transport()
+        .0
+        .sim()
+        .commands
+        .iter()
+        .filter(|&&b| b == Cmd::Read.byte())
+        .count()
+}
+
+#[test]
+fn a_nak_partway_through_a_table_rereads_that_table_from_its_first_frame(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let frames_of = |table: u8| kxtd1232::tables::spec(table).map(|spec| spec.frames().len());
+    let first = frames_of(TABLES[0]).ok_or("unknown first table")?;
+    let second = frames_of(TABLES[1]).ok_or("unknown second table")?;
+    let read_before_the_nak = first / 2;
+    assert!(read_before_the_nak >= 1, "the first table is one frame");
+
+    let mut c = client();
+    c.transport_mut()
+        .0
+        .sim_mut()
+        .inject_after(read_before_the_nak, Fault::Nak);
+    assert_eq!(c.transport().0.sim().pending_faults(), 1);
+    let mut slept = Vec::new();
+    let ok = read_tables(&mut c, PLACEHOLDER_PASSWORD, &TABLES, &mut |ms| {
+        slept.push(ms)
+    })
+    .map_err(|failure| format!("{failure:?}"))?;
+
+    assert_eq!(slept, vec![BACKOFF_MS[0]]);
+    assert_eq!(ok.attempts.len(), 2);
+    assert_eq!(ok.attempts[0].failure, Some((Basis::ReadNak, "Nak")));
+    assert_eq!(ok.attempts[0].table, Some(TABLES[0]));
+    assert_eq!(c.transport().0.sim().pending_faults(), 0);
+    assert_eq!(read_commands(&c), read_before_the_nak + 1 + first + second);
+    let got: Vec<Vec<u8>> = TABLES.iter().map(|t| ok.tables[t].clone()).collect();
+    assert_eq!(got, expected_tables());
+    assert_eq!(write_commands(&c), 0);
+    Ok(())
+}
+
 /// The simulator's NAK fault hits the next request of any kind, so the end-binary of
 /// each failed attempt's release takes one too: five NAKs fail three reads and two
 /// releases.

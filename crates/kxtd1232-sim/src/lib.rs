@@ -179,6 +179,8 @@ pub struct SimPbx {
     buf: Vec<u8>,
     #[cfg(feature = "faults")]
     faults: VecDeque<Fault>,
+    #[cfg(feature = "faults")]
+    delayed: Vec<(usize, Fault)>,
     /// Writes received with valid checksums (stored or not).
     pub writes: Vec<WriteRecord>,
     /// Command bytes of every binary frame received, in order.
@@ -233,6 +235,8 @@ impl SimPbx {
             buf: Vec::new(),
             #[cfg(feature = "faults")]
             faults: VecDeque::new(),
+            #[cfg(feature = "faults")]
+            delayed: Vec::new(),
             writes: Vec::new(),
             commands: Vec::new(),
             latency_ms: 30,
@@ -252,9 +256,27 @@ impl SimPbx {
         self.faults.push_back(fault);
     }
 
+    /// Queues `fault` for the frame that arrives after `frames` more valid binary frames,
+    /// so a fault can land partway through a table. With `frames` 0 it is [`Self::inject`].
+    #[cfg(feature = "faults")]
+    pub fn inject_after(&mut self, frames: usize, fault: Fault) {
+        self.delayed.push((self.commands.len() + frames, fault));
+    }
+
+    /// Faults not yet consumed, counting those still waiting for their frame.
     #[cfg(feature = "faults")]
     pub fn pending_faults(&self) -> usize {
-        self.faults.len()
+        self.faults.len() + self.delayed.len()
+    }
+
+    #[cfg(feature = "faults")]
+    fn queue_due_faults(&mut self) {
+        let received = self.commands.len();
+        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.delayed)
+            .into_iter()
+            .partition(|(at, _)| *at <= received);
+        self.delayed = waiting;
+        self.faults.extend(due.into_iter().map(|(_, fault)| fault));
     }
 
     /// Header bytes 0x1E–0xFF for `.DBH` assembly (runtime upload image in the sim).
@@ -447,6 +469,8 @@ impl SimPbx {
             return out;
         }
         self.clear_busy_lockup();
+        #[cfg(feature = "faults")]
+        self.queue_due_faults();
         self.commands.push(cmd);
         let body = &raw[2..raw.len() - 1];
         let mut out: Emits = Vec::new();

@@ -56,9 +56,9 @@ pub fn run_apply(
     if !sim_transport {
         return Err(ApplyError::NotSim);
     }
+    backups.require_backup_for_write(profile, config.transport)?;
     let now = now_ms();
     let rec = plans.verify_for_apply(plan_id, diff_hash, profile, token, now)?;
-    backups.require_backup_for_write(profile)?;
     verify_live_diff_hash(config, port, job_id, profile, plans, plan_id, diff_hash)?;
     let writes: Vec<ChunkWrite> = rec
         .writes

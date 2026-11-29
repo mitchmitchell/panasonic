@@ -15,28 +15,274 @@ fn atomic_temp_path(dir: &Path, base: &str) -> PathBuf {
     ))
 }
 
-pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+const NO_DIRECTORY_SYNC_REASON: &str = "some filesystems answer a directory sync with \
+    EINVAL because they have none to do; the file itself is already synced";
+
+/// Whether a write may report success when its directory could not be synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectorySync {
+    /// A failure is logged. State files written this way were never made to fail on it.
+    BestEffort,
+    /// A failure fails the write: the caller is about to report the file as committed.
+    Required,
+}
+
+fn directory_sync_outcome(synced: std::io::Result<()>, need: DirectorySync) -> std::io::Result<()> {
+    match (synced, need) {
+        (Ok(()), _) => Ok(()),
+        (Err(e), _) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            tracing::debug!(
+                reason = NO_DIRECTORY_SYNC_REASON,
+                "directory sync not supported"
+            );
+            Ok(())
+        }
+        (Err(e), DirectorySync::BestEffort) => {
+            tracing::warn!(error_kind = ?e.kind(), "directory sync after a durable write failed");
+            Ok(())
+        }
+        (Err(e), DirectorySync::Required) => Err(e),
+    }
+}
+
+/// Syncs `dir` itself, so that a file renamed or created in it survives a crash.
+fn sync_directory(dir: &Path) -> std::io::Result<()> {
+    File::open(dir).and_then(|mut dir| dir.make_durable())
+}
+
+/// How a writer syncs the directory it wrote into. The writers pass [`sync_directory`];
+/// a test passes one that fails, to see what each writer does then.
+type SyncDirectory<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
+
+/// Syncs `dir` with `sync` and applies `need` to a failure.
+fn sync_directory_as(
+    dir: &Path,
+    need: DirectorySync,
+    sync: SyncDirectory<'_>,
+) -> std::io::Result<()> {
+    let synced = sync(dir);
+    if synced.is_ok() {
+        observed::directory_synced(dir);
+    }
+    directory_sync_outcome(synced, need)
+}
+
+/// A file that can be made durable. Tests put a recording stand-in behind it, so a
+/// write that is never synced fails a test.
+trait Durable: Write {
+    fn make_durable(&mut self) -> std::io::Result<()>;
+}
+
+impl Durable for File {
+    fn make_durable(&mut self) -> std::io::Result<()> {
+        self.sync_all()
+    }
+}
+
+fn write_durably(file: &mut impl Durable, data: &[u8]) -> std::io::Result<()> {
+    file.write_all(data)?;
+    file.make_durable()
+}
+
+/// Creates `at` with [`PRIVATE_MODE`]. An error means nothing was created.
+fn open_private(at: &Path, recorded_as: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(PRIVATE_MODE);
+    }
+    let file = opts.open(at)?;
+    observed::created(recorded_as, &file);
+    Ok(file)
+}
+
+/// Fills a file this call created. If that fails the file is removed: it is ours, and
+/// it is not whole.
+fn fill_or_remove(
+    mut file: impl Durable,
+    at: &Path,
+    recorded_as: &Path,
+    data: &[u8],
+) -> std::io::Result<()> {
+    if let Err(e) = write_durably(&mut file, data) {
+        remove_if_present(at);
+        return Err(e);
+    }
+    observed::synced(recorded_as);
+    Ok(())
+}
+
+fn replace(
+    path: &Path,
+    data: &[u8],
+    need: DirectorySync,
+    sync: SyncDirectory<'_>,
+) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
     let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = atomic_temp_path(dir, base);
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+    let file = open_private(&tmp, path)?;
+    fill_or_remove(file, &tmp, path, data)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        remove_if_present(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)?;
-    if let Ok(dirf) = File::open(dir) {
-        crate::discard::sync_opened_parent_dir_best_effort(&dirf);
+    sync_directory_as(dir, need, sync)
+}
+
+/// The mode every file written here has from the moment it exists.
+pub const PRIVATE_MODE: u32 = 0o600;
+
+/// Replaces `path` with `data`: a private temp file, synced, then renamed over it. A
+/// directory sync that fails is logged, as it always was for the state files written
+/// this way.
+pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_with(path, data, &sync_directory)
+}
+
+fn write_with(path: &Path, data: &[u8], sync: SyncDirectory<'_>) -> std::io::Result<()> {
+    replace(path, data, DirectorySync::BestEffort, sync)
+}
+
+/// As [`write`], for a file the caller is about to report as committed: a directory
+/// sync that fails is an error, because the rename may not survive a crash.
+///
+/// After that error the new file is already at `path`, and whatever it replaced is
+/// gone. The caller decides what that means for the files that go with it.
+pub fn write_committed(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_committed_with(path, data, &sync_directory)
+}
+
+fn write_committed_with(path: &Path, data: &[u8], sync: SyncDirectory<'_>) -> std::io::Result<()> {
+    replace(path, data, DirectorySync::Required, sync)
+}
+
+/// Creates `path` with [`PRIVATE_MODE`] from the moment it exists, writes `data` and
+/// syncs it and its directory. Fails if anything is already at `path`, and then leaves
+/// it alone. A file this call created is removed again if it could not be filled or
+/// its directory could not be synced, so an error always means no file of this call's
+/// is left.
+pub fn create_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    create_private_with(path, data, &sync_directory)
+}
+
+fn create_private_with(path: &Path, data: &[u8], sync: SyncDirectory<'_>) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let file = open_private(path, path)?;
+    fill_or_remove(file, path, path, data)?;
+    if let Err(e) = sync_directory_as(dir, DirectorySync::Required, sync) {
+        remove_if_present(path);
+        return Err(e);
     }
     Ok(())
+}
+
+/// Removes a file that may not be there, and says whether the path is clear now: true
+/// if the file was removed or was never there. Any other failure is logged and gives
+/// false, and whatever is at the path is still there.
+pub fn remove_if_present(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            tracing::warn!(error_kind = ?e.kind(), "a leftover file could not be removed");
+            false
+        }
+    }
+}
+
+#[cfg(not(any(test, feature = "test-util")))]
+mod observed {
+    use std::fs::File;
+    use std::path::Path;
+
+    pub(super) fn created(_path: &Path, _file: &File) {}
+
+    pub(super) fn synced(_path: &Path) {}
+
+    pub(super) fn directory_synced(_dir: &Path) {}
+}
+
+/// What the writers here did, for tests that pin the mode at creation and the sync.
+#[cfg(any(test, feature = "test-util"))]
+pub mod observed {
+    use std::collections::VecDeque;
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Written {
+        pub path: PathBuf,
+        pub mode_at_creation: Option<u32>,
+        pub synced: bool,
+    }
+
+    /// How many writes are remembered. Older ones are dropped, so a long test run does
+    /// not grow this without limit.
+    pub const REMEMBERED: usize = 4096;
+
+    static WRITTEN: Mutex<VecDeque<Written>> = Mutex::new(VecDeque::new());
+    static DIRECTORIES: Mutex<VecDeque<PathBuf>> = Mutex::new(VecDeque::new());
+
+    fn mode(file: &File) -> Option<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        file.metadata()
+            .ok()
+            .map(|meta| meta.permissions().mode() & 0o777)
+    }
+
+    pub(super) fn created(path: &Path, file: &File) {
+        let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if written.len() >= REMEMBERED {
+            written.pop_front();
+        }
+        written.push_back(Written {
+            path: path.to_path_buf(),
+            mode_at_creation: mode(file),
+            synced: false,
+        });
+    }
+
+    pub(super) fn synced(path: &Path) {
+        let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(last) = written.iter_mut().rev().find(|w| w.path == path) {
+            last.synced = true;
+        }
+    }
+
+    pub(super) fn directory_synced(dir: &Path) {
+        let mut directories = DIRECTORIES.lock().unwrap_or_else(PoisonError::into_inner);
+        if directories.len() >= REMEMBERED {
+            directories.pop_front();
+        }
+        directories.push_back(dir.to_path_buf());
+    }
+
+    /// How many times `dir` itself was synced after a write into it.
+    pub fn directory_syncs(dir: &Path) -> usize {
+        DIRECTORIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|synced| synced.as_path() == dir)
+            .count()
+    }
+
+    /// Every write recorded so far for a file under `dir`, oldest first.
+    pub fn under(dir: &Path) -> Vec<Written> {
+        WRITTEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|w| w.path.starts_with(dir))
+            .cloned()
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -55,5 +301,302 @@ mod tests {
         std::fs::write(&stale, b"leftover").unwrap();
         write(&path, b"{}").expect("write despite stale temp");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+}
+
+#[cfg(test)]
+mod private_file_tests {
+    use super::{
+        create_private, create_private_with, directory_sync_outcome, fill_or_remove, observed,
+        remove_if_present, write, write_committed, write_committed_with, write_durably, write_with,
+        DirectorySync, Durable, PRIVATE_MODE,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type Writer = fn(&std::path::Path, &[u8]) -> std::io::Result<()>;
+
+    #[derive(Default)]
+    struct Recording {
+        calls: Vec<&'static str>,
+        written: Vec<u8>,
+        sync_fails: bool,
+    }
+
+    impl std::io::Write for Recording {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.calls.push("write");
+            self.written.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Durable for Recording {
+        fn make_durable(&mut self) -> std::io::Result<()> {
+            self.calls.push("sync");
+            if self.sync_fails {
+                return Err(std::io::Error::other("sync refused"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_committed_write_fails_when_its_directory_cannot_be_synced() {
+        let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let unsupported = || Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        for need in [DirectorySync::BestEffort, DirectorySync::Required] {
+            assert!(directory_sync_outcome(Ok(()), need).is_ok());
+            assert!(
+                directory_sync_outcome(unsupported(), need).is_ok(),
+                "{need:?}"
+            );
+        }
+        assert!(directory_sync_outcome(refused(), DirectorySync::BestEffort).is_ok());
+        assert_eq!(
+            directory_sync_outcome(refused(), DirectorySync::Required)
+                .err()
+                .map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn a_committed_write_replaces_the_file_privately() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("backup.meta");
+        write_committed(&path, b"first")?;
+        write_committed(&path, b"second")?;
+        assert_eq!(std::fs::read(&path)?, b"second");
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, PRIVATE_MODE);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_filled_is_removed_and_a_filled_one_is_kept() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("job.partial");
+        std::fs::write(&path, b"")?;
+        let cannot_sync = Recording {
+            sync_fails: true,
+            ..Recording::default()
+        };
+        assert!(fill_or_remove(cannot_sync, &path, &path, b"image").is_err());
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"")?;
+        fill_or_remove(Recording::default(), &path, &path, b"image")?;
+        assert!(path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_removed_when_something_is_already_at_the_path() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let a_directory = dir.path().join("taken");
+        std::fs::create_dir(&a_directory)?;
+        assert!(create_private(&a_directory, b"image").is_err());
+        assert!(a_directory.is_dir());
+
+        let a_link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &a_link)?;
+        assert!(create_private(&a_link, b"image").is_err());
+        assert!(a_link.is_symlink());
+        Ok(())
+    }
+
+    #[test]
+    fn the_data_is_written_and_then_synced() -> TestResult {
+        let mut file = Recording::default();
+        write_durably(&mut file, b"image")?;
+        assert_eq!(file.calls, ["write", "sync"]);
+        assert_eq!(file.written, b"image");
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_that_fails_fails_the_write() {
+        let mut file = Recording {
+            sync_fails: true,
+            ..Recording::default()
+        };
+        let failed = write_durably(&mut file, b"image");
+        assert_eq!(
+            failed.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::Other)
+        );
+    }
+
+    fn under_a_permissive_umask<T>(run: impl FnOnce() -> T) -> T {
+        let permissive = nix::sys::stat::Mode::from_bits_truncate(0o022);
+        let before = nix::sys::stat::umask(permissive);
+        let out = run();
+        nix::sys::stat::umask(before);
+        out
+    }
+
+    #[test]
+    fn both_writers_create_the_file_private_and_sync_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let replaced = dir.path().join("state.json");
+        let created = dir.path().join("job.partial");
+        under_a_permissive_umask(|| {
+            write(&replaced, b"{}").and_then(|()| create_private(&created, b"image"))
+        })?;
+        for path in [&replaced, &created] {
+            let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, PRIVATE_MODE);
+        }
+        let seen = observed::under(dir.path());
+        assert_eq!(seen.len(), 2);
+        for written in seen {
+            assert_eq!(written.mode_at_creation, Some(PRIVATE_MODE), "{written:?}");
+            assert!(written.synced, "{written:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_writer_syncs_the_directory_it_wrote_into() -> TestResult {
+        let writers: [(&str, Writer); 3] = [
+            ("write", write),
+            ("write_committed", write_committed),
+            ("create_private", create_private),
+        ];
+        for (name, writer) in writers {
+            let dir = tempfile::tempdir()?;
+            assert_eq!(observed::directory_syncs(dir.path()), 0, "{name}");
+            writer(&dir.path().join("file"), b"data")?;
+            assert_eq!(observed::directory_syncs(dir.path()), 1, "{name}");
+        }
+        Ok(())
+    }
+
+    fn refused(_dir: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_synced_fails_a_committed_write_and_not_a_state_write(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state.json");
+        write_with(&state, b"{}", &refused)?;
+        assert_eq!(std::fs::read(&state)?, b"{}");
+
+        let committed = dir.path().join("backup.meta");
+        let failed = write_committed_with(&committed, b"meta", &refused);
+        assert_eq!(
+            failed.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(
+            std::fs::read(&committed)?,
+            b"meta",
+            "the rename had already happened when the directory sync failed"
+        );
+        assert_eq!(observed::directory_syncs(dir.path()), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_private_file_whose_directory_cannot_be_synced_is_removed_again() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let partial = dir.path().join("job.partial");
+        let failed = create_private_with(&partial, b"image", &refused);
+        assert_eq!(
+            failed.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    mod on_linux {
+        use super::super::{sync_directory, Durable};
+        use super::TestResult;
+
+        const NULL_DEVICE: &str = "/dev/null";
+        const NO_SYNC_ON_THE_NULL_DEVICE_REASON: &str = "Linux has no sync for the null \
+            device and answers one with EINVAL, so an error here shows that a file is made \
+            durable by asking the operating system and not by doing nothing";
+
+        #[test]
+        fn a_file_is_made_durable_by_the_operating_systems_sync() -> TestResult {
+            let mut cannot_be_synced = std::fs::OpenOptions::new().write(true).open(NULL_DEVICE)?;
+            assert_eq!(
+                cannot_be_synced.make_durable().err().map(|e| e.kind()),
+                Some(std::io::ErrorKind::InvalidInput),
+                "{NO_SYNC_ON_THE_NULL_DEVICE_REASON}"
+            );
+            let dir = tempfile::tempdir()?;
+            let mut can_be_synced = std::fs::File::create(dir.path().join("file"))?;
+            can_be_synced.make_durable()?;
+            Ok(())
+        }
+
+        #[test]
+        fn a_directory_is_synced_itself_and_not_only_opened() -> TestResult {
+            let opens_but_cannot_be_synced = std::path::Path::new(NULL_DEVICE);
+            assert_eq!(
+                sync_directory(opens_but_cannot_be_synced)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(std::io::ErrorKind::InvalidInput),
+                "{NO_SYNC_ON_THE_NULL_DEVICE_REASON}"
+            );
+            let dir = tempfile::tempdir()?;
+            sync_directory(dir.path())?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_write_that_cannot_replace_its_target_leaves_no_temporary_file() -> TestResult {
+        let writers: [Writer; 2] = [write, write_committed];
+        for writer in writers {
+            let dir = tempfile::tempdir()?;
+            let taken = dir.path().join("backup.meta");
+            std::fs::create_dir(&taken)?;
+            assert!(writer(&taken, b"{}").is_err());
+            let left: Vec<_> = std::fs::read_dir(dir.path())?
+                .map(|entry| entry.map(|e| e.file_name()))
+                .collect::<Result<_, _>>()?;
+            assert_eq!(left, ["backup.meta"]);
+            assert!(taken.is_dir());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn create_private_refuses_a_file_that_exists_and_leaves_it_alone() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("job.partial");
+        create_private(&path, b"first")?;
+        let again = create_private(&path, b"second");
+        assert_eq!(
+            again.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(std::fs::read(&path)?, b"first");
+        assert!(remove_if_present(&path));
+        assert!(
+            remove_if_present(&path),
+            "nothing there is also a clear path"
+        );
+        assert!(!path.exists());
+        assert!(
+            !remove_if_present(dir.path()),
+            "a directory is not removed, and the answer says the path is not clear"
+        );
+        assert!(dir.path().is_dir());
+        Ok(())
     }
 }

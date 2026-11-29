@@ -262,6 +262,7 @@ impl Daemon {
             gates: Arc::clone(&gates),
             transition: transition::TransitionBlockStore::new(&config.data_dir),
             approvals: approvals.clone(),
+            read_backoff: backup::wait_between_attempts,
         });
 
         let q = Arc::clone(&queue);
@@ -448,6 +449,7 @@ impl Daemon {
             gates: Arc::clone(&gates),
             transition: transition::TransitionBlockStore::new(&config.data_dir),
             approvals: approvals.clone(),
+            read_backoff: backup::wait_between_attempts,
         });
 
         let q = Arc::clone(&queue);
