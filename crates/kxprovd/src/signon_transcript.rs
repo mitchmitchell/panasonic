@@ -204,11 +204,16 @@ enum Piece {
 ///   withholds is written as a count, in place.
 ///
 /// The guard ends only when the client reports that the password was accepted. From
-/// then on reads are written in hex again with no filter: the PBX does not send the
-/// password after that, and filtering text a reader can predict would show which bytes
-/// the filter knows. No line the PBX sends ends the guard by itself, so nothing that
-/// arrives after a failed sign-on can end it. If no filter was supplied, reads after the
-/// announcement are lengths only.
+/// then on reads are written in hex again with no filter: filtering text a reader can
+/// predict would show which bytes the filter knows. No line the PBX sends ends the guard
+/// by itself, so nothing that arrives after a failed sign-on can end it. If no filter was
+/// supplied, reads after the announcement are lengths only.
+///
+/// Two known gaps are tracked in issue #138 until they are ruled on. An echo of the
+/// password that arrived after it was accepted would be written in clear: in the
+/// captures the PBX does not send one then, which is an observation and not a
+/// guarantee. And the filter passes a single byte of the password that has no
+/// neighbour from the password beside it.
 ///
 /// Between the sign-on reaching binary mode and the release starting, nothing is
 /// recorded: that traffic is the session, not the sign-on. During the release of such a
@@ -1411,10 +1416,10 @@ mod tests {
         assert_eq!(transcript.capture_left(), None);
         transcript.tx(b"ignored\r\n");
         let left = transcript.capture_left().ok_or("no capture owed")?;
-        assert!(left <= LISTENS_FOR, "{LISTENS_FOR_AS_A_NUMBER_REASON}");
         assert!(
-            left > LISTENS_FOR - CLOCK_MARGIN,
-            "{LISTENS_FOR_AS_A_NUMBER_REASON}"
+            left <= LISTENS_FOR && left > LISTENS_FOR - CLOCK_MARGIN,
+            "{left:?} is left to listen straight after the password line, not {LISTENS_FOR:?}. \
+             {LISTENS_FOR_AS_A_NUMBER_REASON}"
         );
         transcript.password_sent = std::time::Instant::now().checked_sub(CAPTURE_AFTER_PASSWORD);
         assert_eq!(transcript.capture_left(), None);
