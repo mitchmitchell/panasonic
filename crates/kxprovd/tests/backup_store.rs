@@ -381,6 +381,29 @@ fn an_image_that_does_not_match_what_describes_it_is_not_saved() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_backup_whose_metadata_cannot_be_written_leaves_no_data_file() -> TestResult {
+    use sha2::{Digest, Sha256};
+    let fx = fixture()?;
+    let tail = simulator_header_tail()?;
+    for header_tail in [None, Some(&tail)] {
+        let image = image_from_wire(&db_marked(9)?, header_tail)?;
+        let id = hex::encode(Sha256::digest(&image.bytes))[..16].to_string();
+        let in_the_way = fx.store.dir().join(format!("{id}.meta"));
+        std::fs::create_dir(&in_the_way)?;
+
+        let saved = fx
+            .store
+            .save_verified(&image, &fx.goliath, None, OperationalMode::Testing);
+        assert!(matches!(saved, Err(BackupError::Io(_))), "{saved:?}");
+        assert!(with_extension(fx.store.dir(), WIRE_EXTENSION)?.is_empty());
+        assert!(with_extension(fx.store.dir(), DBH_EXTENSION)?.is_empty());
+        std::fs::remove_dir(&in_the_way)?;
+        assert!(fx.store.list()?.is_empty());
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn on_the_serial_transport_only_a_backup_with_a_header_supplies_one() -> TestResult {
