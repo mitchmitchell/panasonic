@@ -55,11 +55,21 @@ impl Sha256Sum {
         Self(Sha256::digest(bytes).into())
     }
 
-    /// Reads exactly 64 hex digits, in either case. Anything else is `None`.
-    pub fn from_hex(digits: &str) -> Option<Self> {
+    /// Reads exactly 64 hex digits, in either case.
+    ///
+    /// # Errors
+    ///
+    /// Why `digits` is not that: its length, or the first character that is not a hex
+    /// digit and where it is.
+    pub fn from_hex(digits: &str) -> Result<Self, hex::FromHexError> {
         let mut sum = [0u8; 32];
-        hex::decode_to_slice(digits, &mut sum).ok()?;
-        Some(Self(sum))
+        hex::decode_to_slice(digits, &mut sum)?;
+        Ok(Self(sum))
+    }
+
+    /// The 32 bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 }
 
@@ -365,14 +375,17 @@ fn read_within(from: impl Read, limit: usize) -> std::io::Result<Option<Vec<u8>>
     Ok((bytes.len() <= limit).then_some(bytes))
 }
 
-/// Opens a file for reading without waiting for anything: a FIFO with no writer is
-/// opened at once, where a plain open would wait for one.
+/// Opens a file for reading without waiting for anything, and without taking it as
+/// the controlling terminal. A FIFO with no writer is opened at once, where a plain
+/// open would wait for one; a terminal or serial line that was swapped in for the file
+/// does not become this process's terminal before the check on the open file refuses
+/// it.
 #[cfg(unix)]
 fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
         .open(path)
 }
 
@@ -623,9 +636,9 @@ fn meta_table(entry: &serde_json::Value) -> Result<TableDigest, MetaMismatch> {
         .get("sha256")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(lacks)?;
-    let sha256 = Sha256Sum::from_hex(digits).ok_or_else(|| {
+    let sha256 = Sha256Sum::from_hex(digits).map_err(|why| {
         MetaMismatch::Unreadable(format!(
-            "the sha256 of table {table:#04x} is not 64 hex digits"
+            "the sha256 of table {table:#04x} is not 64 hex digits: {why}"
         ))
     })?;
     Ok(TableDigest {
@@ -691,7 +704,7 @@ pub fn check_meta(verified: &Verified, named: &str, meta: &str) -> Result<MetaFo
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| unreadable("it has no sha256"))?;
     let file_sha256 = Sha256Sum::from_hex(file_sha256)
-        .ok_or_else(|| unreadable("its sha256 is not 64 hex digits"))?;
+        .map_err(|why| unreadable(&format!("its sha256 is not 64 hex digits: {why}")))?;
     if file_sha256 != verified.file_sha256 {
         return Err(MetaMismatch::FileHash);
     }

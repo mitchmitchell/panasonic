@@ -417,14 +417,23 @@ fn the_metadata_beside_a_backup_is_checked_against_it() -> TestResult {
 
     let one_short = sha256(&image).get(1..).ok_or("empty digest")?.to_string();
     let not_hex = format!("g{one_short}");
-    for not_a_digest in [one_short.as_str(), not_hex.as_str(), "", "0x"] {
+    for (not_a_digest, names) in [
+        (one_short.as_str(), ""),
+        (not_hex.as_str(), "'g'"),
+        ("", ""),
+        (not_hex.replace('g', "x").as_str(), "'x'"),
+    ] {
         meta(&serde_json::json!({"sha256": not_a_digest}).to_string())?;
         let output = verify(&path)?;
         assert_eq!(output.status.code(), Some(1), "{not_a_digest:?}");
+        let why = stderr(&output);
+        let why = why
+            .split_once(": its sha256 is not 64 hex digits: ")
+            .map(|(_, why)| why)
+            .ok_or("the file's hash is not named as the trouble")?;
         assert!(
-            stderr(&output).ends_with(": its sha256 is not 64 hex digits\n"),
-            "{}",
-            stderr(&output)
+            why.len() > 1 && why.contains(names),
+            "the reason is given, with the character that is not a hex digit: {why}"
         );
 
         let mut in_a_table: serde_json::Value = serde_json::from_str(&meta_json(&image, &tables))?;
@@ -443,7 +452,7 @@ fn the_metadata_beside_a_backup_is_checked_against_it() -> TestResult {
         assert_eq!(output.status.code(), Some(1), "{not_a_digest:?}");
         assert!(
             stderr(&output).ends_with(&format!(
-                ": the sha256 of table {CALLER_ID_NAMES:#04x} is not 64 hex digits\n"
+                ": the sha256 of table {CALLER_ID_NAMES:#04x} is not 64 hex digits: {why}"
             )),
             "{}",
             stderr(&output)
