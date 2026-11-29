@@ -1172,6 +1172,116 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_cut_at_the_longest_length_is_never_taken_for_a_known_line() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        let as_long_as_a_held_line_gets = vec![b'x'; 512];
+        let greeting_line = [as_long_as_a_held_line_gets.as_slice(), b"\r\n"].concat();
+        transcript.rx(&greeting_line);
+        password_sent(&mut transcript);
+        transcript.rx(&greeting_line);
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains(&format!(
+            "rx_part len=512 data=hex:{}\n",
+            super::hex(&as_long_as_a_held_line_gets)
+        )));
+        assert!(out.contains("rx_line len=2 data=hex:0d0a\n"));
+        assert!(!out.contains("same_as"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_blank_line_in_the_greeting_takes_no_number() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        transcript.rx(b"\r\nfirst\r\n\r\n\r\nsecond\r\n");
+        password_sent(&mut transcript);
+        transcript.rx(b"second\r\n\r\nfirst\r\n");
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let lines: Vec<&str> = records(&out)
+            .into_iter()
+            .filter(|record| record.starts_with("rx_"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "rx_line len=8 same_as=greeting:2",
+                "rx_line len=2 data=hex:0d0a",
+                "rx_line len=7 same_as=greeting:1",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_byte_the_filter_was_still_holding_is_written_when_the_listening_ends() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        transcript.rx(&[b"NG ".as_slice(), &SENTINEL[..1]].concat());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let whole = super::hex(&[b"NG ".as_slice(), &SENTINEL[..1]].concat());
+        assert!(
+            out.contains(&format!("rx_part len=4 data=hex:{whole}\n")),
+            "{out}"
+        );
+
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        let filler = vec![b'x'; 511];
+        transcript.rx(&[filler.as_slice(), &SENTINEL[..1]].concat());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains(&format!(
+            "rx_part len=512 data=hex:{}\n",
+            super::hex(&filler)
+        )));
+        assert!(
+            out.contains(&format!(
+                "rx_part len=0 data=hex:{}\n",
+                super::hex(&SENTINEL[..1])
+            )),
+            "{out}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_part_still_held_is_written_before_the_password_is_sent_again() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        transcript.rx(b"NG");
+        failed(&mut transcript);
+        transcript.note(&SignOnNote::DtrCycled { cycled: true });
+        password_sent(&mut transcript);
+        transcript.rx(&password_line());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let records = records(&out);
+        let part = records
+            .iter()
+            .position(|record| *record == "rx_part len=2 data=hex:4e47")
+            .ok_or("the held part is not in the record")?;
+        let announcements: Vec<usize> = records
+            .iter()
+            .enumerate()
+            .filter(|(_at, record)| record.starts_with("sending kind="))
+            .map(|(at, _record)| at)
+            .collect();
+        let &[first, second] = announcements.as_slice() else {
+            return Err("expected two password announcements".into());
+        };
+        assert!(first < part && part < second, "{out}");
+        assert!(out.contains(&echo_withheld()));
+        Ok(())
+    }
+
+    #[test]
     fn a_line_end_read_before_the_password_leaves_does_not_expose_a_later_echo() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
@@ -1287,8 +1397,8 @@ mod tests {
         assert_eq!(transcript.capture_left(), None);
         transcript.tx(b"ignored\r\n");
         let left = transcript.capture_left().ok_or("no capture owed")?;
-        assert!(left <= CAPTURE_AFTER_PASSWORD);
-        assert!(left > CAPTURE_AFTER_PASSWORD / 2);
+        assert!(left <= std::time::Duration::from_secs(15));
+        assert!(left > std::time::Duration::from_secs(14));
         transcript.password_sent = std::time::Instant::now().checked_sub(CAPTURE_AFTER_PASSWORD);
         assert_eq!(transcript.capture_left(), None);
         transcript.tx(b"ignored\r\n");

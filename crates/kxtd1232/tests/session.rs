@@ -27,6 +27,34 @@ fn test_crlf_only_after_xon() {
 }
 
 #[test]
+fn each_login_failure_is_logged_under_its_own_name() {
+    let named = [
+        (LoginFailure::Ng, "Ng"),
+        (LoginFailure::AnotherTerminal, "AnotherTerminal"),
+        (LoginFailure::PasswordRejected, "PasswordRejected"),
+        (LoginFailure::LineTooLong { max: 1 }, "LineTooLong"),
+        (LoginFailure::InvalidPassword, "InvalidPassword"),
+        (
+            LoginFailure::InvalidSignOn { field: "prompt" },
+            "InvalidSignOn",
+        ),
+        (LoginFailure::TooManyLines { max: 1 }, "TooManyLines"),
+        (LoginFailure::TimedOut { ms: 1 }, "TimedOut"),
+        (LoginFailure::NoXon, "NoXon"),
+        (LoginFailure::NoPrompt, "NoPrompt"),
+        (
+            LoginFailure::NoResponseAfterPassword,
+            "NoResponseAfterPassword",
+        ),
+        (LoginFailure::NoEchoOffReply, "NoEchoOffReply"),
+        (LoginFailure::NoProgramReply, "NoProgramReply"),
+    ];
+    for (failure, name) in &named {
+        assert_eq!(failure.kind(), *name, "{failure:?}");
+    }
+}
+
+#[test]
 fn test_failures() {
     let cases: [(&[u8], LoginFailure); 3] = [
         (b"NG\r\n", LoginFailure::Ng),
