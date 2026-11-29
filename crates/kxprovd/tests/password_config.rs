@@ -135,17 +135,23 @@ fn a_password_file_that_is_not_there_is_refused_by_name() -> TestResult {
     assert!(
         matches!(
             &refused,
-            ConfigError::PasswordUnreadable { path, kind: std::io::ErrorKind::NotFound }
+            ConfigError::PasswordUnreadable { path, source }
                 if *path == password_path(dir.path())
+                    && source.kind() == std::io::ErrorKind::NotFound
         ),
         "{refused:?}"
     );
+    let beneath = std::error::Error::source(&refused)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .ok_or("the io error beneath is lost")?;
+    assert_eq!(beneath.kind(), std::io::ErrorKind::NotFound);
     assert_eq!(
         refused.to_string(),
         format!(
-            "password file {}: it cannot be read (NotFound)",
+            "password file {}: it cannot be read: {beneath}",
             password_path(dir.path()).display()
-        )
+        ),
+        "the message gives the system's own reason"
     );
     Ok(())
 }

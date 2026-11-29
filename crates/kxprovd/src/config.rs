@@ -332,11 +332,13 @@ pub enum ConfigError {
     /// The password file is not text. Nothing of what it holds is in the error.
     #[error("password file {}: it is not text (UTF-8)", .path.display())]
     PasswordNotText { path: PathBuf },
-    /// The password file is not there or cannot be read.
-    #[error("password file {}: it cannot be read ({kind:?})", .path.display())]
+    /// The password file is not there or cannot be read. The error beneath says why,
+    /// and holds nothing of the file.
+    #[error("password file {}: it cannot be read: {source}", .path.display())]
     PasswordUnreadable {
         path: PathBuf,
-        kind: std::io::ErrorKind,
+        #[source]
+        source: std::io::Error,
     },
     /// The password path is a directory, a FIFO, a device or anything else that is not
     /// a regular file. It is refused before it is opened: reading one may never end.
@@ -371,9 +373,9 @@ struct LoadedPassword {
 /// bytes of text, holding a password a sign-on can send and at most one line end.
 fn load_password(path: &Path) -> Result<LoadedPassword, ConfigError> {
     use std::io::Read;
-    let unreadable = |error: std::io::Error| ConfigError::PasswordUnreadable {
+    let unreadable = |source: std::io::Error| ConfigError::PasswordUnreadable {
         path: path.to_path_buf(),
-        kind: error.kind(),
+        source,
     };
     if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
         return Err(ConfigError::PasswordNotAFile {

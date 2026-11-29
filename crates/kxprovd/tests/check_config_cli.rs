@@ -1,6 +1,8 @@
 //! `kxprovd --check-config`, and how the daemon's own arguments and exit statuses behave.
 //! Every run here ends by itself: none of them may start a daemon.
 
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -51,6 +53,11 @@ impl Etc {
 }
 
 fn kxprovd(args: &[&str], config: &Path) -> Result<Output, TestError> {
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    kxprovd_given(&args, config)
+}
+
+fn kxprovd_given(args: &[&OsStr], config: &Path) -> Result<Output, TestError> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kxprovd"))
         .args(args)
         .env("KXPROV_DAEMON_CONFIG", config)
@@ -169,6 +176,7 @@ fn an_argument_the_daemon_does_not_know_ends_it_and_starts_nothing() -> TestResu
         (vec!["--check-config", "now"], "unknown argument \"now\""),
         (vec!["--config"], "--config needs a path"),
         (vec!["--check-config", "--config"], "--config needs a path"),
+        (vec!["--config", "--check-config"], "--config needs a path"),
     ] {
         let output = kxprovd(&args, &etc.config())?;
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -180,6 +188,39 @@ fn an_argument_the_daemon_does_not_know_ends_it_and_starts_nothing() -> TestResu
         );
         assert!(!etc.root().exists(), "{args:?}: nothing was started");
     }
+    Ok(())
+}
+
+#[test]
+fn an_argument_or_a_config_path_that_is_not_utf8_is_handled_like_any_other() -> TestResult {
+    let etc = Etc::with_password_file("0000")?;
+    let not_utf8 = OsStr::from_bytes(b"--check-\xFFconfig");
+    let output = kxprovd_given(&[not_utf8], &etc.config())?;
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "an unknown argument, not a panic: {}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).starts_with("kxprovd: unknown argument "));
+    assert!(!etc.root().exists(), "nothing was started");
+
+    let mut name = b"kxprovd-".to_vec();
+    name.push(0xFF);
+    name.extend_from_slice(b".json");
+    let named_in_bytes = etc.dir.path().join(OsString::from_vec(name));
+    std::fs::copy(etc.config(), &named_in_bytes)?;
+    let output = kxprovd(&["--check-config"], &named_in_bytes)?;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the file the variable names is the one read, not the default: {}",
+        stderr(&output)
+    );
+    assert_eq!(
+        stdout(&output),
+        format!("config ok: {}\n{DIFFERS}: no\n", named_in_bytes.display())
+    );
     Ok(())
 }
 
