@@ -12,6 +12,15 @@
 - The real strings never go in this repo (clean room, decision 74). Tests and the simulator use placeholders.
 - `transport: "sim"` without `signon_path` keeps the library placeholders that the simulator speaks.
 
+## `password_path` (kxprovd.json)
+
+`password_path` points at a private file that holds the PBX password.
+
+- The file holds the password and at most one line end after it: LF, CR LF, or CR. That line end is taken off. Nothing else is: a space at either edge is part of the password, so the file must not hold a stray one.
+- A password is not empty and holds printable ASCII only (0x20–0x7E). `kxtd1232::session::check_password` is the one rule. The daemon applies it when it loads the file and refuses to start if the file does not pass; the sign-on applies it again before it cycles DTR or sends anything.
+- The error names the file and the rule. It never holds anything the file holds.
+- The password never goes in this repo, its issues or its logs.
+
 ## Sign-on sequence
 
 Every line the client sends ends with CR LF, the password line included. The unit keeps waiting for the LF, so a password line that ends with CR alone gets no reply at all (#125).

@@ -5,6 +5,7 @@ use kxprov_api::{
     goliath_dir, resolve_profile_data_dir, sim_passed_path, DAEMON_ETC_CONFIG, DAEMON_SOCKET,
     DATA_DIR, TOKENS_JSON,
 };
+use kxtd1232::error::LoginFailure;
 use kxtd1232::{SignOn, Timing, TimingConfigError};
 use kxtd1232_sim::SimPbx;
 #[cfg(feature = "test-util")]
@@ -324,6 +325,18 @@ pub enum ConfigError {
     SignOnWhitespace(&'static str),
     #[error("{key} must be a positive number of seconds, got {value}")]
     NotPositive { key: &'static str, value: i64 },
+    /// The password file does not hold a password a sign-on can send. Nothing of what
+    /// it holds is in the error.
+    #[error("password file {}: {rule}", .path.display())]
+    Password { path: PathBuf, rule: LoginFailure },
+}
+
+/// The password as its file holds it, without the line end that closes the file: one
+/// LF, one CR LF, or one CR. Nothing else is taken off, because a space at either edge
+/// is part of a password.
+fn password_in(file: &str) -> &str {
+    let without_lf = file.strip_suffix('\n').unwrap_or(file);
+    without_lf.strip_suffix('\r').unwrap_or(without_lf)
 }
 
 impl std::fmt::Debug for Config {
@@ -351,7 +364,12 @@ impl Config {
     pub fn load_from_etc(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let raw = std::fs::read(path.as_ref())?;
         let file: EtcConfigFile = serde_json::from_slice(&raw)?;
-        let password = std::fs::read_to_string(&file.password_path)?;
+        let password_file = std::fs::read_to_string(&file.password_path)?;
+        let password = password_in(&password_file);
+        kxtd1232::session::check_password(password).map_err(|rule| ConfigError::Password {
+            path: file.password_path.clone(),
+            rule,
+        })?;
         let transport = match file.transport {
             TransportKindWire::Sim => TransportKind::Sim,
             TransportKindWire::Serial => TransportKind::Serial,
@@ -388,7 +406,7 @@ impl Config {
             provision_root,
             data_dir,
             socket_path: file.socket_path,
-            password: password.trim().to_string(),
+            password: password.to_string(),
             gates: file.gates,
             peer_policy: PeerPolicy::new(gateway_uid, file.admin_uid),
             goliath_target,

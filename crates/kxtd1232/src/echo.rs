@@ -37,7 +37,9 @@ pub enum Scanned {
 /// Scans received bytes for any part of a password line. Its `Debug` shows nothing.
 ///
 /// XON, XOFF and NUL are passed on and do not separate the bytes around them, unless
-/// the password itself holds one. A byte that could still pair with the next byte to
+/// the password itself holds one. A sign-on refuses such a password
+/// ([`crate::session::check_password`]), so that case arises only when
+/// [`Self::new`] is called directly. A byte that could still pair with the next byte to
 /// arrive is held back until that byte arrives or [`Self::finish`] is called.
 #[derive(Clone)]
 pub struct EchoFilter {

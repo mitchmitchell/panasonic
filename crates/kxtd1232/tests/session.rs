@@ -55,6 +55,28 @@ fn a_password_holding_anything_but_printable_ascii_is_refused() {
 }
 
 #[test]
+fn the_rule_is_one_function_and_its_error_states_it_without_the_password() {
+    use kxtd1232::session::check_password;
+    for byte in 0x00u8..=0x7F {
+        let password = format!("a{}b", char::from(byte));
+        let sendable = (0x20..=0x7E).contains(&byte);
+        assert_eq!(check_password(&password).is_ok(), sendable, "{byte:#04x}");
+        assert_eq!(Login::new(&password).is_ok(), sendable, "{byte:#04x}");
+    }
+    let refused = Some(LoginFailure::InvalidPassword);
+    assert_eq!(check_password("").err(), refused);
+    assert_eq!(check_password("p\u{e4}ss").err(), refused);
+    assert!(
+        check_password(" a ").is_ok(),
+        "a space at either edge is part of the password"
+    );
+    assert_eq!(
+        LoginFailure::InvalidPassword.to_string(),
+        "invalid password: it must be non-empty printable ASCII (0x20-0x7E)"
+    );
+}
+
+#[test]
 fn test_failures() {
     let cases: [(&[u8], LoginFailure); 3] = [
         (b"NG\r\n", LoginFailure::Ng),

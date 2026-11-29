@@ -192,7 +192,10 @@ impl fmt::Display for LoginFailure {
             Self::AnotherTerminal => write!(f, "another terminal connected"),
             Self::PasswordRejected => write!(f, "password rejected"),
             Self::LineTooLong { max } => write!(f, "login line longer than {max} bytes"),
-            Self::InvalidPassword => write!(f, "invalid password"),
+            Self::InvalidPassword => write!(
+                f,
+                "invalid password: it must be non-empty printable ASCII (0x20-0x7E)"
+            ),
             Self::InvalidSignOn { field } => write!(
                 f,
                 "sign-on field {field} is empty or has surrounding whitespace"
