@@ -397,6 +397,22 @@ fn the_metadata_beside_a_backup_is_checked_against_it() -> TestResult {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains(&format!("differs for tables {CALLER_ID_NAMES:#04x}\n")));
 
+    let mut wrong_length: serde_json::Value = serde_json::from_str(&meta_json(&image, &tables))?;
+    let names = wrong_length
+        .get_mut("tables")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|listed| {
+            listed
+                .iter_mut()
+                .find(|entry| entry["table"] == u64::from(CALLER_ID_NAMES))
+        })
+        .ok_or("the names table is not listed")?;
+    names["bytes"] = serde_json::json!(1);
+    meta(&wrong_length.to_string())?;
+    let output = verify(&path)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains(&format!("differs for tables {CALLER_ID_NAMES:#04x}\n")));
+
     meta(&meta_json(b"another file", &tables))?;
     let output = verify(&path)?;
     assert_eq!(output.status.code(), Some(1));
