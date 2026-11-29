@@ -57,6 +57,8 @@ pub struct Config {
     pub totp_secret_path: Option<PathBuf>,
     pub timing: Timing,
     pub signon: SignOn,
+    /// Armed by `"signon_transcript": true`; the first serial session takes it.
+    pub signon_transcript: crate::signon_transcript::TranscriptSwitch,
     pub sim_pbx: Option<Arc<Mutex<SimPbx>>>,
     /// When set, the SMDR reader uses this transport instead of opening a new one (tests only).
     #[cfg(feature = "test-util")]
@@ -153,6 +155,8 @@ struct EtcConfigFile {
     #[serde(default)]
     signon_path: Option<PathBuf>,
     #[serde(default)]
+    signon_transcript: bool,
+    #[serde(default)]
     smdr: SmdrConfig,
 }
 
@@ -195,6 +199,9 @@ fn load_signon(path: &Path) -> Result<SignOn, ConfigError> {
     ] {
         if v.trim().is_empty() {
             return Err(ConfigError::SignOnEmpty(field));
+        }
+        if v.trim() != v.as_str() {
+            return Err(ConfigError::SignOnWhitespace(field));
         }
     }
     Ok(signon)
@@ -313,6 +320,8 @@ pub enum ConfigError {
     SignOnPermissions(String),
     #[error("signon file: {0} must not be empty")]
     SignOnEmpty(&'static str),
+    #[error("signon file: {0} must not start or end with whitespace")]
+    SignOnWhitespace(&'static str),
     #[error("{key} must be a positive number of seconds, got {value}")]
     NotPositive { key: &'static str, value: i64 },
 }
@@ -391,6 +400,9 @@ impl Config {
             totp_secret_path: file.totp_secret_path,
             timing,
             signon,
+            signon_transcript: crate::signon_transcript::TranscriptSwitch::new(
+                file.signon_transcript,
+            ),
             sim_pbx,
             #[cfg(feature = "test-util")]
             sim_smdr_transport: None,
@@ -424,6 +436,7 @@ impl Config {
             totp_secret_path: None,
             timing: Timing::default(),
             signon: SignOn::default(),
+            signon_transcript: crate::signon_transcript::TranscriptSwitch::default(),
             sim_pbx: Some(Arc::new(Mutex::new(SimPbx::default()))),
             #[cfg(feature = "test-util")]
             sim_smdr_transport: None,
@@ -460,6 +473,7 @@ impl Config {
             totp_secret_path: None,
             timing: Timing::default(),
             signon: SignOn::default(),
+            signon_transcript: crate::signon_transcript::TranscriptSwitch::default(),
             sim_pbx: Some(Arc::new(Mutex::new(SimPbx::default()))),
             #[cfg(feature = "test-util")]
             sim_smdr_transport: None,

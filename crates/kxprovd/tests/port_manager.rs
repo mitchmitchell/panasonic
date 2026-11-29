@@ -33,7 +33,7 @@ fn login(lease: &mut ProgrammingLease<SimTransport>) {
     lease.send(b"\r\n").unwrap();
     let signon = kxtd1232::SignOn::default();
     read_until(lease, signon.password_prompt.as_bytes());
-    lease.send(b"1234\r").unwrap();
+    lease.send(b"1234\r\n").unwrap();
     read_until(lease, signon.mode_start.as_bytes());
     lease.send(ECS_OF).unwrap();
     read_until(lease, b"OK");
@@ -400,13 +400,13 @@ fn release_after_the_password_but_before_ecs_of_sends_no_bye_and_drops_dtr() {
     lease.send(b"\r\n").unwrap();
     let signon = kxtd1232::SignOn::default();
     read_until(&mut lease, signon.password_prompt.as_bytes());
-    lease.send(b"1234\r").unwrap();
+    lease.send(b"1234\r\n").unwrap();
     read_until(&mut lease, signon.mode_start.as_bytes());
     assert_eq!(lease.session_mode(), SessionMode::SignedOut);
     lease.release().unwrap();
     assert_eq!(pm.mode(), PortMode::Smdr);
     let sent = pm.inspect_transport(|t| t.sent.clone()).unwrap();
-    assert!(sent.ends_with(b"1234\r"), "{sent:?}");
+    assert!(sent.ends_with(b"1234\r\n"), "{sent:?}");
     assert_eq!(position(&sent, BYE), None);
     assert_eq!(position(&sent, &END_BINARY), None);
 }

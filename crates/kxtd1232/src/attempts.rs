@@ -172,7 +172,12 @@ fn classify_after_xon(error: &Error) -> Basis {
             LoginFailure::PasswordRejected
             | LoginFailure::LineTooLong { .. }
             | LoginFailure::TooManyLines { .. }
-            | LoginFailure::TimedOut { .. },
+            | LoginFailure::TimedOut { .. }
+            | LoginFailure::NoXon
+            | LoginFailure::NoPrompt
+            | LoginFailure::NoResponseAfterPassword
+            | LoginFailure::NoEchoOffReply
+            | LoginFailure::NoProgramReply,
         )
         | Error::Timeout
         | Error::BusyTimeout
@@ -204,7 +209,12 @@ fn classify_login(failure: &LoginFailure, phase: Phase) -> Basis {
             Phase::SignOnBeforeXon => Basis::NoXon,
             Phase::SignOnAfterXon | Phase::Read => Basis::PasswordMaybeSent,
         },
-        LoginFailure::PasswordRejected => Basis::PasswordMaybeSent,
+        LoginFailure::NoXon => Basis::NoXon,
+        LoginFailure::PasswordRejected
+        | LoginFailure::NoPrompt
+        | LoginFailure::NoResponseAfterPassword
+        | LoginFailure::NoEchoOffReply
+        | LoginFailure::NoProgramReply => Basis::PasswordMaybeSent,
         LoginFailure::Ng | LoginFailure::AnotherTerminal => Basis::SessionRefused,
         LoginFailure::LineTooLong { .. } | LoginFailure::TooManyLines { .. } => Basis::UnknownReply,
         LoginFailure::InvalidPassword | LoginFailure::InvalidSignOn { .. } => Basis::BadConfig,
@@ -479,6 +489,27 @@ mod tests {
                 Error::Login(LoginFailure::TimedOut { ms: 30_000 }),
                 B::PasswordMaybeSent,
                 B::NoXon,
+            ),
+            (Error::Login(LoginFailure::NoXon), B::NoXon, B::NoXon),
+            (
+                Error::Login(LoginFailure::NoPrompt),
+                B::PasswordMaybeSent,
+                B::PasswordMaybeSent,
+            ),
+            (
+                Error::Login(LoginFailure::NoResponseAfterPassword),
+                B::PasswordMaybeSent,
+                B::PasswordMaybeSent,
+            ),
+            (
+                Error::Login(LoginFailure::NoEchoOffReply),
+                B::PasswordMaybeSent,
+                B::PasswordMaybeSent,
+            ),
+            (
+                Error::Login(LoginFailure::NoProgramReply),
+                B::PasswordMaybeSent,
+                B::PasswordMaybeSent,
             ),
             (
                 Error::Login(LoginFailure::PasswordRejected),

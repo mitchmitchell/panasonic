@@ -28,7 +28,7 @@ impl DtrSim {
 impl Transport for DtrSim {
     fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
         if let Some(pw) = self.1 {
-            if data.starts_with(pw.as_bytes()) && data.ends_with(b"\r") {
+            if data.starts_with(pw.as_bytes()) && data.ends_with(b"\r\n") {
                 self.2 = true;
             }
         }

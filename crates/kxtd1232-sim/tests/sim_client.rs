@@ -31,8 +31,8 @@ fn test_login_and_version() {
 fn test_login_sends_crlf_once_after_xon() {
     let c = client(Access::ReadOnly);
     let sent = &c.transport().sent;
-    assert!(sent.starts_with(b"\r\n0000\r"));
-    assert_eq!(sent.windows(2).filter(|w| w == b"\r\n").count(), 3); // CRLF, ECS OF, PRG
+    assert!(sent.starts_with(b"\r\n0000\r\nECS OF\r\n"));
+    assert_eq!(sent.windows(2).filter(|w| w == b"\r\n").count(), 4);
 }
 
 #[test]
