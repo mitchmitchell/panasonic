@@ -500,8 +500,8 @@ fn a_backup_whose_metadata_cannot_be_written_leaves_no_data_file() -> TestResult
 
 fn the_units_own(tail: &HeaderTail) -> HeaderTail {
     HeaderTail {
+        bytes: tail.bytes.map(|byte| !byte),
         source: HeaderSource::Unit,
-        ..*tail
     }
 }
 
@@ -548,10 +548,91 @@ fn on_the_serial_line_a_backup_made_with_the_simulators_header_counts_for_nothin
         "the newest backup with the unit's own header, not the newer simulator one"
     );
     assert_eq!(
-        fx.store.header_tail_from_backup(TransportKind::Sim)?.source,
-        HeaderSource::Simulator,
-        "on the simulator the newest header of either kind"
+        fx.store.header_tail_from_backup(TransportKind::Sim)?,
+        tail,
+        "on the simulator, the newest backup made on the simulator"
     );
+    Ok(())
+}
+
+#[test]
+fn on_the_simulator_a_backup_with_the_units_own_header_counts_for_nothing() -> TestResult {
+    let fx = fixture()?;
+    let tail = simulator_header_tail()?;
+    let units_own = the_units_own(&tail);
+    assert_ne!(units_own.bytes, tail.bytes);
+    let from_the_unit = save(
+        &fx,
+        &db_marked(1)?,
+        Some(&units_own),
+        OperationalMode::Testing,
+    )?;
+    assert_eq!(from_the_unit.header, BackupHeader::Unit);
+
+    for profile in [Profile::Prod, Profile::Sim] {
+        fx.store
+            .require_backup_for_write(profile, TransportKind::Serial)?;
+        assert!(
+            matches!(
+                fx.store
+                    .require_backup_for_write(profile, TransportKind::Sim),
+                Err(BackupError::NoSimulatorHeader)
+            ),
+            "{profile:?}"
+        );
+    }
+    assert!(matches!(
+        fx.store.header_tail_from_backup(TransportKind::Sim),
+        Err(BackupError::NoSimulatorHeader)
+    ));
+
+    let made_on_the_simulator = save(&fx, &db_marked(2)?, Some(&tail), OperationalMode::Testing)?;
+    assert_eq!(made_on_the_simulator.header, BackupHeader::Simulator);
+    save(
+        &fx,
+        &db_marked(3)?,
+        Some(&units_own),
+        OperationalMode::Testing,
+    )?;
+    save_headerless(&fx, 4)?;
+    for line in [TransportKind::Serial, TransportKind::Sim] {
+        fx.store.require_backup_for_write(Profile::Prod, line)?;
+    }
+    assert_eq!(
+        fx.store.header_tail_from_backup(TransportKind::Sim)?,
+        tail,
+        "the newest backup made on the simulator, not the newer one with the unit's header"
+    );
+    assert_eq!(
+        fx.store.header_tail_from_backup(TransportKind::Serial)?,
+        units_own
+    );
+    Ok(())
+}
+
+#[test]
+fn a_backup_taken_on_the_simulator_never_gets_the_units_header() -> TestResult {
+    let fx = fixture()?;
+    let port = device_arbiter(&fx.config);
+    let simulator = open(&fx.config, &port, "job-simulator")?;
+    let its_own = fx.store.pre_write_header_tail(&simulator)?;
+    assert_eq!(its_own.source, HeaderSource::Simulator);
+
+    let units_own = the_units_own(&its_own);
+    save(
+        &fx,
+        &db_marked(1)?,
+        Some(&units_own),
+        OperationalMode::Testing,
+    )?;
+    assert_eq!(
+        fx.store.pre_write_header_tail(&simulator)?,
+        its_own,
+        "with only a unit-headed backup in the store, the simulator still uses its own header"
+    );
+    assert_eq!(fx.store.backup_header_tail(&simulator)?, Some(its_own));
+    let taken_on_the_simulator = image_from_wire(&db_marked(2)?, Some(&its_own))?;
+    assert_eq!(taken_on_the_simulator.header, BackupHeader::Simulator);
     Ok(())
 }
 

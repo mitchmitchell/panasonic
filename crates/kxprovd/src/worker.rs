@@ -831,6 +831,51 @@ mod backup_job_tests {
     }
 
     #[tokio::test]
+    async fn a_backup_taken_on_the_simulator_is_the_simulators_whatever_header_is_in_the_store(
+    ) -> TestResult {
+        use crate::backup::{image_from_wire, HeaderSource, HeaderTail};
+        use crate::config::TransportKind;
+        use crate::dbh::{copy_header_tail_from_dbh, HEADER_TAIL_LEN};
+
+        let tmp = tempfile::tempdir()?;
+        let ctx = ctx(&tmp)?;
+        let units_own = HeaderTail {
+            bytes: [0xA5; HEADER_TAIL_LEN],
+            source: HeaderSource::Unit,
+        };
+        let from_the_unit = ctx.backups.save_verified(
+            &image_from_wire(&synthetic_db(), Some(&units_own))?,
+            &ctx.goliath,
+            None,
+            OperationalMode::Testing,
+        )?;
+        assert_eq!(from_the_unit.header, BackupHeader::Unit);
+
+        let outcome = run_backup(&ctx, "job-sim", OperationalMode::Testing).await;
+        assert!(matches!(outcome, JobOutcome::BackupNow(_)), "{outcome:?}");
+        let listed = ctx.backups.list()?;
+        let taken_on_the_simulator = listed
+            .iter()
+            .find(|meta| meta.id != from_the_unit.id)
+            .ok_or("the simulator backup is not listed")?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(taken_on_the_simulator.header, BackupHeader::Simulator);
+        let its_header = copy_header_tail_from_dbh(&std::fs::read(&taken_on_the_simulator.path)?)?;
+        assert_ne!(its_header, units_own.bytes);
+        assert_eq!(
+            ctx.backups.header_tail_from_backup(TransportKind::Serial)?,
+            units_own
+        );
+        assert_eq!(
+            ctx.backups
+                .header_tail_from_backup(TransportKind::Sim)?
+                .bytes,
+            its_header
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_nak_partway_through_a_table_is_retried_and_the_manifest_matches_the_simulator(
     ) -> TestResult {
         let tmp = tempfile::tempdir()?;

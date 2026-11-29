@@ -9,20 +9,24 @@ may then be used for.
 | | With a header | Headerless |
 |---|---|---|
 | File | `<id>.dbh` | `<id>.wire` |
-| `header` in `<id>.meta` | `simulator` or `unit`: whose header it is | `none` |
+| `header` in `<id>.meta` | `simulator` or `unit`: whose header and whose tables | `none` |
 | Can the switch to Production read its caller-ID digest | Yes | Yes |
 
 Every backup with a header records whose header it has. Metadata written before that
 was recorded reads as `simulator`: until now a backup could only be taken through the
 simulator, so no earlier `.dbh` can hold a real unit's header.
 
-Which backup may supply a header, or stand as the backup a write needs, depends on the
-transport:
+A header is used only on the kind of line it came from. Which backup may supply a
+header, or stand as the backup a write needs, depends on the transport:
 
 | Transport | A header may come from | So a backup taken there is |
 |---|---|---|
-| Simulator | The newest backup with a header of either kind, else the simulator's own placeholder | A `.dbh` |
-| Serial | Only a backup with the unit's own header | A `.wire`, until such a backup exists |
+| Simulator | The newest backup made on the simulator, else the simulator's own placeholder. Never a backup with a unit's header | A `.dbh` recorded as `simulator` |
+| Serial | Only a backup with the unit's own header | A `.wire`, until such a backup exists; then a `.dbh` recorded as `unit` |
+
+So `unit` in the metadata always means both: the unit's own header, and tables read from
+the unit over the serial transport. A backup taken on the simulator is never recorded as
+`unit`, whatever else is in the directory.
 
 The daemon never makes up a header. No placeholder, zeros or simulator header is ever
 combined with tables read from a real unit, including a simulator header sitting in a
@@ -91,8 +95,9 @@ The off-site copy keeps the backup's file name, so a `.wire` backup is copied as
 
 `BackupStore::require_backup_for_write` needs a backup whose header may be used on the
 transport in question. When the only backups are headerless it refuses on every
-profile (`HeaderlessOnly`). On the serial transport it also refuses when the only
-headers are the simulator's (`NoUnitHeader`). `run_apply` checks it before it looks at
+profile (`HeaderlessOnly`). It also refuses when the only headers are from the other
+kind of line: the simulator's on the serial transport (`NoUnitHeader`), or a unit's on
+the simulator (`NoSimulatorHeader`). `run_apply` checks it before it looks at
 the plan. `header_tail_from_backup` and `pre_write_header_tail` skip the same backups,
 however recent they are.
 
