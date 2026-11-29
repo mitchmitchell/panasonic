@@ -4,4 +4,4 @@
 mod tiocmget;
 
 #[cfg(kxprovd_sys_has_tiocmget)]
-pub use tiocmget::read_cts;
+pub use tiocmget::{read_cts, read_modem_status, ModemStatus};

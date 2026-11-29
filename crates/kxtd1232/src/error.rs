@@ -145,12 +145,43 @@ pub enum LoginFailure {
     LineTooLong { max: usize },
     /// Password empty or contains CR/LF.
     InvalidPassword,
-    /// A sign-on pattern from configuration is empty.
+    /// A sign-on pattern from configuration is empty or has surrounding whitespace.
     InvalidSignOn { field: &'static str },
     /// More text lines than the cap before reaching binary mode.
     TooManyLines { max: usize },
     /// Login did not reach binary mode within the overall time limit.
     TimedOut { ms: u64 },
+    /// No XON after the DTR edge, and the single wake got no answer.
+    NoXon,
+    /// XON arrived but the password prompt did not.
+    NoPrompt,
+    /// The password line was sent and nothing came back.
+    NoResponseAfterPassword,
+    /// `ECS OF` was sent and its `OK` did not arrive.
+    NoEchoOffReply,
+    /// `PRG` was sent and its `OK` did not arrive.
+    NoProgramReply,
+}
+
+impl LoginFailure {
+    /// The variant name, for logs that must not carry reply text.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Ng => "Ng",
+            Self::AnotherTerminal => "AnotherTerminal",
+            Self::PasswordRejected => "PasswordRejected",
+            Self::LineTooLong { .. } => "LineTooLong",
+            Self::InvalidPassword => "InvalidPassword",
+            Self::InvalidSignOn { .. } => "InvalidSignOn",
+            Self::TooManyLines { .. } => "TooManyLines",
+            Self::TimedOut { .. } => "TimedOut",
+            Self::NoXon => "NoXon",
+            Self::NoPrompt => "NoPrompt",
+            Self::NoResponseAfterPassword => "NoResponseAfterPassword",
+            Self::NoEchoOffReply => "NoEchoOffReply",
+            Self::NoProgramReply => "NoProgramReply",
+        }
+    }
 }
 
 impl fmt::Display for LoginFailure {
@@ -161,9 +192,17 @@ impl fmt::Display for LoginFailure {
             Self::PasswordRejected => write!(f, "password rejected"),
             Self::LineTooLong { max } => write!(f, "login line longer than {max} bytes"),
             Self::InvalidPassword => write!(f, "invalid password"),
-            Self::InvalidSignOn { field } => write!(f, "sign-on field {field} is empty"),
+            Self::InvalidSignOn { field } => write!(
+                f,
+                "sign-on field {field} is empty or has surrounding whitespace"
+            ),
             Self::TooManyLines { max } => write!(f, "more than {max} login lines"),
             Self::TimedOut { ms } => write!(f, "login not finished within {ms} ms"),
+            Self::NoXon => write!(f, "no XON after the DTR edge"),
+            Self::NoPrompt => write!(f, "no password prompt after XON"),
+            Self::NoResponseAfterPassword => write!(f, "no reply after the password line"),
+            Self::NoEchoOffReply => write!(f, "no OK after ECS OF"),
+            Self::NoProgramReply => write!(f, "no OK after PRG"),
         }
     }
 }
@@ -508,5 +547,57 @@ impl From<NotAllowed> for Error {
 impl From<FieldError> for Error {
     fn from(e: FieldError) -> Self {
         Self::Field(e)
+    }
+}
+
+#[cfg(test)]
+mod login_failure_tests {
+    use super::LoginFailure;
+
+    /// One of every login failure. Nothing makes the compiler ask for a new variant
+    /// here, so a new variant has to be added by hand for the test below to see it.
+    fn every() -> [LoginFailure; 13] {
+        [
+            LoginFailure::Ng,
+            LoginFailure::AnotherTerminal,
+            LoginFailure::PasswordRejected,
+            LoginFailure::LineTooLong { max: 1 },
+            LoginFailure::InvalidPassword,
+            LoginFailure::InvalidSignOn { field: "prompt" },
+            LoginFailure::TooManyLines { max: 1 },
+            LoginFailure::TimedOut { ms: 1 },
+            LoginFailure::NoXon,
+            LoginFailure::NoPrompt,
+            LoginFailure::NoResponseAfterPassword,
+            LoginFailure::NoEchoOffReply,
+            LoginFailure::NoProgramReply,
+        ]
+    }
+
+    /// The variant's own name, taken from its `Debug` form: the text before any fields.
+    fn variant_name(failure: &LoginFailure) -> String {
+        let debug = format!("{failure:?}");
+        debug
+            .split([' ', '{', '('])
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn each_login_failure_is_logged_under_its_own_name() {
+        let mut names = Vec::new();
+        for failure in every() {
+            assert_eq!(
+                failure.kind(),
+                variant_name(&failure),
+                "{failure:?} is logged under another variant's name"
+            );
+            names.push(failure.kind());
+        }
+        let listed = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), listed, "two failures share a name: {names:?}");
     }
 }

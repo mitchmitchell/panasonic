@@ -3,6 +3,7 @@
     reason = "a failed test setup step should panic the test"
 )]
 
+use kxtd1232::error::LoginFailure;
 use kxtd1232::frame::Access;
 use kxtd1232::session::{Login, LoginState, XON};
 use kxtd1232::{Client, Error, LineLevel, ModemLines, SignOn, Timing, Transport, TransportError};
@@ -80,7 +81,7 @@ impl Transport for ScriptedPbx {
             b"\r\n" => self.answers_crlf.then(|| greeting(false)),
             b"ECS OF\r\n" => Some(b"ECS OF\r\nOK\r\n".to_vec()),
             b"PRG\r\n" => Some(b"OK\r\n".to_vec()),
-            d if d.ends_with(b"\r") => Some(format!("{MODE_START}\r\n").into_bytes()),
+            d if d.ends_with(b"\r\n") => Some(format!("{MODE_START}\r\n").into_bytes()),
             _ => None,
         };
         if let Some(r) = reply {
@@ -138,7 +139,11 @@ fn line_that_is_not_silent_still_gets_a_dtr_cycle_first() {
     assert_eq!(c.transport().events[1], Event::Xon);
     assert_eq!(c.transport().dtr_cycles(), 1);
     assert_eq!(c.transport().crlfs(), 0);
-    assert_eq!(c.transport().now, 0);
+    let timing = Timing::default();
+    assert_eq!(
+        c.transport().now,
+        timing.xon_settle_ms + timing.prompt_settle_ms
+    );
 }
 
 #[test]
@@ -179,7 +184,10 @@ fn one_crlf_only_after_a_silent_dtr_cycle() {
 #[test]
 fn silent_line_gets_exactly_one_crlf_then_times_out_with_a_trace() {
     let mut c = client(ScriptedPbx::silent());
-    assert!(matches!(c.login(PASSWORD), Err(Error::Timeout)));
+    assert!(matches!(
+        c.login(PASSWORD),
+        Err(Error::Login(LoginFailure::NoXon))
+    ));
     assert_eq!(c.transport().dtr_cycles(), 1);
     assert_eq!(c.transport().crlfs(), 1);
     assert_eq!(c.transport().events.len(), 2);
@@ -192,11 +200,28 @@ fn silent_line_gets_exactly_one_crlf_then_times_out_with_a_trace() {
 }
 
 #[test]
+fn a_wake_answered_with_text_but_no_matching_prompt_is_no_prompt_not_no_xon() {
+    let mut t = ScriptedPbx::silent();
+    t.answers_crlf = true;
+    let mut c = Client::with(t, Access::ReadOnly, Timing::default());
+    assert!(matches!(
+        c.login(PASSWORD),
+        Err(Error::Login(LoginFailure::NoPrompt))
+    ));
+    let trace = c.login_trace().unwrap();
+    assert!(!trace.xon_seen && trace.wake_sent);
+    assert_eq!(trace.bytes_received, greeting(false).len());
+}
+
+#[test]
 fn no_crlf_when_the_transport_cannot_cycle_dtr() {
     let mut t = ScriptedPbx::silent();
     t.dtr_control = false;
     let mut c = client(t);
-    assert!(c.login(PASSWORD).is_err());
+    assert!(matches!(
+        c.login(PASSWORD),
+        Err(Error::Login(LoginFailure::NoXon))
+    ));
     assert!(c.transport().events.is_empty());
     let trace = c.login_trace().unwrap();
     assert!(!trace.dtr_cycled && !trace.wake_sent);
@@ -207,12 +232,13 @@ fn trace_counts_bytes_and_xon_when_the_prompt_never_matches() {
     let mut t = ScriptedPbx::silent();
     t.pending.push_back(greeting(true));
     let mut c = Client::with(t, Access::ReadOnly, Timing::default());
-    assert!(c.login(PASSWORD).is_err());
-    assert!(!c
-        .transport()
-        .events
-        .iter()
-        .any(|e| matches!(e, Event::Sent(d) if d.ends_with(format!("{PASSWORD}\r").as_bytes()))));
+    assert!(matches!(
+        c.login(PASSWORD),
+        Err(Error::Login(LoginFailure::NoPrompt))
+    ));
+    assert!(!c.transport().events.iter().any(
+        |e| matches!(e, Event::Sent(d) if d.windows(PASSWORD.len()).any(|w| w == PASSWORD.as_bytes()))
+    ));
     let trace = c.login_trace().unwrap();
     assert_eq!(trace.bytes_received, greeting(true).len());
     assert!(trace.xon_seen && trace.dtr_cycled && !trace.wake_sent);

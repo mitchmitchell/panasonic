@@ -2,9 +2,10 @@
 //! supplies bytes and the time, so the same rules run under the simulator (virtual time)
 //! and, later, under the daemon's serial port.
 
+use crate::echo::EchoFilter;
 use crate::error::{Error, FrameError, LoginFailure, Op, UnackedReason, UnackedWrite};
 use crate::frame::{self, Access, Cmd, Encoder, Reply, ReplyKind};
-use crate::session::{Login, LoginState};
+use crate::session::{Login, LoginSend, LoginState, Seen, SendKind, StateKind, XOFF, XON};
 use crate::signon::SignOn;
 use crate::tables;
 
@@ -48,6 +49,56 @@ pub trait Transport {
     fn modem_lines(&mut self) -> ModemLines {
         ModemLines::default()
     }
+    /// Sign-on progress, for a transport that keeps a diagnostic record. The default
+    /// drops it.
+    fn signon_note(&mut self, _note: SignOnNote) {}
+    /// Given just before the password line leaves. A transport that records received
+    /// bytes must pass every later one through this filter and record only what it
+    /// passes on. The default drops it.
+    fn signon_echo_filter(&mut self, _filter: EchoFilter) {}
+}
+
+/// What moved a sign-on from one state to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Trigger {
+    /// Received bytes the state machine consumed.
+    Seen(Seen),
+    /// The wait for XON ran out and the single wake was sent.
+    WakeDue,
+    /// The wait for this state's reply ran out.
+    Silence,
+    /// The overall login time limit ran out.
+    Deadline,
+}
+
+impl Trigger {
+    /// A short name for records and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Seen(seen) => seen.name(),
+            Self::WakeDue => "wake_due",
+            Self::Silence => "silence",
+            Self::Deadline => "deadline",
+        }
+    }
+}
+
+/// Sign-on progress for a diagnostic record. It never carries sent bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SignOnNote {
+    /// The DTR cycle that starts the sign-on returned; `cycled` is false when the
+    /// transport cannot drive DTR.
+    DtrCycled { cycled: bool },
+    /// One step of the state machine. `from` equals `to` for a line that changed nothing.
+    Step {
+        from: LoginState,
+        to: LoginState,
+        by: Trigger,
+    },
+    /// The next send, announced after its settle wait and before any byte leaves.
+    Sending { kind: SendKind, len: usize },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -83,6 +134,20 @@ pub struct LoginTrace {
     pub dtr_cycled: bool,
     pub wake_sent: bool,
     pub lines: ModemLines,
+    /// The last state the sign-on was waiting in: where it failed, or `Binary`.
+    pub reached: StateKind,
+}
+
+fn silence_failure(state: StateKind, answered: bool) -> Option<LoginFailure> {
+    match state {
+        StateKind::WaitXon => Some(LoginFailure::NoXon),
+        StateKind::WaitPrompt if answered => Some(LoginFailure::NoPrompt),
+        StateKind::WaitPrompt => Some(LoginFailure::NoXon),
+        StateKind::WaitEia => Some(LoginFailure::NoResponseAfterPassword),
+        StateKind::WaitEcsOk => Some(LoginFailure::NoEchoOffReply),
+        StateKind::WaitPrgOk => Some(LoginFailure::NoProgramReply),
+        StateKind::Binary | StateKind::Failed => None,
+    }
 }
 
 /// Minimum post-reply turnaround margin (Tester #2: 0 ms with high baud shrinks cutoff).
@@ -119,6 +184,19 @@ pub struct Timing {
     /// Upper bound for a single serial [`Transport::send`] (daemon maps to line I/O).
     pub send_bound_ms: u64,
     pub wake_interval_ms: u64,
+    /// Wait between XON and the CR LF that answers it. The reference tools waited
+    /// 5 to 188 ms.
+    pub xon_settle_ms: u64,
+    /// Wait between the password prompt and the password line. The reference tools
+    /// waited 25 to 63 ms.
+    pub prompt_settle_ms: u64,
+    /// Longest wait for the password prompt after the CR LF.
+    pub prompt_timeout_ms: u64,
+    /// Longest wait for the mode-start line after the password line. It is long so
+    /// that a sign-on record shows what the PBX does in the 15 s after the password.
+    pub mode_start_timeout_ms: u64,
+    /// Longest wait for the `OK` after `ECS OF` and after `PRG`.
+    pub command_ok_timeout_ms: u64,
 }
 
 /// Shortest reply frame (an ack), for the post-send cutoff.
@@ -184,6 +262,11 @@ impl Default for Timing {
             reply_guard_ms: MIN_REPLY_GUARD_MS,
             send_bound_ms: 5_000,
             wake_interval_ms: 1_500,
+            xon_settle_ms: 5,
+            prompt_settle_ms: 25,
+            prompt_timeout_ms: 5_000,
+            mode_start_timeout_ms: 15_000,
+            command_ok_timeout_ms: 5_000,
         }
     }
 }
@@ -243,6 +326,7 @@ pub struct Client<T: Transport> {
     needs_drain: bool,
     signon: SignOn,
     login_trace: Option<LoginTrace>,
+    signon_xoff: bool,
 }
 
 impl<T: Transport> Client<T> {
@@ -263,6 +347,7 @@ impl<T: Transport> Client<T> {
             needs_drain: false,
             signon: SignOn::default(),
             login_trace: None,
+            signon_xoff: false,
         }
     }
 
@@ -378,41 +463,152 @@ impl<T: Transport> Client<T> {
             TransportError::NothingWritten(s) => Error::LinkDown(s),
         })?;
         trace.dtr_cycled = cycled;
+        self.t.signon_note(SignOnNote::DtrCycled { cycled });
+        self.signon_xoff = false;
         let mut wake_due = cycled;
+        let mut pending: Option<LoginSend> = None;
         while !sm.state().is_terminal() {
-            let elapsed = self.t.now_ms().saturating_sub(start);
-            if elapsed >= limit {
-                return Err(Error::Login(LoginFailure::TimedOut { ms: limit }));
+            let from = sm.state().clone();
+            trace.reached = from.kind();
+            if let Some(step) = sm.step() {
+                self.note_step(from, sm.state(), Trigger::Seen(step.seen));
+                if let Some(send) = step.send {
+                    let early = self.settle(self.settle_ms(send.kind()))?;
+                    self.signon_received(&mut sm, trace, &early);
+                    pending = Some(send);
+                }
+                continue;
             }
-            let can_wake = sm.wake_pending() && wake_due;
-            let wait = if can_wake {
-                self.timing.wake_interval_ms
-            } else {
-                self.timing.reply_timeout_ms
-            };
-            let data = match self.recv(wait.min(limit - elapsed)) {
-                Ok(d) => d,
-                Err(Error::Timeout) if can_wake => {
-                    let out = sm.wake();
-                    self.send(&out)?;
-                    trace.wake_sent = true;
-                    wake_due = false;
+            if !self.signon_xoff {
+                if let Some(send) = pending.take() {
+                    self.signon_send(&mut sm, send.kind(), send.bytes())?;
                     continue;
                 }
-                Err(e) => return Err(e),
+            }
+            let elapsed = self.t.now_ms().saturating_sub(start);
+            if elapsed >= limit {
+                return Err(self.signon_failed(from, LoginFailure::TimedOut { ms: limit }));
+            }
+            let can_wake = sm.wake_pending() && wake_due;
+            let left = limit - elapsed;
+            let wait = if pending.is_some() {
+                self.timing.reply_timeout_ms
+            } else {
+                self.signon_wait(&from, can_wake)
             };
-            trace.bytes_received += data.len();
-            let out = sm.feed(&data);
-            trace.xon_seen |= data.contains(&crate::session::XON);
-            if !out.is_empty() {
-                self.send(&out)?;
+            match self.recv(wait.min(left)) {
+                Ok(data) => self.signon_received(&mut sm, trace, &data),
+                Err(Error::Timeout) if can_wake => {
+                    let wake = sm.wake();
+                    self.note_step(from, sm.state(), Trigger::WakeDue);
+                    self.signon_send(&mut sm, SendKind::Wake, &wake)?;
+                    trace.wake_sent = true;
+                    wake_due = false;
+                }
+                Err(Error::Timeout) if wait >= left => {
+                    return Err(self.signon_failed(from, LoginFailure::TimedOut { ms: limit }));
+                }
+                Err(Error::Timeout) => {
+                    let answered = trace.xon_seen || trace.bytes_received > 0;
+                    let failure = if pending.is_some() {
+                        LoginFailure::NoXon
+                    } else {
+                        silence_failure(from.kind(), answered)
+                            .unwrap_or(LoginFailure::TimedOut { ms: limit })
+                    };
+                    return Err(self.signon_failed(from, failure));
+                }
+                Err(e) => return Err(e),
             }
         }
         match sm.state() {
             LoginState::Failed(f) => Err(Error::Login(f.clone())),
             _ => {
+                trace.reached = sm.state().kind();
                 self.state = self.resume.take().unwrap_or(SessionState::Binary);
                 Ok(())
+            }
+        }
+    }
+
+    fn signon_wait(&self, state: &LoginState, can_wake: bool) -> u64 {
+        match state {
+            LoginState::WaitXon if can_wake => self.timing.wake_interval_ms,
+            LoginState::WaitPrompt => self.timing.prompt_timeout_ms,
+            LoginState::WaitEia => self.timing.mode_start_timeout_ms,
+            LoginState::WaitEcsOk | LoginState::WaitPrgOk => self.timing.command_ok_timeout_ms,
+            LoginState::WaitXon | LoginState::Binary | LoginState::Failed(_) => {
+                self.timing.reply_timeout_ms
+            }
+        }
+    }
+
+    fn signon_received(&mut self, sm: &mut Login, trace: &mut LoginTrace, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        for byte in data {
+            match *byte {
+                XOFF => self.signon_xoff = true,
+                XON => self.signon_xoff = false,
+                _ => {}
+            }
+        }
+        trace.bytes_received += data.len();
+        trace.xon_seen |= data.contains(&XON);
+        sm.push(data);
+    }
+
+    fn note_step(&mut self, from: LoginState, to: &LoginState, by: Trigger) {
+        self.t.signon_note(SignOnNote::Step {
+            from,
+            to: to.clone(),
+            by,
+        });
+    }
+
+    fn signon_failed(&mut self, from: LoginState, failure: LoginFailure) -> Error {
+        let by = match failure {
+            LoginFailure::TimedOut { .. } => Trigger::Deadline,
+            _ => Trigger::Silence,
+        };
+        self.note_step(from, &LoginState::Failed(failure.clone()), by);
+        Error::Login(failure)
+    }
+
+    fn settle_ms(&self, kind: SendKind) -> u64 {
+        match kind {
+            SendKind::LineStart => self.timing.xon_settle_ms,
+            SendKind::Password => self.timing.prompt_settle_ms,
+            SendKind::Wake | SendKind::EchoOff | SendKind::Program => 0,
+        }
+    }
+
+    fn signon_send(&mut self, sm: &mut Login, kind: SendKind, bytes: &[u8]) -> Result<(), Error> {
+        self.t.signon_note(SignOnNote::Sending {
+            kind,
+            len: bytes.len(),
+        });
+        if kind == SendKind::Password {
+            self.t.signon_echo_filter(EchoFilter::new(bytes));
+        }
+        self.send(bytes)?;
+        sm.sent();
+        Ok(())
+    }
+
+    fn settle(&mut self, ms: u64) -> Result<Vec<u8>, Error> {
+        let mut early = Vec::new();
+        let end = self.t.now_ms().saturating_add(ms);
+        loop {
+            let now = self.t.now_ms();
+            if now >= end {
+                return Ok(early);
+            }
+            match self.recv(end - now) {
+                Ok(data) => early.extend(data),
+                Err(Error::Timeout) => return Ok(early),
+                Err(e) => return Err(e),
             }
         }
     }
