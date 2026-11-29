@@ -7,7 +7,9 @@ use kxprov_api::{
 };
 use kxtd1232::{SignOn, Timing, TimingConfigError};
 use kxtd1232_sim::SimPbx;
-use serde::Deserialize;
+#[cfg(feature = "test-util")]
+use kxtd1232_sim::SimTransport;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -56,7 +58,61 @@ pub struct Config {
     pub timing: Timing,
     pub signon: SignOn,
     pub sim_pbx: Option<Arc<Mutex<SimPbx>>>,
+    /// When set, the SMDR reader uses this transport instead of opening a new one (tests only).
+    #[cfg(feature = "test-util")]
+    pub sim_smdr_transport: Option<Arc<Mutex<SimTransport>>>,
     pub tokens_path: PathBuf,
+    pub smdr: SmdrConfig,
+    /// S7 thresholds, parsed once from `smdr` at load so the daemon never holds an unusable value.
+    pub smdr_health: crate::smdr_health::HealthConfig,
+}
+
+/// Call-log settings, `"smdr": { "enabled": false }` in the daemon config. Absent means on.
+///
+/// Thresholds are whole seconds and must be positive. [`Config::load_from_etc`] parses them
+/// into [`Config::smdr_health`] and rejects anything else, naming the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmdrConfig {
+    pub enabled: bool,
+    /// Seconds without any received byte, in Smdr mode, before a line-silence alert. Default 86400.
+    pub silence_alert_after: i64,
+    /// Seconds CTS must stay low to raise, and high to clear, a CTS-low alert. Default 30.
+    pub cts_low_alert_after: i64,
+    /// Alert on CTS low. Default false (opt-in); off still reports CTS in `smdr_status`, never alerting.
+    pub cts_monitor: bool,
+}
+
+pub const DEFAULT_SILENCE_ALERT_AFTER_SECS: i64 = 86_400;
+pub const DEFAULT_CTS_LOW_ALERT_AFTER_SECS: i64 = 30;
+
+impl Default for SmdrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            silence_alert_after: DEFAULT_SILENCE_ALERT_AFTER_SECS,
+            cts_low_alert_after: DEFAULT_CTS_LOW_ALERT_AFTER_SECS,
+            cts_monitor: false,
+        }
+    }
+}
+
+impl SmdrConfig {
+    /// Parses the S7 thresholds; the only place they are checked.
+    pub fn health(&self) -> Result<crate::smdr_health::HealthConfig, ConfigError> {
+        Ok(crate::smdr_health::HealthConfig {
+            silence_after: positive("smdr.silence_alert_after", self.silence_alert_after)?,
+            cts_low_after: positive("smdr.cts_low_alert_after", self.cts_low_alert_after)?,
+            cts_monitor: self.cts_monitor,
+        })
+    }
+}
+
+fn positive(key: &'static str, secs: i64) -> Result<std::time::Duration, ConfigError> {
+    match u64::try_from(secs) {
+        Ok(s) if s > 0 => Ok(std::time::Duration::from_secs(s)),
+        _non_positive => Err(ConfigError::NotPositive { key, value: secs }),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +152,8 @@ struct EtcConfigFile {
     reply_guard_ms: Option<u64>,
     #[serde(default)]
     signon_path: Option<PathBuf>,
+    #[serde(default)]
+    smdr: SmdrConfig,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +266,12 @@ fn default_daemon_socket_group() -> String {
     "kxprovision".into()
 }
 
+/// Gateway peer UID lookup is Unix-only; non-Unix builds ignore the configured name.
+#[cfg(not(unix))]
+fn gateway_uid_non_unix(_user_name: &str) -> Result<u32, ConfigError> {
+    Err(ConfigError::Missing)
+}
+
 fn resolve_gateway_uid(explicit: Option<u32>, user_name: &str) -> Result<u32, ConfigError> {
     if let Some(uid) = explicit {
         return Ok(uid);
@@ -221,8 +285,7 @@ fn resolve_gateway_uid(explicit: Option<u32>, user_name: &str) -> Result<u32, Co
     }
     #[cfg(not(unix))]
     {
-        let _ = user_name;
-        Err(ConfigError::Missing)
+        gateway_uid_non_unix(user_name)
     }
 }
 
@@ -250,6 +313,8 @@ pub enum ConfigError {
     SignOnPermissions(String),
     #[error("signon file: {0} must not be empty")]
     SignOnEmpty(&'static str),
+    #[error("{key} must be a positive number of seconds, got {value}")]
+    NotPositive { key: &'static str, value: i64 },
 }
 
 impl std::fmt::Debug for Config {
@@ -327,7 +392,11 @@ impl Config {
             timing,
             signon,
             sim_pbx,
+            #[cfg(feature = "test-util")]
+            sim_smdr_transport: None,
             tokens_path: file.tokens_path,
+            smdr_health: file.smdr.health()?,
+            smdr: file.smdr,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -356,7 +425,11 @@ impl Config {
             timing: Timing::default(),
             signon: SignOn::default(),
             sim_pbx: Some(Arc::new(Mutex::new(SimPbx::default()))),
+            #[cfg(feature = "test-util")]
+            sim_smdr_transport: None,
             tokens_path: data_dir.join("tokens.json"),
+            smdr: SmdrConfig::default(),
+            smdr_health: crate::smdr_health::HealthConfig::default(),
         }
     }
 
@@ -388,7 +461,11 @@ impl Config {
             timing: Timing::default(),
             signon: SignOn::default(),
             sim_pbx: Some(Arc::new(Mutex::new(SimPbx::default()))),
+            #[cfg(feature = "test-util")]
+            sim_smdr_transport: None,
             tokens_path: data_dir.join("tokens.json"),
+            smdr: SmdrConfig::default(),
+            smdr_health: crate::smdr_health::HealthConfig::default(),
         }
     }
 }

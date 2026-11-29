@@ -74,7 +74,11 @@ impl Transport for AnyTransport {
 pub fn device_arbiter(config: &Config) -> Arc<DeviceArbiter> {
     Arc::new(PortManager::new(
         (),
-        LeaseJournal::new(config.data_dir.join("port-lease.jsonl")),
+        LeaseJournal::new(
+            config
+                .data_dir
+                .join(crate::port::journal::LEASE_JOURNAL_NAME),
+        ),
         DEFAULT_MAX_LEASE_WAITERS,
     ))
 }
@@ -88,6 +92,8 @@ pub fn open(config: &Config, port: &DeviceArbiter, job_id: &str) -> Result<AnyTr
                     .sim_pbx
                     .clone()
                     .ok_or_else(|| "sim transport requires sim_pbx".to_string())?;
+                #[cfg(feature = "test-util")]
+                crate::test_util::record_sim_open_holder(job_id);
                 Ok(AnyTransport::Sim(Box::new(SimTransportBridge::new(pbx))))
             }
             #[cfg(not(feature = "inprocess-sim"))]

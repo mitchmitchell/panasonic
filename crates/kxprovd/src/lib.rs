@@ -10,6 +10,7 @@ pub mod backup;
 pub mod config;
 pub mod dbh;
 pub mod deadline;
+pub mod discard;
 pub mod epoch_store;
 pub mod gates;
 pub mod goliath;
@@ -22,9 +23,15 @@ pub mod peer;
 pub mod plan_live;
 pub mod plan_store;
 pub mod port;
+/// The lease journal file format, readable without reaching the port itself.
+pub use port::journal as lease_journal;
 pub mod queue;
 pub mod rate_limit;
 pub mod sim_mark;
+pub mod smdr_api;
+pub mod smdr_bus;
+pub mod smdr_health;
+pub mod smdr_loop;
 pub mod smdr_reader;
 pub mod smdr_store;
 #[cfg(feature = "test-util")]
@@ -104,7 +111,7 @@ fn prepare_daemon_unix_socket(
         .set_nonblocking(true)
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
     if let Err(e) = set_daemon_socket_permissions(socket_path, group_name) {
-        let _ = std::fs::remove_file(socket_path);
+        crate::discard::remove_file_best_effort(socket_path);
         return Err(e);
     }
     Ok(std_listener)
@@ -139,7 +146,10 @@ fn spawn_daemon_thread(
             let listener = match tokio_listener_from_prepared(prepared_socket) {
                 Ok(l) => l,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(format!("tokio listener: {e}")));
+                    crate::discard::daemon_ready_send_failure(
+                        &ready_tx,
+                        format!("tokio listener: {e}"),
+                    );
                     return;
                 }
             };
@@ -151,7 +161,9 @@ fn spawn_daemon_thread(
                 worker::run_worker(job_rx, worker_ctx, q, tokens_worker),
                 api::serve(listener, api_state),
             );
-            let _ = serve_res;
+            if let Err(e) = serve_res {
+                tracing::error!(error = %e, "api serve loop exited with error");
+            }
         });
     });
     match ready_rx.recv_timeout(DAEMON_STARTUP_TIMEOUT) {
@@ -167,9 +179,16 @@ fn spawn_daemon_thread(
 pub struct Daemon {
     _process_lock: lock::ProcessLock,
     _thread: std::thread::JoinHandle<()>,
+    _smdr_reader: Option<smdr_loop::SmdrReaderTask>,
+    smdr: Arc<smdr_bus::SmdrLive>,
 }
 
 impl Daemon {
+    /// Live call-log bus the API serves `smdr_subscribe` and `smdr_status` from.
+    pub fn smdr_live(&self) -> Arc<smdr_bus::SmdrLive> {
+        Arc::clone(&self.smdr)
+    }
+
     fn load_tokens(
         config: &Config,
     ) -> Result<TokenStore, Box<dyn std::error::Error + Send + Sync>> {
@@ -210,7 +229,9 @@ impl Daemon {
             &config.provision_root,
             config.profile,
         );
-        let _ = sim_mark::SimMarkStore::new(&config.provision_root).clear_if_stale();
+        crate::discard::sim_mark_clear_stale_on_boot(&sim_mark::SimMarkStore::new(
+            &config.provision_root,
+        ));
         let profile = Arc::new(RwLock::new(mode.load_profile()));
 
         let (job_tx, job_rx) = mpsc::channel(32);
@@ -243,9 +264,13 @@ impl Daemon {
         });
 
         let q = Arc::clone(&queue);
+        let smdr = Arc::new(smdr_bus::SmdrLive::new());
+        let smdr_reader =
+            smdr_loop::SmdrReaderTask::spawn(config.clone(), Arc::clone(&port), Arc::clone(&smdr));
         let api_state = Arc::new(ApiState {
             config: config.clone(),
             port,
+            smdr: Arc::clone(&smdr),
             profile: Arc::clone(&profile),
             transport_label,
             gates,
@@ -267,7 +292,7 @@ impl Daemon {
         let thread = match spawn_daemon_thread(prepared_socket, job_rx, worker_ctx, q, api_state) {
             Ok(t) => t,
             Err(e) => {
-                let _ = std::fs::remove_file(&socket_path);
+                crate::discard::remove_file_best_effort(&socket_path);
                 return Err(e);
             }
         };
@@ -275,6 +300,8 @@ impl Daemon {
         Ok(Self {
             _process_lock: process_lock,
             _thread: thread,
+            _smdr_reader: Some(smdr_reader),
+            smdr,
         })
     }
 
@@ -388,7 +415,9 @@ impl Daemon {
             &config.provision_root,
             config.profile,
         );
-        let _ = sim_mark::SimMarkStore::new(&config.provision_root).clear_if_stale();
+        crate::discard::sim_mark_clear_stale_on_boot(&sim_mark::SimMarkStore::new(
+            &config.provision_root,
+        ));
         let profile = Arc::new(RwLock::new(mode.load_profile()));
 
         let (job_tx, job_rx) = mpsc::channel(32);
@@ -421,9 +450,13 @@ impl Daemon {
         });
 
         let q = Arc::clone(&queue);
+        let smdr = Arc::new(smdr_bus::SmdrLive::new());
+        let smdr_reader =
+            smdr_loop::SmdrReaderTask::spawn(config.clone(), Arc::clone(&port), Arc::clone(&smdr));
         let api_state = Arc::new(ApiState {
             config: config.clone(),
             port,
+            smdr: Arc::clone(&smdr),
             profile: Arc::clone(&profile),
             transport_label,
             gates,
@@ -445,7 +478,7 @@ impl Daemon {
         let thread = match spawn_daemon_thread(prepared_socket, job_rx, worker_ctx, q, api_state) {
             Ok(t) => t,
             Err(e) => {
-                let _ = std::fs::remove_file(&socket_path);
+                crate::discard::remove_file_best_effort(&socket_path);
                 return Err(e);
             }
         };
@@ -453,6 +486,8 @@ impl Daemon {
         Ok(Self {
             _process_lock: process_lock,
             _thread: thread,
+            _smdr_reader: Some(smdr_reader),
+            smdr,
         })
     }
 }

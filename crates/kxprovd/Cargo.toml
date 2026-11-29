@@ -27,6 +27,7 @@ test-util = [
 
 [dependencies]
 kxprov-api = { path = "../kxprov-api" }
+kxprovd-sys = { path = "../kxprovd-sys" }
 kxtd1232 = { path = "../kxtd1232" }
 kxtd1232-sim = { path = "../kxtd1232-sim" }
 serde = { version = "1", features = ["derive"] }
@@ -46,6 +47,8 @@ chrono-tz = "0.10"
 rusqlite = { version = "0.37", features = ["bundled"] }
 
 [dev-dependencies]
+nix = { version = "0.29", features = ["inotify"] }
+rustix = { version = "1.1", features = ["param"] }
 tempfile = "3"
 kxprov = { path = "../kxprov" }
 serial_test = "3"
@@ -53,6 +56,14 @@ trybuild = "1"
 
 [[test]]
 name = "leased_release_order_pty"
+required-features = ["test-util"]
+
+[[test]]
+name = "smdr_health"
+required-features = ["test-util"]
+
+[[test]]
+name = "smdr_reader_loop"
 required-features = ["test-util"]
 
 [[test]]
@@ -65,6 +76,10 @@ required-features = ["test-util"]
 
 [[test]]
 name = "f1_v28_v29"
+required-features = ["test-util"]
+
+[[test]]
+name = "lease_holder_ids"
 required-features = ["test-util"]
 
 [[test]]
@@ -105,4 +120,8 @@ required-features = ["test-util"]
 
 [[test]]
 name = "smdr_store_daemon"
+required-features = ["test-util"]
+
+[[test]]
+name = "smdr_privacy_logs"
 required-features = ["test-util"]

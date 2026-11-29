@@ -13,6 +13,8 @@
 //! - An unacked, garbled, mismatched or NAKed write is never resent: the session holds
 //!   `end_binary` until a drain-then-re-read verify (and any rollback) finishes.
 
+pub mod attempts;
+pub mod changes;
 pub mod client;
 pub mod error;
 pub mod fields;
@@ -23,6 +25,7 @@ pub mod signon;
 pub mod smdr;
 pub mod tables;
 
+pub use changes::{Change, ChangeList};
 pub use client::{
     Client, LineLevel, LinkDownError, LoginTrace, ModemLines, SessionState, Timing,
     TimingConfigError, Transport, TransportError, VerifyOutcome, MAX_LINK_BAUD, MIN_REPLY_GUARD_MS,

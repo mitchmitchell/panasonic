@@ -136,6 +136,14 @@ pub(crate) fn open_exclusive(
     Ok(port)
 }
 
+impl Drop for SmdrDevice {
+    fn drop(&mut self) {
+        if let Err(e) = rustix::termios::ioctl_tiocnxcl(&*self.file) {
+            tracing::error!(error = %e, "clearing TIOCEXCL on the SMDR close failed");
+        }
+    }
+}
+
 impl SmdrDevice {
     pub(crate) fn open(path: &Path, options: SmdrLineOptions) -> Result<Self, DeviceError> {
         match open_exclusive(path, Access::ReadOnly, Exclusion::Own, options)? {
@@ -147,6 +155,10 @@ impl SmdrDevice {
     fn access_mode_is_read_only(&self) -> Result<bool, Errno> {
         let fl = nix::fcntl::fcntl(self.file.as_raw_fd(), nix::fcntl::FcntlArg::F_GETFL)?;
         Ok(fl & nix::libc::O_ACCMODE == nix::libc::O_RDONLY)
+    }
+
+    pub(crate) fn read_modem_cts(&self) -> Result<bool, std::io::Error> {
+        read_modem_cts(&self.file)
     }
 }
 
@@ -402,6 +414,17 @@ impl SmdrDeviceHandle {
     pub fn access_mode_is_read_only(&self) -> Result<bool, Errno> {
         self.lock().access_mode_is_read_only()
     }
+
+    /// CTS line level from `TIOCMGET` on this listen-only handle. Never sets modem bits.
+    #[cfg(target_os = "linux")]
+    pub fn read_modem_cts(&self) -> Result<bool, std::io::Error> {
+        self.lock().read_modem_cts()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_modem_cts(file: &File) -> Result<bool, std::io::Error> {
+    kxprovd_sys::read_cts(file)
 }
 
 impl SmdrSource for SmdrDeviceHandle {
@@ -425,6 +448,13 @@ impl SmdrDeviceHandle {
         now: std::time::Instant,
         timeout_ms: u64,
     ) -> Result<Vec<u8>, TransportError> {
+        #[cfg(all(feature = "test-util", target_os = "linux"))]
+        if crate::test_util::take_serial_force_link_down() {
+            return Err(TransportError::LinkDown(kxtd1232::LinkDownError {
+                detail: "armed serial link-down for regression tests".into(),
+                bytes_sent: None,
+            }));
+        }
         let deadline = crate::deadline::recv_deadline(now, timeout_ms);
         loop {
             let remaining = crate::deadline::remaining(deadline, std::time::Instant::now());

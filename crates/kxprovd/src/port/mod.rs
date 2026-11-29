@@ -414,6 +414,37 @@ impl<T: LeaseLine> PortManager<T> {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn read_smdr_modem_cts(&self) -> Option<Result<bool, std::io::Error>> {
+        if self.shared.leased.load(Ordering::SeqCst) {
+            return None;
+        }
+        let slot = self
+            .shared
+            .device
+            .lock()
+            .unwrap_or_else(recover_from_poison);
+        let smdr = slot.as_ref()?;
+        let device = smdr.lock().unwrap_or_else(recover_from_poison);
+        Some(device.read_modem_cts())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-util"))]
+    pub fn test_clear_smdr_device(&self) {
+        self.clear_smdr_device();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_smdr_device(&self) {
+        *self
+            .shared
+            .device
+            .lock()
+            .unwrap_or_else(recover_from_poison) = None;
+        #[cfg(feature = "test-util")]
+        crate::test_util::record_smdr_device_clear();
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn open_smdr_device(
         &self,
         path: &std::path::Path,
