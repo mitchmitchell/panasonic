@@ -139,7 +139,7 @@ fn check_shape(at: usize, change: &Change) -> Result<(), ChangeError> {
         return Err(ChangeError::EmptySpan { at });
     }
     let size = spec.wire_bytes();
-    if !change.end().is_some_and(|end| end <= size) {
+    if change.end().is_none_or(|end| end > size) {
         return Err(ChangeError::SpanOutsideTable {
             at,
             table: change.table,
