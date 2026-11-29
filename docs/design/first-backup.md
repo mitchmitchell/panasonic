@@ -87,6 +87,40 @@ never from the image, so it is the same for a `.dbh` and a `.wire` backup of the
 tables, and the switch to Production may read it from a headerless Production backup.
 A caller-ID table that is missing or short is an error, not a digest of what is left.
 
+## Checking a backup: `kxprov backup verify`
+
+`kxprov backup verify <file> [--against <file>] [--strict]` checks a backup offline. It
+reads files only: it opens no transport and no socket.
+
+- It accepts a `.wire` image or a `.dbh` file. For a `.dbh` it skips the 256-byte
+  header unread, takes each table in file order, swaps the bytes of each word back to
+  wire order, and requires the second half of every table from 0x40 up to be all 0xFF.
+- It requires all 75 tables, each at its full wire length, and nothing after the last.
+- It prints one line per table (`0x24 <length> <sha256>`), then the file's kind,
+  length and SHA-256. It never prints a byte of a table's content.
+- If a `.meta` file sits beside the backup, the whole-file hash and every listed table
+  must match it.
+- A table that is all zeros is a warning, or an error with `--strict`.
+- With `--against`, the second file gets the same checks and the two table lists are
+  compared. Exit 0 if they are identical; otherwise the differing table ids are
+  listed and the exit code is 1. A `.dbh` and a `.wire` backup of the same tables
+  compare as identical.
+
+`kxtd1232::dbh_image` holds where the tables sit in a `.DBH` file, for the daemon's
+assembly and for this command.
+
+## A verified full backup
+
+A full backup counts as verified only when both of these hold:
+
+1. `kxprov backup verify` passes on it.
+2. A second `backup_now` taken straight afterwards has the same table list:
+   `kxprov backup verify A --against B` exits 0.
+
+A second backup of an unchanged unit has the same id and is the same file, so step 2
+is then satisfied by the daemon returning that id again. Any differing table must be
+explained and accepted by Architect before the backup counts as verified.
+
 ## How long a full backup takes
 
 At the default timing the client waits `quiet_ms` (500 ms) after every reply and
