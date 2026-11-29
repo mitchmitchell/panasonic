@@ -31,7 +31,7 @@ pub const BYE: &[u8] = b"BYE\r\n";
 pub const PRG: &[u8] = b"PRG\r\n";
 pub const ECS_OF: &[u8] = b"ECS OF\r\n";
 
-pub const DTR_LOW_PERIOD: Duration = Duration::from_millis(300);
+pub const DTR_LOW_PERIOD: Duration = Duration::from_millis(1_500);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -742,5 +742,215 @@ mod tests {
             has_ok_line,
         );
         assert!(got.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod signon_release_tests {
+    use super::{
+        end_session, recover_from_poison, DtrError, PortRelease, SessionMode, BYE, ECS_OF,
+        END_BINARY, END_BINARY_ACK, PRG,
+    };
+    use kxtd1232::error::LoginFailure;
+    use kxtd1232::frame::Access;
+    use kxtd1232::{Client, Error, SignOn, Timing, Transport, TransportError};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::time::Duration;
+
+    const PASSWORD: &str = "<FIXTURE_PW>";
+    const LINE_START: &[u8] = b"\r\n";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stops {
+        BeforeXon,
+        AfterXon,
+        AfterPassword,
+        AtNg,
+        AtInUse,
+        AtRePrompt,
+        AfterEcsOf,
+        AfterPrg,
+    }
+
+    struct Wire {
+        stops: Stops,
+        mode: SessionMode,
+        sent: Vec<Vec<u8>>,
+        queued: VecDeque<Vec<u8>>,
+        dtr_drops: usize,
+        now: u64,
+    }
+
+    #[derive(Clone)]
+    struct Line(Arc<Mutex<Wire>>);
+
+    fn text_line(text: &str) -> Vec<u8> {
+        format!("{text}\r\n").into_bytes()
+    }
+
+    impl Line {
+        fn new(stops: Stops) -> Self {
+            Self(Arc::new(Mutex::new(Wire {
+                stops,
+                mode: SessionMode::SignedOut,
+                sent: Vec::new(),
+                queued: VecDeque::new(),
+                dtr_drops: 0,
+                now: 0,
+            })))
+        }
+
+        fn wire(&self) -> MutexGuard<'_, Wire> {
+            self.0.lock().unwrap_or_else(recover_from_poison)
+        }
+    }
+
+    impl Wire {
+        fn answer(&self, data: &[u8]) -> Option<Vec<u8>> {
+            let signon = SignOn::default();
+            let greeting = || {
+                let mut greeting = text_line(&signon.banner);
+                greeting.extend(text_line(&signon.password_prompt));
+                greeting
+            };
+            if data == LINE_START {
+                return (!matches!(self.stops, Stops::BeforeXon | Stops::AfterXon)).then(greeting);
+            }
+            if data == ECS_OF {
+                return (self.stops != Stops::AfterEcsOf).then(|| b"ECS OF\r\nOK\r\n".to_vec());
+            }
+            if data == PRG {
+                return (self.stops != Stops::AfterPrg).then(|| b"OK\r\n".to_vec());
+            }
+            if data == END_BINARY {
+                return Some(END_BINARY_ACK.to_vec());
+            }
+            if data == BYE {
+                return Some(b"OK\r\n".to_vec());
+            }
+            match self.stops {
+                Stops::AfterPassword => None,
+                Stops::AtNg => Some(text_line("NG")),
+                Stops::AtInUse => Some(text_line(&signon.in_use)),
+                Stops::AtRePrompt => Some(text_line(&signon.password_prompt)),
+                _ => Some(text_line(&signon.mode_start)),
+            }
+        }
+    }
+
+    impl Transport for Line {
+        fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            let mut wire = self.wire();
+            wire.sent.push(data.to_vec());
+            wire.mode = wire.mode.after_send(data);
+            if let Some(reply) = wire.answer(data) {
+                wire.queued.push_back(reply);
+            }
+            Ok(())
+        }
+
+        fn recv(&mut self, timeout_ms: u64) -> Result<Vec<u8>, TransportError> {
+            let mut wire = self.wire();
+            match wire.queued.pop_front() {
+                Some(bytes) => Ok(bytes),
+                None => {
+                    wire.now += timeout_ms;
+                    Err(TransportError::Timeout)
+                }
+            }
+        }
+
+        fn now_ms(&mut self) -> u64 {
+            self.wire().now
+        }
+
+        fn cycle_dtr(&mut self) -> Result<bool, TransportError> {
+            let mut wire = self.wire();
+            if wire.stops != Stops::BeforeXon {
+                wire.queued.push_back(vec![kxtd1232::session::XON]);
+            }
+            Ok(true)
+        }
+    }
+
+    impl PortRelease for Line {
+        fn drop_dtr(&mut self) -> Result<(), DtrError> {
+            self.wire().dtr_drops += 1;
+            Ok(())
+        }
+    }
+
+    struct Released {
+        failure: Option<LoginFailure>,
+        mode: SessionMode,
+        sent_at_release: Vec<Vec<u8>>,
+        dtr_drops: usize,
+        release_ok: bool,
+    }
+
+    fn fail_then_release(stops: Stops) -> Released {
+        let mut line = Line::new(stops);
+        let mut client = Client::with(line.clone(), Access::ReadOnly, Timing::default());
+        let failure = match client.login(PASSWORD) {
+            Err(Error::Login(failure)) => Some(failure),
+            Ok(()) | Err(_) => None,
+        };
+        drop(client);
+        let (mode, sent_before) = {
+            let wire = line.wire();
+            (wire.mode, wire.sent.len())
+        };
+        let release_ok = end_session(&mut line, mode, Duration::from_millis(200)).is_ok();
+        let wire = line.wire();
+        Released {
+            failure,
+            mode,
+            sent_at_release: wire.sent[sent_before..].to_vec(),
+            dtr_drops: wire.dtr_drops,
+            release_ok,
+        }
+    }
+
+    #[test]
+    fn a_failure_before_mode_start_is_released_by_the_dtr_drop_alone() {
+        for (stops, failure) in [
+            (Stops::BeforeXon, LoginFailure::NoXon),
+            (Stops::AfterXon, LoginFailure::NoPrompt),
+            (Stops::AfterPassword, LoginFailure::NoResponseAfterPassword),
+            (Stops::AtNg, LoginFailure::Ng),
+            (Stops::AtInUse, LoginFailure::AnotherTerminal),
+            (Stops::AtRePrompt, LoginFailure::PasswordRejected),
+        ] {
+            let released = fail_then_release(stops);
+            assert_eq!(released.failure, Some(failure), "{stops:?}");
+            assert_eq!(released.mode, SessionMode::SignedOut, "{stops:?}");
+            assert!(released.sent_at_release.is_empty(), "{stops:?}");
+            assert_eq!(released.dtr_drops, 1, "{stops:?}");
+            assert!(released.release_ok, "{stops:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_after_ecs_of_is_released_by_bye_then_the_dtr_drop() {
+        let released = fail_then_release(Stops::AfterEcsOf);
+        assert_eq!(released.failure, Some(LoginFailure::NoEchoOffReply));
+        assert_eq!(released.mode, SessionMode::Text);
+        assert_eq!(released.sent_at_release, [BYE.to_vec()]);
+        assert_eq!(released.dtr_drops, 1);
+        assert!(released.release_ok);
+    }
+
+    #[test]
+    fn a_failure_after_prg_is_released_by_end_binary_bye_then_the_dtr_drop() {
+        let released = fail_then_release(Stops::AfterPrg);
+        assert_eq!(released.failure, Some(LoginFailure::NoProgramReply));
+        assert_eq!(released.mode, SessionMode::Binary);
+        assert_eq!(
+            released.sent_at_release,
+            [END_BINARY.to_vec(), BYE.to_vec()]
+        );
+        assert_eq!(released.dtr_drops, 1);
+        assert!(released.release_ok);
     }
 }

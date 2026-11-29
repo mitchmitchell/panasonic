@@ -8,17 +8,48 @@
 {"banner": "<BANNER>", "password_prompt": "<PROMPT>", "mode_start": "<MODE_START>", "in_use": "<IN_USE>"}
 ```
 
-- The daemon refuses to start if the file is missing, is readable by group or others (it must be `0600`), is not owned by the daemon user, has an empty `password_prompt`/`mode_start`/`in_use`, or has unknown keys.
+- The daemon refuses to start if the file is missing, is readable by group or others (it must be `0600`), is not owned by the daemon user, has an empty `password_prompt`/`mode_start`/`in_use`, has one of those three with leading or trailing whitespace, or has unknown keys.
 - The real strings never go in this repo (clean room, decision 74). Tests and the simulator use placeholders.
 - `transport: "sim"` without `signon_path` keeps the library placeholders that the simulator speaks.
+
+## Sign-on sequence
+
+Every line the client sends ends with CR LF, the password line included. The unit keeps waiting for the LF, so a password line that ends with CR alone gets no reply at all (#125).
+
+1. DTR drop and rise (see "DTR cycle is lease-gated").
+2. Wait for XON.
+3. Wait `xon_settle_ms`, then send one CR LF.
+4. Wait for the configured password prompt line.
+5. Wait `prompt_settle_ms`, then send the password and CR LF in a single write.
+6. Wait for the configured mode-start line, then send `ECS OF`, wait for `OK`, send `PRG`, wait for `OK`.
+
+The client never sends an empty CR LF at the password prompt. The unit answers one by sending the banner and the prompt again, and a second prompt after the password line reads as a rejected password.
+
+Each wait has its own limit in `Timing`, and each has its own failure, so the log says which step stalled:
+
+| Wait | `Timing` field | Default | Failure when it runs out |
+| --- | --- | --- | --- |
+| XON after the DTR edge | `wake_interval_ms`, then the single wake and `prompt_timeout_ms` | 1.5 s | `NoXon` |
+| Settle before the CR LF | `xon_settle_ms` | 5 ms | none |
+| Password prompt | `prompt_timeout_ms` | 5 s | `NoPrompt` |
+| Settle before the password line | `prompt_settle_ms` | 25 ms | none |
+| Mode-start line | `mode_start_timeout_ms` | 15 s | `NoResponseAfterPassword` |
+| `OK` after `ECS OF` | `command_ok_timeout_ms` | 5 s | `NoEchoOffReply` |
+| `OK` after `PRG` | `command_ok_timeout_ms` | 5 s | `NoProgramReply` |
+
+The other sign-on failures are replies, not silences: `Ng`, `AnotherTerminal` and `PasswordRejected`. `login_timeout_ms` (30 s) still bounds the whole sign-on and reports `TimedOut`. No sign-on failure is the generic `Error::Timeout`.
+
+The settle defaults are the low end of what the reference tools did (5 to 188 ms after XON, 25 to 63 ms after the prompt). The mode-start wait is 15 s so that a sign-on transcript shows what the unit does in the 15 s after the password line.
+
+A failure before the mode-start line leaves the session signed out, so release sends nothing and only drops DTR: text sent at the greeting or the password prompt would be read as a password line. A failure after `ECS OF` is released with `BYE`, and one after `PRG` with end-binary and `BYE`, each followed by the DTR drop.
 
 ## CR LF wake
 
 After XON, login sends the normal CR LF that is part of the sign-on flow. The wake is different: it is only for a line that stays silent.
 
-1. Every sign-on starts with a DTR drop (250 ms) and rise (spec §2.2 amendment 3), even if the line isn't silent. Input is flushed (tcflush TCIFLUSH) while DTR is still low, before the rise, so the `00` from the drop and any stale bytes are discarded but the XOFF/XON the PBX sends on the rise are kept, and the trace counts only this sign-on's bytes.
+1. Every sign-on starts with a DTR drop (1.5 s) and rise (spec §2.2 amendment 3), even if the line isn't silent. Input is flushed (tcflush TCIFLUSH) while DTR is still low, before the rise, so the `00` from the drop and any stale bytes are discarded but the XOFF/XON the PBX sends on the rise are kept, and the trace counts only this sign-on's bytes.
 2. The client then waits `wake_interval_ms` (1.5 s) for XON.
-3. If that fresh DTR edge brings no XON, it sends **one** unsolicited CR LF, then waits the normal reply timeout. It never sends another: an extra CR LF may count as an empty password attempt.
+3. If that fresh DTR edge brings no XON, it sends **one** unsolicited CR LF, then waits `prompt_timeout_ms`. It never sends another: an extra CR LF may count as an empty password attempt.
 
 A transport that can't drive DTR (`Transport::cycle_dtr` returns `false`) never sends the wake. Confirming this on the real unit is tracked in #62.
 
@@ -28,9 +59,10 @@ When login fails, `Client::login_trace` records:
 - bytes received;
 - whether XON arrived;
 - whether DTR was cycled and the wake sent;
+- the state the sign-on was waiting in when it ended (`reached`, logged as `login_state`);
 - DSR, CTS and DCD, each a `LineLevel`: `High`, `Low`, `ReadFailed` (the modem-line read returned an error) or `NotReported` (the transport doesn't report modem lines).
 
-kxprovd logs these as `login failed`, with the error's variant name (`error_kind`) instead of its text. The trace holds no sent bytes, so the password is never logged.
+kxprovd logs these as `login failed`, with the error's variant name (`error_kind`) instead of its text, the sign-on failure's variant name (`login_failure`, for example `NoResponseAfterPassword`), and whether this session is being recorded (`signon_transcript`). The trace holds no sent bytes, so the password is never logged.
 
 ## Port exclusivity
 
@@ -56,10 +88,27 @@ A failed job logs `job failed` with the job id, job kind, error code and the mes
 
 Only the leased device can cycle DTR, so every sign-on's cycle runs while SMDR is paused. The cycle sets B0 (DTR and RTS low), waits `DTR_LOW_PERIOD`, flushes input and restores 9600 with a readback, so bytes from before the rise are never read as a reply.
 
-Sign-on and release share one hold, `DTR_LOW_PERIOD` = 300 ms. That is the release hold the read-path spec records as supported (read-path-spec-v1 §3 step 3, PR #36). #57's separate 250 ms sign-on hold is gone.
+Sign-on and release share one hold, `DTR_LOW_PERIOD` = 1.5 s. The unit needs about 0.7 s to notice a DTR drop, so the earlier 300 ms hold could end before the unit had seen it (#125).
+
+Release still restores 9600 after the hold, which raises DTR again, so that SMDR resumes on a configured line. Whether release should leave DTR low instead, and let the SMDR resume raise it, is an open question on #125.
 
 If the input flush fails, the cycle returns `DtrError::Flush` without restoring the speed, so the line stays at B0 with DTR low. Sign-on fails with `LinkDown`. A failed release leaves the line hung up until the next open, which re-applies 9600.
 
-## Modem lines are not reported on serial yet
+## Modem lines
 
-The leased device has no safe TIOCMGET (the workspace forbids `unsafe`), so DSR, CTS and DCD read `NotReported` in the login trace. Tracked in https://github.com/mitchmitchell/panasonic/issues/69.
+The leased device reads DSR, CTS and DCD with TIOCMGET through `kxprovd-sys` (the only crate that may use `unsafe`). The login trace reports each as `High` or `Low`, or `ReadFailed` when the ioctl fails, as it does on a pseudo-terminal.
+
+## Sign-on transcript
+
+`"signon_transcript": true` in `kxprovd.json` arms one private record of a serial sign-on. It is for diagnosing a sign-on at the unit and is off by default.
+
+- The first serial session after the daemon starts takes it. Later sessions record nothing until the daemon is restarted with the flag still set.
+- The file is `signon-transcript-<nanoseconds>.log` in the profile data directory. It is created with mode `0600` from the moment it exists, and is synced when the sign-on ends and when the release ends.
+- It covers the sign-on and the release that follows: DTR low and high, the input flush, each state step with what triggered it, each send, each read, and DSR/CTS/DCD every 250 ms while the client waits. Timestamps are microseconds on a monotonic clock.
+- A send is recorded as its kind, its length and its line ending (`crlf`, `cr`, `lf` or `none`). No sent byte is ever written, so the password cannot be.
+- A read is recorded as its length and hex. From the moment the password line is announced until the first line end after it, or until the line has been quiet for 1 s, a read is recorded as its length only, so an echoed password is not written either.
+- Once the sign-on reaches binary mode, reads are recorded as lengths only, so table data is not written.
+- With a transcript, release listens for 2 s after the DTR drop instead of 1.5 s, and records what arrives.
+- If the file cannot be created or written, the session carries on unrecorded and the daemon logs a warning.
+
+The transcript holds the unit's real banner and prompts. It stays on the host: never commit it, attach it to an issue or paste it into a log. The daemon logs only its file name, never its contents, and no API returns it.

@@ -1,5 +1,6 @@
+use crate::signon_transcript::{SignOnTranscript, CAPTURE_AFTER_DTR_DROP, MODEM_POLL};
 use crate::smdr_reader::SmdrSource;
-use kxtd1232::{Transport, TransportError};
+use kxtd1232::{LineLevel, ModemLines, SignOnNote, Transport, TransportError};
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::termios::{self, BaudRate, ControlFlags, InputFlags, LocalFlags, SetArg, Termios};
@@ -502,6 +503,7 @@ pub struct ProgrammingLine {
     session: super::SessionMode,
     ended: bool,
     send_bound_ms: u64,
+    transcript: Option<SignOnTranscript>,
     #[cfg(feature = "test-util")]
     restore_readback_hook: Option<ReadbackHook>,
 }
@@ -537,9 +539,83 @@ impl ProgrammingLine {
             session: super::SessionMode::SignedOut,
             ended: false,
             send_bound_ms,
+            transcript: None,
             #[cfg(feature = "test-util")]
             restore_readback_hook: None,
         })
+    }
+
+    pub(crate) fn record_signon(&mut self, transcript: SignOnTranscript) {
+        self.transcript = Some(transcript);
+    }
+
+    pub(crate) fn signon_recorded(&self) -> bool {
+        self.transcript.is_some()
+    }
+
+    fn record(&mut self, what: &str) {
+        if let Some(transcript) = self.transcript.as_mut() {
+            transcript.event(what);
+        }
+    }
+
+    fn read_modem_lines(&self) -> ModemLines {
+        match kxprovd_sys::read_modem_status(self.file.file()) {
+            Ok(status) => ModemLines {
+                dsr: LineLevel::from_read::<()>(Ok(status.dsr)),
+                cts: LineLevel::from_read::<()>(Ok(status.cts)),
+                dcd: LineLevel::from_read::<()>(Ok(status.dcd)),
+            },
+            Err(_) => ModemLines {
+                dsr: LineLevel::ReadFailed,
+                cts: LineLevel::ReadFailed,
+                dcd: LineLevel::ReadFailed,
+            },
+        }
+    }
+
+    fn record_modem_lines_if_due(&mut self) {
+        if self
+            .transcript
+            .as_ref()
+            .is_some_and(SignOnTranscript::modem_poll_due)
+        {
+            let lines = self.read_modem_lines();
+            if let Some(transcript) = self.transcript.as_mut() {
+                transcript.modem(lines);
+            }
+        }
+    }
+
+    fn recv_once(&mut self, timeout_ms: u64) -> Result<Vec<u8>, TransportError> {
+        let mut reader: &File = self.file.file();
+        crate::transport::recv_with_poll(&mut reader, timeout_ms)
+    }
+
+    fn recv_recorded(&mut self, timeout_ms: u64) -> Result<Vec<u8>, TransportError> {
+        let deadline = crate::deadline::recv_deadline(std::time::Instant::now(), timeout_ms);
+        loop {
+            self.record_modem_lines_if_due();
+            let remaining = crate::deadline::remaining(deadline, std::time::Instant::now());
+            let slice = remaining.min(MODEM_POLL);
+            let slice_ms = u64::try_from(slice.as_millis()).unwrap_or(u64::MAX);
+            if slice_ms == 0 {
+                return Err(TransportError::Timeout);
+            }
+            match self.recv_once(slice_ms) {
+                Ok(bytes) => {
+                    if let Some(transcript) = self.transcript.as_mut() {
+                        transcript.rx(&bytes);
+                    }
+                    return Ok(bytes);
+                }
+                Err(TransportError::Timeout) => {}
+                Err(e) => {
+                    self.record("rx failed");
+                    return Err(e);
+                }
+            }
+        }
     }
 
     #[cfg(feature = "test-util")]
@@ -569,7 +645,21 @@ impl ProgrammingLine {
         self.ended = true;
         let mode = self.session;
         self.session = super::SessionMode::SignedOut;
-        super::end_session(self, mode, step_timeout)
+        self.record(match mode {
+            super::SessionMode::SignedOut => "release start session=signed_out",
+            super::SessionMode::Text => "release start session=text",
+            super::SessionMode::Binary => "release start session=binary",
+        });
+        let released = super::end_session(self, mode, step_timeout);
+        self.record(if released.is_ok() {
+            "release end ok=true"
+        } else {
+            "release end ok=false"
+        });
+        if let Some(transcript) = self.transcript.as_mut() {
+            transcript.sync();
+        }
+        released
     }
 
     fn hangup_flush_restore(&mut self) -> Result<(), super::DtrError> {
@@ -579,6 +669,9 @@ impl ProgrammingLine {
 
 pub(crate) trait HangupLine {
     fn hang_up(&mut self) -> Result<(), super::DtrError>;
+    fn hold_low(&mut self, period: std::time::Duration) {
+        std::thread::sleep(period);
+    }
     fn flush_input(&mut self) -> Result<(), super::DtrError>;
     fn restore_speed(&mut self) -> Result<(), super::DtrError>;
 }
@@ -588,7 +681,7 @@ pub(crate) fn hang_up_then_restore<L: HangupLine>(
     low_period: std::time::Duration,
 ) -> Result<(), super::DtrError> {
     line.hang_up()?;
-    std::thread::sleep(low_period);
+    line.hold_low(low_period);
     line.flush_input()?;
     line.restore_speed()
 }
@@ -599,12 +692,34 @@ impl HangupLine for ProgrammingLine {
         let mut t = termios::tcgetattr(fd).map_err(|e| super::DtrError::Hangup(e.to_string()))?;
         termios::cfsetspeed(&mut t, BaudRate::B0)
             .and_then(|()| termios::tcsetattr(fd, SetArg::TCSANOW, &t))
-            .map_err(|e| super::DtrError::Hangup(e.to_string()))
+            .map_err(|e| super::DtrError::Hangup(e.to_string()))?;
+        self.record("dtr low speed=b0");
+        Ok(())
+    }
+
+    fn hold_low(&mut self, period: std::time::Duration) {
+        if self.transcript.is_none() {
+            std::thread::sleep(period);
+            return;
+        }
+        let start = std::time::Instant::now();
+        loop {
+            let remaining = period.saturating_sub(start.elapsed());
+            let ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            let line_readable =
+                ms > 0 && matches!(self.recv_recorded(ms), Ok(_) | Err(TransportError::Timeout));
+            if !line_readable {
+                std::thread::sleep(period.saturating_sub(start.elapsed()));
+                return;
+            }
+        }
     }
 
     fn flush_input(&mut self) -> Result<(), super::DtrError> {
         termios::tcflush(self.file.file(), termios::FlushArg::TCIFLUSH)
-            .map_err(|e| super::DtrError::Flush(e.to_string()))
+            .map_err(|e| super::DtrError::Flush(e.to_string()))?;
+        self.record("input flushed");
+        Ok(())
     }
 
     fn restore_speed(&mut self) -> Result<(), super::DtrError> {
@@ -612,7 +727,9 @@ impl HangupLine for ProgrammingLine {
         let hook = self.restore_readback_hook.as_mut();
         #[cfg(not(feature = "test-util"))]
         let hook: Option<&mut ReadbackHook> = None;
-        restore_line_speed(self.file.file(), hook)
+        restore_line_speed(self.file.file(), hook)?;
+        self.record("dtr high speed=9600");
+        Ok(())
     }
 }
 
@@ -636,12 +753,30 @@ impl Transport for ProgrammingLine {
         if sent.is_ok() {
             self.session = self.session.after_send(data);
         }
+        match (&sent, self.transcript.as_mut()) {
+            (Ok(()), Some(transcript)) => transcript.tx(data),
+            (Err(_), Some(transcript)) => transcript.event("tx failed"),
+            (_, None) => {}
+        }
         sent
     }
 
     fn recv(&mut self, timeout_ms: u64) -> Result<Vec<u8>, TransportError> {
-        let mut reader: &File = self.file.file();
-        crate::transport::recv_with_poll(&mut reader, timeout_ms)
+        if self.transcript.is_some() {
+            self.recv_recorded(timeout_ms)
+        } else {
+            self.recv_once(timeout_ms)
+        }
+    }
+
+    fn modem_lines(&mut self) -> ModemLines {
+        self.read_modem_lines()
+    }
+
+    fn signon_note(&mut self, note: SignOnNote) {
+        if let Some(transcript) = self.transcript.as_mut() {
+            transcript.note(&note);
+        }
     }
 
     fn now_ms(&mut self) -> u64 {
@@ -663,7 +798,12 @@ impl Transport for ProgrammingLine {
 
 impl super::PortRelease for ProgrammingLine {
     fn drop_dtr(&mut self) -> Result<(), super::DtrError> {
-        self.hangup_flush_restore()
+        let low_period = if self.transcript.is_some() {
+            super::DTR_LOW_PERIOD.max(CAPTURE_AFTER_DTR_DROP)
+        } else {
+            super::DTR_LOW_PERIOD
+        };
+        hang_up_then_restore(self, low_period)
     }
 }
 
@@ -714,6 +854,14 @@ impl Transport for ProgrammingDevice<'_> {
     fn cycle_dtr(&mut self) -> Result<bool, TransportError> {
         self.line.cycle_dtr()
     }
+
+    fn modem_lines(&mut self) -> ModemLines {
+        self.line.modem_lines()
+    }
+
+    fn signon_note(&mut self, note: SignOnNote) {
+        self.line.signon_note(note);
+    }
 }
 
 impl super::PortRelease for ProgrammingDevice<'_> {
@@ -739,6 +887,15 @@ impl LeasedDevice {
 
     pub fn job_id(&self) -> &str {
         self.lease.job_id()
+    }
+
+    /// Records this session's sign-on and release in `transcript`.
+    pub fn record_signon(&mut self, transcript: SignOnTranscript) {
+        self.line.record_signon(transcript);
+    }
+
+    pub fn signon_recorded(&self) -> bool {
+        self.line.signon_recorded()
     }
 
     pub fn holds_own_flock(&self) -> bool {
@@ -772,6 +929,14 @@ impl Transport for LeasedDevice {
 
     fn cycle_dtr(&mut self) -> Result<bool, TransportError> {
         self.line.cycle_dtr()
+    }
+
+    fn modem_lines(&mut self) -> ModemLines {
+        self.line.modem_lines()
+    }
+
+    fn signon_note(&mut self, note: SignOnNote) {
+        self.line.signon_note(note);
     }
 }
 

@@ -26,6 +26,7 @@ pub mod port;
 pub use port::journal as lease_journal;
 pub mod queue;
 pub mod rate_limit;
+pub mod signon_transcript;
 pub mod sim_mark;
 pub mod smdr_api;
 pub mod smdr_bus;

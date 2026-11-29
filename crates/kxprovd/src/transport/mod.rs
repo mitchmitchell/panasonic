@@ -69,6 +69,34 @@ impl Transport for AnyTransport {
             Self::Serial(t) => t.modem_lines(),
         }
     }
+
+    fn signon_note(&mut self, note: kxtd1232::SignOnNote) {
+        match self {
+            #[cfg(feature = "inprocess-sim")]
+            Self::Sim(t) => t.as_mut().signon_note(note),
+            Self::Serial(t) => t.signon_note(note),
+        }
+    }
+}
+
+impl AnyTransport {
+    pub fn signon_recorded(&self) -> bool {
+        match self {
+            #[cfg(feature = "inprocess-sim")]
+            Self::Sim(_) => false,
+            Self::Serial(t) => serial_signon_recorded(t),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn serial_signon_recorded(transport: &SerialTransport) -> bool {
+    transport.signon_recorded()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn serial_signon_recorded(_transport: &SerialTransport) -> bool {
+    false
 }
 
 pub fn device_arbiter(config: &Config) -> Arc<DeviceArbiter> {
@@ -111,14 +139,29 @@ fn open_serial(
     port: &DeviceArbiter,
     job_id: &str,
 ) -> Result<AnyTransport, String> {
-    open_leased(
+    let mut line = open_leased(
         port,
         &config.serial_device,
         job_id,
         config.timing.link_baud,
         config.timing.send_bound_ms,
-    )
-    .map(|t| AnyTransport::Serial(Box::new(t)))
+    )?;
+    if config.signon_transcript.take() {
+        match crate::signon_transcript::SignOnTranscript::create(&config.data_dir) {
+            Ok(transcript) => {
+                tracing::warn!(
+                    file = transcript.file_name(),
+                    "recording this session's sign-on; the transcript is now off until the daemon restarts"
+                );
+                line.record_signon(transcript);
+            }
+            Err(e) => tracing::warn!(
+                error_kind = ?e.kind(),
+                "sign-on transcript could not be created; this session is not recorded"
+            ),
+        }
+    }
+    Ok(AnyTransport::Serial(Box::new(line)))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -133,8 +176,15 @@ fn open_serial(
 pub fn login(client: &mut Client<AnyTransport>, password: &str) -> Result<(), kxtd1232::Error> {
     let result = client.login(password);
     if let (Err(e), Some(t)) = (&result, client.login_trace()) {
+        let login_failure = match e {
+            kxtd1232::Error::Login(failure) => failure.kind(),
+            _ => "none",
+        };
         tracing::warn!(
             error_kind = e.kind(),
+            login_failure,
+            login_state = t.reached,
+            signon_transcript = client.transport().signon_recorded(),
             bytes_received = t.bytes_received,
             xon_seen = t.xon_seen,
             dtr_cycled = t.dtr_cycled,

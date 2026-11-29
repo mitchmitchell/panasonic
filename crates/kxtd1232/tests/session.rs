@@ -10,7 +10,7 @@ use kxtd1232::session::{Login, LoginState, MAX_LINE, XON};
 fn test_happy_path() {
     let mut l = Login::new("1234").unwrap();
     assert_eq!(l.feed(&[0x13, XON]), b"\r\n");
-    assert_eq!(l.feed(b"<SIGNON_BANNER>\r\nPassword:\r\n"), b"1234\r");
+    assert_eq!(l.feed(b"<SIGNON_BANNER>\r\nPassword:\r\n"), b"1234\r\n");
     assert_eq!(l.feed(b"<MODE_START>\r\n"), b"ECS OF\r\n");
     assert_eq!(l.feed(b"ECS OF\r\nOK\r\n"), b"PRG\r\n");
     assert_eq!(l.feed(b"OK\r\n"), b"");
@@ -110,7 +110,7 @@ fn test_signon_text_is_configurable() {
     l.feed(&[0x11]);
     // The default placeholder prompt is not this deployment's prompt.
     assert_eq!(l.feed(b"Password:\r\n"), b"");
-    assert_eq!(l.feed(b"<B>\r\n<P>\r\n"), b"1234\r");
+    assert_eq!(l.feed(b"<B>\r\n<P>\r\n"), b"1234\r\n");
     assert_eq!(l.feed(b"<M>\r\n"), b"ECS OF\r\n");
     let mut l = Login::with_signon("1234", s).unwrap();
     l.feed(&[0x11]);
@@ -191,4 +191,68 @@ fn test_signon_rejects_empty_in_use() {
         e,
         kxtd1232::error::LoginFailure::InvalidSignOn { field: "in_use" }
     );
+}
+
+#[test]
+fn test_signon_text_with_surrounding_whitespace_is_rejected() {
+    use kxtd1232::SignOn;
+    for (field, signon) in [
+        (
+            "password_prompt",
+            SignOn {
+                password_prompt: " Password:".into(),
+                ..SignOn::default()
+            },
+        ),
+        (
+            "mode_start",
+            SignOn {
+                mode_start: "<MODE_START>\r".into(),
+                ..SignOn::default()
+            },
+        ),
+        (
+            "in_use",
+            SignOn {
+                in_use: "<TERMINAL_IN_USE>\t".into(),
+                ..SignOn::default()
+            },
+        ),
+    ] {
+        assert_eq!(
+            Login::with_signon("1234", signon).unwrap_err(),
+            LoginFailure::InvalidSignOn { field }
+        );
+    }
+}
+
+#[test]
+fn test_step_yields_one_send_at_a_time_and_hides_the_password() {
+    use kxtd1232::session::{LineClass, Seen, SendKind};
+    let mut l = Login::new("s3cr3t").unwrap();
+    let mut greeting = vec![XON];
+    greeting.extend_from_slice(b"<SIGNON_BANNER>\r\nPassword:\r\n");
+    l.push(&greeting);
+    let first = l.step().unwrap();
+    assert_eq!(first.seen, Seen::Xon);
+    let line_start = first.send.unwrap();
+    assert_eq!(
+        (line_start.kind(), line_start.bytes()),
+        (SendKind::LineStart, b"\r\n".as_slice())
+    );
+    assert_eq!(l.state(), &LoginState::WaitPrompt);
+    let banner = l.step().unwrap();
+    assert_eq!(
+        (banner.seen, banner.send),
+        (Seen::Line(LineClass::Other), None)
+    );
+    let prompt = l.step().unwrap();
+    assert_eq!(prompt.seen, Seen::Line(LineClass::Prompt));
+    let password = prompt.send.unwrap();
+    assert_eq!(
+        (password.kind(), password.bytes()),
+        (SendKind::Password, b"s3cr3t\r\n".as_slice())
+    );
+    assert!(!format!("{password:?}").contains("s3cr3t"));
+    assert_eq!(l.step(), None);
 }

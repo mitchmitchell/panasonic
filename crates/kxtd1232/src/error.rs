@@ -145,12 +145,43 @@ pub enum LoginFailure {
     LineTooLong { max: usize },
     /// Password empty or contains CR/LF.
     InvalidPassword,
-    /// A sign-on pattern from configuration is empty.
+    /// A sign-on pattern from configuration is empty or has surrounding whitespace.
     InvalidSignOn { field: &'static str },
     /// More text lines than the cap before reaching binary mode.
     TooManyLines { max: usize },
     /// Login did not reach binary mode within the overall time limit.
     TimedOut { ms: u64 },
+    /// No XON after the DTR edge, and the single wake got no answer.
+    NoXon,
+    /// XON arrived but the password prompt did not.
+    NoPrompt,
+    /// The password line was sent and nothing came back.
+    NoResponseAfterPassword,
+    /// `ECS OF` was sent and its `OK` did not arrive.
+    NoEchoOffReply,
+    /// `PRG` was sent and its `OK` did not arrive.
+    NoProgramReply,
+}
+
+impl LoginFailure {
+    /// The variant name, for logs that must not carry reply text.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Ng => "Ng",
+            Self::AnotherTerminal => "AnotherTerminal",
+            Self::PasswordRejected => "PasswordRejected",
+            Self::LineTooLong { .. } => "LineTooLong",
+            Self::InvalidPassword => "InvalidPassword",
+            Self::InvalidSignOn { .. } => "InvalidSignOn",
+            Self::TooManyLines { .. } => "TooManyLines",
+            Self::TimedOut { .. } => "TimedOut",
+            Self::NoXon => "NoXon",
+            Self::NoPrompt => "NoPrompt",
+            Self::NoResponseAfterPassword => "NoResponseAfterPassword",
+            Self::NoEchoOffReply => "NoEchoOffReply",
+            Self::NoProgramReply => "NoProgramReply",
+        }
+    }
 }
 
 impl fmt::Display for LoginFailure {
@@ -161,9 +192,17 @@ impl fmt::Display for LoginFailure {
             Self::PasswordRejected => write!(f, "password rejected"),
             Self::LineTooLong { max } => write!(f, "login line longer than {max} bytes"),
             Self::InvalidPassword => write!(f, "invalid password"),
-            Self::InvalidSignOn { field } => write!(f, "sign-on field {field} is empty"),
+            Self::InvalidSignOn { field } => write!(
+                f,
+                "sign-on field {field} is empty or has surrounding whitespace"
+            ),
             Self::TooManyLines { max } => write!(f, "more than {max} login lines"),
             Self::TimedOut { ms } => write!(f, "login not finished within {ms} ms"),
+            Self::NoXon => write!(f, "no XON after the DTR edge"),
+            Self::NoPrompt => write!(f, "no password prompt after XON"),
+            Self::NoResponseAfterPassword => write!(f, "no reply after the password line"),
+            Self::NoEchoOffReply => write!(f, "no OK after ECS OF"),
+            Self::NoProgramReply => write!(f, "no OK after PRG"),
         }
     }
 }
