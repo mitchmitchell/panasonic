@@ -466,12 +466,19 @@ impl BackupStore {
     /// before it: the metadata first and then the image, so that a backup is never
     /// listed without its image. A write can fail after its file is already in place
     /// (the directory sync that follows the rename), so both are removed whichever of
-    /// them failed. An image that an earlier save committed is never touched, and
-    /// neither is its metadata.
+    /// them failed. If the metadata path cannot be cleared, the image is kept: metadata
+    /// that may still be listed must keep its image. An image that an earlier save
+    /// committed is never touched, and neither is its metadata.
     fn take_back(before: OnDisk, path: &Path, meta_path: &Path) {
-        if before == OnDisk::Nothing {
-            crate::atomic_write::remove_if_present(meta_path);
+        if before != OnDisk::Nothing {
+            return;
+        }
+        if crate::atomic_write::remove_if_present(meta_path) {
             crate::atomic_write::remove_if_present(path);
+        } else {
+            tracing::warn!(
+                "the metadata path of a failed save could not be cleared, so its image is kept"
+            );
         }
     }
 

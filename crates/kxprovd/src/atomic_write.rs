@@ -54,7 +54,12 @@ fn sync_directory(dir: &Path) -> std::io::Result<()> {
 /// a test passes one that fails, to see what each writer does then.
 type SyncDirectory<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
 
-fn sync_dir(dir: &Path, need: DirectorySync, sync: SyncDirectory<'_>) -> std::io::Result<()> {
+/// Syncs `dir` with `sync` and applies `need` to a failure.
+fn sync_directory_as(
+    dir: &Path,
+    need: DirectorySync,
+    sync: SyncDirectory<'_>,
+) -> std::io::Result<()> {
     let synced = sync(dir);
     if synced.is_ok() {
         observed::directory_synced(dir);
@@ -125,7 +130,7 @@ fn replace(
         remove_if_present(&tmp);
         return Err(e);
     }
-    sync_dir(dir, need, sync)
+    sync_directory_as(dir, need, sync)
 }
 
 /// The mode every file written here has from the moment it exists.
@@ -169,19 +174,24 @@ fn create_private_with(path: &Path, data: &[u8], sync: SyncDirectory<'_>) -> std
     std::fs::create_dir_all(dir)?;
     let file = open_private(path, path)?;
     fill_or_remove(file, path, path, data)?;
-    if let Err(e) = sync_dir(dir, DirectorySync::Required, sync) {
+    if let Err(e) = sync_directory_as(dir, DirectorySync::Required, sync) {
         remove_if_present(path);
         return Err(e);
     }
     Ok(())
 }
 
-/// Removes a file that may not be there. Any other failure is logged, not returned.
-pub fn remove_if_present(path: &Path) {
+/// Removes a file that may not be there, and says whether the path is clear now: true
+/// if the file was removed or was never there. Any other failure is logged and gives
+/// false, and whatever is at the path is still there.
+pub fn remove_if_present(path: &Path) -> bool {
     match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => tracing::warn!(error_kind = ?e.kind(), "a leftover file could not be removed"),
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            tracing::warn!(error_kind = ?e.kind(), "a leftover file could not be removed");
+            false
+        }
     }
 }
 
@@ -576,9 +586,17 @@ mod private_file_tests {
             Some(std::io::ErrorKind::AlreadyExists)
         );
         assert_eq!(std::fs::read(&path)?, b"first");
-        remove_if_present(&path);
-        remove_if_present(&path);
+        assert!(remove_if_present(&path));
+        assert!(
+            remove_if_present(&path),
+            "nothing there is also a clear path"
+        );
         assert!(!path.exists());
+        assert!(
+            !remove_if_present(dir.path()),
+            "a directory is not removed, and the answer says the path is not clear"
+        );
+        assert!(dir.path().is_dir());
         Ok(())
     }
 }
