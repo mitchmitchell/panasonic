@@ -348,6 +348,11 @@ impl BackupStore {
 
     /// Header tail for taking a backup. `None` means the backup will be headerless: the
     /// serial transport with no backup that has the unit's own header.
+    ///
+    /// The three errors turned into `None` are the ones the serial transport can give.
+    /// `NoSimulatorHeader` is not among them because it cannot arrive here: on the
+    /// simulator `pre_write_header_tail` answers every error with the simulator's own
+    /// header.
     pub fn backup_header_tail(
         &self,
         transport: &AnyTransport,

@@ -101,6 +101,15 @@ the simulator (`NoSimulatorHeader`). `run_apply` checks it before it looks at
 the plan. `header_tail_from_backup` and `pre_write_header_tail` skip the same backups,
 however recent they are.
 
+On the simulator and test profiles this has one consequence that is meant. With an empty
+store a write to the simulator is allowed, because only the prod profile needs a backup
+to exist. With a store that holds only backups of a real unit, headerless or with the
+unit's header, the same write is refused, although the simulator could still supply its
+own header for it. A simulator profile pointed at a directory of real backups is a
+configuration mistake, and refusing is how the daemon says so. One backup taken on the
+simulator clears it: that backup is recorded as `simulator` and serves the simulator
+from then on.
+
 The caller-ID digest is computed from the wire bytes of tables 0x24 and 0x25 only,
 never from the image, so it is the same for a `.dbh` and a `.wire` backup of the same
 tables, and the switch to Production may read it from a headerless Production backup.
