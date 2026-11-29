@@ -27,6 +27,30 @@ fn test_crlf_only_after_xon() {
 }
 
 #[test]
+fn a_password_holding_anything_but_printable_ascii_is_refused() {
+    let refused = Some(LoginFailure::InvalidPassword);
+    for control in [0x00u8, 0x01, 0x0A, 0x0D, 0x11, 0x13, 0x1F, 0x7F] {
+        for password in [
+            format!("ab{}cd", char::from(control)),
+            format!("{}abcd", char::from(control)),
+            format!("abcd{}", char::from(control)),
+        ] {
+            assert_eq!(Login::new(&password).err(), refused, "{control:#04x}");
+            assert_eq!(
+                Login::with_signon(&password, kxtd1232::signon::SignOn::default()).err(),
+                refused,
+                "{control:#04x}"
+            );
+        }
+    }
+    assert_eq!(Login::new("p\u{e4}ssword").err(), refused);
+    assert_eq!(Login::new("").err(), refused);
+    for printable in ["0123456789", "a b", " ~!@#$%^&*()", "~"] {
+        assert!(Login::new(printable).is_ok(), "{printable:?}");
+    }
+}
+
+#[test]
 fn test_failures() {
     let cases: [(&[u8], LoginFailure); 3] = [
         (b"NG\r\n", LoginFailure::Ng),
