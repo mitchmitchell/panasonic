@@ -1,6 +1,6 @@
 use crate::signon_transcript::{SignOnTranscript, CAPTURE_AFTER_DTR_DROP, MODEM_POLL};
 use crate::smdr_reader::SmdrSource;
-use kxtd1232::{LineLevel, ModemLines, SignOnNote, Transport, TransportError};
+use kxtd1232::{EchoFilter, LineLevel, ModemLines, SignOnNote, Transport, TransportError};
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::termios::{self, BaudRate, ControlFlags, InputFlags, LocalFlags, SetArg, Termios};
@@ -625,7 +625,10 @@ impl ProgrammingLine {
                 }
                 Err(TransportError::Timeout) => {}
                 Err(e) => {
-                    self.record("rx failed");
+                    self.record(match e {
+                        TransportError::LinkDown(_) => "rx failed kind=link_down",
+                        _ => "rx failed kind=other",
+                    });
                     return Err(e);
                 }
             }
@@ -681,7 +684,7 @@ impl ProgrammingLine {
             "release end ok=false"
         });
         if let Some(transcript) = self.transcript.as_mut() {
-            transcript.sync();
+            transcript.finish();
         }
         released
     }
@@ -776,7 +779,12 @@ impl Transport for ProgrammingLine {
             self.session = self.session.after_send(data);
         }
         match (&sent, self.transcript.as_mut()) {
-            (Ok(()), Some(transcript)) => transcript.tx(data),
+            (Ok(()), Some(transcript)) => {
+                transcript.tx(data);
+                if data == super::BYE {
+                    transcript.bye_sent();
+                }
+            }
             (Err(_), Some(transcript)) => transcript.tx_failed(),
             (_, None) => {}
         }
@@ -802,6 +810,12 @@ impl Transport for ProgrammingLine {
     fn signon_note(&mut self, note: SignOnNote) {
         if let Some(transcript) = self.transcript.as_mut() {
             transcript.note(&note);
+        }
+    }
+
+    fn signon_echo_filter(&mut self, filter: EchoFilter) {
+        if let Some(transcript) = self.transcript.as_mut() {
+            transcript.echo_filter(filter);
         }
     }
 
@@ -884,6 +898,10 @@ impl Transport for ProgrammingDevice<'_> {
     fn signon_note(&mut self, note: SignOnNote) {
         self.line.signon_note(note);
     }
+
+    fn signon_echo_filter(&mut self, filter: EchoFilter) {
+        self.line.signon_echo_filter(filter);
+    }
 }
 
 impl super::PortRelease for ProgrammingDevice<'_> {
@@ -959,6 +977,10 @@ impl Transport for LeasedDevice {
 
     fn signon_note(&mut self, note: SignOnNote) {
         self.line.signon_note(note);
+    }
+
+    fn signon_echo_filter(&mut self, filter: EchoFilter) {
+        self.line.signon_echo_filter(filter);
     }
 }
 

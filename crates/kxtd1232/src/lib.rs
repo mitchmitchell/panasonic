@@ -16,6 +16,7 @@
 pub mod attempts;
 pub mod changes;
 pub mod client;
+pub mod echo;
 pub mod error;
 pub mod fields;
 pub mod frame;
@@ -31,6 +32,7 @@ pub use client::{
     TimingConfigError, Transport, TransportError, Trigger, VerifyOutcome, MAX_LINK_BAUD,
     MIN_REPLY_GUARD_MS,
 };
+pub use echo::{EchoFilter, Scanned};
 pub use error::Error;
 pub use fields::FieldKind;
 pub use frame::{Cmd, Encoder, Reply, ReplyKind};

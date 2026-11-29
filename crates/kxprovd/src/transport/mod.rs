@@ -77,6 +77,14 @@ impl Transport for AnyTransport {
             Self::Serial(t) => t.signon_note(note),
         }
     }
+
+    fn signon_echo_filter(&mut self, filter: kxtd1232::EchoFilter) {
+        match self {
+            #[cfg(feature = "inprocess-sim")]
+            Self::Sim(t) => t.as_mut().signon_echo_filter(filter),
+            Self::Serial(t) => t.signon_echo_filter(filter),
+        }
+    }
 }
 
 impl AnyTransport {
