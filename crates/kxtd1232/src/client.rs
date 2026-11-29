@@ -553,9 +553,7 @@ impl<T: Transport> Client<T> {
             }
             if !self.signon_xoff {
                 if let Some(send) = pending.take() {
-                    if sm.due() == Some(send.kind()) {
-                        self.signon_send(&mut sm, send.kind(), send.bytes())?;
-                    }
+                    self.signon_send(&mut sm, send.kind(), send.bytes())?;
                     continue;
                 }
             }
