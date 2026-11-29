@@ -11,6 +11,12 @@
 //!
 //! What this leaves: a single byte of the password with no neighbour from the password
 //! beside it is passed on, and the place and length of a withheld run are known.
+//!
+//! Two things follow for whoever records the output. Text a reader can predict, such as
+//! a banner or a fixed reply, should not go through the filter: a withheld run in it
+//! shows which pairs of bytes the password holds. And a byte that is held back must not
+//! show in the record before it is decided, so the output is written a line at a time,
+//! not a read at a time.
 
 use crate::session::{XOFF, XON};
 use std::fmt;
@@ -70,7 +76,8 @@ impl Segments {
 
 impl EchoFilter {
     /// A filter for the password in `line`, which may end with CR and LF. Line ends are
-    /// never part of what is withheld.
+    /// never part of what is withheld. A line that is only a line end gives a filter that
+    /// withholds nothing; a sign-on refuses an empty password before it makes a filter.
     pub fn new(line: &[u8]) -> Self {
         let end = line
             .iter()
@@ -94,8 +101,8 @@ impl EchoFilter {
         }
     }
 
-    /// How many received bytes are held back until the next byte decides them.
-    pub fn undecided(&self) -> usize {
+    #[cfg(test)]
+    fn undecided(&self) -> usize {
         self.undecided.len()
     }
 

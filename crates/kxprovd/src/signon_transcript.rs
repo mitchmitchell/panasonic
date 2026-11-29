@@ -1,4 +1,4 @@
-use kxtd1232::session::{LoginState, SendKind};
+use kxtd1232::session::{LoginState, SendKind, StateKind};
 use kxtd1232::{EchoFilter, ModemLines, Scanned, SignOnNote};
 use std::fs::File;
 use std::io::Write as _;
@@ -17,6 +17,8 @@ pub const CAPTURE_AFTER_DTR_DROP: Duration = Duration::from_secs(2);
 pub const CAPTURE_AFTER_PASSWORD: Duration = Duration::from_secs(15);
 
 const UNANNOUNCED_SEND: &str = "unannounced";
+const GREETING_LINES_KEPT: usize = 32;
+const LONGEST_HELD_LINE: usize = 512;
 
 /// Arms one sign-on transcript per daemon run. The first serial session takes it; later
 /// sessions record nothing until the daemon is restarted with the flag set.
@@ -64,10 +66,95 @@ fn segments(scanned: &[Scanned]) -> String {
     parts.join(",")
 }
 
+fn joined(mut first: Vec<Scanned>, rest: Vec<Scanned>) -> Vec<Scanned> {
+    for segment in rest {
+        match (first.last_mut(), segment) {
+            (Some(Scanned::Clear(bytes)), Scanned::Clear(more)) => bytes.extend(more),
+            (Some(Scanned::Withheld(count)), Scanned::Withheld(more)) => *count += more,
+            (_, segment) => first.push(segment),
+        }
+    }
+    first
+}
+
+fn without_line_end(line: &[u8]) -> &[u8] {
+    let end = line
+        .iter()
+        .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+        .map_or(0, |last| last + 1);
+    line.get(..end).unwrap_or(line)
+}
+
+fn is_all_withheld(scanned: &[Scanned]) -> bool {
+    let mut any = false;
+    for segment in scanned {
+        match segment {
+            Scanned::Withheld(_) => any = true,
+            Scanned::Clear(bytes) => {
+                if bytes.iter().any(|byte| !matches!(byte, b'\r' | b'\n')) {
+                    return false;
+                }
+            }
+        }
+    }
+    any
+}
+
+/// The lines the PBX sent before the password line, which are already in the record in
+/// full. The same line arriving again later is recorded by its number here.
+#[derive(Default)]
+struct Greeting {
+    lines: Vec<Vec<u8>>,
+    open: Vec<u8>,
+}
+
+impl Greeting {
+    fn heard(&mut self, data: &[u8]) {
+        for &byte in data {
+            self.open.push(byte);
+            if byte == b'\n' {
+                self.close();
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        let line = std::mem::take(&mut self.open);
+        let text = without_line_end(&line);
+        if !text.is_empty() && self.lines.len() < GREETING_LINES_KEPT {
+            self.lines.push(text.to_vec());
+        }
+    }
+
+    fn number_of(&self, text: &[u8]) -> Option<usize> {
+        let at = self.lines.iter().position(|line| line == text)?;
+        Some(at + 1)
+    }
+}
+
+/// Reads after the password line, held until a line is whole and then written once.
+struct Held {
+    filter: EchoFilter,
+    line: Vec<u8>,
+}
+
 enum Guard {
     BeforePassword,
     NoFilter,
-    Filter(EchoFilter),
+    Filter(Held),
+    Accepted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Piece {
+    Line,
+    CutAtTheLongest,
+    NeverEnded,
+}
+
+struct LineRecord {
+    text: String,
+    accepts: bool,
 }
 
 /// A private record of one serial sign-on and the release that follows it.
@@ -75,11 +162,22 @@ enum Guard {
 /// It never holds a sent byte: a send is recorded as its kind, its length and its line
 /// ending.
 ///
-/// It holds received bytes in hex, with one guard. From the moment the password line is
-/// announced, every received byte goes through the [`EchoFilter`] the client supplies,
-/// for the rest of the record, and only what the filter passes on is written. Runs it
-/// withholds are written as a count, in place. If no filter was supplied, reads are
-/// written as lengths only.
+/// It holds received bytes in hex, with one guard that covers the time an echo of the
+/// password could arrive: from the password line being announced until the PBX accepts
+/// it, or to the end of the record if it never does. In that time:
+///
+/// - each read is written as its length only, when it arrives;
+/// - the bytes are written a line at a time, once the line is whole (or at the end of
+///   the listening, for a line that never ended);
+/// - a line equal to one the PBX sent before the password is written as that line's
+///   number, since it is already in the record;
+/// - any other line goes through the [`EchoFilter`] the client supplies, and a run it
+///   withholds is written as a count, in place.
+///
+/// Once the PBX accepts the password (the mode-start line), reads are written in hex
+/// again with no filter: the PBX does not send the password after that, and filtering
+/// text a reader can predict would show which bytes the filter knows. If no filter was
+/// supplied, reads after the announcement are lengths only.
 ///
 /// Between the sign-on reaching binary mode and the release starting, nothing is
 /// recorded: that traffic is the session, not the sign-on. During the release of such a
@@ -89,6 +187,8 @@ pub struct SignOnTranscript {
     name: String,
     started: Instant,
     announced: Option<SendKind>,
+    mode_start: Vec<u8>,
+    greeting: Greeting,
     guard: Guard,
     binary: bool,
     releasing: bool,
@@ -97,8 +197,9 @@ pub struct SignOnTranscript {
 }
 
 impl SignOnTranscript {
-    /// Creates the file in `dir` with mode 0600 from the moment it exists.
-    pub fn create(dir: &Path) -> std::io::Result<Self> {
+    /// Creates the file in `dir` with mode 0600 from the moment it exists. `mode_start`
+    /// is the line the PBX answers an accepted password with.
+    pub fn create(dir: &Path, mode_start: &str) -> std::io::Result<Self> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -123,6 +224,8 @@ impl SignOnTranscript {
             name,
             started: Instant::now(),
             announced: None,
+            mode_start: mode_start.as_bytes().to_vec(),
+            greeting: Greeting::default(),
             guard: Guard::BeforePassword,
             binary: false,
             releasing: false,
@@ -150,6 +253,7 @@ impl SignOnTranscript {
     }
 
     pub fn release_started(&mut self, session: &str) {
+        self.write_held_part();
         self.releasing = true;
         self.line(&format!("release start session={session}"));
     }
@@ -159,22 +263,106 @@ impl SignOnTranscript {
         self.binary = false;
     }
 
-    /// Every later read goes through `filter` before anything of it is written.
+    /// Until the password is accepted, every later line goes through `filter` before
+    /// anything of it is written.
     pub fn echo_filter(&mut self, filter: EchoFilter) {
-        self.guard = Guard::Filter(filter);
+        self.write_held_part();
+        self.guard = Guard::Filter(Held {
+            filter,
+            line: Vec::new(),
+        });
     }
 
-    /// Writes any received byte the filter was still holding back. Call it once no
-    /// further read will be recorded.
+    /// Writes any line still held because it never ended. Call it once no further read
+    /// will be recorded.
     pub fn finish(&mut self) {
-        let left = match &mut self.guard {
-            Guard::Filter(filter) => filter.finish(),
-            Guard::BeforePassword | Guard::NoFilter => Vec::new(),
-        };
-        if !left.is_empty() {
-            self.line(&format!("rx_undecided data={}", segments(&left)));
-        }
+        self.write_held_part();
         self.sync();
+    }
+
+    fn line_record(&self, held: &mut Held, line: &[u8], piece: Piece) -> LineRecord {
+        let scanned = held.filter.scan(line);
+        let scanned = match piece {
+            Piece::NeverEnded => joined(scanned, held.filter.finish()),
+            Piece::Line | Piece::CutAtTheLongest => scanned,
+        };
+        let kind = match piece {
+            Piece::Line => "rx_line",
+            Piece::CutAtTheLongest | Piece::NeverEnded => "rx_part",
+        };
+        let len = line.len();
+        let text = without_line_end(line);
+        let may_be_known =
+            piece != Piece::CutAtTheLongest && !text.is_empty() && !is_all_withheld(&scanned);
+        if may_be_known && piece == Piece::Line && text == self.mode_start.as_slice() {
+            return LineRecord {
+                text: format!("{kind} len={len} hex={}", hex(line)),
+                accepts: true,
+            };
+        }
+        if let Some(number) = self.greeting.number_of(text).filter(|_| may_be_known) {
+            return LineRecord {
+                text: format!("{kind} len={len} same_as=greeting:{number}"),
+                accepts: false,
+            };
+        }
+        LineRecord {
+            text: format!("{kind} len={len} data={}", segments(&scanned)),
+            accepts: false,
+        }
+    }
+
+    fn rx_held(&mut self, mut held: Held, data: &[u8]) -> Guard {
+        self.line(&format!("rx len={}", data.len()));
+        let mut rest = data;
+        while !rest.is_empty() {
+            let through_line_end = rest
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(rest.len(), |at| at + 1);
+            let room = LONGEST_HELD_LINE.saturating_sub(held.line.len()).max(1);
+            let (now, later) = rest.split_at(through_line_end.min(room));
+            rest = later;
+            held.line.extend_from_slice(now);
+            let piece = if held.line.ends_with(b"\n") {
+                Piece::Line
+            } else if held.line.len() >= LONGEST_HELD_LINE {
+                Piece::CutAtTheLongest
+            } else {
+                continue;
+            };
+            let line = std::mem::take(&mut held.line);
+            let record = self.line_record(&mut held, &line, piece);
+            self.line(&record.text);
+            if record.accepts {
+                if !rest.is_empty() {
+                    self.line(&format!("rx_rest len={} hex={}", rest.len(), hex(rest)));
+                }
+                return Guard::Accepted;
+            }
+        }
+        Guard::Filter(held)
+    }
+
+    fn write_held_part(&mut self) {
+        match std::mem::replace(&mut self.guard, Guard::NoFilter) {
+            Guard::Filter(mut held) => {
+                if !held.line.is_empty() {
+                    let line = std::mem::take(&mut held.line);
+                    let record = self.line_record(&mut held, &line, Piece::NeverEnded);
+                    self.line(&record.text);
+                }
+                self.guard = Guard::Filter(held);
+            }
+            other => self.guard = other,
+        }
+    }
+
+    fn accepted(&mut self) {
+        if matches!(self.guard, Guard::Filter(_)) {
+            self.write_held_part();
+            self.guard = Guard::Accepted;
+        }
     }
 
     pub fn file_name(&self) -> &str {
@@ -190,12 +378,24 @@ impl SignOnTranscript {
             SignOnNote::DtrCycled { cycled } => self.line(&format!("dtr_cycle cycled={cycled}")),
             SignOnNote::Sending { kind, len } => {
                 self.announced = Some(*kind);
-                if *kind == SendKind::Password && matches!(self.guard, Guard::BeforePassword) {
+                if *kind == SendKind::Password {
+                    self.write_held_part();
+                    self.greeting.close();
                     self.guard = Guard::NoFilter;
                 }
                 self.line(&format!("sending kind={} len={len}", kind.name()));
             }
             SignOnNote::Step { from, to, by } => {
+                let past_the_password = !matches!(
+                    to.kind(),
+                    StateKind::WaitXon
+                        | StateKind::WaitPrompt
+                        | StateKind::WaitEia
+                        | StateKind::Failed
+                );
+                if from.kind() == StateKind::WaitEia && past_the_password {
+                    self.accepted();
+                }
                 let failure = match to {
                     LoginState::Failed(failure) => format!(" failure={}", failure.kind()),
                     _ => String::new(),
@@ -249,20 +449,21 @@ impl SignOnTranscript {
             self.line(&format!("rx len={} redacted=binary_session", data.len()));
             return;
         }
-        let text = match &mut self.guard {
-            Guard::BeforePassword => format!("rx len={} hex={}", data.len(), hex(data)),
-            Guard::NoFilter => format!("rx len={} held=no_echo_filter", data.len()),
-            Guard::Filter(filter) => {
-                let scanned = filter.scan(data);
-                format!(
-                    "rx len={} undecided={} data={}",
-                    data.len(),
-                    filter.undecided(),
-                    segments(&scanned)
-                )
+        match std::mem::replace(&mut self.guard, Guard::NoFilter) {
+            Guard::BeforePassword => {
+                self.guard = Guard::BeforePassword;
+                self.greeting.heard(data);
+                self.line(&format!("rx len={} hex={}", data.len(), hex(data)));
             }
-        };
-        self.line(&text);
+            Guard::NoFilter => {
+                self.line(&format!("rx len={} held=no_echo_filter", data.len()));
+            }
+            Guard::Filter(held) => self.guard = self.rx_held(held, data),
+            Guard::Accepted => {
+                self.guard = Guard::Accepted;
+                self.line(&format!("rx len={} hex={}", data.len(), hex(data)));
+            }
+        }
     }
 
     pub fn modem_poll_due(&self) -> bool {
@@ -323,6 +524,10 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     const SENTINEL: &[u8] = b"s3ntinel-PW-7781";
+    const MODE_START: &str = "<MODE>";
+    const MODE_START_LINE: &[u8] = b"<MODE>\r\n";
+    const BANNER_SHARING_RUNS_WITH_THE_PASSWORD: &[u8] = b"<UNIT 7781 line>\r\n";
+    const PROMPT_WITH_NO_LINE_END: &[u8] = b"Enter:";
 
     fn text(dir: &tempfile::TempDir, transcript: &SignOnTranscript) -> std::io::Result<String> {
         std::fs::read_to_string(dir.path().join(transcript.file_name()))
@@ -351,7 +556,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let permissive = nix::sys::stat::Mode::from_bits_truncate(0o022);
         let before = nix::sys::stat::umask(permissive);
-        let created = SignOnTranscript::create(dir.path());
+        let created = SignOnTranscript::create(dir.path(), MODE_START);
         nix::sys::stat::umask(before);
         let transcript = created?;
         let mode = std::fs::metadata(dir.path().join(transcript.file_name()))?
@@ -365,7 +570,7 @@ mod tests {
     #[test]
     fn a_send_is_recorded_as_kind_length_and_line_ending_only() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut transcript = SignOnTranscript::create(dir.path())?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         password_announced(&mut transcript);
         let mut line = SENTINEL.to_vec();
         line.extend_from_slice(b"\r\n");
@@ -401,56 +606,309 @@ mod tests {
         transcript.tx(&password_line());
     }
 
+    fn accepted(transcript: &mut SignOnTranscript) {
+        transcript.note(&SignOnNote::Step {
+            from: LoginState::WaitEia,
+            to: LoginState::WaitEcsOk,
+            by: Trigger::Seen(Seen::Line(LineClass::ModeStart)),
+        });
+    }
+
+    fn records(out: &str) -> Vec<&str> {
+        out.lines()
+            .filter_map(|line| line.split_once(' ').map(|(_stamp, record)| record))
+            .collect()
+    }
+
+    fn echo_withheld() -> String {
+        format!(
+            "rx_line len={} data=withheld:{},hex:0d0a",
+            password_line().len(),
+            SENTINEL.len()
+        )
+    }
+
     #[test]
-    fn after_the_password_line_every_read_goes_through_the_filter() -> TestResult {
+    fn until_the_password_is_accepted_a_read_is_a_length_and_each_whole_line_is_filtered(
+    ) -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut transcript = SignOnTranscript::create(dir.path())?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         transcript.rx(b"<BANNER>\r\n");
         password_sent(&mut transcript);
         transcript.rx(&[b"\r\n".as_slice(), &password_line()].concat());
-        transcript.rx(b"<MODE>\r\n");
-        transcript.release_started("signed_out");
+        transcript.rx(b"NG 01\r\n");
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let records = records(&out);
+        let after_the_send: Vec<&str> = records
+            .iter()
+            .copied()
+            .skip_while(|record| !record.starts_with("tx kind=password"))
+            .skip(1)
+            .collect();
+        assert_eq!(
+            after_the_send,
+            [
+                format!("rx len={}", password_line().len() + 2),
+                "rx_line len=2 data=hex:0d0a".to_string(),
+                echo_withheld(),
+                "rx len=7".to_string(),
+                format!("rx_line len=7 data=hex:{}", super::hex(b"NG 01\r\n")),
+            ]
+        );
+        assert!(out.contains(&format!("rx len=10 hex={}", super::hex(b"<BANNER>\r\n"))));
+        assert!(!out.contains(&super::hex(SENTINEL)));
+        Ok(())
+    }
+
+    #[test]
+    fn no_read_record_shows_which_bytes_the_filter_knows() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        let in_the_password = [b"NG ".as_slice(), &SENTINEL[..1], b"\r\n"].concat();
+        for byte in in_the_password.iter().chain(b"NG 0\r\n") {
+            transcript.rx(&[*byte]);
+        }
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let reads: Vec<&str> = records(&out)
+            .into_iter()
+            .filter(|record| record.starts_with("rx len="))
+            .collect();
+        assert_eq!(reads, ["rx len=1"; 12]);
+        assert!(!out.contains("undecided"));
+        assert!(out.contains(&format!(
+            "rx_line len=6 data=hex:{}",
+            super::hex(&in_the_password)
+        )));
+        assert!(out.contains(&format!(
+            "rx_line len=6 data=hex:{}",
+            super::hex(b"NG 0\r\n")
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_the_pbx_sent_before_the_password_is_recorded_by_its_number() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        transcript.rx(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        transcript.rx(PROMPT_WITH_NO_LINE_END);
+        password_sent(&mut transcript);
+        transcript.rx(b"\r\n");
+        transcript.rx(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        transcript.rx(PROMPT_WITH_NO_LINE_END);
+        transcript.release_started("text");
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains(&format!(
+            "rx_line len={} same_as=greeting:1",
+            BANNER_SHARING_RUNS_WITH_THE_PASSWORD.len()
+        )));
+        assert!(out.contains(&format!(
+            "rx_part len={} same_as=greeting:2",
+            PROMPT_WITH_NO_LINE_END.len()
+        )));
+        assert!(!out.contains("withheld"));
+        let banner = super::hex(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        assert_eq!(out.matches(&banner).count(), 1);
+        let part_at = out.find("rx_part").ok_or("no part record")?;
+        let release_at = out.find("release start").ok_or("no release record")?;
+        assert!(part_at < release_at);
+        Ok(())
+    }
+
+    #[test]
+    fn once_the_password_is_accepted_nothing_is_filtered() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        transcript.rx(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        password_sent(&mut transcript);
+        transcript.rx(&[MODE_START_LINE, b"7781"].concat());
+        accepted(&mut transcript);
+        transcript.rx(&SENTINEL[9..]);
+        reach_binary(&mut transcript);
+        transcript.release_started("binary");
+        transcript.tx(b"BYE\r\n");
+        transcript.bye_sent();
+        transcript.rx(b"OK\r\n");
+        transcript.rx(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains(&format!(
+            "rx_line len={} hex={}",
+            MODE_START_LINE.len(),
+            super::hex(MODE_START_LINE)
+        )));
+        assert!(out.contains(&format!("rx_rest len=4 hex={}", super::hex(b"7781"))));
+        assert!(out.contains(&format!(
+            "rx len={} hex={}",
+            SENTINEL.len() - 9,
+            super::hex(&SENTINEL[9..])
+        )));
+        assert!(!out.contains("withheld"));
+        assert!(!out.contains("same_as"));
+        let banner = super::hex(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        assert_eq!(out.matches(&banner).count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_sign_on_in_the_same_record_is_filtered_again() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        transcript.rx(MODE_START_LINE);
+        reach_binary(&mut transcript);
+        transcript.tx(b"BYE\r\n");
+        transcript.bye_sent();
+        transcript.rx(b"OK\r\n");
+        password_announced(&mut transcript);
+        transcript.rx(&SENTINEL[..4]);
+        transcript.echo_filter(EchoFilter::new(&password_line()));
+        transcript.tx(&password_line());
+        transcript.rx(&password_line());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains(&format!("rx len=4 hex={}", super::hex(b"OK\r\n"))));
+        assert!(out.contains("rx len=4 held=no_echo_filter"));
+        assert!(out.contains(&echo_withheld()));
+        assert!(!out.contains(&super::hex(&SENTINEL[..4])));
+        Ok(())
+    }
+
+    #[test]
+    fn an_echo_ahead_of_the_mode_start_line_is_still_withheld() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        transcript.rx(&[password_line().as_slice(), MODE_START_LINE].concat());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let echo_at = out
+            .find(&echo_withheld())
+            .ok_or("the echo was not withheld")?;
+        let mode_start_at = out
+            .find(&format!(
+                "rx_line len=8 hex={}",
+                super::hex(MODE_START_LINE)
+            ))
+            .ok_or("the mode-start line is not in hex")?;
+        assert!(echo_at < mode_start_at);
+        assert!(!out.contains(&super::hex(SENTINEL)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_acceptance_the_record_did_not_see_as_a_line_still_ends_the_filter() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        let with_flow_control = [b"\x11".as_slice(), MODE_START_LINE].concat();
+        transcript.rx(&with_flow_control);
+        transcript.rx(b"par");
+        accepted(&mut transcript);
+        transcript.rx(b"7781\r\n");
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let records = records(&out);
+        let from_the_reply: Vec<&str> = records
+            .iter()
+            .copied()
+            .skip_while(|record| !record.starts_with("rx len=9"))
+            .collect();
+        assert_eq!(
+            from_the_reply,
+            [
+                "rx len=9".to_string(),
+                format!("rx_line len=9 data=hex:{}", super::hex(&with_flow_control)),
+                "rx len=3".to_string(),
+                format!("rx_part len=3 data=hex:{}", super::hex(b"par")),
+                "step from=WaitEia to=WaitEcsOk by=mode_start_line".to_string(),
+                format!("rx len=6 hex={}", super::hex(b"7781\r\n")),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_sign_on_that_failed_keeps_the_filter_through_the_release() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        transcript.note(&SignOnNote::Step {
+            from: LoginState::WaitEia,
+            to: LoginState::Failed(LoginFailure::NoResponseAfterPassword),
+            by: Trigger::Silence,
+        });
+        transcript.release_started("text");
+        transcript.tx(b"BYE\r\n");
+        transcript.bye_sent();
+        transcript.rx(&password_line());
         transcript.rx(&SENTINEL[2..9]);
         transcript.finish();
         let out = text(&dir, &transcript)?;
-        assert!(out.contains(&format!("rx len=10 hex={}", super::hex(b"<BANNER>\r\n"))));
-        assert!(out.contains(&format!(
-            "rx len={} undecided=0 data=hex:0d0a,withheld:{},hex:0d0a",
-            password_line().len() + 2,
-            SENTINEL.len()
-        )));
-        assert!(out.contains(&format!(
-            "rx len=8 undecided=0 data=hex:{}",
-            super::hex(b"<MODE>\r\n")
-        )));
-        assert!(out.contains("rx len=7 undecided=0 data=withheld:7"));
+        assert!(out.contains(&echo_withheld()));
+        assert!(out.contains("rx_part len=7 data=withheld:7"));
         assert!(!out.contains(&super::hex(SENTINEL)));
         assert!(!out.contains(&super::hex(&SENTINEL[2..9])));
         Ok(())
     }
 
     #[test]
-    fn a_byte_the_filter_holds_back_is_written_with_the_next_read_or_at_the_end() -> TestResult {
+    fn a_line_that_is_all_password_is_never_taken_for_a_known_line() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut transcript = SignOnTranscript::create(dir.path())?;
+        let password = std::str::from_utf8(SENTINEL)?;
+        let mut transcript = SignOnTranscript::create(dir.path(), password)?;
         password_sent(&mut transcript);
-        transcript.rx(&[b'x', SENTINEL[0]]);
-        transcript.rx(b"y");
-        transcript.rx(&SENTINEL[..1]);
+        transcript.rx(&password_line());
+        transcript.rx(b"7781\r\n");
         transcript.finish();
         let out = text(&dir, &transcript)?;
-        let first = super::hex(&SENTINEL[..1]);
-        assert!(out.contains("rx len=2 undecided=1 data=hex:78\n"));
-        assert!(out.contains(&format!("rx len=1 undecided=0 data=hex:{first}79\n")));
-        assert!(out.contains("rx len=1 undecided=1 data=\n"));
-        assert!(out.contains(&format!("rx_undecided data=hex:{first}\n")));
+        assert!(out.contains(&echo_withheld()));
+        assert!(out.contains("rx_line len=6 data=withheld:4,hex:0d0a"));
+        assert!(!out.contains(&super::hex(SENTINEL)));
+
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        transcript.rx(&password_line());
+        password_sent(&mut transcript);
+        transcript.rx(&password_line());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains(&echo_withheld()));
+        assert!(!out.contains("same_as"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_that_never_ends_is_written_in_pieces_and_stays_filtered() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        let filler = vec![b'x'; super::LONGEST_HELD_LINE - 1];
+        transcript.rx(&[filler.as_slice(), SENTINEL].concat());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains(&format!(
+            "rx_part len={} data=hex:{}\n",
+            super::LONGEST_HELD_LINE,
+            super::hex(&filler)
+        )));
+        assert!(out.contains(&format!(
+            "rx_part len={} data=withheld:{}\n",
+            SENTINEL.len() - 1,
+            SENTINEL.len()
+        )));
+        assert!(!out.contains(&super::hex(&SENTINEL[..2])));
         Ok(())
     }
 
     #[test]
     fn a_line_end_read_before_the_password_leaves_does_not_expose_a_later_echo() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut transcript = SignOnTranscript::create(dir.path())?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         password_announced(&mut transcript);
         transcript.rx(b"\r\n");
         transcript.echo_filter(EchoFilter::new(&password_line()));
@@ -458,11 +916,7 @@ mod tests {
         transcript.rx(&password_line());
         let out = text(&dir, &transcript)?;
         assert!(out.contains("rx len=2 held=no_echo_filter"));
-        assert!(out.contains(&format!(
-            "rx len={} undecided=0 data=withheld:{},hex:0d0a",
-            password_line().len(),
-            SENTINEL.len()
-        )));
+        assert!(out.contains(&echo_withheld()));
         assert!(!out.contains(&super::hex(SENTINEL)));
         Ok(())
     }
@@ -470,7 +924,7 @@ mod tests {
     #[test]
     fn without_a_filter_no_read_after_the_password_is_written_in_full() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut transcript = SignOnTranscript::create(dir.path())?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         password_announced(&mut transcript);
         transcript.tx(&password_line());
         transcript.rx(SENTINEL);
@@ -486,7 +940,7 @@ mod tests {
     #[test]
     fn steps_name_states_triggers_and_failures_and_binary_mode_ends_hex() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut transcript = SignOnTranscript::create(dir.path())?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         transcript.note(&SignOnNote::DtrCycled { cycled: true });
         transcript.note(&SignOnNote::Step {
             from: LoginState::WaitEia,
@@ -521,7 +975,7 @@ mod tests {
     #[test]
     fn nothing_is_recorded_between_binary_mode_and_the_release() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut transcript = SignOnTranscript::create(dir.path())?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         assert!(transcript.recording() && transcript.modem_poll_due());
         reach_binary(&mut transcript);
         assert!(!transcript.recording() && !transcript.modem_poll_due());
@@ -546,7 +1000,7 @@ mod tests {
     #[test]
     fn a_failed_send_takes_its_announcement_with_it() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut transcript = SignOnTranscript::create(dir.path())?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         password_announced(&mut transcript);
         transcript.tx_failed();
         transcript.tx(b"BYE\r\n");
@@ -561,7 +1015,7 @@ mod tests {
     #[test]
     fn the_capture_after_the_password_is_owed_only_to_a_sign_on_that_failed() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut transcript = SignOnTranscript::create(dir.path())?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         assert_eq!(transcript.capture_left(), None);
         password_announced(&mut transcript);
         assert_eq!(transcript.capture_left(), None);

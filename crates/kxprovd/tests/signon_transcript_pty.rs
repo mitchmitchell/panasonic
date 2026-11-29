@@ -16,8 +16,11 @@ use std::time::{Duration, Instant};
 type TestError = Box<dyn std::error::Error>;
 type TestResult = Result<(), TestError>;
 
-const SENTINEL_PASSWORD: &str = "S3cr3t-Pw-0915";
-const BANNER: &str = "<FIXTURE_BANNER>";
+const SENTINEL_PASSWORD: &str = "~X^7|u%E@4&f";
+const BANNER: &str = "<FIXTURE_BANNER 7|u>";
+const SENTINEL_REASON: &str = "no two neighbouring bytes of the sentinel occur in ordinary \
+    log or error text, so any pair found there came from the line; the banner holds one \
+    such pair, so filtering the banner would show as a withheld run";
 const PROMPT: &str = "<FIXTURE_PROMPT>";
 const MODE_START: &str = "<FIXTURE_MODE_START>";
 const IN_USE: &str = "<FIXTURE_IN_USE>";
@@ -97,7 +100,7 @@ fn answer(
             Ok(Stage::Binary)
         }
         (Stage::Text, b"BYE") => {
-            master.write_all(b"OK\r\n")?;
+            master.write_all(format!("OK\r\n{BANNER}\r\n{PROMPT}\r\n").as_bytes())?;
             Ok(Stage::Text)
         }
         (stage, _) => Ok(stage),
@@ -289,6 +292,25 @@ fn assert_no_password(what: &str, text: &str) {
     );
 }
 
+fn assert_no_piece_of_the_password(what: &str, text: &str) {
+    let lowered = text.to_lowercase().into_bytes();
+    let password = SENTINEL_PASSWORD.to_lowercase().into_bytes();
+    for piece in password.windows(2) {
+        assert!(
+            !lowered.windows(2).any(|w| w == piece),
+            "{what} holds two neighbouring bytes of the password: {SENTINEL_REASON}"
+        );
+    }
+}
+
+static ONE_SIGN_ON_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ONE_SIGN_ON_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn t_us(transcript: &str, needle: &str) -> Result<u128, TestError> {
     let line = transcript
         .lines()
@@ -309,26 +331,36 @@ fn unhex(digits: &str) -> Result<Vec<u8>, TestError> {
     Ok(bytes)
 }
 
+#[derive(Default)]
 struct Received {
     before_password: Vec<u8>,
-    passed_on: Vec<u8>,
+    in_hex_after_password: Vec<u8>,
+    through_the_filter: Vec<u8>,
+    greeting_lines_again: Vec<usize>,
     withheld: usize,
 }
 
 fn received(transcript: &str) -> Result<Received, TestError> {
-    let mut got = Received {
-        before_password: Vec::new(),
-        passed_on: Vec::new(),
-        withheld: 0,
-    };
+    let mut got = Received::default();
+    let mut password_sent = false;
     for line in transcript.lines() {
         let field = |name: &str| line.split(' ').find_map(|part| part.strip_prefix(name));
+        if line.contains("tx kind=password") {
+            password_sent = true;
+        }
         if let Some(digits) = field("hex=") {
-            got.before_password.extend(unhex(digits)?);
+            if password_sent {
+                got.in_hex_after_password.extend(unhex(digits)?);
+            } else {
+                got.before_password.extend(unhex(digits)?);
+            }
+        }
+        if let Some(number) = field("same_as=greeting:") {
+            got.greeting_lines_again.push(number.parse()?);
         }
         for segment in field("data=").into_iter().flat_map(|d| d.split(',')) {
             if let Some(digits) = segment.strip_prefix("hex:") {
-                got.passed_on.extend(unhex(digits)?);
+                got.through_the_filter.extend(unhex(digits)?);
             } else if let Some(count) = segment.strip_prefix("withheld:") {
                 got.withheld += count.parse::<usize>()?;
             }
@@ -337,17 +369,33 @@ fn received(transcript: &str) -> Result<Received, TestError> {
     Ok(got)
 }
 
-fn assert_no_part_of_the_password(got: &Received) {
+fn assert_the_filter_passed_no_part_of_the_password(got: &Received) {
     let password = SENTINEL_PASSWORD.to_ascii_lowercase();
-    for bytes in [&got.before_password, &got.passed_on] {
-        let lowered = bytes.to_ascii_lowercase();
-        for part in password.as_bytes().windows(2) {
+    let lowered = got.through_the_filter.to_ascii_lowercase();
+    for part in password.as_bytes().windows(2) {
+        assert!(
+            !lowered.windows(2).any(|w| w == part),
+            "the filter passed two neighbouring bytes of the password"
+        );
+    }
+}
+
+fn assert_reads_after_the_password_are_lengths_until_accepted(transcript: &str) {
+    let mut guarded = false;
+    for line in transcript.lines() {
+        let record = line.split_once(' ').map_or(line, |(_stamp, record)| record);
+        if record.starts_with("tx kind=password") {
+            guarded = true;
+        } else if record.starts_with("rx_line") && record.contains(" hex=") {
+            guarded = false;
+        } else if let Some(length) = record.strip_prefix("rx len=").filter(|_| guarded) {
             assert!(
-                !lowered.windows(2).any(|w| w == part),
-                "the transcript holds two neighbouring bytes of the password"
+                length.bytes().all(|b| b.is_ascii_digit()),
+                "a read after the password says more than its length: {record}"
             );
         }
     }
+    assert!(!transcript.contains("undecided"));
 }
 
 fn in_order(transcript: &str, expected: &[&str]) -> TestResult {
@@ -367,6 +415,7 @@ fn password_line() -> Vec<u8> {
 
 #[test]
 fn a_failed_recorded_sign_on_never_writes_an_echoed_password_anywhere() -> TestResult {
+    let _alone = alone();
     let mut bench = bench(true)?;
     let unit = play_unit(
         bench.master.take().ok_or("no master")?,
@@ -399,6 +448,8 @@ fn a_failed_recorded_sign_on_never_writes_an_echoed_password_anywhere() -> TestR
     assert_no_password("the transcript", &transcript);
     assert_no_password("the log", &log_text);
     assert_no_password("the error", &format!("{error} {error:?}"));
+    assert_no_piece_of_the_password("the log", &log_text);
+    assert_no_piece_of_the_password("the error", &format!("{error} {error:?}"));
 
     for expected in [
         "dtr_cycle cycled=true",
@@ -426,12 +477,15 @@ fn a_failed_recorded_sign_on_never_writes_an_echoed_password_anywhere() -> TestR
     assert!(listened >= CAPTURE_AFTER_PASSWORD.as_micros(), "{listened}");
     let got = received(&transcript)?;
     assert_eq!(got.withheld, SENTINEL_PASSWORD.len());
-    assert_eq!(got.passed_on, b"\r\n\r\n");
+    assert_eq!(got.through_the_filter, b"\r\n\r\n");
+    assert!(got.in_hex_after_password.is_empty());
+    assert!(got.greeting_lines_again.is_empty());
     assert_eq!(
         got.before_password,
         format!("{BANNER}\r\n{PROMPT}\r\n\r\n").as_bytes()
     );
-    assert_no_part_of_the_password(&got);
+    assert_the_filter_passed_no_part_of_the_password(&got);
+    assert_reads_after_the_password_are_lengths_until_accepted(&transcript);
     assert!(!transcript.contains("tx kind=unannounced"));
 
     assert!(log_text.contains("login failed"), "{log_text}");
@@ -442,6 +496,7 @@ fn a_failed_recorded_sign_on_never_writes_an_echoed_password_anywhere() -> TestR
 
 #[test]
 fn a_recorded_sign_on_names_each_send_and_ends_hex_in_binary_mode() -> TestResult {
+    let _alone = alone();
     let mut bench = bench(true)?;
     let unit = play_unit(
         bench.master.take().ok_or("no master")?,
@@ -463,10 +518,16 @@ fn a_recorded_sign_on_names_each_send_and_ends_hex_in_binary_mode() -> TestResul
 
     let transcript = only_transcript(&bench.cfg.data_dir)?;
     assert_no_password("the transcript", &transcript);
+    let mode_start = format!("{MODE_START}\r\n");
+    let mode_start_in_hex = format!(
+        "rx_line len={} hex={}",
+        mode_start.len(),
+        hex(mode_start.as_bytes())
+    );
     let order = [
         "tx kind=wake len=2 term=crlf",
         "tx kind=password len=",
-        " data=hex:",
+        &mode_start_in_hex,
         "tx kind=ecs_of len=8 term=crlf",
         "tx kind=prg len=5 term=crlf",
         "step from=WaitPrgOk to=Binary by=ok_line",
@@ -474,7 +535,7 @@ fn a_recorded_sign_on_names_each_send_and_ends_hex_in_binary_mode() -> TestResul
         "tx kind=unannounced len=3 term=cr",
         "redacted=binary_session",
         "tx kind=unannounced len=5 term=crlf",
-        &format!(" data=hex:{}", hex(b"OK\r\n")),
+        &format!(" hex={}", hex(b"OK\r\n")),
         "dtr low speed=b0",
         "dtr high speed=9600",
         "release end ok=true",
@@ -483,18 +544,21 @@ fn a_recorded_sign_on_names_each_send_and_ends_hex_in_binary_mode() -> TestResul
     assert!(!transcript.contains("capture after_password"));
     assert!(!transcript.contains(&hex(&END_BINARY_ACK)));
     let got = received(&transcript)?;
-    assert_eq!(got.withheld, 0);
+    assert_eq!(got.withheld, 0, "{SENTINEL_REASON}");
+    assert!(got.through_the_filter.is_empty());
+    assert!(got.greeting_lines_again.is_empty());
     assert_eq!(
-        got.passed_on,
-        format!("{MODE_START}\r\nECS OF\r\nOK\r\nOK\r\nOK\r\n").as_bytes()
+        got.in_hex_after_password,
+        format!("{MODE_START}\r\nECS OF\r\nOK\r\nOK\r\nOK\r\n{BANNER}\r\n{PROMPT}\r\n").as_bytes()
     );
-    assert_no_part_of_the_password(&got);
+    assert_reads_after_the_password_are_lengths_until_accepted(&transcript);
     Ok(())
 }
 
 #[test]
 fn a_reply_that_ends_the_sign_on_is_followed_by_listening_until_15_s_after_the_password(
 ) -> TestResult {
+    let _alone = alone();
     let mut bench = bench(true)?;
     let unit = play_unit(
         bench.master.take().ok_or("no master")?,
@@ -531,10 +595,13 @@ fn a_reply_that_ends_the_sign_on_is_followed_by_listening_until_15_s_after_the_p
     )?;
     let got = received(&transcript)?;
     assert_eq!(got.withheld, 0);
+    assert_eq!(got.greeting_lines_again, [2], "the prompt, sent again");
     assert_eq!(
-        got.passed_on,
-        format!("{PROMPT}\r\n{LATE_LINE}\r\n").as_bytes()
+        got.through_the_filter,
+        format!("{LATE_LINE}\r\n").as_bytes()
     );
+    assert!(got.in_hex_after_password.is_empty());
+    assert_reads_after_the_password_are_lengths_until_accepted(&transcript);
     let listened = t_us(&transcript, "release start")? - t_us(&transcript, "tx kind=password")?;
     assert!(listened >= CAPTURE_AFTER_PASSWORD.as_micros(), "{listened}");
     Ok(())
@@ -542,6 +609,7 @@ fn a_reply_that_ends_the_sign_on_is_followed_by_listening_until_15_s_after_the_p
 
 #[test]
 fn the_first_serial_session_takes_the_only_transcript() -> TestResult {
+    let _alone = alone();
     let bench = bench(true)?;
     let port = kxprovd::transport::device_arbiter(&bench.cfg);
     assert!(transcripts(&bench.cfg.data_dir)?.is_empty());
@@ -558,6 +626,7 @@ fn the_first_serial_session_takes_the_only_transcript() -> TestResult {
 
 #[test]
 fn no_transcript_is_written_when_the_flag_is_off() -> TestResult {
+    let _alone = alone();
     let bench = bench(false)?;
     let port = kxprovd::transport::device_arbiter(&bench.cfg);
     drop(kxprovd::transport::open(&bench.cfg, &port, "job-1")?);

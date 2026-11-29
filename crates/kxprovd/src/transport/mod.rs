@@ -155,7 +155,10 @@ fn open_serial(
         config.timing.send_bound_ms,
     )?;
     if config.signon_transcript.take() {
-        match crate::signon_transcript::SignOnTranscript::create(&config.data_dir) {
+        match crate::signon_transcript::SignOnTranscript::create(
+            &config.data_dir,
+            &config.signon.mode_start,
+        ) {
             Ok(transcript) => {
                 tracing::warn!(
                     file = transcript.file_name(),
