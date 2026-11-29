@@ -226,7 +226,7 @@ fn may_be_in_a_password(byte: u8) -> bool {
     byte.is_ascii() && !byte.is_ascii_control()
 }
 
-/// Whether `password` is one a sign-on can send: not empty, and printable ASCII
+/// Checks that `password` is one a sign-on can send: not empty, and printable ASCII
 /// (0x20–0x7E) only. Nothing is taken off it first: a space at either edge is part of
 /// the password.
 ///

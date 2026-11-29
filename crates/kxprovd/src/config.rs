@@ -329,6 +329,9 @@ pub enum ConfigError {
     /// it holds is in the error.
     #[error("password file {}: {rule}", .path.display())]
     Password { path: PathBuf, rule: LoginFailure },
+    /// The password file is not text. Nothing of what it holds is in the error.
+    #[error("password file {}: it is not text (UTF-8)", .path.display())]
+    PasswordNotText { path: PathBuf },
 }
 
 /// The password as its file holds it, without the line end that closes the file: one
@@ -364,7 +367,12 @@ impl Config {
     pub fn load_from_etc(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let raw = std::fs::read(path.as_ref())?;
         let file: EtcConfigFile = serde_json::from_slice(&raw)?;
-        let password_file = std::fs::read_to_string(&file.password_path)?;
+        let password_file =
+            String::from_utf8(std::fs::read(&file.password_path)?).map_err(|_| {
+                ConfigError::PasswordNotText {
+                    path: file.password_path.clone(),
+                }
+            })?;
         let password = password_in(&password_file);
         kxtd1232::session::check_password(password).map_err(|rule| ConfigError::Password {
             path: file.password_path.clone(),

@@ -105,7 +105,36 @@ fn a_password_file_that_is_not_text_stops_the_daemon_without_showing_its_bytes()
     let Err(refused) = Config::load_from_etc(etc(dir.path(), &not_text)?) else {
         return Err("a daemon would start with a password file that is not text".into());
     };
+    assert!(
+        matches!(
+            &refused,
+            ConfigError::PasswordNotText { path } if *path == password_path(dir.path())
+        ),
+        "the refusal is for the password file, and for this reason: {refused:?}"
+    );
     let said = format!("{refused} {refused:?}");
+    assert!(
+        said.starts_with(&format!(
+            "password file {}: it is not text (UTF-8)",
+            password_path(dir.path()).display()
+        )),
+        "{said}"
+    );
     assert!(!said.contains(SENTINEL), "{said}");
+    Ok(())
+}
+
+#[test]
+fn a_password_file_that_is_not_there_is_an_io_error() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let cfg = etc(dir.path(), b"0000")?;
+    std::fs::remove_file(password_path(dir.path()))?;
+    let Err(refused) = Config::load_from_etc(cfg) else {
+        return Err("a daemon would start with no password file".into());
+    };
+    assert!(
+        matches!(&refused, ConfigError::Io(error) if error.kind() == std::io::ErrorKind::NotFound),
+        "{refused:?}"
+    );
     Ok(())
 }

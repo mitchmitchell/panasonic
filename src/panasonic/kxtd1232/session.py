@@ -30,6 +30,9 @@ class LoginError(RuntimeError):
     pass
 
 
+INVALID_PASSWORD = "invalid password: it must be non-empty printable ASCII (0x20-0x7E)"
+
+
 def _may_be_in_a_password(char: str) -> bool:
     """A password is printable ASCII (0x20-0x7E) and nothing else, as in the Rust crate.
 
@@ -44,7 +47,7 @@ def _may_be_in_a_password(char: str) -> bool:
 class Login:
     def __init__(self, password: str, signon: SignOn = DEFAULT_SIGNON) -> None:
         if not password or not all(_may_be_in_a_password(char) for char in password):
-            raise ValueError("invalid password")
+            raise ValueError(INVALID_PASSWORD)
         self._password = password.encode("ascii")
         self._so = signon
         self.state = State.WAIT_XON
