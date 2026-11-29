@@ -15,6 +15,8 @@ const SENTINEL: &str = "s3ntinel-PW";
 const RULE: &str = "invalid password: it must be non-empty printable ASCII (0x20-0x7E)";
 const DIFFERS: &str = "password differs from what a version that trimmed it loaded";
 const ENDS_BY_ITSELF_WITHIN: Duration = Duration::from_secs(30);
+const VARIABLE: &str = "KXPROV_DAEMON_CONFIG";
+const DEFAULT_CONFIG: &str = "/etc/kx-provision/kxprovd.json";
 
 struct Etc {
     dir: tempfile::TempDir,
@@ -54,13 +56,17 @@ impl Etc {
 
 fn kxprovd(args: &[&str], config: &Path) -> Result<Output, TestError> {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    kxprovd_given(&args, config)
+    kxprovd_given(&args, Some(config))
 }
 
-fn kxprovd_given(args: &[&OsStr], config: &Path) -> Result<Output, TestError> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kxprovd"))
-        .args(args)
-        .env("KXPROV_DAEMON_CONFIG", config)
+/// Runs the daemon's binary with the config variable set to `variable`, or not set.
+fn kxprovd_given(args: &[&OsStr], variable: Option<&Path>) -> Result<Output, TestError> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kxprovd"));
+    command.args(args).env_remove(VARIABLE);
+    if let Some(config) = variable {
+        command.env(VARIABLE, config);
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -107,7 +113,7 @@ fn a_config_that_loads_passes_the_check_and_nothing_is_started() -> TestResult {
         assert_eq!(
             stdout(&output),
             format!(
-                "config ok: {}\n{DIFFERS}: {differs}\n",
+                "config ok: {} (from {VARIABLE})\n{DIFFERS}: {differs}\n",
                 etc.config().display()
             ),
             "{holds:?}"
@@ -136,34 +142,114 @@ fn a_config_that_does_not_load_fails_the_check_with_the_error_and_nothing_else()
     );
 
     let no_config = etc.dir.path().join("absent.json");
-    let output = kxprovd(&["--check-config"], &no_config)?;
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stdout(&output), "");
-    assert!(stderr(&output).starts_with("kxprovd: config check failed: "));
+    let a_directory = etc.dir.path().join("a-directory.json");
+    std::fs::create_dir(&a_directory)?;
+    let too_long = etc.dir.path().join("long.json");
+    std::fs::write(&too_long, vec![b' '; 64 * 1024 + 1])?;
+    for (config, why) in [
+        (&no_config, "it cannot be read: "),
+        (&a_directory, "it is not a regular file\n"),
+        (&too_long, "it is longer than 65536 bytes\n"),
+    ] {
+        let output = kxprovd(&["--check-config"], config)?;
+        assert_eq!(output.status.code(), Some(1), "{why}");
+        assert_eq!(stdout(&output), "", "{why}");
+        assert!(
+            stderr(&output).starts_with(&format!(
+                "kxprovd: config check failed: config file {}: {why}",
+                config.display()
+            )),
+            "the config file that could not be read is named: {}",
+            stderr(&output)
+        );
+    }
     Ok(())
 }
 
 #[test]
-fn the_check_refuses_a_config_argument_that_names_another_file() -> TestResult {
-    let etc = Etc::with_password_file("0000")?;
-    let config = etc.config();
-    let named = config.to_str().ok_or("the path is not text")?;
-    let same = kxprovd(&["--config", named, "--check-config"], &config)?;
-    assert_eq!(same.status.code(), Some(0), "{}", stderr(&same));
-    assert!(stdout(&same).starts_with(&format!("config ok: {named}\n")));
-
-    let other = kxprovd(
-        &["--check-config", "--config", "/another/kxprovd.json"],
-        &config,
-    )?;
-    assert_eq!(other.status.code(), Some(1));
-    assert_eq!(stdout(&other), "", "nothing is called ok");
-    assert_eq!(
-        stderr(&other),
+fn the_config_file_is_the_one_the_argument_names_then_the_variable_then_the_default() -> TestResult
+{
+    let good = Etc::with_password_file("0000")?;
+    let bad = Etc::with_password_file(&format!("{SENTINEL}\t"))?;
+    let (good_config, bad_config) = (good.config(), bad.config());
+    let argument = |config: &Path| -> Vec<OsString> {
+        vec!["--check-config".into(), "--config".into(), config.into()]
+    };
+    let run = |args: &[OsString], variable: Option<&Path>| {
+        let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+        kxprovd_given(&args, variable)
+    };
+    let ok_from = |config: &Path, from: &str| {
         format!(
-            "kxprovd: config check failed: --config names /another/kxprovd.json, and the config \
-             file read is {named} (from KXPROV_DAEMON_CONFIG); they have to be the same file\n"
+            "config ok: {} (from {from})\n{DIFFERS}: no\n",
+            config.display()
         )
+    };
+
+    let by_the_argument = run(&argument(&good_config), None)?;
+    assert_eq!(
+        by_the_argument.status.code(),
+        Some(0),
+        "{}",
+        stderr(&by_the_argument)
+    );
+    assert_eq!(stdout(&by_the_argument), ok_from(&good_config, "--config"));
+    assert_eq!(stderr(&by_the_argument), "");
+
+    let by_the_variable = run(&["--check-config".into()], Some(&good_config))?;
+    assert_eq!(stdout(&by_the_variable), ok_from(&good_config, VARIABLE));
+    assert_eq!(stderr(&by_the_variable), "");
+
+    let both_the_same = run(&argument(&good_config), Some(&good_config))?;
+    assert_eq!(stdout(&both_the_same), ok_from(&good_config, "--config"));
+    assert_eq!(stderr(&both_the_same), "", "no warning when the two agree");
+
+    let warning = |read: &Path, passed_over: &Path| {
+        format!(
+            "kxprovd: warning: --config names {} and {VARIABLE} names {}; reading {}\n",
+            read.display(),
+            passed_over.display(),
+            read.display()
+        )
+    };
+    let the_argument_wins = run(&argument(&good_config), Some(&bad_config))?;
+    assert_eq!(the_argument_wins.status.code(), Some(0));
+    assert_eq!(
+        stdout(&the_argument_wins),
+        ok_from(&good_config, "--config")
+    );
+    assert_eq!(
+        stderr(&the_argument_wins),
+        warning(&good_config, &bad_config),
+        "one warning that names both and says which was read"
+    );
+
+    let and_wins_when_it_is_the_bad_one = run(&argument(&bad_config), Some(&good_config))?;
+    assert_eq!(and_wins_when_it_is_the_bad_one.status.code(), Some(1));
+    assert_eq!(stdout(&and_wins_when_it_is_the_bad_one), "");
+    assert_eq!(
+        stderr(&and_wins_when_it_is_the_bad_one),
+        format!(
+            "{}kxprovd: config check failed: password file {}: {RULE}\n",
+            warning(&bad_config, &good_config),
+            bad.password().display()
+        )
+    );
+
+    let by_default = run(&["--check-config".into()], None)?;
+    let (said, expected) = match by_default.status.code() {
+        Some(0) => (
+            stdout(&by_default),
+            format!("config ok: {DEFAULT_CONFIG} (from the default)\n"),
+        ),
+        _ => (
+            stderr(&by_default),
+            format!("kxprovd: config check failed: config file {DEFAULT_CONFIG}: "),
+        ),
+    };
+    assert!(
+        said.starts_with(&expected),
+        "with neither, the default path is the one read: {said}"
     );
     Ok(())
 }
@@ -177,6 +263,10 @@ fn an_argument_the_daemon_does_not_know_ends_it_and_starts_nothing() -> TestResu
         (vec!["--config"], "--config needs a path"),
         (vec!["--check-config", "--config"], "--config needs a path"),
         (vec!["--config", "--check-config"], "--config needs a path"),
+        (
+            vec!["--config", "--", "--check-config"],
+            "--config needs a path",
+        ),
     ] {
         let output = kxprovd(&args, &etc.config())?;
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -195,7 +285,7 @@ fn an_argument_the_daemon_does_not_know_ends_it_and_starts_nothing() -> TestResu
 fn an_argument_or_a_config_path_that_is_not_utf8_is_handled_like_any_other() -> TestResult {
     let etc = Etc::with_password_file("0000")?;
     let not_utf8 = OsStr::from_bytes(b"--check-\xFFconfig");
-    let output = kxprovd_given(&[not_utf8], &etc.config())?;
+    let output = kxprovd_given(&[not_utf8], Some(&etc.config()))?;
     assert_eq!(
         output.status.code(),
         Some(2),
@@ -204,6 +294,23 @@ fn an_argument_or_a_config_path_that_is_not_utf8_is_handled_like_any_other() -> 
     );
     assert!(stderr(&output).starts_with("kxprovd: unknown argument "));
     assert!(!etc.root().exists(), "nothing was started");
+
+    let an_option_in_bytes = OsStr::from_bytes(b"--\xFF");
+    let output = kxprovd_given(
+        &[
+            OsStr::new("--check-config"),
+            OsStr::new("--config"),
+            an_option_in_bytes,
+        ],
+        Some(&etc.config()),
+    )?;
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "an option is an option whatever its bytes: {}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).starts_with("kxprovd: --config needs a path\n"));
 
     let mut name = b"kxprovd-".to_vec();
     name.push(0xFF);
@@ -219,7 +326,10 @@ fn an_argument_or_a_config_path_that_is_not_utf8_is_handled_like_any_other() -> 
     );
     assert_eq!(
         stdout(&output),
-        format!("config ok: {}\n{DIFFERS}: no\n", named_in_bytes.display())
+        format!(
+            "config ok: {} (from {VARIABLE})\n{DIFFERS}: no\n",
+            named_in_bytes.display()
+        )
     );
     Ok(())
 }
@@ -244,20 +354,27 @@ fn a_start_with_a_refused_config_ends_with_the_status_the_unit_does_not_restart_
     )?;
     assert!(
         unit.lines()
-            .any(|line| line == "RestartPreventExitStatus=78"),
-        "the unit file does not restart on that status"
+            .any(|line| line == "RestartPreventExitStatus=2 78"),
+        "the unit file does not restart on that status, or on a usage error"
     );
 
-    let named_another = kxprovd(&["--config", "/another/kxprovd.json"], &etc.config())?;
-    assert_eq!(named_another.status.code(), Some(78));
-    assert!(
-        stderr(&named_another).starts_with(&format!(
-            "kxprovd: warning: --config names /another/kxprovd.json, and the config file read is \
-             {} (from KXPROV_DAEMON_CONFIG); --config is not read\n",
-            etc.config().display()
-        )),
-        "{}",
-        stderr(&named_another)
+    let config = etc.config();
+    let named = config.to_str().ok_or("the path is not text")?;
+    let other = Path::new("/another/kxprovd.json");
+    let both_named = kxprovd(&["--config", named], other)?;
+    assert_eq!(
+        both_named.status.code(),
+        Some(78),
+        "a start reads the file --config names, as the check does"
+    );
+    assert_eq!(
+        stderr(&both_named),
+        format!(
+            "kxprovd: warning: --config names {named} and {VARIABLE} names {}; reading {named}\n\
+             kxprovd: password file {}: {RULE}\n",
+            other.display(),
+            etc.password().display()
+        )
     );
     Ok(())
 }

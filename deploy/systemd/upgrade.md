@@ -8,18 +8,22 @@ opens no device. Run it with the new binary, before the service is restarted.
 
 1. Install the new binary. Do not restart the service.
 2. Run the check as the user the service runs as, and tell it what the service is told:
-   - The config file is the one named by `KXPROV_DAEMON_CONFIG`, or
-     `/etc/kx-provision/kxprovd.json` if that variable is not set. If the service gets
-     the variable from its `EnvironmentFile`, give the check the same value.
    - Pass the same `--config <path>` that the unit's `ExecStart` passes.
+   - If the service gets `KXPROV_DAEMON_CONFIG` from its `EnvironmentFile`, give the
+     check the same value.
 3. Read the result.
-   - Exit status 0 and `config ok: <path>`: the config loads. Check that the path is
-     the one you meant.
+   - Exit status 0 and `config ok: <path> (from <source>)`: the config loads. Confirm
+     that the path is the file you meant, and that the source is the one you expect.
    - Exit status 1 and one line on stderr: it does not load. The line names the file
      and the rule it breaks. It never shows what a secret file holds.
    - `password differs from what a version that trimmed it loaded: yes`: see the next
      section. Do not restart until this is settled.
 4. Restart the service.
+
+The check reads the config file, the password file and the sign-on file. If the config
+names the gateway by user name (`gateway_user`) and not by number, it also looks that
+user up in the system's user database, as a start does. It reads and changes nothing
+else.
 
 ## The password file, from the version with #148 on
 
@@ -47,12 +51,25 @@ Fix the file on the host. Do not copy it anywhere, and do not print what it hold
 | 0 | `--check-config`: the config loads |
 | 1 | `--check-config`: it does not; or a start failed for a reason other than the config |
 | 2 | An argument the daemon does not know, or `--config` without a path |
-| 78 | A start refused its config. `kxprovd.service` does not restart on this status (`RestartPreventExitStatus=78`): starting again cannot change what the files hold |
+| 78 | A start refused its config |
 
-## `--config`
+`kxprovd.service` does not restart on 2 or 78 (`RestartPreventExitStatus=2 78`):
+starting again changes neither the arguments nor what the files hold.
 
-The daemon does not take the location of its config from `--config`. It reads the path
-in `KXPROV_DAEMON_CONFIG`, or the default. The unit file passes the default path, so the
-two agree. If `--config` names another file, a start prints a warning and reads the file
-it always read, and `--check-config` fails. Whether `--config` should be honoured is
-#151.
+## Which config file is read
+
+In this order:
+
+1. the path given with `--config <path>`;
+2. the path in `KXPROV_DAEMON_CONFIG`;
+3. `/etc/kx-provision/kxprovd.json`.
+
+A start and `--check-config` use the same order. If `--config` and the variable are
+both set and name different files, `--config` is the one read, and one warning says so
+and names both.
+
+**From the version with #151 on, `--config` is read.** Before it, the daemon ignored
+its arguments and read the variable's path or the default. The unit file here passes
+the default path, so a host that uses it reads the same file as before. A host whose
+`ExecStart` passes another path with `--config` will start reading that file: run the
+check there first and confirm the path on its `config ok:` line.

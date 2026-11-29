@@ -3,13 +3,13 @@
 //! It reads files and nothing else: no transport and no socket. It prints a table's id,
 //! length and SHA-256, never a byte of what the table holds.
 
+use kxprov_api::bounded_read::{read_regular_file, ReadRefused};
 use kxtd1232::dbh_image::{self, DbhImageError};
 use kxtd1232::tables::TABLES;
 use kxtd1232::wire_image::{self, full_table, TableImageError, WireImageError, MAGIC};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// The metadata the daemon writes beside a backup, and the one it writes beside an
@@ -366,44 +366,8 @@ fn longest_backup() -> usize {
     dbh_image::file_len().max(wire_image::encoded_len())
 }
 
-/// Reads `from` to its end, if that is within `limit` bytes; `None` if there is more.
-/// It never asks `from` for more than one byte past `limit`.
-fn read_within(from: impl Read, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
-    let one_past = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    let mut bytes = Vec::new();
-    from.take(one_past).read_to_end(&mut bytes)?;
-    Ok((bytes.len() <= limit).then_some(bytes))
-}
-
-/// Opens a file for reading without waiting for anything, and without taking it as
-/// the controlling terminal. A FIFO with no writer is opened at once, where a plain
-/// open would wait for one; a terminal or serial line that was swapped in for the file
-/// does not become this process's terminal before the check on the open file refuses
-/// it.
-#[cfg(unix)]
-fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(path)
-}
-
-fn is_a_link(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|at_the_path| at_the_path.file_type().is_symlink())
-}
-
-/// Reads a regular file that is at most `limit` bytes long, and no more than one byte
-/// past that of a longer one.
-///
-/// The path is checked before it is opened, so that a device is never opened at all,
-/// and the open file is checked again, so that nothing swapped in between the two is
-/// read.
+/// Reads a regular file that is at most `limit` bytes long, through
+/// [`kxprov_api::bounded_read`].
 ///
 /// # Errors
 ///
@@ -412,35 +376,23 @@ fn is_a_link(path: &Path) -> bool {
 /// - [`VerifyError::NotAFile`]: the path is not a regular file.
 /// - [`VerifyError::TooLong`]: the file is longer than `limit` bytes.
 fn read_at_most(path: &Path, limit: usize) -> Result<Vec<u8>, VerifyError> {
-    let cannot = |error: std::io::Error| VerifyError::Read {
-        path: path.to_path_buf(),
-        error,
-    };
-    let not_a_file = || VerifyError::NotAFile {
-        path: path.to_path_buf(),
-    };
-    let at_the_path = std::fs::metadata(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound && is_a_link(path) {
-            VerifyError::TargetGone {
-                path: path.to_path_buf(),
-            }
-        } else {
-            cannot(error)
-        }
-    })?;
-    if !at_the_path.is_file() {
-        return Err(not_a_file());
-    }
-    let opened = open_without_waiting(path).map_err(cannot)?;
-    if !opened.metadata().map_err(cannot)?.is_file() {
-        return Err(not_a_file());
-    }
-    read_within(opened, limit)
-        .map_err(cannot)?
-        .ok_or_else(|| VerifyError::TooLong {
-            path: path.to_path_buf(),
+    let path = || path.to_path_buf();
+    read_regular_file(&path(), limit).map_err(|refused| match refused {
+        ReadRefused::TargetGone => VerifyError::TargetGone { path: path() },
+        ReadRefused::NotAFile => VerifyError::NotAFile { path: path() },
+        ReadRefused::TooLong { limit } => VerifyError::TooLong {
+            path: path(),
             limit,
-        })
+        },
+        ReadRefused::Unreadable(error) => VerifyError::Read {
+            path: path(),
+            error,
+        },
+        other => VerifyError::Read {
+            path: path(),
+            error: std::io::Error::other(other.to_string()),
+        },
+    })
 }
 
 /// Reads the text of a metadata file, or `None` if nothing at all is at `path`. A
@@ -812,8 +764,7 @@ pub fn refuse_all_zero(verified: &Verified) -> Result<(), VerifyError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_within, Sha256Sum};
-    use std::io::Read;
+    use super::Sha256Sum;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -845,78 +796,6 @@ mod tests {
                 not_a_digest.len()
             );
         }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_fifo_with_no_writer_is_opened_at_once() -> TestResult {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        const AT_ONCE: Duration = Duration::from_secs(5);
-        let dir = tempfile::tempdir()?;
-        let fifo = dir.path().join("fifo");
-        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)?;
-
-        let (opened, when_opened) = mpsc::channel();
-        let to_open = fifo.clone();
-        let opening = std::thread::spawn(move || {
-            let sent = opened.send(
-                super::open_without_waiting(&to_open)
-                    .and_then(|file| file.metadata())
-                    .map(|open_file| open_file.is_file()),
-            );
-            drop(sent);
-        });
-        let outcome = when_opened.recv_timeout(AT_ONCE);
-        if outcome.is_err() {
-            let a_writer_lets_the_open_end = std::fs::OpenOptions::new().write(true).open(&fifo);
-            drop(a_writer_lets_the_open_end);
-        }
-        drop(opening.join());
-        let is_a_regular_file = outcome.map_err(|_| "the open waited for a writer")??;
-        assert!(
-            !is_a_regular_file,
-            "and the open file is seen for what it is"
-        );
-        Ok(())
-    }
-
-    /// A source that counts what it is asked for, and ends well past the limit so that a
-    /// read that does not stop at the limit still ends.
-    struct Counted {
-        left: usize,
-        served: usize,
-    }
-
-    impl Read for Counted {
-        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
-            let now = into.len().min(self.left);
-            into.iter_mut().take(now).for_each(|byte| *byte = 0);
-            self.left -= now;
-            self.served += now;
-            Ok(now)
-        }
-    }
-
-    #[test]
-    fn no_more_than_one_byte_past_the_limit_is_ever_read() -> std::io::Result<()> {
-        const LIMIT: usize = 1000;
-        let mut far_longer = Counted {
-            left: 100 * LIMIT,
-            served: 0,
-        };
-        assert_eq!(read_within(&mut far_longer, LIMIT)?, None);
-        assert_eq!(far_longer.served, LIMIT + 1);
-
-        let exactly = vec![7u8; LIMIT];
-        assert_eq!(
-            read_within(exactly.as_slice(), LIMIT)?,
-            Some(exactly.clone())
-        );
-        assert_eq!(read_within(exactly.as_slice(), LIMIT - 1)?, None);
-        assert_eq!(read_within(std::io::empty(), 0)?, Some(Vec::new()));
         Ok(())
     }
 }

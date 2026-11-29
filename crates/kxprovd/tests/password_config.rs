@@ -176,6 +176,20 @@ fn a_password_path_that_is_not_a_regular_file_is_refused_before_it_is_opened() -
         not_a_file(Config::load_from_etc(&cfg)),
         "a FIFO, which a read would wait on for ever"
     );
+    std::fs::remove_file(&pass)?;
+
+    std::os::unix::fs::symlink(dir.path().join("gone"), &pass)?;
+    let Err(refused) = Config::load_from_etc(&cfg) else {
+        return Err("a daemon would start with a password file that links to nothing".into());
+    };
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "password file {}: it cannot be read: it is a link, and what it links to is not \
+             there",
+            pass.display()
+        )
+    );
     Ok(())
 }
 

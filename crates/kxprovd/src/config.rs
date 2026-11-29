@@ -1,5 +1,6 @@
 use crate::gates::GateConfig;
 use crate::peer::PeerPolicy;
+use kxprov_api::bounded_read::{read_regular_file, ReadRefused};
 use kxprov_api::Profile;
 use kxprov_api::{
     goliath_dir, resolve_profile_data_dir, sim_passed_path, DAEMON_ETC_CONFIG, DAEMON_SOCKET,
@@ -347,7 +348,23 @@ pub enum ConfigError {
     /// The password file is longer than `limit` bytes, which is the most that is read.
     #[error("password file {}: it is longer than {limit} bytes", .path.display())]
     PasswordTooLong { path: PathBuf, limit: usize },
+    /// The config file is not there or cannot be read.
+    #[error("config file {}: it cannot be read: {source}", .path.display())]
+    ConfigUnreadable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The config path is not a regular file. It is refused before it is opened.
+    #[error("config file {}: it is not a regular file", .path.display())]
+    ConfigNotAFile { path: PathBuf },
+    /// The config file is longer than `limit` bytes, which is the most that is read.
+    #[error("config file {}: it is longer than {limit} bytes", .path.display())]
+    ConfigTooLong { path: PathBuf, limit: usize },
 }
+
+/// The most of a config file that is read. A config is a few hundred bytes of JSON.
+const CONFIG_FILE_LIMIT: usize = 64 * 1024;
 
 /// The most of a password file that is read. A password is one short line; this is far
 /// more than one holds.
@@ -369,34 +386,37 @@ struct LoadedPassword {
     differs_from_trimmed: bool,
 }
 
+fn password_refused(path: &Path, refused: ReadRefused) -> ConfigError {
+    let path = path.to_path_buf();
+    match refused {
+        ReadRefused::NotAFile => ConfigError::PasswordNotAFile { path },
+        ReadRefused::TooLong { limit } => ConfigError::PasswordTooLong { path, limit },
+        ReadRefused::Unreadable(source) => ConfigError::PasswordUnreadable { path, source },
+        other => ConfigError::PasswordUnreadable {
+            path,
+            source: std::io::Error::other(other.to_string()),
+        },
+    }
+}
+
+fn config_refused(path: &Path, refused: ReadRefused) -> ConfigError {
+    let path = path.to_path_buf();
+    match refused {
+        ReadRefused::NotAFile => ConfigError::ConfigNotAFile { path },
+        ReadRefused::TooLong { limit } => ConfigError::ConfigTooLong { path, limit },
+        ReadRefused::Unreadable(source) => ConfigError::ConfigUnreadable { path, source },
+        other => ConfigError::ConfigUnreadable {
+            path,
+            source: std::io::Error::other(other.to_string()),
+        },
+    }
+}
+
 /// Reads and checks a password file: a regular file of at most [`PASSWORD_FILE_LIMIT`]
 /// bytes of text, holding a password a sign-on can send and at most one line end.
 fn load_password(path: &Path) -> Result<LoadedPassword, ConfigError> {
-    use std::io::Read;
-    let unreadable = |source: std::io::Error| ConfigError::PasswordUnreadable {
-        path: path.to_path_buf(),
-        source,
-    };
-    if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
-        return Err(ConfigError::PasswordNotAFile {
-            path: path.to_path_buf(),
-        });
-    }
-    let one_past = u64::try_from(PASSWORD_FILE_LIMIT)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(unreadable)?
-        .take(one_past)
-        .read_to_end(&mut bytes)
-        .map_err(unreadable)?;
-    if bytes.len() > PASSWORD_FILE_LIMIT {
-        return Err(ConfigError::PasswordTooLong {
-            path: path.to_path_buf(),
-            limit: PASSWORD_FILE_LIMIT,
-        });
-    }
+    let bytes = read_regular_file(path, PASSWORD_FILE_LIMIT)
+        .map_err(|refused| password_refused(path, refused))?;
     let text = String::from_utf8(bytes).map_err(|_| ConfigError::PasswordNotText {
         path: path.to_path_buf(),
     })?;
@@ -453,7 +473,8 @@ impl Config {
     }
 
     fn load_and_check(path: &Path) -> Result<(Self, ConfigCheck), ConfigError> {
-        let raw = std::fs::read(path)?;
+        let raw = read_regular_file(path, CONFIG_FILE_LIMIT)
+            .map_err(|refused| config_refused(path, refused))?;
         let file: EtcConfigFile = serde_json::from_slice(&raw)?;
         let loaded = load_password(&file.password_path)?;
         let check = ConfigCheck {
