@@ -4,10 +4,9 @@ use kxprov_api::{DiffHash, OperationalMode, PlanId, Profile, TokenId, DEFAULT_BA
 use kxprovd::apply::{run_apply, ApplyError, ApplyJob};
 use kxprovd::backup::{
     image_from_wire, table_manifest, BackupError, BackupHeader, BackupImage, BackupMeta,
-    BackupStore, DBH_EXTENSION, WIRE_EXTENSION,
+    BackupStore, HeaderSource, HeaderTail, DBH_EXTENSION, WIRE_EXTENSION,
 };
-use kxprovd::config::Config;
-use kxprovd::dbh::HEADER_TAIL_LEN;
+use kxprovd::config::{Config, TransportKind};
 use kxprovd::goliath::GoliathQueue;
 use kxprovd::plan_store::PlanStore;
 use kxprovd::transition::{caller_id_wire_digest, verify_enter_production, TransitionError};
@@ -57,7 +56,7 @@ fn db_marked(marker: u8) -> Result<Wire, TestError> {
     Ok(db)
 }
 
-fn simulator_header_tail() -> Result<[u8; HEADER_TAIL_LEN], TestError> {
+fn simulator_header_tail() -> Result<HeaderTail, TestError> {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
     let simulator = open(&fx.config, &port, "job-header")?;
@@ -68,7 +67,7 @@ fn simulator_header_tail() -> Result<[u8; HEADER_TAIL_LEN], TestError> {
 fn save(
     fx: &Fixture,
     wire: &Wire,
-    header_tail: Option<&[u8; HEADER_TAIL_LEN]>,
+    header_tail: Option<&HeaderTail>,
     mode: OperationalMode,
 ) -> Result<BackupMeta, TestError> {
     let image = image_from_wire(wire, header_tail)?;
@@ -150,7 +149,7 @@ fn a_backup_with_a_header_is_a_private_dbh_file_with_the_same_manifest() -> Test
     let tail = simulator_header_tail()?;
     let meta = save(&fx, &db, Some(&tail), OperationalMode::Testing)?;
 
-    assert_eq!(meta.header, BackupHeader::Present);
+    assert_eq!(meta.header, BackupHeader::Simulator);
     assert_eq!(meta.tables, table_manifest(&db)?);
     assert_eq!(
         meta.path.extension().and_then(|e| e.to_str()),
@@ -158,7 +157,7 @@ fn a_backup_with_a_header_is_a_private_dbh_file_with_the_same_manifest() -> Test
     );
     assert_eq!(mode_of(&meta.path)?, 0o600);
     assert!(with_extension(fx.store.dir(), WIRE_EXTENSION)?.is_empty());
-    assert_eq!(fx.store.header_tail_from_backup()?, tail);
+    assert_eq!(fx.store.header_tail_from_backup(TransportKind::Sim)?, tail);
     Ok(())
 }
 
@@ -171,7 +170,8 @@ fn with_only_headerless_backups_a_write_is_refused_on_every_profile() -> TestRes
     for profile in [Profile::Prod, Profile::Sim] {
         assert!(
             matches!(
-                fx.store.require_backup_for_write(profile),
+                fx.store
+                    .require_backup_for_write(profile, TransportKind::Sim),
                 Err(BackupError::HeaderlessOnly)
             ),
             "{profile:?}"
@@ -185,7 +185,7 @@ fn with_only_headerless_backups_a_write_is_refused_on_every_profile() -> TestRes
         );
     }
     assert!(matches!(
-        fx.store.header_tail_from_backup(),
+        fx.store.header_tail_from_backup(TransportKind::Sim),
         Err(BackupError::HeaderlessOnly)
     ));
     Ok(())
@@ -195,14 +195,16 @@ fn with_only_headerless_backups_a_write_is_refused_on_every_profile() -> TestRes
 fn with_no_backup_at_all_only_the_prod_profile_refuses_a_write() -> TestResult {
     let fx = fixture()?;
     assert!(matches!(
-        fx.store.require_backup_for_write(Profile::Prod),
+        fx.store
+            .require_backup_for_write(Profile::Prod, TransportKind::Sim),
         Err(BackupError::NoBackupForWrite)
     ));
     assert!(matches!(
         apply_with_no_plan(&fx, Profile::Prod),
         Err(ApplyError::Backup(BackupError::NoBackupForWrite))
     ));
-    fx.store.require_backup_for_write(Profile::Sim)?;
+    fx.store
+        .require_backup_for_write(Profile::Sim, TransportKind::Sim)?;
     assert!(matches!(
         apply_with_no_plan(&fx, Profile::Sim),
         Err(ApplyError::Plan(_))
@@ -220,8 +222,9 @@ fn a_newer_headerless_backup_never_becomes_the_header_source() -> TestResult {
 
     let listed: Vec<String> = fx.store.list()?.into_iter().map(|meta| meta.id).collect();
     assert_eq!(listed, [newest.id, newer.id, with_header.id]);
-    assert_eq!(fx.store.header_tail_from_backup()?, tail);
-    fx.store.require_backup_for_write(Profile::Prod)?;
+    assert_eq!(fx.store.header_tail_from_backup(TransportKind::Sim)?, tail);
+    fx.store
+        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
     Ok(())
 }
 
@@ -237,7 +240,8 @@ fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestR
         Some("digest")
     );
     assert!(matches!(
-        fx.store.require_backup_for_write(Profile::Prod),
+        fx.store
+            .require_backup_for_write(Profile::Prod, TransportKind::Sim),
         Err(BackupError::HeaderlessOnly)
     ));
     Ok(())
@@ -246,7 +250,7 @@ fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestR
 fn save_production(
     fx: &Fixture,
     wire: &Wire,
-    header_tail: Option<&[u8; HEADER_TAIL_LEN]>,
+    header_tail: Option<&HeaderTail>,
 ) -> Result<BackupMeta, TestError> {
     let image = image_from_wire(wire, header_tail)?;
     let digest = Some(caller_id_wire_digest(wire)?);
@@ -306,7 +310,8 @@ fn the_switch_to_production_passes_on_a_headerless_production_backup_alone() -> 
     save_production(&fx, &synthetic_db(), None)?;
     verify_enter_production(&fx.config, &port, &fx.store)?;
     assert!(matches!(
-        fx.store.require_backup_for_write(Profile::Prod),
+        fx.store
+            .require_backup_for_write(Profile::Prod, TransportKind::Sim),
         Err(BackupError::HeaderlessOnly)
     ));
 
@@ -322,7 +327,7 @@ fn the_switch_to_production_passes_on_a_headerless_production_backup_alone() -> 
 }
 
 #[test]
-fn metadata_written_before_headerless_backups_existed_reads_as_having_a_header() -> TestResult {
+fn metadata_written_before_the_header_was_recorded_reads_as_the_simulators() -> TestResult {
     let fx = fixture()?;
     let tail = simulator_header_tail()?;
     let image = image_from_wire(&synthetic_db(), Some(&tail))?;
@@ -341,10 +346,20 @@ fn metadata_written_before_headerless_backups_existed_reads_as_having_a_header()
     let [meta] = listed.as_slice() else {
         return Err(format!("expected one backup, found {}", listed.len()).into());
     };
-    assert_eq!(meta.header, BackupHeader::Present);
+    assert_eq!(meta.header, BackupHeader::Simulator);
     assert!(meta.tables.is_empty());
-    fx.store.require_backup_for_write(Profile::Prod)?;
-    assert_eq!(fx.store.header_tail_from_backup()?, tail);
+    fx.store
+        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+    assert_eq!(fx.store.header_tail_from_backup(TransportKind::Sim)?, tail);
+    assert!(matches!(
+        fx.store.header_tail_from_backup(TransportKind::Serial),
+        Err(BackupError::NoUnitHeader)
+    ));
+    assert!(matches!(
+        fx.store
+            .require_backup_for_write(Profile::Prod, TransportKind::Serial),
+        Err(BackupError::NoUnitHeader)
+    ));
     Ok(())
 }
 
@@ -440,7 +455,7 @@ fn an_image_that_does_not_match_what_describes_it_is_not_saved() -> TestResult {
         ..good.clone()
     };
     let not_a_dbh = BackupImage {
-        header: BackupHeader::Present,
+        header: BackupHeader::Simulator,
         ..good.clone()
     };
 
@@ -483,13 +498,70 @@ fn a_backup_whose_metadata_cannot_be_written_leaves_no_data_file() -> TestResult
     Ok(())
 }
 
+fn the_units_own(tail: &HeaderTail) -> HeaderTail {
+    HeaderTail {
+        source: HeaderSource::Unit,
+        ..*tail
+    }
+}
+
+#[test]
+fn on_the_serial_line_a_backup_made_with_the_simulators_header_counts_for_nothing() -> TestResult {
+    let fx = fixture()?;
+    let tail = simulator_header_tail()?;
+    assert_eq!(tail.source, HeaderSource::Simulator);
+    let made_on_the_simulator = save(&fx, &db_marked(1)?, Some(&tail), OperationalMode::Testing)?;
+    assert_eq!(made_on_the_simulator.header, BackupHeader::Simulator);
+
+    for profile in [Profile::Prod, Profile::Sim] {
+        fx.store
+            .require_backup_for_write(profile, TransportKind::Sim)?;
+        assert!(
+            matches!(
+                fx.store
+                    .require_backup_for_write(profile, TransportKind::Serial),
+                Err(BackupError::NoUnitHeader)
+            ),
+            "{profile:?}"
+        );
+    }
+    assert!(matches!(
+        fx.store.header_tail_from_backup(TransportKind::Serial),
+        Err(BackupError::NoUnitHeader)
+    ));
+
+    let from_the_unit = save(
+        &fx,
+        &db_marked(2)?,
+        Some(&the_units_own(&tail)),
+        OperationalMode::Testing,
+    )?;
+    assert_eq!(from_the_unit.header, BackupHeader::Unit);
+    save(&fx, &db_marked(3)?, Some(&tail), OperationalMode::Testing)?;
+    save_headerless(&fx, 4)?;
+    for line in [TransportKind::Serial, TransportKind::Sim] {
+        fx.store.require_backup_for_write(Profile::Prod, line)?;
+    }
+    assert_eq!(
+        fx.store.header_tail_from_backup(TransportKind::Serial)?,
+        the_units_own(&tail),
+        "the newest backup with the unit's own header, not the newer simulator one"
+    );
+    assert_eq!(
+        fx.store.header_tail_from_backup(TransportKind::Sim)?.source,
+        HeaderSource::Simulator,
+        "on the simulator the newest header of either kind"
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn on_the_serial_transport_only_a_backup_with_a_header_supplies_one() -> TestResult {
+fn the_serial_transport_takes_a_header_only_from_a_backup_with_the_units_own() -> TestResult {
     let mut fx = fixture()?;
     let pty = nix::pty::openpty(None, None)?;
     let _unit_side = std::fs::File::from(pty.master);
-    fx.config.transport = kxprovd::config::TransportKind::Serial;
+    fx.config.transport = TransportKind::Serial;
     fx.config.serial_device = nix::unistd::ttyname(&pty.slave)?;
     let port = device_arbiter(&fx.config);
     let serial = open(&fx.config, &port, "job-serial")?;
@@ -509,7 +581,24 @@ fn on_the_serial_transport_only_a_backup_with_a_header_supplies_one() -> TestRes
 
     let tail = simulator_header_tail()?;
     save(&fx, &db_marked(2)?, Some(&tail), OperationalMode::Testing)?;
-    assert_eq!(fx.store.pre_write_header_tail(&serial)?, tail);
-    assert_eq!(fx.store.backup_header_tail(&serial)?, Some(tail));
+    assert!(matches!(
+        fx.store.pre_write_header_tail(&serial),
+        Err(BackupError::NoUnitHeader)
+    ));
+    assert_eq!(
+        fx.store.backup_header_tail(&serial)?,
+        None,
+        "the simulator's header never reaches the serial transport"
+    );
+
+    let units_own = the_units_own(&tail);
+    save(
+        &fx,
+        &db_marked(3)?,
+        Some(&units_own),
+        OperationalMode::Testing,
+    )?;
+    assert_eq!(fx.store.pre_write_header_tail(&serial)?, units_own);
+    assert_eq!(fx.store.backup_header_tail(&serial)?, Some(units_own));
     Ok(())
 }

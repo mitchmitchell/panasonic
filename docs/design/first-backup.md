@@ -4,20 +4,32 @@ Issues #126 to #129 (R1 to R4 of the 2026-11-28 handoff). This covers what the d
 does when it backs up a unit for which it has no `.DBH` header yet, and what a backup
 may then be used for.
 
-## Two kinds of backup
+## Two kinds of backup, and whose header
 
 | | With a header | Headerless |
 |---|---|---|
 | File | `<id>.dbh` | `<id>.wire` |
-| When | A header tail is available: from an earlier backup that has one, or from the simulator | The serial transport, and no backup with a header exists |
-| `header` in `<id>.meta` | `present` (also what older metadata, which has no such field, reads as) | `none` |
-| Can a write use it | Yes | Never |
+| `header` in `<id>.meta` | `simulator` or `unit`: whose header it is | `none` |
 | Can the switch to Production read its caller-ID digest | Yes | Yes |
 
+Every backup with a header records whose header it has. Metadata written before that
+was recorded reads as `simulator`: until now a backup could only be taken through the
+simulator, so no earlier `.dbh` can hold a real unit's header.
+
+Which backup may supply a header, or stand as the backup a write needs, depends on the
+transport:
+
+| Transport | A header may come from | So a backup taken there is |
+|---|---|---|
+| Simulator | The newest backup with a header of either kind, else the simulator's own placeholder | A `.dbh` |
+| Serial | Only a backup with the unit's own header | A `.wire`, until such a backup exists |
+
 The daemon never makes up a header. No placeholder, zeros or simulator header is ever
-combined with tables read from a real unit. The header bytes for a real unit come from
-outside the repository (an operator-supplied file, or a PBX upload command once it is
-specified); neither is implemented here.
+combined with tables read from a real unit, including a simulator header sitting in a
+`.dbh` that an earlier simulator run left in the same directory. The header bytes for a
+real unit come from outside the repository (an operator-supplied file, or a PBX upload
+command once it is specified). Neither is implemented here, so every serial backup is
+headerless for now, and nothing turns a `.wire` into a `.dbh`.
 
 ## The wire image
 
@@ -77,10 +89,12 @@ The off-site copy keeps the backup's file name, so a `.wire` backup is copied as
 
 ## What a headerless backup blocks
 
-`BackupStore::require_backup_for_write` needs a backup that has a header. When the
-only backups are headerless it refuses on every profile, and `run_apply` checks it
-before it looks at the plan. `header_tail_from_backup` and `pre_write_header_tail`
-skip headerless backups however recent they are.
+`BackupStore::require_backup_for_write` needs a backup whose header may be used on the
+transport in question. When the only backups are headerless it refuses on every
+profile (`HeaderlessOnly`). On the serial transport it also refuses when the only
+headers are the simulator's (`NoUnitHeader`). `run_apply` checks it before it looks at
+the plan. `header_tail_from_backup` and `pre_write_header_tail` skip the same backups,
+however recent they are.
 
 The caller-ID digest is computed from the wire bytes of tables 0x24 and 0x25 only,
 never from the image, so it is the same for a `.dbh` and a `.wire` backup of the same
