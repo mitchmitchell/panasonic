@@ -549,3 +549,61 @@ impl From<FieldError> for Error {
         Self::Field(e)
     }
 }
+
+#[cfg(test)]
+mod login_failure_tests {
+    use super::LoginFailure;
+
+    const NO_WILDCARD_REASON: &str = "this match has no wildcard arm, so a new failure \
+        does not compile until it is given the name it is logged under";
+
+    fn its_own_name(failure: &LoginFailure) -> &'static str {
+        match failure {
+            LoginFailure::Ng => "Ng",
+            LoginFailure::AnotherTerminal => "AnotherTerminal",
+            LoginFailure::PasswordRejected => "PasswordRejected",
+            LoginFailure::LineTooLong { .. } => "LineTooLong",
+            LoginFailure::InvalidPassword => "InvalidPassword",
+            LoginFailure::InvalidSignOn { .. } => "InvalidSignOn",
+            LoginFailure::TooManyLines { .. } => "TooManyLines",
+            LoginFailure::TimedOut { .. } => "TimedOut",
+            LoginFailure::NoXon => "NoXon",
+            LoginFailure::NoPrompt => "NoPrompt",
+            LoginFailure::NoResponseAfterPassword => "NoResponseAfterPassword",
+            LoginFailure::NoEchoOffReply => "NoEchoOffReply",
+            LoginFailure::NoProgramReply => "NoProgramReply",
+        }
+    }
+
+    #[test]
+    fn each_login_failure_is_logged_under_its_own_name() {
+        let every = [
+            LoginFailure::Ng,
+            LoginFailure::AnotherTerminal,
+            LoginFailure::PasswordRejected,
+            LoginFailure::LineTooLong { max: 1 },
+            LoginFailure::InvalidPassword,
+            LoginFailure::InvalidSignOn { field: "prompt" },
+            LoginFailure::TooManyLines { max: 1 },
+            LoginFailure::TimedOut { ms: 1 },
+            LoginFailure::NoXon,
+            LoginFailure::NoPrompt,
+            LoginFailure::NoResponseAfterPassword,
+            LoginFailure::NoEchoOffReply,
+            LoginFailure::NoProgramReply,
+        ];
+        let mut names = Vec::new();
+        for failure in &every {
+            assert_eq!(
+                failure.kind(),
+                its_own_name(failure),
+                "{NO_WILDCARD_REASON}"
+            );
+            assert!(format!("{failure:?}").starts_with(failure.kind()));
+            names.push(failure.kind());
+        }
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), every.len());
+    }
+}

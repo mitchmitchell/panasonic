@@ -88,9 +88,14 @@ fn is_flow_control(byte: u8) -> bool {
     matches!(byte, XON | XOFF | 0x00)
 }
 
-/// A line as the sign-on itself reads it: no line end, and no XON, XOFF or NUL. Two
-/// lines are the same line when these are equal.
-fn as_the_sign_on_reads_it(line: &[u8]) -> Vec<u8> {
+/// A line's text for telling whether two lines are the same line: no line end, and no
+/// XON, XOFF or NUL. Two lines are the same line when these are equal.
+///
+/// This is a stricter form of how the sign-on reads a line, never a looser one. The
+/// sign-on also drops a CR or LF inside the line and trims spaces, so a line it takes
+/// for the mode-start line can be an unknown line here, and is then filtered. Do not
+/// add those steps here: a wider match would write more lines unfiltered.
+fn line_text(line: &[u8]) -> Vec<u8> {
     without_line_end(line)
         .iter()
         .copied()
@@ -140,7 +145,7 @@ impl Greeting {
 
     fn close(&mut self) {
         let line = std::mem::take(&mut self.open);
-        let text = as_the_sign_on_reads_it(&line);
+        let text = line_text(&line);
         if !text.is_empty() && self.lines.len() < GREETING_LINES_KEPT {
             self.lines.push(text);
         }
@@ -186,10 +191,13 @@ enum Piece {
 ///
 /// - each read is written as its length only, when it arrives;
 /// - the bytes are written a line at a time, once the line is whole (or at the end of
-///   the listening, for a line that never ended);
+///   the listening, for a line that never ended). A byte the filter was still deciding
+///   when a piece was cut, with nothing after it, is written as `rx_held_back`: it was
+///   counted in that piece's length;
 /// - a line the PBX sent before the password is written as that line's number, since it
 ///   is already in the record. Two lines are the same line when they are equal without
-///   their line ends and without XON, XOFF and NUL, which is how the sign-on reads them;
+///   their line ends and without XON, XOFF and NUL: a stricter form of how the sign-on
+///   reads a line, never a looser one;
 /// - the line that answers the password is written in hex, while the sign-on is still
 ///   waiting for it;
 /// - any other line goes through the [`EchoFilter`] the client supplies, and a run it
@@ -317,7 +325,7 @@ impl SignOnTranscript {
             Piece::CutAtTheLongest | Piece::NeverEnded => "rx_part",
         };
         let len = line.len();
-        let text = as_the_sign_on_reads_it(line);
+        let text = line_text(line);
         let may_be_known = piece != Piece::CutAtTheLongest
             && !held.after_a_cut
             && !text.is_empty()
@@ -373,7 +381,7 @@ impl SignOnTranscript {
                     let left = held.filter.finish();
                     held.after_a_cut = false;
                     if !left.is_empty() {
-                        self.line(&format!("rx_part len=0 data={}", segments(&left)));
+                        self.line(&format!("rx_held_back data={}", segments(&left)));
                     }
                 } else {
                     let line = std::mem::take(&mut held.line);
@@ -1242,7 +1250,7 @@ mod tests {
         )));
         assert!(
             out.contains(&format!(
-                "rx_part len=0 data=hex:{}\n",
+                "rx_held_back data=hex:{}\n",
                 super::hex(&SENTINEL[..1])
             )),
             "{out}"
@@ -1388,6 +1396,12 @@ mod tests {
         Ok(())
     }
 
+    const LISTENS_FOR: std::time::Duration = std::time::Duration::from_secs(15);
+    const CLOCK_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+    const LISTENS_FOR_AS_A_NUMBER_REASON: &str = "15 s is the contract, so it is written \
+        here as a number and not as CAPTURE_AFTER_PASSWORD: changing the constant has to \
+        fail this test";
+
     #[test]
     fn the_capture_after_the_password_is_owed_only_to_a_sign_on_that_failed() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -1397,8 +1411,11 @@ mod tests {
         assert_eq!(transcript.capture_left(), None);
         transcript.tx(b"ignored\r\n");
         let left = transcript.capture_left().ok_or("no capture owed")?;
-        assert!(left <= std::time::Duration::from_secs(15));
-        assert!(left > std::time::Duration::from_secs(14));
+        assert!(left <= LISTENS_FOR, "{LISTENS_FOR_AS_A_NUMBER_REASON}");
+        assert!(
+            left > LISTENS_FOR - CLOCK_MARGIN,
+            "{LISTENS_FOR_AS_A_NUMBER_REASON}"
+        );
         transcript.password_sent = std::time::Instant::now().checked_sub(CAPTURE_AFTER_PASSWORD);
         assert_eq!(transcript.capture_left(), None);
         transcript.tx(b"ignored\r\n");
