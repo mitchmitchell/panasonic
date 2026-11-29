@@ -5,7 +5,8 @@ use kxtd1232::error::{ChangeError, NotAllowed};
 use kxtd1232::fields::encode_cid_name;
 use kxtd1232::{build_plan, Change, ChangeList, Error, Granularity};
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestError = Box<dyn std::error::Error>;
+type TestResult = Result<(), TestError>;
 
 const CID_NUMBERS: u8 = 0x24;
 const CID_NAMES: u8 = 0x25;
@@ -19,7 +20,7 @@ const NOT_ON_ALLOW_LIST_SIZE: usize = 162;
 const HALF_TABLE: u8 = 0x4D;
 const HALF_TABLE_SIZE: usize = 24 * 64;
 
-fn blank_cid_names() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn blank_cid_names() -> Result<Vec<u8>, TestError> {
     let blank = encode_cid_name("")?;
     Ok((0..500).flat_map(|_| blank.clone()).collect())
 }
@@ -33,7 +34,7 @@ fn change(table: u8, offset: usize, before: &[u8], after: &[u8]) -> Change {
     }
 }
 
-fn rename_as_an_editor_reports_it(base: &[u8]) -> Result<ChangeList, Box<dyn std::error::Error>> {
+fn rename_as_an_editor_reports_it(base: &[u8]) -> Result<ChangeList, TestError> {
     let seen = &base[RENAMED_OFFSET..RENAMED_OFFSET + CID_NAME_BYTES];
     let wanted = encode_cid_name("HELLO")?;
     Ok(ChangeList::new(vec![change(
@@ -173,10 +174,28 @@ fn spans_sharing_a_byte_are_refused_in_either_order() {
             ]),
             Err(ChangeError::Overlap {
                 table: CID_NAMES,
-                offset: 2
+                first: 0,
+                second: 1
             })
         );
     }
+}
+
+#[test]
+fn overlap_names_both_positions_in_the_list_as_given() {
+    let unrelated = change(CID_NUMBERS, 0, &[0; 2], &[1; 2]);
+    assert_eq!(
+        ChangeList::new(vec![
+            change(CID_NAMES, 6, &[0; 4], &[1; 4]),
+            unrelated,
+            change(CID_NAMES, 4, &[0; 4], &[1; 4]),
+        ]),
+        Err(ChangeError::Overlap {
+            table: CID_NAMES,
+            first: 0,
+            second: 2
+        })
+    );
 }
 
 #[test]
@@ -204,6 +223,54 @@ fn stale_before_is_refused() -> TestResult {
     Ok(())
 }
 
+fn two_edits_to_the_first_two_names(base: &[u8]) -> Result<ChangeList, TestError> {
+    let wanted = encode_cid_name("HELLO")?;
+    Ok(ChangeList::new(vec![
+        change(
+            CID_NAMES,
+            CID_NAME_BYTES,
+            &base[CID_NAME_BYTES..2 * CID_NAME_BYTES],
+            &wanted,
+        ),
+        change(CID_NAMES, 0, &base[..CID_NAME_BYTES], &wanted),
+    ])?)
+}
+
+#[test]
+fn several_changes_in_one_table_give_patches_in_offset_order() -> TestResult {
+    let base = blank_cid_names()?;
+    let patches = two_edits_to_the_first_two_names(&base)?.patches(CID_NAMES, &base)?;
+    let offsets: Vec<usize> = patches.iter().map(|p| p.offset).collect();
+    assert_eq!(offsets, vec![0, CID_NAME_BYTES]);
+    Ok(())
+}
+
+#[test]
+fn stale_second_change_is_caught_after_the_first_matched() -> TestResult {
+    let base = blank_cid_names()?;
+    let list = two_edits_to_the_first_two_names(&base)?;
+    let mut second_name_changed_by_someone_else = base.clone();
+    second_name_changed_by_someone_else[CID_NAME_BYTES] ^= 0x5A;
+    assert_eq!(
+        list.patches(CID_NAMES, &second_name_changed_by_someone_else),
+        Err(ChangeError::Stale {
+            table: CID_NAMES,
+            offset: CID_NAME_BYTES
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn overlap_message_names_both_changes() {
+    let overlap = ChangeError::Overlap {
+        table: CID_NAMES,
+        first: 0,
+        second: 2,
+    };
+    assert_eq!(overlap.to_string(), "changes 0 and 2 overlap in table 0x25");
+}
+
 #[test]
 fn stale_message_gives_the_position_and_no_table_bytes() {
     let stale = ChangeError::Stale {
@@ -229,6 +296,14 @@ fn base_must_be_the_whole_table() -> TestResult {
             got: CID_NAMES_SIZE - CID_NAME_BYTES
         })
     );
+    Ok(())
+}
+
+#[test]
+fn table_outside_the_spec_gives_no_patches() -> TestResult {
+    let base = blank_cid_names()?;
+    let list = rename_as_an_editor_reports_it(&base)?;
+    assert_eq!(list.patches(NOT_IN_SPEC, &base), Ok(Vec::new()));
     Ok(())
 }
 

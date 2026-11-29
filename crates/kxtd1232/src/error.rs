@@ -395,8 +395,10 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for PlanError {}
+
 /// A change list that cannot be used. Carries positions only, never table contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChangeError {
     /// The list holds no change.
     Empty,
@@ -414,8 +416,13 @@ pub enum ChangeError {
     SpanOutsideTable { at: usize, table: u8, size: usize },
     /// Change `at`: `before` equals `after`.
     NoChange { at: usize },
-    /// Two changes cover the same byte of `table`; `offset` is where the second one starts.
-    Overlap { table: u8, offset: usize },
+    /// Changes `first` and `second` (positions in the list as given, `first < second`)
+    /// cover the same byte of `table`.
+    Overlap {
+        table: u8,
+        first: usize,
+        second: usize,
+    },
     /// The image passed to `patches` is not the table's wire size.
     BaseSize {
         table: u8,
@@ -446,9 +453,13 @@ impl fmt::Display for ChangeError {
                 "change {at}: runs past the end of table {table:#04x} ({size} bytes)"
             ),
             Self::NoChange { at } => write!(f, "change {at}: before equals after"),
-            Self::Overlap { table, offset } => write!(
+            Self::Overlap {
+                table,
+                first,
+                second,
+            } => write!(
                 f,
-                "two changes overlap in table {table:#04x} at offset {offset:#06x}"
+                "changes {first} and {second} overlap in table {table:#04x}"
             ),
             Self::BaseSize {
                 table,
@@ -467,6 +478,7 @@ impl fmt::Display for ChangeError {
 }
 
 impl std::error::Error for ChangeError {}
+
 impl std::error::Error for LoginFailure {}
 
 impl std::error::Error for Error {

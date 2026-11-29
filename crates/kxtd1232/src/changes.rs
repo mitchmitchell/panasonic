@@ -25,8 +25,12 @@ pub struct Change {
 }
 
 impl Change {
-    fn end(&self) -> usize {
-        self.offset.saturating_add(self.before.len())
+    fn end(&self) -> Option<usize> {
+        self.offset.checked_add(self.before.len())
+    }
+
+    fn runs_into(&self, later: &Change) -> bool {
+        self.table == later.table && self.end().is_none_or(|end| end > later.offset)
     }
 }
 
@@ -39,26 +43,28 @@ pub struct ChangeList {
 
 impl ChangeList {
     /// Validate `changes`. Per-change errors name the position in the list as given.
-    pub fn new(mut changes: Vec<Change>) -> Result<Self, ChangeError> {
+    pub fn new(changes: Vec<Change>) -> Result<Self, ChangeError> {
         if changes.is_empty() {
             return Err(ChangeError::Empty);
         }
         for (at, change) in changes.iter().enumerate() {
             check_shape(at, change)?;
         }
-        changes.sort_by_key(|c| (c.table, c.offset));
-        for pair in changes.windows(2) {
-            if let [earlier, later] = pair {
-                if earlier.table == later.table && earlier.end() > later.offset {
+        let mut positioned: Vec<(usize, Change)> = changes.into_iter().enumerate().collect();
+        positioned.sort_by_key(|(_, c)| (c.table, c.offset));
+        for pair in positioned.windows(2) {
+            if let [(earlier_at, earlier), (later_at, later)] = pair {
+                if earlier.runs_into(later) {
                     return Err(ChangeError::Overlap {
                         table: later.table,
-                        offset: later.offset,
+                        first: *earlier_at.min(later_at),
+                        second: *earlier_at.max(later_at),
                     });
                 }
             }
         }
         Ok(Self {
-            sorted_by_table_then_offset: changes,
+            sorted_by_table_then_offset: positioned.into_iter().map(|(_, c)| c).collect(),
         })
     }
 
@@ -75,10 +81,13 @@ impl ChangeList {
     }
 
     /// Patches for `table`, after checking each change's `before` against `base`, the
-    /// table's full wire image as just read. A table this list does not edit gives no
-    /// patches and `base` is not looked at. The first span that no longer matches gives
-    /// [`ChangeError::Stale`].
+    /// table's full wire image as just read. A table this list does not edit, in the spec
+    /// or not, gives no patches and `base` is not looked at. Patches come in offset order.
+    /// The first span that no longer matches gives [`ChangeError::Stale`].
     pub fn patches(&self, table: u8, base: &[u8]) -> Result<Vec<Patch>, ChangeError> {
+        let Some(spec) = tables::spec(table) else {
+            return Ok(Vec::new());
+        };
         let mut for_table = self
             .changes()
             .iter()
@@ -87,17 +96,17 @@ impl ChangeList {
         if for_table.peek().is_none() {
             return Ok(Vec::new());
         }
-        let expected = tables::spec(table).map_or(0, tables::TableSpec::wire_bytes);
-        if base.len() != expected {
+        if base.len() != spec.wire_bytes() {
             return Err(ChangeError::BaseSize {
                 table,
-                expected,
+                expected: spec.wire_bytes(),
                 got: base.len(),
             });
         }
         for_table
             .map(|change| {
-                if base.get(change.offset..change.end()) == Some(change.before.as_slice()) {
+                let seen_now = change.end().and_then(|end| base.get(change.offset..end));
+                if seen_now == Some(change.before.as_slice()) {
                     Ok(Patch {
                         table,
                         offset: change.offset,
@@ -130,11 +139,7 @@ fn check_shape(at: usize, change: &Change) -> Result<(), ChangeError> {
         return Err(ChangeError::EmptySpan { at });
     }
     let size = spec.wire_bytes();
-    let inside = change
-        .offset
-        .checked_add(change.before.len())
-        .is_some_and(|end| end <= size);
-    if !inside {
+    if !change.end().is_some_and(|end| end <= size) {
         return Err(ChangeError::SpanOutsideTable {
             at,
             table: change.table,
