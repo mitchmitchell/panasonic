@@ -87,7 +87,7 @@ fn answer(
                 Ok(Stage::Silent)
             }
             AfterPassword::RePromptThenLateLine => {
-                master.write_all(format!("{PROMPT}\r\n").as_bytes())?;
+                master.write_all(format!("\x11{PROMPT}\r\n").as_bytes())?;
                 Ok(Stage::Silent)
             }
         },
@@ -386,7 +386,7 @@ fn assert_reads_after_the_password_are_lengths_until_accepted(transcript: &str) 
         let record = line.split_once(' ').map_or(line, |(_stamp, record)| record);
         if record.starts_with("tx kind=password") {
             guarded = true;
-        } else if record.starts_with("rx_line") && record.contains(" hex=") {
+        } else if record.starts_with("step from=WaitEia to=WaitEcsOk") {
             guarded = false;
         } else if let Some(length) = record.strip_prefix("rx len=").filter(|_| guarded) {
             assert!(
@@ -596,6 +596,10 @@ fn a_reply_that_ends_the_sign_on_is_followed_by_listening_until_15_s_after_the_p
     let got = received(&transcript)?;
     assert_eq!(got.withheld, 0);
     assert_eq!(got.greeting_lines_again, [2], "the prompt, sent again");
+    assert!(
+        transcript.contains("same_as=greeting:2 flow=hex:11"),
+        "the prompt came back behind an XON and is still known"
+    );
     assert_eq!(
         got.through_the_filter,
         format!("{LATE_LINE}\r\n").as_bytes()

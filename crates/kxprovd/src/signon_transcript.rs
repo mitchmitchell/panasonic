@@ -1,4 +1,4 @@
-use kxtd1232::session::{LoginState, SendKind, StateKind};
+use kxtd1232::session::{LoginState, SendKind, StateKind, XOFF, XON};
 use kxtd1232::{EchoFilter, ModemLines, Scanned, SignOnNote};
 use std::fs::File;
 use std::io::Write as _;
@@ -77,12 +77,32 @@ fn joined(mut first: Vec<Scanned>, rest: Vec<Scanned>) -> Vec<Scanned> {
     first
 }
 
-fn without_line_end(line: &[u8]) -> &[u8] {
-    let end = line
+fn without_line_end(mut line: &[u8]) -> &[u8] {
+    while let Some((b'\r' | b'\n', rest)) = line.split_last() {
+        line = rest;
+    }
+    line
+}
+
+fn is_flow_control(byte: u8) -> bool {
+    matches!(byte, XON | XOFF | 0x00)
+}
+
+/// A line as the sign-on itself reads it: no line end, and no XON, XOFF or NUL. Two
+/// lines are the same line when these are equal.
+fn as_the_sign_on_reads_it(line: &[u8]) -> Vec<u8> {
+    without_line_end(line)
         .iter()
-        .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
-        .map_or(0, |last| last + 1);
-    line.get(..end).unwrap_or(line)
+        .copied()
+        .filter(|&byte| !is_flow_control(byte))
+        .collect()
+}
+
+fn flow_control_in(line: &[u8]) -> Vec<u8> {
+    line.iter()
+        .copied()
+        .filter(|&byte| is_flow_control(byte))
+        .collect()
 }
 
 fn is_all_withheld(scanned: &[Scanned]) -> bool {
@@ -120,9 +140,9 @@ impl Greeting {
 
     fn close(&mut self) {
         let line = std::mem::take(&mut self.open);
-        let text = without_line_end(&line);
+        let text = as_the_sign_on_reads_it(&line);
         if !text.is_empty() && self.lines.len() < GREETING_LINES_KEPT {
-            self.lines.push(text.to_vec());
+            self.lines.push(text);
         }
     }
 
@@ -136,6 +156,9 @@ impl Greeting {
 struct Held {
     filter: EchoFilter,
     line: Vec<u8>,
+    /// The piece before this one was cut at the longest length, so the filter may be
+    /// holding back its last byte.
+    after_a_cut: bool,
 }
 
 enum Guard {
@@ -152,11 +175,6 @@ enum Piece {
     NeverEnded,
 }
 
-struct LineRecord {
-    text: String,
-    accepts: bool,
-}
-
 /// A private record of one serial sign-on and the release that follows it.
 ///
 /// It never holds a sent byte: a send is recorded as its kind, its length and its line
@@ -169,15 +187,20 @@ struct LineRecord {
 /// - each read is written as its length only, when it arrives;
 /// - the bytes are written a line at a time, once the line is whole (or at the end of
 ///   the listening, for a line that never ended);
-/// - a line equal to one the PBX sent before the password is written as that line's
-///   number, since it is already in the record;
+/// - a line the PBX sent before the password is written as that line's number, since it
+///   is already in the record. Two lines are the same line when they are equal without
+///   their line ends and without XON, XOFF and NUL, which is how the sign-on reads them;
+/// - the line that answers the password is written in hex, while the sign-on is still
+///   waiting for it;
 /// - any other line goes through the [`EchoFilter`] the client supplies, and a run it
 ///   withholds is written as a count, in place.
 ///
-/// Once the PBX accepts the password (the mode-start line), reads are written in hex
-/// again with no filter: the PBX does not send the password after that, and filtering
-/// text a reader can predict would show which bytes the filter knows. If no filter was
-/// supplied, reads after the announcement are lengths only.
+/// The guard ends only when the client reports that the password was accepted. From
+/// then on reads are written in hex again with no filter: the PBX does not send the
+/// password after that, and filtering text a reader can predict would show which bytes
+/// the filter knows. No line the PBX sends ends the guard by itself, so nothing that
+/// arrives after a failed sign-on can end it. If no filter was supplied, reads after the
+/// announcement are lengths only.
 ///
 /// Between the sign-on reaching binary mode and the release starting, nothing is
 /// recorded: that traffic is the session, not the sign-on. During the release of such a
@@ -189,6 +212,7 @@ pub struct SignOnTranscript {
     announced: Option<SendKind>,
     mode_start: Vec<u8>,
     greeting: Greeting,
+    state: StateKind,
     guard: Guard,
     binary: bool,
     releasing: bool,
@@ -226,6 +250,7 @@ impl SignOnTranscript {
             announced: None,
             mode_start: mode_start.as_bytes().to_vec(),
             greeting: Greeting::default(),
+            state: StateKind::default(),
             guard: Guard::BeforePassword,
             binary: false,
             releasing: false,
@@ -270,6 +295,7 @@ impl SignOnTranscript {
         self.guard = Guard::Filter(Held {
             filter,
             line: Vec::new(),
+            after_a_cut: false,
         });
     }
 
@@ -280,7 +306,7 @@ impl SignOnTranscript {
         self.sync();
     }
 
-    fn line_record(&self, held: &mut Held, line: &[u8], piece: Piece) -> LineRecord {
+    fn line_record(&self, held: &mut Held, line: &[u8], piece: Piece) -> String {
         let scanned = held.filter.scan(line);
         let scanned = match piece {
             Piece::NeverEnded => joined(scanned, held.filter.finish()),
@@ -291,25 +317,27 @@ impl SignOnTranscript {
             Piece::CutAtTheLongest | Piece::NeverEnded => "rx_part",
         };
         let len = line.len();
-        let text = without_line_end(line);
-        let may_be_known =
-            piece != Piece::CutAtTheLongest && !text.is_empty() && !is_all_withheld(&scanned);
-        if may_be_known && piece == Piece::Line && text == self.mode_start.as_slice() {
-            return LineRecord {
-                text: format!("{kind} len={len} hex={}", hex(line)),
-                accepts: true,
+        let text = as_the_sign_on_reads_it(line);
+        let may_be_known = piece != Piece::CutAtTheLongest
+            && !held.after_a_cut
+            && !text.is_empty()
+            && !is_all_withheld(&scanned);
+        held.after_a_cut = piece == Piece::CutAtTheLongest;
+        let answers_the_password =
+            piece == Piece::Line && self.state == StateKind::WaitEia && text == self.mode_start;
+        if may_be_known && answers_the_password {
+            return format!("{kind} len={len} hex={}", hex(line));
+        }
+        if let Some(number) = self.greeting.number_of(&text).filter(|_| may_be_known) {
+            let flow = flow_control_in(line);
+            let flow = if flow.is_empty() {
+                String::new()
+            } else {
+                format!(" flow=hex:{}", hex(&flow))
             };
+            return format!("{kind} len={len} same_as=greeting:{number}{flow}");
         }
-        if let Some(number) = self.greeting.number_of(text).filter(|_| may_be_known) {
-            return LineRecord {
-                text: format!("{kind} len={len} same_as=greeting:{number}"),
-                accepts: false,
-            };
-        }
-        LineRecord {
-            text: format!("{kind} len={len} data={}", segments(&scanned)),
-            accepts: false,
-        }
+        format!("{kind} len={len} data={}", segments(&scanned))
     }
 
     fn rx_held(&mut self, mut held: Held, data: &[u8]) -> Guard {
@@ -333,13 +361,7 @@ impl SignOnTranscript {
             };
             let line = std::mem::take(&mut held.line);
             let record = self.line_record(&mut held, &line, piece);
-            self.line(&record.text);
-            if record.accepts {
-                if !rest.is_empty() {
-                    self.line(&format!("rx_rest len={} hex={}", rest.len(), hex(rest)));
-                }
-                return Guard::Accepted;
-            }
+            self.line(&record);
         }
         Guard::Filter(held)
     }
@@ -347,10 +369,16 @@ impl SignOnTranscript {
     fn write_held_part(&mut self) {
         match std::mem::replace(&mut self.guard, Guard::NoFilter) {
             Guard::Filter(mut held) => {
-                if !held.line.is_empty() {
+                if held.line.is_empty() {
+                    let left = held.filter.finish();
+                    held.after_a_cut = false;
+                    if !left.is_empty() {
+                        self.line(&format!("rx_part len=0 data={}", segments(&left)));
+                    }
+                } else {
                     let line = std::mem::take(&mut held.line);
                     let record = self.line_record(&mut held, &line, Piece::NeverEnded);
-                    self.line(&record.text);
+                    self.line(&record);
                 }
                 self.guard = Guard::Filter(held);
             }
@@ -375,7 +403,10 @@ impl SignOnTranscript {
 
     pub fn note(&mut self, note: &SignOnNote) {
         match note {
-            SignOnNote::DtrCycled { cycled } => self.line(&format!("dtr_cycle cycled={cycled}")),
+            SignOnNote::DtrCycled { cycled } => {
+                self.state = StateKind::default();
+                self.line(&format!("dtr_cycle cycled={cycled}"));
+            }
             SignOnNote::Sending { kind, len } => {
                 self.announced = Some(*kind);
                 if *kind == SendKind::Password {
@@ -396,6 +427,7 @@ impl SignOnTranscript {
                 if from.kind() == StateKind::WaitEia && past_the_password {
                     self.accepted();
                 }
+                self.state = to.kind();
                 let failure = match to {
                     LoginState::Failed(failure) => format!(" failure={}", failure.kind()),
                     _ => String::new(),
@@ -600,10 +632,27 @@ mod tests {
         line
     }
 
+    fn prompt_seen(transcript: &mut SignOnTranscript) {
+        transcript.note(&SignOnNote::Step {
+            from: LoginState::WaitPrompt,
+            to: LoginState::WaitEia,
+            by: Trigger::Seen(Seen::Line(LineClass::Prompt)),
+        });
+    }
+
     fn password_sent(transcript: &mut SignOnTranscript) {
+        prompt_seen(transcript);
         password_announced(transcript);
         transcript.echo_filter(EchoFilter::new(&password_line()));
         transcript.tx(&password_line());
+    }
+
+    fn failed(transcript: &mut SignOnTranscript) {
+        transcript.note(&SignOnNote::Step {
+            from: LoginState::WaitEia,
+            to: LoginState::Failed(LoginFailure::Ng),
+            by: Trigger::Seen(Seen::Line(LineClass::Ng)),
+        });
     }
 
     fn accepted(transcript: &mut SignOnTranscript) {
@@ -725,8 +774,9 @@ mod tests {
         let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         transcript.rx(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
         password_sent(&mut transcript);
-        transcript.rx(&[MODE_START_LINE, b"7781"].concat());
+        transcript.rx(MODE_START_LINE);
         accepted(&mut transcript);
+        transcript.rx(b"7781");
         transcript.rx(&SENTINEL[9..]);
         reach_binary(&mut transcript);
         transcript.release_started("binary");
@@ -741,7 +791,7 @@ mod tests {
             MODE_START_LINE.len(),
             super::hex(MODE_START_LINE)
         )));
-        assert!(out.contains(&format!("rx_rest len=4 hex={}", super::hex(b"7781"))));
+        assert!(out.contains(&format!("rx len=4 hex={}", super::hex(b"7781"))));
         assert!(out.contains(&format!(
             "rx len={} hex={}",
             SENTINEL.len() - 9,
@@ -760,10 +810,13 @@ mod tests {
         let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         password_sent(&mut transcript);
         transcript.rx(MODE_START_LINE);
+        accepted(&mut transcript);
         reach_binary(&mut transcript);
         transcript.tx(b"BYE\r\n");
         transcript.bye_sent();
         transcript.rx(b"OK\r\n");
+        transcript.note(&SignOnNote::DtrCycled { cycled: true });
+        prompt_seen(&mut transcript);
         password_announced(&mut transcript);
         transcript.rx(&SENTINEL[..4]);
         transcript.echo_filter(EchoFilter::new(&password_line()));
@@ -799,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn the_filter_switches_off_exactly_at_the_mode_start_line() -> TestResult {
+    fn the_filter_switches_off_exactly_when_the_client_accepts() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         password_sent(&mut transcript);
@@ -807,11 +860,12 @@ mod tests {
             &SENTINEL[..4],
             b"\r\n".as_slice(),
             MODE_START_LINE,
+            &password_line(),
             &SENTINEL[..4],
-            b"\r\n".as_slice(),
         ]
         .concat();
         transcript.rx(&one_read);
+        accepted(&mut transcript);
         transcript.rx(&SENTINEL[4..8]);
         transcript.finish();
         let out = text(&dir, &transcript)?;
@@ -825,13 +879,139 @@ mod tests {
                 format!("rx len={}", one_read.len()),
                 "rx_line len=6 data=withheld:4,hex:0d0a".to_string(),
                 format!("rx_line len=8 hex={}", super::hex(MODE_START_LINE)),
-                format!(
-                    "rx_rest len=6 hex={}",
-                    super::hex(&[&SENTINEL[..4], b"\r\n".as_slice()].concat())
-                ),
+                echo_withheld(),
+                "rx_part len=4 data=withheld:4".to_string(),
+                "step from=WaitEia to=WaitEcsOk by=mode_start_line".to_string(),
                 format!("rx len=4 hex={}", super::hex(&SENTINEL[4..8])),
             ]
         );
+        assert!(!out.contains(&super::hex(SENTINEL)));
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_the_pbx_sends_after_a_failed_sign_on_ends_the_filter() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        transcript.rx(b"NG\r\n");
+        failed(&mut transcript);
+        transcript.release_started("text");
+        transcript.rx(&[MODE_START_LINE, &password_line()].concat());
+        transcript.rx(&password_line());
+        transcript.rx(&SENTINEL[..5]);
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let after_the_failure: Vec<&str> = records(&out)
+            .into_iter()
+            .skip_while(|record| !record.starts_with("release start"))
+            .skip(1)
+            .collect();
+        assert_eq!(
+            after_the_failure,
+            [
+                format!("rx len={}", MODE_START_LINE.len() + password_line().len()),
+                format!("rx_line len=8 data=hex:{}", super::hex(MODE_START_LINE)),
+                echo_withheld(),
+                format!("rx len={}", password_line().len()),
+                echo_withheld(),
+                "rx len=5".to_string(),
+                "rx_part len=5 data=withheld:5".to_string(),
+            ]
+        );
+        assert!(!out.contains(" hex="));
+        assert!(!out.contains(&super::hex(SENTINEL)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_that_only_looks_like_the_mode_start_line_is_filtered_like_any_other() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        password_sent(&mut transcript);
+        let near_misses: [&[u8]; 4] =
+            [b"<MODE> x\r\n", b"x<MODE>\r\n", b"<MODE\r\n", b"<mode>\r\n"];
+        for line in near_misses {
+            transcript.rx(line);
+        }
+        transcript.rx(&password_line());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        for line in near_misses {
+            assert!(out.contains(&format!(
+                "rx_line len={} data=hex:{}",
+                line.len(),
+                super::hex(line)
+            )));
+        }
+        assert!(!out.contains(" hex="));
+        assert!(out.contains(&echo_withheld()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_greeting_line_is_known_again_whatever_flow_control_comes_with_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        transcript.rx(&[0x13]);
+        transcript.rx(&[0x11]);
+        transcript.rx(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        transcript.rx(b"Enter:\r\n");
+        password_sent(&mut transcript);
+        transcript.rx(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        transcript.rx(&[&[0x13][..], BANNER_SHARING_RUNS_WITH_THE_PASSWORD].concat());
+        transcript.rx(&[&[0x11, 0x00][..], b"Enter:\r\n"].concat());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let banner = BANNER_SHARING_RUNS_WITH_THE_PASSWORD.len();
+        let after_the_send: Vec<&str> = records(&out)
+            .into_iter()
+            .skip_while(|record| !record.starts_with("tx kind=password"))
+            .skip(1)
+            .collect();
+        assert_eq!(
+            after_the_send,
+            [
+                format!("rx len={banner}"),
+                format!("rx_line len={banner} same_as=greeting:1"),
+                format!("rx len={}", banner + 1),
+                format!("rx_line len={} same_as=greeting:1 flow=hex:13", banner + 1),
+                "rx len=10".to_string(),
+                "rx_line len=10 same_as=greeting:2 flow=hex:1100".to_string(),
+            ]
+        );
+        assert!(!out.contains("withheld"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_greeting_of_a_second_attempt_after_a_failed_one_is_known_again() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        let greeting = [&[0x13, 0x11][..], BANNER_SHARING_RUNS_WITH_THE_PASSWORD].concat();
+        transcript.rx(&greeting);
+        transcript.rx(PROMPT_WITH_NO_LINE_END);
+        password_sent(&mut transcript);
+        failed(&mut transcript);
+        transcript.note(&SignOnNote::DtrCycled { cycled: true });
+        transcript.rx(&greeting);
+        transcript.rx(PROMPT_WITH_NO_LINE_END);
+        password_sent(&mut transcript);
+        transcript.rx(&password_line());
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        assert!(out.contains(&format!(
+            "rx_line len={} same_as=greeting:1 flow=hex:1311",
+            greeting.len()
+        )));
+        assert!(out.contains(&format!(
+            "rx_part len={} same_as=greeting:2",
+            PROMPT_WITH_NO_LINE_END.len()
+        )));
+        assert_eq!(out.matches("withheld").count(), 1);
+        assert!(out.contains(&echo_withheld()));
+        let banner = super::hex(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        assert_eq!(out.matches(&banner).count(), 1);
         Ok(())
     }
 
@@ -858,12 +1038,14 @@ mod tests {
     }
 
     #[test]
-    fn an_acceptance_the_record_did_not_see_as_a_line_still_ends_the_filter() -> TestResult {
+    fn the_mode_start_line_is_in_hex_only_while_the_sign_on_waits_for_it() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
         password_sent(&mut transcript);
         let with_flow_control = [b"\x11".as_slice(), MODE_START_LINE].concat();
+        let trimmed_by_the_client: &[u8] = b"<MODE>  \r\n";
         transcript.rx(&with_flow_control);
+        transcript.rx(trimmed_by_the_client);
         transcript.rx(b"par");
         accepted(&mut transcript);
         transcript.rx(b"7781\r\n");
@@ -879,7 +1061,12 @@ mod tests {
             from_the_reply,
             [
                 "rx len=9".to_string(),
-                format!("rx_line len=9 data=hex:{}", super::hex(&with_flow_control)),
+                format!("rx_line len=9 hex={}", super::hex(&with_flow_control)),
+                "rx len=10".to_string(),
+                format!(
+                    "rx_line len=10 data=hex:{}",
+                    super::hex(trimmed_by_the_client)
+                ),
                 "rx len=3".to_string(),
                 format!("rx_part len=3 data=hex:{}", super::hex(b"par")),
                 "step from=WaitEia to=WaitEcsOk by=mode_start_line".to_string(),
@@ -959,6 +1146,28 @@ mod tests {
             SENTINEL.len()
         )));
         assert!(!out.contains(&super::hex(&SENTINEL[..2])));
+        Ok(())
+    }
+
+    #[test]
+    fn what_follows_a_cut_piece_is_never_taken_for_a_known_line() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        transcript.rx(PROMPT_WITH_NO_LINE_END);
+        password_sent(&mut transcript);
+        let filler = vec![b'x'; super::LONGEST_HELD_LINE - 1];
+        transcript.rx(&[filler.as_slice(), &SENTINEL[..1]].concat());
+        transcript.rx(PROMPT_WITH_NO_LINE_END);
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let held_back_then_the_prompt = format!(
+            "rx_part len={} data=hex:{},withheld:2,hex:{}",
+            PROMPT_WITH_NO_LINE_END.len(),
+            super::hex(&[&SENTINEL[..1], b"E".as_slice()].concat()),
+            super::hex(b"er:")
+        );
+        assert!(out.contains(&held_back_then_the_prompt), "{out}");
+        assert!(!out.contains("same_as"));
         Ok(())
     }
 
