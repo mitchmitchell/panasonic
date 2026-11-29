@@ -143,7 +143,8 @@ pub enum LoginFailure {
     PasswordRejected,
     /// A text line exceeded the cap without a newline.
     LineTooLong { max: usize },
-    /// Password empty or contains CR/LF.
+    /// Password empty, or holding a byte that is not printable ASCII: a control byte
+    /// (CR, LF, XON, XOFF, NUL and the rest of 0x00–0x1F), DEL, or a non-ASCII byte.
     InvalidPassword,
     /// A sign-on pattern from configuration is empty or has surrounding whitespace.
     InvalidSignOn { field: &'static str },

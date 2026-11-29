@@ -215,6 +215,17 @@ impl fmt::Debug for Login {
     }
 }
 
+/// A password is printable ASCII and nothing else.
+///
+/// A control byte is refused for two reasons. CR or LF would end the password line
+/// early. And XON, XOFF and NUL are the bytes that the line's flow control, and any
+/// record of a sign-on, treat as not part of the text: a record that never writes the
+/// password still writes those, so a password must not be able to hold one. Refusing
+/// every control byte, and DEL, makes that true whatever the password is.
+fn may_be_in_a_password(byte: u8) -> bool {
+    byte.is_ascii() && !byte.is_ascii_control()
+}
+
 impl Login {
     /// Login with the placeholder [`SignOn`] text.
     pub fn new(password: &str) -> Result<Self, LoginFailure> {
@@ -223,7 +234,7 @@ impl Login {
 
     /// Login keyed on the given sign-on text (private deployment configuration).
     pub fn with_signon(password: &str, signon: SignOn) -> Result<Self, LoginFailure> {
-        if password.is_empty() || password.contains(['\r', '\n']) || !password.is_ascii() {
+        if password.is_empty() || !password.bytes().all(may_be_in_a_password) {
             return Err(LoginFailure::InvalidPassword);
         }
         // An empty pattern matches every line (every line would look like "in use").

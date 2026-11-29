@@ -1264,6 +1264,39 @@ mod tests {
     }
 
     #[test]
+    fn a_line_after_the_held_back_byte_is_written_can_be_a_known_line_again() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;
+        transcript.rx(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        password_sent(&mut transcript);
+        let filler = vec![b'x'; 511];
+        transcript.rx(&[filler.as_slice(), &SENTINEL[..1]].concat());
+        transcript.release_started("text");
+        transcript.rx(BANNER_SHARING_RUNS_WITH_THE_PASSWORD);
+        transcript.finish();
+        let out = text(&dir, &transcript)?;
+        let after_the_password: Vec<&str> = records(&out)
+            .into_iter()
+            .filter(|record| record.starts_with("rx_") || record.starts_with("release"))
+            .collect();
+        assert_eq!(
+            after_the_password,
+            [
+                format!("rx_part len=512 data=hex:{}", super::hex(&filler)).as_str(),
+                format!("rx_held_back data=hex:{}", super::hex(&SENTINEL[..1])).as_str(),
+                "release start session=text",
+                format!(
+                    "rx_line len={} same_as=greeting:1",
+                    BANNER_SHARING_RUNS_WITH_THE_PASSWORD.len()
+                )
+                .as_str(),
+            ],
+            "{out}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_part_still_held_is_written_before_the_password_is_sent_again() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut transcript = SignOnTranscript::create(dir.path(), MODE_START)?;

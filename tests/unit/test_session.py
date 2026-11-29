@@ -34,6 +34,25 @@ def test_repr_hides_password():
     assert "secretpw" not in repr(Login("secretpw"))
 
 
+@pytest.mark.parametrize("control", [*range(0x20), 0x7F])
+def test_a_password_holding_a_control_character_is_refused(control):
+    for password in (f"ab{chr(control)}cd", f"{chr(control)}abcd", f"abcd{chr(control)}"):
+        with pytest.raises(ValueError, match="invalid password"):
+            Login(password)
+
+
+@pytest.mark.parametrize("password", ["", "p\u00e4ssword", "\u00e4", "pw\u0080"])
+def test_a_password_that_is_empty_or_not_ascii_is_refused(password):
+    with pytest.raises(ValueError, match="invalid password"):
+        Login(password)
+
+
+@pytest.mark.parametrize("printable", [chr(code) for code in range(0x20, 0x7F)])
+def test_every_printable_ascii_character_may_be_in_a_password(printable):
+    assert Login(printable).state is State.WAIT_XON
+    assert Login(f"a{printable}b").state is State.WAIT_XON
+
+
 def test_terminated_overlong_line_fails():
     # Claude PRRT_kwDOVUJjDM6vdZ4H: a long line ending in LF inside one feed is capped too.
     from panasonic.kxtd1232.session import MAX_LINE, XON, Login, State
