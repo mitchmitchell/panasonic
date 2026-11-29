@@ -678,6 +678,14 @@ mod save_tests {
     }
 
     #[test]
+    fn the_wait_between_attempts_lasts_as_long_as_it_is_asked_to() {
+        const ASKED_MS: u64 = 40;
+        let began = std::time::Instant::now();
+        super::wait_between_attempts(ASKED_MS);
+        assert!(began.elapsed() >= std::time::Duration::from_millis(ASKED_MS));
+    }
+
+    #[test]
     fn a_read_that_gave_up_keeps_the_error_that_ended_it() {
         let gave_up = BackupError::RetriesExhausted {
             attempts: 3,

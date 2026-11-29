@@ -909,7 +909,12 @@ mod backup_job_tests {
         let outcome = run_backup(&ctx, "job-definitive", OperationalMode::Testing).await;
         drop(guard);
         let logs = logs.text();
-        assert!(matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"));
+        let JobOutcome::Err { code, message } = outcome else {
+            return Err("the backup should have failed".into());
+        };
+        assert_eq!(code, "backup");
+        assert!(message.starts_with("protocol: "), "{message}");
+        assert!(!message.contains("gave up"), "{message}");
         assert_eq!(logs.matches("login failed").count(), 1, "{logs}");
         assert_eq!(logs.matches(FAILED_ATTEMPT_LINE).count(), 1, "{logs}");
         assert!(logs.contains("failed_at=sign-on"), "{logs}");
