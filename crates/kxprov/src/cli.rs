@@ -68,6 +68,33 @@ pub enum Command {
         #[command(subcommand)]
         cmd: TokenCommand,
     },
+    /// Backup files, checked offline: no transport and no socket is opened.
+    Backup {
+        #[command(subcommand)]
+        cmd: BackupCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BackupCommand {
+    /// Check a `.wire` or `.dbh` backup and print each table's id, length and SHA-256.
+    /// No byte of a table's content is printed.
+    Verify {
+        /// The backup file. Metadata beside it is checked against it: the same name
+        /// ending `.meta`, and `.meta.json` beside an off-site copy.
+        file: PathBuf,
+        /// A second backup, given the same checks and then compared table by table.
+        /// Exit 1 if any table differs.
+        #[arg(long)]
+        against: Option<PathBuf>,
+        /// Make a table that is all zeros an error instead of a warning.
+        #[arg(long)]
+        strict: bool,
+        /// Fail unless the metadata beside each file confirms every table (`meta
+        /// matches`). Use it on a backup the daemon made.
+        #[arg(long)]
+        require_meta: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

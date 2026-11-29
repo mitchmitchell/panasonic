@@ -131,6 +131,91 @@ never from the image, so it is the same for a `.dbh` and a `.wire` backup of the
 tables, and the switch to Production may read it from a headerless Production backup.
 A caller-ID table that is missing or short is an error, not a digest of what is left.
 
+## Checking a backup: `kxprov backup verify`
+
+`kxprov backup verify <file> [--against <file>] [--strict] [--require-meta]` checks a
+backup offline. It reads files only: it opens no transport and no socket.
+
+- It accepts a `.wire` image or a `.dbh` file, told apart by content: a file that
+  starts as a wire image does is one, and anything else has to be exactly the length
+  of a `.dbh`. A file that is neither is refused as neither, with its length.
+- It reads regular files only, and no more of one than a backup can hold: a
+  directory, a FIFO or a device is refused before it is opened, and a file longer
+  than the longer kind of backup is refused after one byte past that length. The
+  same goes for a metadata file, up to 1 MiB.
+- For a `.dbh` it skips the 256-byte header unread, takes each table in file order,
+  swaps the bytes of each word back to wire order, and requires the second half of
+  every table from 0x40 up to be all 0xFF. That blank half is what this tool writes.
+  It is an observation about the format, not a rule of it, so a file from elsewhere
+  might hold something there. Such a file is refused, and the message says it lacks
+  the blank second half this tool writes, not that it is damaged.
+- It requires all 75 tables, each at its full wire length, and nothing after the last.
+- The daemon names a backup by its id, the first 16 hex digits of the image's SHA-256.
+  A file with such a name must hash to it. One that does not has been changed or
+  renamed and is refused, with or without metadata beside it. A file with any other
+  name is not held to its name.
+- It prints one line per table (`0x24 <length> <sha256>`), then the file's kind,
+  length and SHA-256. It never prints a byte of a table's content.
+- If a `.meta` file sits beside the backup, the whole-file hash and every listed table
+  must match it. Beside an off-site copy the daemon writes `<id>.meta.json`, which
+  holds the whole-file hash only; that is checked too. If both are there, both must
+  agree with the file. A metadata file that does not agree is named in the error.
+  One that is there and cannot be read (it is not text, not a regular file, too
+  long, or a link whose target is gone) is an error as well. It is never taken for
+  an absent one.
+- An id the metadata gives the backup (`id`, or `backup_id` beside a copy) has to be
+  the file's name without its extension. Metadata for another backup is refused.
+- The outcome is one line: `meta absent`, `meta file-hash-only` (the hash matched and
+  the metadata lists no tables) or `meta matches` (the hash and every table matched).
+  With `--require-meta`, anything but `meta matches` is an error.
+- If the metadata states the header the backup carries, that is printed too (`meta
+  header simulator`, `unit` or `none`), and it has to go with the file: a `.dbh`
+  always has a header and a `.wire` never does. If two metadata files each state a
+  header, they have to state the same one. The command does not read the header to
+  check whose it is; it reports what the metadata says.
+- A comparison is by table id. A table that only one of two lists has, or that
+  either list has twice, counts as differing.
+- A table that is all zeros is a warning, or an error with `--strict`. On a real unit
+  such a warning has to be explained, not passed over. Which tables can be all zeros
+  there is Reverse Engineer's to say, and whether Stage 1 runs with `--strict` is for
+  its runbook.
+- With `--against`, the second file gets the same checks and the two table lists are
+  compared. Exit 0 if they are identical; otherwise the differing table ids are
+  listed and the exit code is 1. A `.dbh` and a `.wire` backup of the same tables
+  compare as identical.
+
+`kxtd1232::dbh_image` holds where the tables sit in a `.DBH` file, for the daemon's
+assembly and for this command.
+
+## A verified full backup
+
+A full backup counts as verified only when all of these hold. A is the backup, as the
+daemon saved it.
+
+1. `kxprov backup verify --require-meta` passes on A. `--require-meta` is what makes
+   the per-table list the daemon recorded at the time of the read count: without
+   it, a backup with no metadata beside it passes on what the file itself holds.
+   Keep the `file` line it prints: the kind, the length and the whole-file SHA-256.
+2. A second `backup_now`, taken straight afterwards, returns the same `sha256` as
+   that line. The daemon hashes every read in full and returns the hash, so equal
+   hashes mean two separate full reads of the unit agree byte for byte.
+3. `kxprov backup verify --require-meta` on A, run again after step 2, prints the same
+   `file` line and `meta matches`. The second save writes A's metadata again, so this
+   checks the record that is kept.
+
+Compare the full hash, not the id. The id is only the first 16 hex digits of the
+hash. The daemon also returns the same id when the file already at that path no
+longer hashes to its name: it replaces that file and writes the metadata again, and
+the first read's record is gone.
+
+If the second `sha256` differs, the second backup is a different file, B, and
+`kxprov backup verify A --against B` names the tables that differ. Any differing
+table must be explained and accepted by Architect before the backup counts as
+verified.
+
+`verify` checks one file at a time. It cannot find metadata whose image is missing;
+the daemon has to (#142).
+
 ## How long a full backup takes
 
 At the default timing the client waits `quiet_ms` (500 ms) after every reply and

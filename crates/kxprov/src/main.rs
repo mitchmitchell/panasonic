@@ -6,7 +6,13 @@
 //! `kxprov: error: ...`, with no backtrace.
 
 use clap::Parser;
-use kxprov::cli::{Cli, Command, ModeCommand, SimMarkCommand, TokenCommand, TransportKind};
+use kxprov::backup_verify::{
+    check_meta_beside, differing_tables, manifest_lines, meta_lines, refuse_all_zero,
+    require_every_table_confirmed, table_ids, verify_file, Verified, VerifyError,
+};
+use kxprov::cli::{
+    BackupCommand, Cli, Command, ModeCommand, SimMarkCommand, TokenCommand, TransportKind,
+};
 use kxprov_api::sim_passed_path;
 use kxprov_api::SetModeParams;
 use kxtd1232::error::NotAllowed;
@@ -23,14 +29,22 @@ use token_atomic::atomic_write_tokens;
 enum CliError {
     Usage(String),
     Runtime(Error),
+    /// A backup that did not pass `backup verify`.
+    Backup(String),
 }
 
 impl CliError {
     fn code(&self) -> u8 {
         match self {
             Self::Usage(_) => 2,
-            Self::Runtime(_) => 1,
+            Self::Runtime(_) | Self::Backup(_) => 1,
         }
+    }
+}
+
+impl From<VerifyError> for CliError {
+    fn from(e: VerifyError) -> Self {
+        Self::Backup(e.to_string())
     }
 }
 
@@ -48,7 +62,7 @@ impl From<Error> for CliError {
 impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Usage(s) => f.write_str(s),
+            Self::Usage(s) | Self::Backup(s) => f.write_str(s),
             Self::Runtime(e) => write!(f, "{e}"),
         }
     }
@@ -90,6 +104,9 @@ fn run(cli: &Cli) -> (Result<(), CliError>, Option<Error>) {
     }
     if matches!(cli.cmd, Command::Token { .. }) {
         return (token_admin(cli), None);
+    }
+    if let Command::Backup { cmd } = &cli.cmd {
+        return (backup(cmd), None);
     }
     if let Err(e) = check_ranges(&cli.cmd) {
         return (Err(e), None);
@@ -152,9 +169,85 @@ fn command(c: &mut Client<SimTransport>, cmd: &Command) -> Result<(), CliError> 
         Command::Unlock { .. }
         | Command::Mode { .. }
         | Command::SimMark { .. }
-        | Command::Token { .. } => unreachable!("handled in run()"),
+        | Command::Token { .. }
+        | Command::Backup { .. } => unreachable!("handled in run()"),
     }
     Ok(())
+}
+
+/// The two rules `backup verify` applies only when asked.
+#[derive(Clone, Copy)]
+struct VerifyRules {
+    strict: bool,
+    require_meta: bool,
+}
+
+/// Runs every check `backup verify` makes on one file. A table that is all zeros is a
+/// warning on stderr unless `strict`.
+fn verified_backup(
+    path: &std::path::Path,
+    rules: VerifyRules,
+    said: impl Fn(&Verified, &[String]),
+) -> Result<Verified, CliError> {
+    let verified = verify_file(path)?;
+    let meta = check_meta_beside(path, &verified)?;
+    said(&verified, &meta_lines(meta));
+    if rules.require_meta {
+        require_every_table_confirmed(meta)?;
+    }
+    if rules.strict {
+        refuse_all_zero(&verified)?;
+    } else if !verified.all_zero.is_empty() {
+        eprintln!(
+            "kxprov: warning: {}: tables that are all zeros: {}",
+            path.display(),
+            table_ids(&verified.all_zero)
+        );
+    }
+    Ok(verified)
+}
+
+fn backup(cmd: &BackupCommand) -> Result<(), CliError> {
+    let BackupCommand::Verify {
+        file,
+        against,
+        strict,
+        require_meta,
+    } = cmd;
+    let rules = VerifyRules {
+        strict: *strict,
+        require_meta: *require_meta,
+    };
+    let first = verified_backup(file, rules, |verified, meta| {
+        for line in manifest_lines(verified).iter().chain(meta) {
+            println!("{line}");
+        }
+    })?;
+    let Some(against) = against else {
+        return Ok(());
+    };
+    let second = verified_backup(against, rules, |verified, meta| {
+        println!(
+            "against file {} {} {}",
+            verified.kind.name(),
+            verified.file_bytes,
+            verified.file_sha256
+        );
+        for line in meta {
+            println!("against {line}");
+        }
+    })?;
+    let differing = differing_tables(&first, &second);
+    if differing.is_empty() {
+        println!("against identical");
+        Ok(())
+    } else {
+        println!("against differs {}", table_ids(&differing));
+        Err(CliError::Backup(format!(
+            "the two backups differ in tables {}",
+            table_ids(&differing)
+        )))
+    }
 }
 
 fn mode_daemon(cli: &Cli) -> Result<(), CliError> {

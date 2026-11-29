@@ -1,5 +1,6 @@
 //! Library surface for integration tests (path defaults derived from clap).
 
+pub mod backup_verify;
 pub mod cli;
 
 pub mod cli_defaults {

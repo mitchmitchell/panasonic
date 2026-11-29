@@ -119,6 +119,10 @@ name = "backup_store"
 required-features = ["test-util"]
 
 [[test]]
+name = "backup_verify_cli"
+required-features = ["test-util"]
+
+[[test]]
 name = "tokens_fifo"
 required-features = ["test-util"]
 
