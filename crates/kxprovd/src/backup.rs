@@ -1,3 +1,4 @@
+use crate::config::TransportKind;
 use crate::dbh::{self, parse_size, HEADER_TAIL_LEN};
 use crate::goliath::GoliathQueue;
 use crate::time::now_ms;
@@ -45,17 +46,59 @@ pub enum BackupError {
     },
     #[error("another backup's image is already saved under id {id}")]
     IdInUse { id: String },
+    #[error(
+        "no backup has the unit's own header; on the serial transport a backup made with \
+         the simulator's header cannot stand in for one"
+    )]
+    NoUnitHeader,
 }
 
-/// Whether a backup carries the unit's `.DBH` header.
+/// Whether a backup carries a `.DBH` header, and whose.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupHeader {
-    /// A `.dbh` file with the header. Older metadata, which has no such field, is this.
+    /// A `.dbh` file with the simulator's placeholder header. Older metadata, which has
+    /// no such field, is this: nothing written before the field existed could hold a
+    /// real unit's header.
     #[default]
-    Present,
+    Simulator,
+    /// A `.dbh` file with the real unit's own header.
+    Unit,
     /// A `.wire` file of raw tables. No write may take a header from it.
     None,
+}
+
+impl BackupHeader {
+    /// True for a `.dbh` backup, whoever its header belongs to.
+    pub fn is_present(self) -> bool {
+        match self {
+            Self::Simulator | Self::Unit => true,
+            Self::None => false,
+        }
+    }
+
+    /// Whether a backup with this header may supply a header, or stand as the backup a
+    /// write needs, on `line`. On the serial transport only the unit's own header may.
+    fn serves(self, line: TransportKind) -> bool {
+        match (self, line) {
+            (Self::Unit, _) | (Self::Simulator, TransportKind::Sim) => true,
+            (Self::Simulator, TransportKind::Serial) | (Self::None, _) => false,
+        }
+    }
+}
+
+/// Whose header a header tail is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderSource {
+    Simulator,
+    Unit,
+}
+
+/// Header bytes 0x1E–0xFF, with where they came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderTail {
+    pub bytes: [u8; HEADER_TAIL_LEN],
+    pub source: HeaderSource,
 }
 
 /// One table of a backup: its id, its length and the SHA-256 of its wire bytes.
@@ -110,15 +153,22 @@ pub fn table_manifest(wire: &HashMap<u8, Vec<u8>>) -> Result<Vec<TableDigest>, T
         .collect()
 }
 
-/// Builds the backup image for a full read. With a header tail it is a `.dbh`; without
-/// one it is a headerless wire image, and no header is made up for it.
+/// Builds the backup image for a full read. With a header tail it is a `.dbh` that
+/// records whose header it has; without one it is a headerless wire image, and no
+/// header is made up for it.
 pub fn image_from_wire(
     wire: &HashMap<u8, Vec<u8>>,
-    header_tail: Option<&[u8; HEADER_TAIL_LEN]>,
+    header_tail: Option<&HeaderTail>,
 ) -> Result<BackupImage, BackupError> {
     let tables = table_manifest(wire)?;
     let (bytes, header) = match header_tail {
-        Some(tail) => (dbh::assemble_with_tail(wire, tail)?, BackupHeader::Present),
+        Some(tail) => (
+            dbh::assemble_with_tail(wire, &tail.bytes)?,
+            match tail.source {
+                HeaderSource::Simulator => BackupHeader::Simulator,
+                HeaderSource::Unit => BackupHeader::Unit,
+            },
+        ),
         None => (
             wire_image::encode(|id| wire.get(&id).map(Vec::as_slice))?,
             BackupHeader::None,
@@ -151,6 +201,14 @@ fn log_failed_attempts(records: &[AttemptRecord]) {
             release_error = ?record.release_error,
             "backup read attempt failed"
         );
+    }
+}
+
+fn line_of(transport: &AnyTransport) -> TransportKind {
+    match transport {
+        #[cfg(feature = "inprocess-sim")]
+        AnyTransport::Sim(_) => TransportKind::Sim,
+        AnyTransport::Serial(_) => TransportKind::Serial,
     }
 }
 
@@ -219,57 +277,82 @@ impl BackupStore {
         Ok(out)
     }
 
-    fn latest_with_header(&self) -> Result<BackupMeta, BackupError> {
+    /// The latest backup whose header may be used on `line`.
+    fn latest_header_for(&self, line: TransportKind) -> Result<BackupMeta, BackupError> {
         let list = self.list()?;
         let none_at_all = list.is_empty();
+        let only_the_wrong_header = list.iter().any(|meta| meta.header.is_present());
         list.into_iter()
-            .find(|meta| meta.header == BackupHeader::Present)
+            .find(|meta| meta.header.serves(line))
             .ok_or(if none_at_all {
                 BackupError::NoBackupForWrite
+            } else if only_the_wrong_header {
+                BackupError::NoUnitHeader
             } else {
                 BackupError::HeaderlessOnly
             })
     }
 
-    /// Header bytes 0x1E–0xFF from the latest backup that has a header. A headerless
-    /// backup is never a source, however recent it is.
-    pub fn header_tail_from_backup(&self) -> Result<[u8; HEADER_TAIL_LEN], BackupError> {
-        let latest = self.latest_with_header()?;
+    /// Header bytes 0x1E–0xFF from the latest backup whose header may be used on `line`.
+    /// A headerless backup is never a source, however recent it is, and on the serial
+    /// transport neither is a backup made with the simulator's header.
+    pub fn header_tail_from_backup(&self, line: TransportKind) -> Result<HeaderTail, BackupError> {
+        let latest = self.latest_header_for(line)?;
         let data = std::fs::read(&latest.path)?;
-        Ok(dbh::copy_header_tail_from_dbh(&data)?)
+        Ok(HeaderTail {
+            bytes: dbh::copy_header_tail_from_dbh(&data)?,
+            source: match latest.header {
+                BackupHeader::Unit => HeaderSource::Unit,
+                BackupHeader::Simulator | BackupHeader::None => HeaderSource::Simulator,
+            },
+        })
     }
 
-    /// Header tail for a write: from a backup that has a header, or from the simulator's
-    /// upload image. On the serial transport nothing else may supply it.
+    /// Header tail for a write: from a backup whose header may be used on this
+    /// transport, or, on the simulator, from its upload image. On the serial transport
+    /// nothing but a backup with the unit's own header may supply it.
     pub fn pre_write_header_tail(
         &self,
         transport: &AnyTransport,
-    ) -> Result<[u8; HEADER_TAIL_LEN], BackupError> {
-        match (self.header_tail_from_backup(), transport) {
+    ) -> Result<HeaderTail, BackupError> {
+        match (self.header_tail_from_backup(line_of(transport)), transport) {
             (Ok(tail), _) => Ok(tail),
             #[cfg(feature = "inprocess-sim")]
-            (Err(_), AnyTransport::Sim(sim)) => Ok(sim.dbh_upload_header_tail()),
+            (Err(_), AnyTransport::Sim(sim)) => Ok(HeaderTail {
+                bytes: sim.dbh_upload_header_tail(),
+                source: HeaderSource::Simulator,
+            }),
             (Err(e), AnyTransport::Serial(_)) => Err(e),
         }
     }
 
     /// Header tail for taking a backup. `None` means the backup will be headerless: the
-    /// serial transport with no backup that has a header.
+    /// serial transport with no backup that has the unit's own header.
     pub fn backup_header_tail(
         &self,
         transport: &AnyTransport,
-    ) -> Result<Option<[u8; HEADER_TAIL_LEN]>, BackupError> {
+    ) -> Result<Option<HeaderTail>, BackupError> {
         match self.pre_write_header_tail(transport) {
             Ok(tail) => Ok(Some(tail)),
-            Err(BackupError::NoBackupForWrite | BackupError::HeaderlessOnly) => Ok(None),
+            Err(
+                BackupError::NoBackupForWrite
+                | BackupError::HeaderlessOnly
+                | BackupError::NoUnitHeader,
+            ) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Pre-write backup gate. A write never proceeds when the only backups are
-    /// headerless. On the prod profile it also needs a backup to exist (v2.9).
-    pub fn require_backup_for_write(&self, profile: Profile) -> Result<(), BackupError> {
-        match self.latest_with_header() {
+    /// Pre-write backup gate for a write on `line`. A write never proceeds when no
+    /// backup has a header that may be used there: only headerless backups, or, on the
+    /// serial transport, only backups made with the simulator's header. On the prod
+    /// profile it also needs a backup to exist (v2.9).
+    pub fn require_backup_for_write(
+        &self,
+        profile: Profile,
+        line: TransportKind,
+    ) -> Result<(), BackupError> {
+        match self.latest_header_for(line) {
             Ok(_) => Ok(()),
             Err(BackupError::NoBackupForWrite) if profile != Profile::Prod => Ok(()),
             Err(e) => Err(e),
@@ -330,7 +413,7 @@ impl BackupStore {
 
     fn verify(image: &BackupImage) -> Result<(), BackupError> {
         match image.header {
-            BackupHeader::Present => Ok(parse_size(&image.bytes)?),
+            BackupHeader::Simulator | BackupHeader::Unit => Ok(parse_size(&image.bytes)?),
             BackupHeader::None => {
                 let decoded: HashMap<u8, Vec<u8>> =
                     wire_image::decode(&image.bytes)?.into_iter().collect();
@@ -382,7 +465,7 @@ impl BackupStore {
         let hash = hex::encode(Sha256::digest(&image.bytes));
         let id: String = hash.chars().take(ID_HEX_DIGITS).collect();
         let extension = match image.header {
-            BackupHeader::Present => DBH_EXTENSION,
+            BackupHeader::Simulator | BackupHeader::Unit => DBH_EXTENSION,
             BackupHeader::None => WIRE_EXTENSION,
         };
         let path = self.dir.join(format!("{id}.{extension}"));
@@ -440,8 +523,10 @@ pub fn goliath_status(meta: &BackupMeta, goliath: &GoliathQueue) -> GoliathCopyS
 #[cfg(all(test, feature = "inprocess-sim"))]
 mod save_tests {
     use super::{
-        image_from_wire, BackupError, BackupImage, BackupMeta, BackupStore, OnDisk, ID_HEX_DIGITS,
+        image_from_wire, BackupError, BackupImage, BackupMeta, BackupStore, HeaderSource,
+        HeaderTail, OnDisk, ID_HEX_DIGITS,
     };
+    use crate::config::TransportKind;
     use crate::dbh::HEADER_TAIL_LEN;
     use crate::goliath::GoliathQueue;
     use kxprov_api::OperationalMode;
@@ -452,7 +537,10 @@ mod save_tests {
     type TestError = Box<dyn std::error::Error>;
     type TestResult = Result<(), TestError>;
 
-    const TAIL: [u8; HEADER_TAIL_LEN] = [0x5A; HEADER_TAIL_LEN];
+    const TAIL: HeaderTail = HeaderTail {
+        bytes: [0x5A; HEADER_TAIL_LEN],
+        source: HeaderSource::Simulator,
+    };
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -524,9 +612,9 @@ mod save_tests {
         let [with_header, _headerless] = images()?;
         save(&fx, &with_header)?;
         assert!(save_with_no_room_for_the_metadata(&fx, &with_header).is_err());
-        assert_eq!(fx.store.header_tail_from_backup()?, TAIL);
+        assert_eq!(fx.store.header_tail_from_backup(TransportKind::Sim)?, TAIL);
         fx.store
-            .require_backup_for_write(kxprov_api::Profile::Prod)?;
+            .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Sim)?;
         Ok(())
     }
 

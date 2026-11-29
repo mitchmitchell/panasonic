@@ -1,6 +1,6 @@
 use crate::apply::{lock_on_apply_failure, run_apply};
 use crate::approval::ApprovalBook;
-use crate::backup::{image_from_wire, BackupHeader, BackupMeta, BackupStore};
+use crate::backup::{image_from_wire, BackupMeta, BackupStore, HeaderTail};
 use crate::config::Config;
 use crate::gates::{prod_write_gate, GateState, ProdWriteGate};
 use crate::journal::{Journal, JournalEntry};
@@ -317,7 +317,7 @@ async fn run_backup(
 struct BackupCommit<'a> {
     temp: &'a std::path::Path,
     wire: &'a std::collections::HashMap<u8, Vec<u8>>,
-    header_tail: Option<&'a [u8; crate::dbh::HEADER_TAIL_LEN]>,
+    header_tail: Option<&'a HeaderTail>,
     operational_mode: OperationalMode,
 }
 
@@ -508,7 +508,7 @@ pub fn backup_info(
         bytes: meta.bytes,
         sha256: meta.sha256.clone(),
         goliath: crate::backup::goliath_status(meta, goliath),
-        has_header: meta.header == BackupHeader::Present,
+        has_header: meta.header.is_present(),
     }
 }
 
@@ -838,7 +838,7 @@ mod backup_job_tests {
             "{logs}"
         );
         let meta = only_backup(&ctx)?;
-        assert_eq!(meta.header, BackupHeader::Present);
+        assert_eq!(meta.header, BackupHeader::Simulator);
         assert_eq!(meta.tables, table_manifest(&synthetic_db())?);
         assert_eq!(meta.tables.len(), TABLES.len());
         assert_eq!(
@@ -948,7 +948,10 @@ mod backup_job_tests {
 
     #[test]
     fn a_short_or_missing_table_fails_the_job_and_commits_nothing() -> TestResult {
-        const TAIL: [u8; crate::dbh::HEADER_TAIL_LEN] = [0x5A; crate::dbh::HEADER_TAIL_LEN];
+        const TAIL: crate::backup::HeaderTail = crate::backup::HeaderTail {
+            bytes: [0x5A; crate::dbh::HEADER_TAIL_LEN],
+            source: crate::backup::HeaderSource::Simulator,
+        };
         let spec = TABLES.get(TABLES.len() / 2).ok_or("no middle table")?;
         let mut short = synthetic_db();
         short.entry(spec.id).and_modify(|bytes| {
@@ -1001,9 +1004,9 @@ mod backup_job_tests {
 
     #[cfg(target_os = "linux")]
     mod on_the_serial_transport {
-        use super::{ctx, files, only_backup, partials, TestResult};
+        use super::{ctx, files, only_backup, partials, TestError, TestResult};
         use crate::backup::{table_manifest, BackupHeader, WIRE_EXTENSION};
-        use crate::worker::{run_backup, JobOutcome};
+        use crate::worker::{run_backup, JobOutcome, WorkerCtx};
         use kxprov_api::OperationalMode;
         use kxtd1232_sim::{synthetic_db, SimPbx};
         use std::io::{Read, Write};
@@ -1055,10 +1058,10 @@ mod backup_job_tests {
             })
         }
 
-        #[tokio::test]
-        async fn the_first_backup_is_a_headerless_wire_image_with_all_75_tables() -> TestResult {
-            let tmp = tempfile::tempdir()?;
-            let mut ctx = ctx(&tmp)?;
+        async fn backup_over_a_serial_line(
+            ctx: &mut WorkerCtx,
+            job_id: &str,
+        ) -> Result<kxprov_api::BackupNowResult, TestError> {
             let pty = nix::pty::openpty(None, None)?;
             ctx.config.transport = crate::config::TransportKind::Serial;
             ctx.config.serial_device = nix::unistd::ttyname(&pty.slave)?;
@@ -1074,17 +1077,57 @@ mod backup_job_tests {
             );
 
             let umask = super::PermissiveUmask::set();
-            let outcome = run_backup(&ctx, "job-first", OperationalMode::Production).await;
+            let outcome = run_backup(ctx, job_id, OperationalMode::Production).await;
             drop(umask);
             stop.store(true, Ordering::SeqCst);
             match simulator.join() {
                 Ok(played) => played?,
                 Err(_) => return Err("the simulator thread panicked".into()),
             }
+            match outcome {
+                JobOutcome::BackupNow(done) => Ok(done),
+                failed => Err(format!("backup failed: {failed:?}").into()),
+            }
+        }
 
-            let JobOutcome::BackupNow(done) = outcome else {
-                return Err(format!("backup failed: {outcome:?}").into());
+        #[tokio::test]
+        async fn a_backup_made_on_the_simulator_does_not_lend_its_header_to_a_serial_backup(
+        ) -> TestResult {
+            let tmp = tempfile::tempdir()?;
+            let mut ctx = ctx(&tmp)?;
+            let on_the_simulator = run_backup(&ctx, "job-sim", OperationalMode::Testing).await;
+            let JobOutcome::BackupNow(first) = on_the_simulator else {
+                return Err(format!("backup failed: {on_the_simulator:?}").into());
             };
+            assert!(first.backup.has_header);
+            assert_eq!(only_backup(&ctx)?.header, BackupHeader::Simulator);
+
+            let second = backup_over_a_serial_line(&mut ctx, "job-serial").await?;
+            assert!(!second.backup.has_header);
+            let listed = ctx.backups.list()?;
+            let headers: Vec<BackupHeader> = listed.iter().map(|meta| meta.header).collect();
+            assert_eq!(headers, [BackupHeader::None, BackupHeader::Simulator]);
+            let newest = listed.first().ok_or("no backup listed")?;
+            assert_eq!(
+                newest.path.extension().and_then(|e| e.to_str()),
+                Some(WIRE_EXTENSION)
+            );
+            assert_eq!(newest.tables, table_manifest(&synthetic_db())?);
+            for profile in [kxprov_api::Profile::Prod, kxprov_api::Profile::Sim] {
+                assert!(matches!(
+                    ctx.backups
+                        .require_backup_for_write(profile, crate::config::TransportKind::Serial),
+                    Err(crate::backup::BackupError::NoUnitHeader)
+                ));
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn the_first_backup_is_a_headerless_wire_image_with_all_75_tables() -> TestResult {
+            let tmp = tempfile::tempdir()?;
+            let mut ctx = ctx(&tmp)?;
+            let done = backup_over_a_serial_line(&mut ctx, "job-first").await?;
             assert!(!done.backup.has_header);
             let meta = only_backup(&ctx)?;
             assert_eq!(meta.header, BackupHeader::None);
@@ -1116,7 +1159,10 @@ mod backup_job_tests {
             );
             assert!(ctx
                 .backups
-                .require_backup_for_write(kxprov_api::Profile::Prod)
+                .require_backup_for_write(
+                    kxprov_api::Profile::Prod,
+                    crate::config::TransportKind::Serial,
+                )
                 .is_err());
             Ok(())
         }

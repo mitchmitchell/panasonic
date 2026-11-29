@@ -57,7 +57,7 @@ pub fn run_apply(
         return Err(ApplyError::NotSim);
     }
     let _ = profile;
-    backups.require_backup_for_write(profile)?;
+    backups.require_backup_for_write(profile, config.transport)?;
     let now = now_ms();
     let rec = plans.verify_for_apply(plan_id, diff_hash, profile, token, now)?;
     verify_live_diff_hash(config, port, job_id, profile, plans, plan_id, diff_hash)?;
