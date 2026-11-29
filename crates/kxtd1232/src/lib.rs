@@ -17,6 +17,7 @@ pub mod attempts;
 pub mod changes;
 pub mod client;
 pub mod dbh_image;
+pub mod echo;
 pub mod error;
 pub mod fields;
 pub mod frame;
@@ -29,9 +30,11 @@ pub mod wire_image;
 
 pub use changes::{Change, ChangeList};
 pub use client::{
-    Client, LineLevel, LinkDownError, LoginTrace, ModemLines, SessionState, Timing,
-    TimingConfigError, Transport, TransportError, VerifyOutcome, MAX_LINK_BAUD, MIN_REPLY_GUARD_MS,
+    Client, LineLevel, LinkDownError, LoginTrace, ModemLines, SessionState, SignOnNote, Timing,
+    TimingConfigError, Transport, TransportError, Trigger, VerifyOutcome, MAX_LINK_BAUD,
+    MIN_REPLY_GUARD_MS,
 };
+pub use echo::{EchoFilter, Scanned};
 pub use error::Error;
 pub use fields::FieldKind;
 pub use frame::{Cmd, Encoder, Reply, ReplyKind};

@@ -81,12 +81,22 @@ it has none to do. If anything fails after the temporary file exists, the file i
 removed before the job reports the error. Only a file the failing step itself created
 is ever removed. Journal replay at the next start remains the backstop for a crash.
 
+A write can fail after its file is already in place, because the directory sync comes
+after the rename or the create. So a failed job leaves nothing of its own behind
+whichever step failed:
+
+- The temporary file is removed again if its directory cannot be synced.
+- A first save that fails takes back both its metadata and its image, the metadata
+  first, so a backup is never listed without its image. That holds when the image
+  could not be made durable, when the metadata could not be written, and when the
+  metadata was in place but could not be made durable.
+
 A backup's id is the start of its image's SHA-256, so a second backup of an unchanged
 unit has the same id and the same file name. The image already saved is then left as
 it is, and only the metadata is replaced. If that metadata cannot be written, nothing
-is removed: the earlier image and its earlier metadata are both still there. A file
-under that name whose content does not hash to the name is a damaged copy and is
-replaced.
+is removed: the earlier image is still there, with its earlier metadata, or with the
+new metadata if the failure came after that was in place. A file under that name whose
+content does not hash to the name is a damaged copy and is replaced.
 
 The off-site copy keeps the backup's file name, so a `.wire` backup is copied as
 `.wire`.
@@ -101,14 +111,20 @@ the simulator (`NoSimulatorHeader`). `run_apply` checks it before it looks at
 the plan. `header_tail_from_backup` and `pre_write_header_tail` skip the same backups,
 however recent they are.
 
-On the simulator and test profiles this has one consequence that is meant. With an empty
-store a write to the simulator is allowed, because only the prod profile needs a backup
-to exist. With a store that holds only backups of a real unit, headerless or with the
-unit's header, the same write is refused, although the simulator could still supply its
-own header for it. A simulator profile pointed at a directory of real backups is a
-configuration mistake, and refusing is how the daemon says so. One backup taken on the
-simulator clears it: that backup is recorded as `simulator` and serves the simulator
-from then on.
+On the simulator transport this has one consequence that is meant. With an empty store
+a write to the simulator is allowed off the prod profile, because only the prod profile
+needs a backup to exist. In a profile whose directory holds only backups of the real
+unit, headerless or with the unit's header, the same write is refused, although the
+simulator could still supply its own header for it. The test profile gets there after
+live tests over the serial line and a switch back to the simulator. The refusal says
+that the directory holds a real unit's backups. There are two ways out, and the first
+is the better one:
+
+1. Give the simulator a data directory of its own.
+2. Take one backup on the simulator. It is recorded as `simulator` and serves the
+   simulator from then on. But pruning keeps the newest backups whatever they are, so
+   simulator backups taken in a directory of real ones can in time push the real ones
+   out (#137).
 
 The caller-ID digest is computed from the wire bytes of tables 0x24 and 0x25 only,
 never from the image, so it is the same for a `.dbh` and a `.wire` backup of the same

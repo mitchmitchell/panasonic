@@ -45,8 +45,22 @@ fn directory_sync_outcome(synced: std::io::Result<()>, need: DirectorySync) -> s
     }
 }
 
-fn sync_dir(dir: &Path, need: DirectorySync) -> std::io::Result<()> {
-    let synced = File::open(dir).and_then(|mut dir| dir.make_durable());
+/// Syncs `dir` itself, so that a file renamed or created in it survives a crash.
+fn sync_directory(dir: &Path) -> std::io::Result<()> {
+    File::open(dir).and_then(|mut dir| dir.make_durable())
+}
+
+/// How a writer syncs the directory it wrote into. The writers pass [`sync_directory`];
+/// a test passes one that fails, to see what each writer does then.
+type SyncDirectory<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
+
+/// Syncs `dir` with `sync` and applies `need` to a failure.
+fn sync_directory_as(
+    dir: &Path,
+    need: DirectorySync,
+    sync: SyncDirectory<'_>,
+) -> std::io::Result<()> {
+    let synced = sync(dir);
     if synced.is_ok() {
         observed::directory_synced(dir);
     }
@@ -100,7 +114,12 @@ fn fill_or_remove(
     Ok(())
 }
 
-fn replace(path: &Path, data: &[u8], need: DirectorySync) -> std::io::Result<()> {
+fn replace(
+    path: &Path,
+    data: &[u8],
+    need: DirectorySync,
+    sync: SyncDirectory<'_>,
+) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
     let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
@@ -111,7 +130,7 @@ fn replace(path: &Path, data: &[u8], need: DirectorySync) -> std::io::Result<()>
         remove_if_present(&tmp);
         return Err(e);
     }
-    sync_dir(dir, need)
+    sync_directory_as(dir, need, sync)
 }
 
 /// The mode every file written here has from the moment it exists.
@@ -121,32 +140,58 @@ pub const PRIVATE_MODE: u32 = 0o600;
 /// directory sync that fails is logged, as it always was for the state files written
 /// this way.
 pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    replace(path, data, DirectorySync::BestEffort)
+    write_with(path, data, &sync_directory)
+}
+
+fn write_with(path: &Path, data: &[u8], sync: SyncDirectory<'_>) -> std::io::Result<()> {
+    replace(path, data, DirectorySync::BestEffort, sync)
 }
 
 /// As [`write`], for a file the caller is about to report as committed: a directory
 /// sync that fails is an error, because the rename may not survive a crash.
+///
+/// After that error the new file is already at `path`, and whatever it replaced is
+/// gone. The caller decides what that means for the files that go with it.
 pub fn write_committed(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    replace(path, data, DirectorySync::Required)
+    write_committed_with(path, data, &sync_directory)
+}
+
+fn write_committed_with(path: &Path, data: &[u8], sync: SyncDirectory<'_>) -> std::io::Result<()> {
+    replace(path, data, DirectorySync::Required, sync)
 }
 
 /// Creates `path` with [`PRIVATE_MODE`] from the moment it exists, writes `data` and
 /// syncs it and its directory. Fails if anything is already at `path`, and then leaves
-/// it alone; a file this call created and could not fill is removed.
+/// it alone. A file this call created is removed again if it could not be filled or
+/// its directory could not be synced, so an error always means no file of this call's
+/// is left.
 pub fn create_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    create_private_with(path, data, &sync_directory)
+}
+
+fn create_private_with(path: &Path, data: &[u8], sync: SyncDirectory<'_>) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
     let file = open_private(path, path)?;
     fill_or_remove(file, path, path, data)?;
-    sync_dir(dir, DirectorySync::Required)
+    if let Err(e) = sync_directory_as(dir, DirectorySync::Required, sync) {
+        remove_if_present(path);
+        return Err(e);
+    }
+    Ok(())
 }
 
-/// Removes a file that may not be there. Any other failure is logged, not returned.
-pub fn remove_if_present(path: &Path) {
+/// Removes a file that may not be there, and says whether the path is clear now: true
+/// if the file was removed or was never there. Any other failure is logged and gives
+/// false, and whatever is at the path is still there.
+pub fn remove_if_present(path: &Path) -> bool {
     match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => tracing::warn!(error_kind = ?e.kind(), "a leftover file could not be removed"),
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            tracing::warn!(error_kind = ?e.kind(), "a leftover file could not be removed");
+            false
+        }
     }
 }
 
@@ -262,8 +307,9 @@ mod tests {
 #[cfg(test)]
 mod private_file_tests {
     use super::{
-        create_private, directory_sync_outcome, fill_or_remove, observed, remove_if_present, write,
-        write_committed, write_durably, DirectorySync, Durable, PRIVATE_MODE,
+        create_private, create_private_with, directory_sync_outcome, fill_or_remove, observed,
+        remove_if_present, write, write_committed, write_committed_with, write_durably, write_with,
+        DirectorySync, Durable, PRIVATE_MODE,
     };
     use std::os::unix::fs::PermissionsExt;
 
@@ -432,9 +478,49 @@ mod private_file_tests {
         Ok(())
     }
 
+    fn refused(_dir: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_synced_fails_a_committed_write_and_not_a_state_write(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state.json");
+        write_with(&state, b"{}", &refused)?;
+        assert_eq!(std::fs::read(&state)?, b"{}");
+
+        let committed = dir.path().join("backup.meta");
+        let failed = write_committed_with(&committed, b"meta", &refused);
+        assert_eq!(
+            failed.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(
+            std::fs::read(&committed)?,
+            b"meta",
+            "the rename had already happened when the directory sync failed"
+        );
+        assert_eq!(observed::directory_syncs(dir.path()), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_private_file_whose_directory_cannot_be_synced_is_removed_again() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let partial = dir.path().join("job.partial");
+        let failed = create_private_with(&partial, b"image", &refused);
+        assert_eq!(
+            failed.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     mod on_linux {
-        use super::super::Durable;
+        use super::super::{sync_directory, Durable};
         use super::TestResult;
 
         const NULL_DEVICE: &str = "/dev/null";
@@ -453,6 +539,21 @@ mod private_file_tests {
             let dir = tempfile::tempdir()?;
             let mut can_be_synced = std::fs::File::create(dir.path().join("file"))?;
             can_be_synced.make_durable()?;
+            Ok(())
+        }
+
+        #[test]
+        fn a_directory_is_synced_itself_and_not_only_opened() -> TestResult {
+            let opens_but_cannot_be_synced = std::path::Path::new(NULL_DEVICE);
+            assert_eq!(
+                sync_directory(opens_but_cannot_be_synced)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(std::io::ErrorKind::InvalidInput),
+                "{NO_SYNC_ON_THE_NULL_DEVICE_REASON}"
+            );
+            let dir = tempfile::tempdir()?;
+            sync_directory(dir.path())?;
             Ok(())
         }
     }
@@ -485,9 +586,17 @@ mod private_file_tests {
             Some(std::io::ErrorKind::AlreadyExists)
         );
         assert_eq!(std::fs::read(&path)?, b"first");
-        remove_if_present(&path);
-        remove_if_present(&path);
+        assert!(remove_if_present(&path));
+        assert!(
+            remove_if_present(&path),
+            "nothing there is also a clear path"
+        );
         assert!(!path.exists());
+        assert!(
+            !remove_if_present(dir.path()),
+            "a directory is not removed, and the answer says the path is not clear"
+        );
+        assert!(dir.path().is_dir());
         Ok(())
     }
 }

@@ -87,6 +87,34 @@ fn reader_stores_a_chunked_mixed_stream_from_a_fake_source() {
     assert_eq!(store.call_count().expect("count"), 5);
 }
 
+fn events_for(prefix: &[&[u8]]) -> Vec<ReaderEvent> {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let mut store = store(&tmp);
+    let records = std::fs::read(fixture_dir().join("mixed_stream.txt")).expect("fixture");
+    let mut chunks: VecDeque<Vec<u8>> = prefix.iter().map(|p| p.to_vec()).collect();
+    chunks.extend(chunked(&records, 7));
+    let port = FakePort {
+        chunks: Rc::new(RefCell::new(chunks)),
+        ..FakePort::default()
+    };
+    let mut reader = SmdrReader::new(ReceiveOnly::new(port));
+    drain(&mut reader, &mut store)
+}
+
+#[test]
+fn the_greeting_bytes_and_modem_string_after_a_dtr_rise_add_one_skipped_line_and_nothing_else() {
+    const MODEM_STRING: &[u8] = b"ATQ0E0V1X0S0=0&D0";
+    assert_eq!(MODEM_STRING.len(), 17);
+    let without = events_for(&[]);
+    for line_end in [b"\r".as_slice(), b"\r\n".as_slice()] {
+        let modem_line = [MODEM_STRING, line_end].concat();
+        let with = events_for(&[&[0x13, 0x11], &modem_line]);
+        let mut expected = vec![ReaderEvent::Ingested(IngestOutcome::Skipped)];
+        expected.extend(without.iter().cloned());
+        assert_eq!(with, expected);
+    }
+}
+
 #[test]
 fn reader_never_writes_to_the_port_across_every_fixture() {
     let tmp = tempfile::tempdir().expect("tmp");

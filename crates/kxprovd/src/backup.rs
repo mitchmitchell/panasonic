@@ -52,8 +52,9 @@ pub enum BackupError {
     )]
     NoUnitHeader,
     #[error(
-        "no backup was made on the simulator; on the simulator transport a backup with a \
-         real unit's header is not used"
+        "no backup here was made on the simulator, and a real unit's header is never used \
+         on the simulator; point the simulator at its own data directory, or take a \
+         backup on the simulator"
     )]
     NoSimulatorHeader,
 }
@@ -461,10 +462,30 @@ impl BackupStore {
         }
     }
 
+    /// Takes back what a failed save may have left, when nothing was at the data path
+    /// before it: the metadata first and then the image, so that a backup is never
+    /// listed without its image. A write can fail after its file is already in place
+    /// (the directory sync that follows the rename), so both are removed whichever of
+    /// them failed. If the metadata path cannot be cleared, the image is kept: metadata
+    /// that may still be listed must keep its image. An image that an earlier save
+    /// committed is never touched, and neither is its metadata.
+    fn take_back(before: OnDisk, path: &Path, meta_path: &Path) {
+        if before != OnDisk::Nothing {
+            return;
+        }
+        if crate::atomic_write::remove_if_present(meta_path) {
+            crate::atomic_write::remove_if_present(path);
+        } else {
+            tracing::warn!(
+                "the metadata path of a failed save could not be cleared, so its image is kept"
+            );
+        }
+    }
+
     /// Saves a verified image and its metadata. An image already saved (a second backup
     /// of an unchanged unit has the same id) is left as it is, and a failure never
-    /// removes it: only a data file this call created is removed when the metadata
-    /// cannot be written.
+    /// removes it. A save that fails with nothing saved before it leaves neither an
+    /// image nor metadata behind.
     pub fn save_verified(
         &self,
         image: &BackupImage,
@@ -485,7 +506,7 @@ impl BackupStore {
         image: &BackupImage,
         goliath: &GoliathQueue,
         (caller_id_digest, operational_mode): (Option<String>, OperationalMode),
-        write_meta: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+        write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
     ) -> Result<BackupMeta, BackupError> {
         Self::verify(image)?;
         let hash = hex::encode(Sha256::digest(&image.bytes));
@@ -495,9 +516,13 @@ impl BackupStore {
             BackupHeader::None => WIRE_EXTENSION,
         };
         let path = self.dir.join(format!("{id}.{extension}"));
+        let meta_path = self.dir.join(format!("{id}.meta"));
         let before = Self::on_disk(&path, &hash, &id)?;
         if before != OnDisk::ThisImage {
-            crate::atomic_write::write_committed(&path, &image.bytes)?;
+            if let Err(e) = write(&path, &image.bytes) {
+                Self::take_back(before, &path, &meta_path);
+                return Err(e.into());
+            }
         }
         let meta = BackupMeta {
             id: id.clone(),
@@ -510,14 +535,11 @@ impl BackupStore {
             header: image.header,
             tables: image.tables.clone(),
         };
-        let meta_path = self.dir.join(format!("{id}.meta"));
         let saved = serde_json::to_vec_pretty(&meta)
             .map_err(BackupError::from)
-            .and_then(|json| Ok(write_meta(&meta_path, &json)?));
+            .and_then(|json| Ok(write(&meta_path, &json)?));
         if let Err(e) = saved {
-            if before == OnDisk::Nothing {
-                crate::atomic_write::remove_if_present(&path);
-            }
+            Self::take_back(before, &path, &meta_path);
             return Err(e);
         }
         goliath.enqueue_copy(&meta);
@@ -591,8 +613,61 @@ mod save_tests {
         ])
     }
 
-    fn no_room(_path: &Path, _data: &[u8]) -> std::io::Result<()> {
-        Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+    fn image_with_the_units_own_header() -> Result<BackupImage, TestError> {
+        let units_own = HeaderTail {
+            source: HeaderSource::Unit,
+            ..TAIL
+        };
+        Ok(image_from_wire(&synthetic_db(), Some(&units_own))?)
+    }
+
+    fn is_metadata(path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|extension| extension == "meta")
+    }
+
+    fn no_room_for_the_metadata(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        if is_metadata(path) {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        }
+        crate::atomic_write::write_committed(path, data)
+    }
+
+    const NOT_DURABLE_REASON: &str = "this is what a committed write reports when its \
+        rename succeeded and the directory sync after it failed: an error, with the new \
+        file already in place";
+
+    fn not_durable() -> std::io::Error {
+        std::io::Error::other(NOT_DURABLE_REASON)
+    }
+
+    fn the_metadata_lands_but_is_not_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        crate::atomic_write::write_committed(path, data)?;
+        if is_metadata(path) {
+            return Err(not_durable());
+        }
+        Ok(())
+    }
+
+    fn the_image_lands_but_is_not_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        crate::atomic_write::write_committed(path, data)?;
+        if is_metadata(path) {
+            return Ok(());
+        }
+        Err(not_durable())
+    }
+
+    fn save_through(
+        fx: &Fixture,
+        image: &BackupImage,
+        write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+    ) -> Result<BackupMeta, BackupError> {
+        fx.store.save_with(
+            image,
+            &fx.goliath,
+            (Some("digest".into()), OperationalMode::Production),
+            write,
+        )
     }
 
     fn save(fx: &Fixture, image: &BackupImage) -> Result<BackupMeta, BackupError> {
@@ -608,8 +683,86 @@ mod save_tests {
             image,
             &fx.goliath,
             (None, OperationalMode::Production),
-            &no_room,
+            &no_room_for_the_metadata,
         )
+    }
+
+    fn nothing_is_left_or_listed(fx: &Fixture) -> TestResult {
+        assert_eq!(std::fs::read_dir(fx.store.dir())?.count(), 0);
+        assert!(fx.store.list()?.is_empty());
+        assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
+        for line in [TransportKind::Sim, TransportKind::Serial] {
+            let gate = fx
+                .store
+                .require_backup_for_write(kxprov_api::Profile::Prod, line);
+            assert!(
+                matches!(gate, Err(BackupError::NoBackupForWrite)),
+                "{line:?}: {gate:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_save_whose_metadata_landed_but_is_not_durable_leaves_no_backup_listed() -> TestResult
+    {
+        let [made_on_the_simulator, headerless] = images()?;
+        for image in [
+            made_on_the_simulator,
+            headerless,
+            image_with_the_units_own_header()?,
+        ] {
+            let fx = fixture()?;
+            let failed = save_through(&fx, &image, &the_metadata_lands_but_is_not_durable);
+            assert!(matches!(failed, Err(BackupError::Io(_))), "{failed:?}");
+            nothing_is_left_or_listed(&fx)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_save_whose_image_landed_but_is_not_durable_leaves_nothing() -> TestResult {
+        for image in images()? {
+            let fx = fixture()?;
+            let failed = save_through(&fx, &image, &the_image_lands_but_is_not_durable);
+            assert!(matches!(failed, Err(BackupError::Io(_))), "{failed:?}");
+            nothing_is_left_or_listed(&fx)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_identical_second_save_whose_metadata_landed_but_is_not_durable_keeps_the_backup_whole(
+    ) -> TestResult {
+        for image in images()? {
+            let fx = fixture()?;
+            let first = save(&fx, &image)?;
+            let inode = std::fs::metadata(&first.path)?.ino();
+
+            let failed = save_through(&fx, &image, &the_metadata_lands_but_is_not_durable);
+            assert!(matches!(failed, Err(BackupError::Io(_))), "{failed:?}");
+            let listed = fx.store.list()?;
+            let [kept] = listed.as_slice() else {
+                return Err(format!("expected one backup, found {}", listed.len()).into());
+            };
+            assert_eq!(kept.id, first.id);
+            assert_eq!(std::fs::read(&kept.path)?, image.bytes);
+            assert_eq!(std::fs::metadata(&kept.path)?.ino(), inode);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_first_save_takes_an_orphaned_metadata_file_with_it() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save(&fx, &image)?;
+        std::fs::remove_file(&saved.path)?;
+        assert_eq!(fx.store.list()?.len(), 1, "listed, with no image behind it");
+
+        assert!(save_through(&fx, &image, &the_image_lands_but_is_not_durable).is_err());
+        nothing_is_left_or_listed(&fx)?;
+        Ok(())
     }
 
     #[test]

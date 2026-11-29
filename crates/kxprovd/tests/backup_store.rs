@@ -476,23 +476,30 @@ fn an_image_that_does_not_match_what_describes_it_is_not_saved() -> TestResult {
 }
 
 #[test]
-fn a_backup_whose_metadata_cannot_be_written_leaves_no_data_file() -> TestResult {
+fn a_failed_save_keeps_its_image_when_the_metadata_path_cannot_be_cleared() -> TestResult {
     use sha2::{Digest, Sha256};
-    let fx = fixture()?;
     let tail = simulator_header_tail()?;
-    for header_tail in [None, Some(&tail)] {
+    for (header_tail, extension) in [(None, WIRE_EXTENSION), (Some(&tail), DBH_EXTENSION)] {
+        let fx = fixture()?;
         let image = image_from_wire(&db_marked(9)?, header_tail)?;
         let id = hex::encode(Sha256::digest(&image.bytes))[..16].to_string();
-        let in_the_way = fx.store.dir().join(format!("{id}.meta"));
-        std::fs::create_dir(&in_the_way)?;
+        let cannot_be_replaced_or_removed = fx.store.dir().join(format!("{id}.meta"));
+        std::fs::create_dir(&cannot_be_replaced_or_removed)?;
 
         let saved = fx
             .store
             .save_verified(&image, &fx.goliath, None, OperationalMode::Testing);
         assert!(matches!(saved, Err(BackupError::Io(_))), "{saved:?}");
-        assert!(with_extension(fx.store.dir(), WIRE_EXTENSION)?.is_empty());
-        assert!(with_extension(fx.store.dir(), DBH_EXTENSION)?.is_empty());
-        std::fs::remove_dir(&in_the_way)?;
+        let kept = with_extension(fx.store.dir(), extension)?;
+        let [image_path] = kept.as_slice() else {
+            return Err(format!("expected the image to be kept, found {}", kept.len()).into());
+        };
+        assert_eq!(
+            std::fs::read(image_path)?,
+            image.bytes,
+            "whatever is at the metadata path may still be listed, so its image stays"
+        );
+        std::fs::remove_dir(&cannot_be_replaced_or_removed)?;
         assert!(fx.store.list()?.is_empty());
     }
     Ok(())
@@ -606,6 +613,46 @@ fn on_the_simulator_a_backup_with_the_units_own_header_counts_for_nothing() -> T
     assert_eq!(
         fx.store.header_tail_from_backup(TransportKind::Serial)?,
         units_own
+    );
+    Ok(())
+}
+
+#[test]
+fn an_apply_on_the_simulator_is_gated_on_the_simulators_own_backups() -> TestResult {
+    let tail = simulator_header_tail()?;
+    for profile in [Profile::Prod, Profile::Sim] {
+        let fx = fixture()?;
+        assert_eq!(fx.config.transport, TransportKind::Sim);
+        save(
+            &fx,
+            &db_marked(1)?,
+            Some(&the_units_own(&tail)),
+            OperationalMode::Testing,
+        )?;
+        let with_only_a_units_backup = apply_with_no_plan(&fx, profile);
+        assert!(
+            matches!(
+                with_only_a_units_backup,
+                Err(ApplyError::Backup(BackupError::NoSimulatorHeader))
+            ),
+            "{profile:?}: {with_only_a_units_backup:?}"
+        );
+
+        save(&fx, &db_marked(2)?, Some(&tail), OperationalMode::Testing)?;
+        let with_one_of_its_own = apply_with_no_plan(&fx, profile);
+        assert!(
+            matches!(with_one_of_its_own, Err(ApplyError::Plan(_))),
+            "{profile:?}: past the backup gate, and stopped only by there being no plan: \
+             {with_one_of_its_own:?}"
+        );
+    }
+
+    let fx = fixture()?;
+    save(&fx, &db_marked(1)?, Some(&tail), OperationalMode::Testing)?;
+    let with_only_its_own = apply_with_no_plan(&fx, Profile::Prod);
+    assert!(
+        matches!(with_only_its_own, Err(ApplyError::Plan(_))),
+        "{with_only_its_own:?}"
     );
     Ok(())
 }

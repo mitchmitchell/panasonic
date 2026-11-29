@@ -356,15 +356,31 @@ struct ProbeExitSignal {
     cv: Condvar,
 }
 
+/// Releases a probe thread's slot when the thread exits.
+///
+/// When the last probe thread exits and no probe is live, nothing is stuck
+/// any more, so the fast-fail latch that a timed-out (abandoned) probe left
+/// behind is cleared too. An abandoned probe's [`DiskProbeLiveGuard`] skips
+/// that clear because the store already stopped counting it as live.
+///
+/// Lock order: `drop` takes `fast_fail_until` first and then
+/// `exit_signal.lock`. Never take `fast_fail_until` (for example through
+/// `latch_probe_fast_fail`) while holding `exit_signal.lock`.
 struct ProbeThreadSlotGuard {
     alive: Arc<AtomicUsize>,
     exit_signal: Arc<ProbeExitSignal>,
+    live: Arc<AtomicUsize>,
+    fast_fail_until: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Drop for ProbeThreadSlotGuard {
     fn drop(&mut self) {
+        let mut fast_fail = lock_ignoring_poison(&self.fast_fail_until);
         let _held = lock_ignoring_poison(&self.exit_signal.lock);
-        self.alive.fetch_sub(1, Ordering::AcqRel);
+        let prev_alive = self.alive.fetch_sub(1, Ordering::AcqRel);
+        if prev_alive == 1 && self.live.load(Ordering::Acquire) == 0 {
+            *fast_fail = None;
+        }
         self.exit_signal.cv.notify_all();
     }
 }
@@ -892,6 +908,8 @@ impl TokenStore {
     /// How long past the grace a caller waits for a probe thread to deliver.
     const PROBE_DELIVERY_SLACK: Duration = Duration::from_millis(300);
     const RELOAD_MAX_ATTEMPTS: usize = 3;
+    const RELOAD_RETRY_PAUSE: Duration = Duration::from_millis(700);
+    const CANCEL_POLL: Duration = Duration::from_millis(5);
 
     #[cfg(unix)]
     fn fifo_fingerprint(path: &Path) -> Option<DiskFingerprint> {
@@ -1002,6 +1020,26 @@ impl TokenStore {
         deadline: Instant,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, (DiskFingerprint, Instant)> {
+        Self::read_tokens_until_deadline_with_pause(
+            path,
+            deadline,
+            cancel,
+            Self::RELOAD_RETRY_PAUSE,
+        )
+    }
+
+    /// The retry loop of [`Self::read_tokens_until_deadline`] with the pause
+    /// between attempts as a parameter.
+    ///
+    /// Once `cancel` is set the probe has been abandoned and nobody is
+    /// waiting for its result, so the loop stops at the next pause instead
+    /// of sleeping out its remaining retries.
+    fn read_tokens_until_deadline_with_pause(
+        path: &Path,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+        pause: Duration,
+    ) -> Result<Vec<u8>, (DiskFingerprint, Instant)> {
         let mut last_fp = DiskFingerprint::Missing;
         let mut last_bad_read = Instant::now();
         for attempt in 0..Self::RELOAD_MAX_ATTEMPTS {
@@ -1018,9 +1056,31 @@ impl TokenStore {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            std::thread::sleep(remaining.min(Duration::from_millis(700)));
+            if Self::pause_unless_cancelled(remaining.min(pause), cancel) {
+                break;
+            }
         }
         Err((last_fp, last_bad_read))
+    }
+
+    /// Pauses for `pause`, returning early with `true` once `cancel` is set.
+    ///
+    /// `cancel` is a plain flag set by the caller that abandons the probe, so
+    /// it is checked every [`Self::CANCEL_POLL`], the same interval the FIFO
+    /// read loop polls it at.
+    fn pause_unless_cancelled(pause: Duration, cancel: Option<&AtomicBool>) -> bool {
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        let until = Instant::now() + pause;
+        loop {
+            if cancelled() {
+                return true;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(left.min(Self::CANCEL_POLL));
+        }
     }
 
     fn clear_reload_outage(state: &mut TokenState, flight: &TransientReloadFlight) {
@@ -1104,6 +1164,8 @@ impl TokenStore {
         let exit_signal = Arc::clone(&self.probe_exit_signal);
         let probe_alive_err = Arc::clone(&probe_alive);
         let exit_signal_err = Arc::clone(&exit_signal);
+        let slot_live = Arc::clone(&self.disk_probe_live);
+        let slot_fast_fail = Arc::clone(&self.probe_fast_fail_until);
         let abandoned_refcounts = Arc::clone(&self.abandoned_probe_refcounts);
         let prev = {
             let _held = lock_ignoring_poison(&exit_signal.lock);
@@ -1131,6 +1193,8 @@ impl TokenStore {
                 let slot = ProbeThreadSlotGuard {
                     alive: probe_alive,
                     exit_signal,
+                    live: slot_live,
+                    fast_fail_until: slot_fast_fail,
                 };
                 let thread_guard = ProbeThreadAliveGuard {
                     ticket,
@@ -1846,6 +1910,71 @@ mod tests {
 
     use super::*;
     use kxprov_api::hash_bearer_secret;
+
+    fn exit_signal_for_test() -> Arc<ProbeExitSignal> {
+        Arc::new(ProbeExitSignal {
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+
+    #[test]
+    fn last_probe_thread_exit_clears_latch_only_when_nothing_is_live() {
+        let until = Instant::now() + Duration::from_secs(60);
+        let latch = Arc::new(Mutex::new(Some(until)));
+        let live = Arc::new(AtomicUsize::new(1));
+        drop(ProbeThreadSlotGuard {
+            alive: Arc::new(AtomicUsize::new(1)),
+            exit_signal: exit_signal_for_test(),
+            live: Arc::clone(&live),
+            fast_fail_until: Arc::clone(&latch),
+        });
+        assert_eq!(*latch.lock().unwrap(), Some(until));
+
+        live.store(0, Ordering::Release);
+        let alive = Arc::new(AtomicUsize::new(2));
+        drop(ProbeThreadSlotGuard {
+            alive: Arc::clone(&alive),
+            exit_signal: exit_signal_for_test(),
+            live: Arc::clone(&live),
+            fast_fail_until: Arc::clone(&latch),
+        });
+        assert_eq!(*latch.lock().unwrap(), Some(until));
+        assert_eq!(alive.load(Ordering::Acquire), 1);
+
+        drop(ProbeThreadSlotGuard {
+            alive,
+            exit_signal: exit_signal_for_test(),
+            live,
+            fast_fail_until: Arc::clone(&latch),
+        });
+        assert_eq!(*latch.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn abandoned_probe_stops_its_retry_pause_when_cancelled() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("missing-tokens.json");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_cancel = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || {
+            let an_hour = Duration::from_secs(3600);
+            let result = TokenStore::read_tokens_until_deadline_with_pause(
+                &path,
+                Instant::now() + an_hour,
+                Some(&worker_cancel),
+                an_hour,
+            );
+            tx.send(result).expect("test thread waits for the result");
+        });
+        cancel.store(true, Ordering::Release);
+        let result = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a cancelled probe must leave its hour-long retry pause");
+        assert!(result.is_err());
+        worker.join().expect("worker");
+    }
 
     const TEST_BODY_BOUND: Duration = Duration::from_secs(60);
 

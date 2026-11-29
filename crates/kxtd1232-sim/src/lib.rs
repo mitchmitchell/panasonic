@@ -351,13 +351,13 @@ impl SimPbx {
                 let raw: Vec<u8> = self.buf.drain(..n).collect();
                 out.extend(self.frame(&raw));
             } else {
-                let Some(cr) = self.buf.iter().position(|&b| b == b'\r') else {
+                let Some(lf) = self.buf.iter().position(|&b| b == b'\n') else {
                     return out;
                 };
-                let mut line: Vec<u8> = self.buf.drain(..=cr).collect();
+                let mut line: Vec<u8> = self.buf.drain(..=lf).collect();
                 line.pop();
-                if self.buf.first() == Some(&b'\n') {
-                    self.buf.remove(0);
+                if line.last() == Some(&b'\r') {
+                    line.pop();
                 }
                 let reply = self.text(line.trim_ascii());
                 if !reply.is_empty() {
@@ -395,6 +395,7 @@ impl SimPbx {
                 self.mode = Mode::AwaitEcs;
                 text_line(&SignOn::default().mode_start)
             }
+            Mode::AwaitPassword if line.is_empty() => banner(),
             // Wrong-password reply is a guess, like the RE simulator (gate G5).
             Mode::AwaitPassword => {
                 #[cfg(feature = "faults")]
