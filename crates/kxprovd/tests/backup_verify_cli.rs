@@ -96,13 +96,41 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
     let mut client = ApiClient::connect(&socket).await?;
 
     let first = backup_now(&mut client).await?;
+    let meta = saved_meta(&backups, &first.id)?;
+    let after_the_first = verify_requiring_meta(&meta.path)?;
+    assert_eq!(
+        after_the_first.status.code(),
+        Some(0),
+        "{after_the_first:?}"
+    );
+    let file_line = format!(
+        "\nfile dbh {} {}\nmeta matches\n",
+        first.bytes, first.sha256
+    );
+    assert!(
+        stdout(&after_the_first).contains(&file_line),
+        "step 1 prints the hash the daemon returned: {after_the_first:?}"
+    );
+
     let second = backup_now(&mut client).await?;
     assert!(first.has_header && second.has_header);
     assert_eq!(
-        first.id, second.id,
-        "an unchanged unit gives the same backup"
+        second.sha256, first.sha256,
+        "step 2: a second full read of an unchanged unit hashes the same, byte for byte"
     );
-    let meta = saved_meta(&backups, &first.id)?;
+    assert_eq!(second.id, first.id);
+    let rewritten = saved_meta(&backups, &first.id)?;
+    assert!(
+        rewritten.created_at_ms >= meta.created_at_ms && rewritten.sha256 == meta.sha256,
+        "the second save writes the metadata again"
+    );
+    let after_the_second = verify_requiring_meta(&meta.path)?;
+    assert_eq!(
+        stdout(&after_the_second),
+        stdout(&after_the_first),
+        "step 3: the same file line and `meta matches` after the second save"
+    );
+    assert_eq!(after_the_second.status.code(), Some(0));
 
     let output = verify(&meta.path, None)?;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -120,8 +148,23 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
             "meta header simulator"
         ]
     );
-    let required = verify_requiring_meta(&meta.path)?;
-    assert_eq!(required.status.code(), Some(0), "{required:?}");
+
+    let other_id = format!("{:0>16}", "1");
+    assert_ne!(other_id, meta.id);
+    let renamed = tmp.path().join(format!("{other_id}.dbh"));
+    std::fs::copy(&meta.path, &renamed)?;
+    let under_another_id = verify(&renamed, None)?;
+    assert_eq!(
+        under_another_id.status.code(),
+        Some(1),
+        "an image under an id that is not the start of its hash is refused: {under_another_id:?}"
+    );
+    assert_eq!(
+        meta.path.file_stem().and_then(|stem| stem.to_str()),
+        Some(meta.id.as_str()),
+        "the daemon names a backup by its id, which is what `verify` holds the hash to"
+    );
+    assert!(meta.sha256.starts_with(&meta.id) && meta.id.len() == 16);
 
     let again = verify(&meta.path, Some(&meta.path))?;
     assert_eq!(again.status.code(), Some(0), "{again:?}");

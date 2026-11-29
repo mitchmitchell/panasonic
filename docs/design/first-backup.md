@@ -146,12 +146,18 @@ backup offline. It reads files only: it opens no transport and no socket.
   might hold something there. Such a file is refused, and the message says it lacks
   the blank second half this tool writes, not that it is damaged.
 - It requires all 75 tables, each at its full wire length, and nothing after the last.
+- The daemon names a backup by its id, the first 16 hex digits of the image's SHA-256.
+  A file with such a name must hash to it. One that does not has been changed or
+  renamed and is refused, with or without metadata beside it. A file with any other
+  name is not held to its name.
 - It prints one line per table (`0x24 <length> <sha256>`), then the file's kind,
   length and SHA-256. It never prints a byte of a table's content.
 - If a `.meta` file sits beside the backup, the whole-file hash and every listed table
   must match it. Beside an off-site copy the daemon writes `<id>.meta.json`, which
   holds the whole-file hash only; that is checked too. If both are there, both must
   agree with the file. A metadata file that does not agree is named in the error.
+- An id the metadata gives the backup (`id`, or `backup_id` beside a copy) has to be
+  the file's name without its extension. Metadata for another backup is refused.
 - The outcome is one line: `meta absent`, `meta file-hash-only` (the hash matched and
   the metadata lists no tables) or `meta matches` (the hash and every table matched).
   With `--require-meta`, anything but `meta matches` is an error.
@@ -161,7 +167,10 @@ backup offline. It reads files only: it opens no transport and no socket.
   header to check whose it is; it reports what the metadata says.
 - A comparison is by table id. A table that only one of two lists has, or that
   either list has twice, counts as differing.
-- A table that is all zeros is a warning, or an error with `--strict`.
+- A table that is all zeros is a warning, or an error with `--strict`. On a real unit
+  such a warning has to be explained, not passed over. Which tables can be all zeros
+  there is Reverse Engineer's to say, and whether Stage 1 runs with `--strict` is for
+  its runbook.
 - With `--against`, the second file gets the same checks and the two table lists are
   compared. Exit 0 if they are identical; otherwise the differing table ids are
   listed and the exit code is 1. A `.dbh` and a `.wire` backup of the same tables
@@ -172,17 +181,32 @@ assembly and for this command.
 
 ## A verified full backup
 
-A full backup counts as verified only when both of these hold:
+A full backup counts as verified only when all of these hold. A is the backup, as the
+daemon saved it.
 
-1. `kxprov backup verify --require-meta` passes on it. `--require-meta` is what makes
+1. `kxprov backup verify --require-meta` passes on A. `--require-meta` is what makes
    the per-table list the daemon recorded at the time of the read count: without
    it, a backup with no metadata beside it passes on what the file itself holds.
-2. A second `backup_now` taken straight afterwards has the same table list:
-   `kxprov backup verify A --against B` exits 0.
+   Keep the `file` line it prints: the kind, the length and the whole-file SHA-256.
+2. A second `backup_now`, taken straight afterwards, returns the same `sha256` as
+   that line. The daemon hashes every read in full and returns the hash, so equal
+   hashes mean two separate full reads of the unit agree byte for byte.
+3. `kxprov backup verify --require-meta` on A, run again after step 2, prints the same
+   `file` line and `meta matches`. The second save writes A's metadata again, so this
+   checks the record that is kept.
 
-A second backup of an unchanged unit has the same id and is the same file, so step 2
-is then satisfied by the daemon returning that id again. Any differing table must be
-explained and accepted by Architect before the backup counts as verified.
+Compare the full hash, not the id. The id is only the first 16 hex digits of the
+hash. The daemon also returns the same id when the file already at that path no
+longer hashes to its name: it replaces that file and writes the metadata again, and
+the first read's record is gone.
+
+If the second `sha256` differs, the second backup is a different file, B, and
+`kxprov backup verify A --against B` names the tables that differ. Any differing
+table must be explained and accepted by Architect before the backup counts as
+verified.
+
+`verify` checks one file at a time. It cannot find metadata whose image is missing;
+the daemon has to (#142).
 
 ## How long a full backup takes
 

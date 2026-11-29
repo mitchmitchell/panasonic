@@ -15,6 +15,13 @@ use std::path::{Path, PathBuf};
 /// off-site copy. Each is looked for beside the file being checked.
 const META_EXTENSIONS: [&str; 2] = ["meta", "meta.json"];
 
+/// The key the daemon's metadata gives a backup's id under, and the one the off-site
+/// copier's does.
+const ID_KEYS: [&str; 2] = ["id", "backup_id"];
+
+/// How many hex digits of an image's SHA-256 the daemon names a backup by.
+const ID_HEX_DIGITS: usize = 16;
+
 /// Which of the two backup formats a file is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -71,6 +78,11 @@ pub enum VerifyError {
         got: usize,
         dbh: usize,
     },
+    /// The file is named as the backup `id`, and its SHA-256 does not start with that:
+    /// it is not the image that was saved under that name.
+    NotItsName {
+        id: String,
+    },
     Table(TableImageError),
     /// The metadata file at `path` does not agree with the backup beside it.
     Meta {
@@ -102,6 +114,11 @@ impl fmt::Display for VerifyError {
                 "neither a wire image nor a .DBH file: it does not start as a wire image \
                  does, and a .DBH file is {dbh} bytes, this is {got}"
             ),
+            Self::NotItsName { id } => write!(
+                f,
+                "the file is named as backup {id}, and its sha256 does not start with that: \
+                 it has been changed or renamed"
+            ),
             Self::Table(e) => write!(f, "{e}"),
             Self::Meta { path, why } => write!(f, "the metadata in {}: {why}", path.display()),
             Self::MetaNotConfirmed(found) => write!(
@@ -126,6 +143,8 @@ pub enum MetaMismatch {
     FileHash,
     /// It describes these tables differently.
     Tables(Vec<u8>),
+    /// It gives the backup an id that is not the name of the file it sits beside.
+    Id,
     /// It states a header that a file of this kind cannot carry: a `.DBH` file always
     /// has one, a wire image never does.
     Header { stated: HeaderKind, kind: Kind },
@@ -137,6 +156,10 @@ impl fmt::Display for MetaMismatch {
             Self::Unreadable(why) => write!(f, "{why}"),
             Self::FileHash => write!(f, "it has a different whole-file sha256"),
             Self::Tables(tables) => write!(f, "it differs for tables {}", table_ids(tables)),
+            Self::Id => write!(
+                f,
+                "it is for another backup: the id it gives is not this file's name"
+            ),
             Self::Header { stated, kind } => write!(
                 f,
                 "it states header {}, which does not go with a {} file",
@@ -157,6 +180,7 @@ impl std::error::Error for VerifyError {
             Self::Dbh(e) => e.source(),
             Self::Table(e) => e.source(),
             Self::NeitherKind { .. }
+            | Self::NotItsName { .. }
             | Self::Meta { .. }
             | Self::MetaNotConfirmed(_)
             | Self::AllZero(_) => None,
@@ -224,13 +248,43 @@ pub fn verify(file: &[u8]) -> Result<Verified, VerifyError> {
     })
 }
 
+/// The name of a backup file without its extension, which is what the daemon's
+/// metadata calls the backup's id.
+fn name_of(path: &Path) -> String {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Whether a file name is one the daemon gives a backup: the first hex digits of the
+/// image's SHA-256, in lower case.
+fn is_a_backup_id(name: &str) -> bool {
+    name.len() == ID_HEX_DIGITS
+        && name
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Reads and checks a backup file.
+///
+/// # Errors
+///
+/// As [`verify`], and:
+///
+/// - [`VerifyError::Read`]: the file is not there or cannot be read.
+/// - [`VerifyError::NotItsName`]: the file is named as a backup id, and its SHA-256
+///   does not start with that id. A file with any other name is not checked this way.
 pub fn verify_file(path: &Path) -> Result<Verified, VerifyError> {
     let file = std::fs::read(path).map_err(|error| VerifyError::Read {
         path: path.to_path_buf(),
         error,
     })?;
-    verify(&file)
+    let verified = verify(&file)?;
+    let named = name_of(path);
+    if is_a_backup_id(&named) && !verified.file_sha256.starts_with(&named) {
+        return Err(VerifyError::NotItsName { id: named });
+    }
+    Ok(verified)
 }
 
 /// Every entry of a list under its table id, in the order listed.
@@ -376,16 +430,34 @@ fn stated_header(meta: &serde_json::Value, kind: Kind) -> Result<Option<HeaderKi
     }
 }
 
+/// An id the metadata gives the backup, under either key, has to be `named`.
+fn stated_id_is(meta: &serde_json::Value, named: &str) -> Result<(), MetaMismatch> {
+    for key in ID_KEYS {
+        let Some(stated) = meta.get(key) else {
+            continue;
+        };
+        let stated = stated
+            .as_str()
+            .ok_or_else(|| MetaMismatch::Unreadable("its id is not text".to_string()))?;
+        if stated != named {
+            return Err(MetaMismatch::Id);
+        }
+    }
+    Ok(())
+}
+
 /// Compares a checked backup with the text of the metadata the daemon wrote for it.
+/// `named` is the backup file's name without its extension.
 ///
 /// # Errors
 ///
 /// - [`MetaMismatch::Unreadable`]: the text is not that metadata.
 /// - [`MetaMismatch::FileHash`]: a different whole-file hash.
+/// - [`MetaMismatch::Id`]: an id that is not `named`.
 /// - [`MetaMismatch::Header`]: a stated header that a file of this kind cannot carry.
 /// - [`MetaMismatch::Tables`]: names each table whose length or hash differs, which
 ///   only one of the two lists has, or which the metadata lists twice.
-pub fn check_meta(verified: &Verified, meta: &str) -> Result<MetaFound, MetaMismatch> {
+pub fn check_meta(verified: &Verified, named: &str, meta: &str) -> Result<MetaFound, MetaMismatch> {
     let unreadable = |why: &str| MetaMismatch::Unreadable(why.to_string());
     let meta: serde_json::Value = serde_json::from_str(meta).map_err(|e| {
         unreadable(&format!(
@@ -401,6 +473,7 @@ pub fn check_meta(verified: &Verified, meta: &str) -> Result<MetaFound, MetaMism
     if file_sha256 != verified.file_sha256 {
         return Err(MetaMismatch::FileHash);
     }
+    stated_id_is(&meta, named)?;
     let header = stated_header(&meta, verified.kind)?;
     let found = |check: MetaCheck| MetaFound { check, header };
     let listed = match meta.get("tables") {
@@ -451,8 +524,8 @@ pub fn check_meta_beside(path: &Path, verified: &Verified) -> Result<MetaFound, 
                 })
             }
         };
-        let found =
-            check_meta(verified, &text).map_err(|why| VerifyError::Meta { path: beside, why })?;
+        let found = check_meta(verified, &name_of(path), &text)
+            .map_err(|why| VerifyError::Meta { path: beside, why })?;
         confirmed = confirmed.with(found);
     }
     Ok(confirmed)

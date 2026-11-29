@@ -121,7 +121,7 @@ fn meta_json(file: &[u8], tables: &Tables) -> String {
             serde_json::json!({"table": id, "bytes": bytes.len(), "sha256": sha256(bytes)})
         })
         .collect();
-    serde_json::json!({"id": "x", "sha256": sha256(file), "tables": listed}).to_string()
+    serde_json::json!({"sha256": sha256(file), "tables": listed}).to_string()
 }
 
 #[test]
@@ -497,7 +497,7 @@ fn the_metadata_beside_an_off_site_copy_is_checked_too() -> TestResult {
     let path = files.put("copy.dbh", &image)?;
     let beside_a_copy = |text: String| files.put("copy.meta.json", text.as_bytes());
 
-    beside_a_copy(serde_json::json!({"backup_id": "x", "sha256": sha256(&image)}).to_string())?;
+    beside_a_copy(serde_json::json!({"backup_id": "copy", "sha256": sha256(&image)}).to_string())?;
     let output = verify(&path)?;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stdout(&output).ends_with("meta file-hash-only\n"));
@@ -508,7 +508,9 @@ fn the_metadata_beside_an_off_site_copy_is_checked_too() -> TestResult {
             files.dir.path().join(name).display()
         )
     };
-    beside_a_copy(serde_json::json!({"backup_id": "x", "sha256": sha256(b"another")}).to_string())?;
+    beside_a_copy(
+        serde_json::json!({"backup_id": "copy", "sha256": sha256(b"another")}).to_string(),
+    )?;
     let output = verify(&path)?;
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).ends_with(&disagrees("copy.meta.json")));
@@ -522,7 +524,7 @@ fn the_metadata_beside_an_off_site_copy_is_checked_too() -> TestResult {
     );
     assert!(stderr(&output).ends_with(&disagrees("copy.meta.json")));
 
-    beside_a_copy(serde_json::json!({"backup_id": "x", "sha256": sha256(&image)}).to_string())?;
+    beside_a_copy(serde_json::json!({"backup_id": "copy", "sha256": sha256(&image)}).to_string())?;
     files.put("copy.meta", meta_json(b"another", &tables).as_bytes())?;
     let output = verify(&path)?;
     assert_eq!(output.status.code(), Some(1));
@@ -536,6 +538,115 @@ fn the_metadata_beside_an_off_site_copy_is_checked_too() -> TestResult {
     let output = verify(&path)?;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stdout(&output).ends_with("meta matches\n"));
+    Ok(())
+}
+
+#[test]
+fn a_file_named_as_a_backup_must_hash_to_its_name() -> TestResult {
+    let files = Files::new()?;
+    let tables = filled_tables();
+    let image = wire_file(&tables)?;
+    let hash = sha256(&image);
+    let id = hash.get(..16).ok_or("short hash")?;
+    let not_its_name = |output: &Output, id: &str| {
+        rejected(
+            output,
+            &format!(
+                "the file is named as backup {id}, and its sha256 does not start with that: \
+                 it has been changed or renamed"
+            ),
+        );
+    };
+
+    let saved = files.put(&format!("{id}.wire"), &image)?;
+    let output = verify(&saved)?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).ends_with("meta absent\n"));
+
+    let mut changed = tables.clone();
+    *changed
+        .get_mut(&CALLER_ID_NAMES)
+        .and_then(|bytes| bytes.first_mut())
+        .ok_or("empty names table")? ^= 0x80;
+    let damaged = files.put(&format!("{id}.wire"), &wire_file(&changed)?)?;
+    not_its_name(&verify(&damaged)?, id);
+
+    let first_digit = if id.starts_with('0') { "1" } else { "0" };
+    let another_id = format!("{first_digit}{}", id.get(1..).ok_or("short id")?);
+    let renamed = files.put(&format!("{another_id}.wire"), &image)?;
+    not_its_name(&verify(&renamed)?, &another_id);
+    let as_the_second = verify_against(&files.put("a.wire", &image)?, &renamed)?;
+    assert_eq!(
+        as_the_second.status.code(),
+        Some(1),
+        "the second file's name is checked too"
+    );
+
+    let fifteen = another_id.get(1..).ok_or("short id")?.to_string();
+    for not_an_id in [
+        "backup".to_string(),
+        fifteen,
+        format!("{another_id}0"),
+        another_id.to_uppercase().replace(char::is_numeric, "A"),
+        format!("{}g", another_id.get(1..).ok_or("short id")?),
+    ] {
+        let output = verify(&files.put(&format!("{not_an_id}.wire"), &image)?)?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{not_an_id} is not a backup id, so it is not held to the hash: {}",
+            stderr(&output)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn metadata_that_gives_another_id_is_refused() -> TestResult {
+    let files = Files::new()?;
+    let tables = filled_tables();
+    let image = dbh_file(&tables)?;
+    let path = files.put("mine.dbh", &image)?;
+    let with = |name: &str, id: serde_json::Value, key: &str| {
+        files.put(
+            name,
+            serde_json::json!({"sha256": sha256(&image), key: id})
+                .to_string()
+                .as_bytes(),
+        )
+    };
+    let another = |name: &str| {
+        format!(
+            "the metadata in {}: it is for another backup: the id it gives is not this file's \
+             name\n",
+            files.dir.path().join(name).display()
+        )
+    };
+
+    for (name, key) in [("mine.meta", "id"), ("mine.meta.json", "backup_id")] {
+        let beside = with(name, serde_json::json!("mine"), key)?;
+        let output = verify(&path)?;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+        with(name, serde_json::json!("yours"), key)?;
+        let output = verify(&path)?;
+        assert_eq!(output.status.code(), Some(1), "{key} in {name}");
+        assert!(
+            stderr(&output).ends_with(&another(name)),
+            "{}",
+            stderr(&output)
+        );
+        assert!(
+            !stderr(&output).contains("yours"),
+            "what the metadata says the id is does not go into the message"
+        );
+
+        with(name, serde_json::json!(7), key)?;
+        let output = verify(&path)?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).ends_with(": its id is not text\n"));
+        std::fs::remove_file(beside)?;
+    }
     Ok(())
 }
 
