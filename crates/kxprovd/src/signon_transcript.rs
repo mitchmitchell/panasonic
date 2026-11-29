@@ -1278,12 +1278,11 @@ mod tests {
         let after_the_password: Vec<&str> = records(&out)
             .into_iter()
             .filter(|record| record.starts_with("rx_") || record.starts_with("release"))
-            .map(|record| record.split(" data=hex:78").next().unwrap_or(record))
             .collect();
         assert_eq!(
             after_the_password,
             [
-                "rx_part len=512",
+                format!("rx_part len=512 data=hex:{}", super::hex(&filler)).as_str(),
                 format!("rx_held_back data=hex:{}", super::hex(&SENTINEL[..1])).as_str(),
                 "release start session=text",
                 format!(

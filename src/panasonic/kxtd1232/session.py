@@ -30,9 +30,18 @@ class LoginError(RuntimeError):
     pass
 
 
+def may_be_in_a_password(char: str) -> bool:
+    """A password is printable ASCII (0x20-0x7E) and nothing else, as in the Rust crate.
+
+    A control character is refused because CR or LF would end the password line early, and
+    XON, XOFF and NUL are bytes a record of a sign-on writes as flow control, not as text.
+    """
+    return " " <= char <= "~"
+
+
 class Login:
     def __init__(self, password: str, signon: SignOn = DEFAULT_SIGNON) -> None:
-        if not password or "\r" in password or "\n" in password:
+        if not password or not all(may_be_in_a_password(char) for char in password):
             raise ValueError("invalid password")
         self._password = password.encode("ascii")
         self._so = signon
