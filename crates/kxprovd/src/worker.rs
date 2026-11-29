@@ -1,6 +1,6 @@
 use crate::apply::{lock_on_apply_failure, run_apply};
 use crate::approval::ApprovalBook;
-use crate::backup::{wire_to_dbh, BackupStore};
+use crate::backup::{image_from_wire, BackupHeader, BackupMeta, BackupStore};
 use crate::config::Config;
 use crate::gates::{prod_write_gate, GateState, ProdWriteGate};
 use crate::journal::{Journal, JournalEntry};
@@ -268,77 +268,77 @@ async fn run_backup(
     let temp = ctx
         .config
         .profile_data_dir()
-        .join(format!("{job_id}.partial.dbh"));
+        .join(format!("{job_id}.partial"));
     let _ = ctx.journal.append(&JournalEntry::BackupStart {
         job_id: job_id.to_string(),
         temp_path: temp.display().to_string(),
     });
+    let failed = |code: &str, message: String| JobOutcome::Err {
+        code: code.into(),
+        message,
+    };
     let pwd = ctx.config.password.clone();
     let transport = match open(&ctx.config, &ctx.port, job_id) {
         Ok(t) => t,
-        Err(e) => {
-            return JobOutcome::Err {
-                code: "transport".into(),
-                message: e,
-            };
-        }
+        Err(e) => return failed("transport", e),
     };
-    let header_tail = match ctx.backups.pre_write_header_tail(&transport) {
+    let header_tail = match ctx.backups.backup_header_tail(&transport) {
         Ok(t) => t,
-        Err(e) => {
-            return JobOutcome::Err {
-                code: "backup".into(),
-                message: e.to_string(),
-            };
-        }
+        Err(e) => return failed("backup", e.to_string()),
     };
     let mut client = crate::transport::client(&ctx.config, transport, Access::ReadOnly);
     let wire = match BackupStore::read_full_backup(&mut client, &pwd) {
         Ok(w) => w,
-        Err(e) => {
-            return JobOutcome::Err {
-                code: "backup".into(),
-                message: e.to_string(),
-            };
-        }
+        Err(e) => return failed("backup", e.to_string()),
     };
-    let dbh = match wire_to_dbh(&wire, &header_tail) {
-        Ok(d) => d,
-        Err(e) => {
-            return JobOutcome::Err {
-                code: "dbh".into(),
-                message: e.to_string(),
-            };
-        }
+    let commit = BackupCommit {
+        temp: &temp,
+        wire: &wire,
+        header_tail: header_tail.as_ref(),
+        operational_mode,
     };
-    if std::fs::write(&temp, &dbh).is_err() {
-        return JobOutcome::Err {
-            code: "io".into(),
-            message: "temp backup write failed".into(),
-        };
-    }
-    let digest = Some(crate::transition::caller_id_wire_digest(&wire));
-    let meta = match ctx
-        .backups
-        .save_verified(&dbh, &ctx.goliath, digest, operational_mode)
-    {
-        Ok(m) => m,
-        Err(e) => {
-            return JobOutcome::Err {
-                code: "backup".into(),
-                message: e.to_string(),
-            };
-        }
+    let meta = match commit_backup(ctx, commit) {
+        Ok(meta) => meta,
+        Err((code, message)) => return failed(code, message),
     };
     let _ = ctx.journal.append(&JournalEntry::BackupCommit {
         job_id: job_id.to_string(),
         backup_id: meta.id.clone(),
     });
-    let _ = std::fs::remove_file(&temp);
     let _ = ctx.journal.truncate();
     JobOutcome::BackupNow(kxprov_api::BackupNowResult {
         backup: backup_info(&meta, &ctx.goliath),
     })
+}
+
+struct BackupCommit<'a> {
+    temp: &'a std::path::Path,
+    wire: &'a std::collections::HashMap<u8, Vec<u8>>,
+    header_tail: Option<&'a [u8; crate::dbh::HEADER_TAIL_LEN]>,
+    operational_mode: OperationalMode,
+}
+
+/// Turns a full read into a saved backup. On any failure nothing is committed and the
+/// temporary file is gone; the error is the job's code and message.
+fn commit_backup(
+    ctx: &WorkerCtx,
+    commit: BackupCommit<'_>,
+) -> Result<BackupMeta, (&'static str, String)> {
+    let BackupCommit {
+        temp,
+        wire,
+        header_tail,
+        operational_mode,
+    } = commit;
+    let image = image_from_wire(wire, header_tail).map_err(|e| ("backup", e.to_string()))?;
+    crate::atomic_write::create_private(temp, &image.bytes)
+        .map_err(|e| ("io", format!("temp backup write failed: {:?}", e.kind())))?;
+    let digest = Some(crate::transition::caller_id_wire_digest(wire));
+    let saved = ctx
+        .backups
+        .save_verified(&image, &ctx.goliath, digest, operational_mode);
+    crate::atomic_write::remove_if_present(temp);
+    saved.map_err(|e| ("backup", e.to_string()))
 }
 
 fn apply_job_approval_gate(
@@ -503,6 +503,7 @@ pub fn backup_info(
         bytes: meta.bytes,
         sha256: meta.sha256.clone(),
         goliath: crate::backup::goliath_status(meta, goliath),
+        has_header: meta.header == BackupHeader::Present,
     }
 }
 
@@ -518,7 +519,7 @@ mod prod_gate_tests {
     use crate::journal::Journal;
     use crate::plan_store::PlanStore;
 
-    fn test_worker_ctx(tmp: &tempfile::TempDir, locked: bool) -> WorkerCtx {
+    pub(super) fn test_worker_ctx(tmp: &tempfile::TempDir, locked: bool) -> WorkerCtx {
         let data = tmp.path().to_path_buf();
         std::fs::create_dir_all(data.join("plans")).unwrap();
         std::fs::create_dir_all(data.join("backups")).unwrap();
@@ -706,5 +707,384 @@ mod log_redaction_tests {
         assert!(!out.contains("222"), "{out}");
         assert!(!out.contains("173"), "{out}");
         assert!(!out.contains("unexpected reply"), "{out}");
+    }
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod backup_job_tests {
+    use super::prod_gate_tests::test_worker_ctx;
+    use super::{commit_backup, run_backup, BackupCommit, JobOutcome, WorkerCtx};
+    use crate::atomic_write::{observed, PRIVATE_MODE};
+    use crate::backup::{table_manifest, BackupHeader, BackupMeta, DBH_EXTENSION, WIRE_EXTENSION};
+    use kxprov_api::OperationalMode;
+    use kxtd1232::attempts::MAX_ATTEMPTS;
+    use kxtd1232::tables::TABLES;
+    use kxtd1232_sim::{synthetic_db, Fault, SimPbx};
+    use std::path::{Path, PathBuf};
+
+    type TestError = Box<dyn std::error::Error>;
+    type TestResult = Result<(), TestError>;
+
+    const FAILED_ATTEMPT_LINE: &str = "backup read attempt failed";
+    const NAKS_THAT_FAIL_EVERY_ATTEMPT: u32 = 2 * MAX_ATTEMPTS - 1;
+    const NAK_COUNT_REASON: &str = "the simulator's NAK answers the next request of any kind, \
+        so the end-binary that releases a failed attempt takes one too";
+
+    fn ctx(tmp: &tempfile::TempDir) -> std::io::Result<WorkerCtx> {
+        crate::backup::skip_read_backoff_in_tests();
+        let ctx = test_worker_ctx(tmp, false);
+        std::fs::create_dir_all(ctx.config.profile_data_dir())?;
+        Ok(ctx)
+    }
+
+    fn simulator<R>(ctx: &WorkerCtx, f: impl FnOnce(&mut SimPbx) -> R) -> Result<R, TestError> {
+        let pbx = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+        let mut pbx = pbx.lock().map_err(|_| "simulator lock")?;
+        Ok(f(&mut pbx))
+    }
+
+    struct PermissiveUmask(nix::sys::stat::Mode);
+
+    impl PermissiveUmask {
+        fn set() -> Self {
+            let permissive = nix::sys::stat::Mode::from_bits_truncate(0o022);
+            Self(nix::sys::stat::umask(permissive))
+        }
+    }
+
+    impl Drop for PermissiveUmask {
+        fn drop(&mut self) {
+            nix::sys::stat::umask(self.0);
+        }
+    }
+
+    fn private_from_creation_and_synced(root: &Path, paths: &[&Path]) -> TestResult {
+        let written = observed::under(root);
+        for path in paths {
+            let seen = written
+                .iter()
+                .find(|w| w.path == *path)
+                .ok_or_else(|| format!("{} was not written privately", path.display()))?;
+            assert_eq!(seen.mode_at_creation, Some(PRIVATE_MODE), "{seen:?}");
+            assert!(seen.synced, "{seen:?}");
+        }
+        Ok(())
+    }
+
+    fn the_middle_of_a_table() -> Result<(u8, usize), TestError> {
+        let mut frames_before = 0;
+        for spec in TABLES.iter() {
+            let frames = spec.frames().len();
+            if frames >= 3 {
+                return Ok((spec.id, frames_before + frames / 2));
+            }
+            frames_before += frames;
+        }
+        Err("no table is read in three frames or more".into())
+    }
+
+    fn files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_file() {
+                found.push(path);
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    fn partials(ctx: &WorkerCtx) -> std::io::Result<Vec<PathBuf>> {
+        Ok(files(&ctx.config.profile_data_dir())?
+            .into_iter()
+            .filter(|path| path.to_string_lossy().contains(".partial"))
+            .collect())
+    }
+
+    fn only_backup(ctx: &WorkerCtx) -> Result<BackupMeta, TestError> {
+        match ctx.backups.list()?.as_slice() {
+            [one] => Ok(one.clone()),
+            other => Err(format!("expected one backup, found {}", other.len()).into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nak_partway_through_a_table_is_retried_and_the_manifest_matches_the_simulator(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = ctx(&tmp)?;
+        let (table, frames_before) = the_middle_of_a_table()?;
+        simulator(&ctx, |pbx| pbx.inject_after(frames_before, Fault::Nak))?;
+        let (logs, guard) = super::log_redaction_tests::capture();
+        let outcome = run_backup(&ctx, "job-retry", OperationalMode::Testing).await;
+        drop(guard);
+        let logs = logs.text();
+        let JobOutcome::BackupNow(done) = outcome else {
+            return Err(format!("backup failed: {outcome:?}").into());
+        };
+        assert!(done.backup.has_header);
+        assert_eq!(simulator(&ctx, |pbx| pbx.pending_faults())?, 0);
+        assert_eq!(logs.matches(FAILED_ATTEMPT_LINE).count(), 1, "{logs}");
+        assert!(logs.contains("attempt=1"), "{logs}");
+        assert!(
+            logs.contains(&format!("failed_at=table {table:#04x}")),
+            "{logs}"
+        );
+        let meta = only_backup(&ctx)?;
+        assert_eq!(meta.header, BackupHeader::Present);
+        assert_eq!(meta.tables, table_manifest(&synthetic_db())?);
+        assert_eq!(meta.tables.len(), TABLES.len());
+        assert!(partials(&ctx)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn three_transient_failures_give_up_and_leave_no_file_behind() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = ctx(&tmp)?;
+        simulator(&ctx, |pbx| {
+            for _ in 0..NAKS_THAT_FAIL_EVERY_ATTEMPT {
+                pbx.inject(Fault::Nak);
+            }
+        })?;
+        let (logs, guard) = super::log_redaction_tests::capture();
+        let outcome = run_backup(&ctx, "job-exhausted", OperationalMode::Testing).await;
+        drop(guard);
+        let logs = logs.text();
+        let JobOutcome::Err { code, message } = outcome else {
+            return Err("the backup should have failed".into());
+        };
+        assert_eq!(code, "backup");
+        assert!(message.contains("gave up after 3 attempts"), "{message}");
+        assert_eq!(
+            simulator(&ctx, |pbx| pbx.pending_faults())?,
+            0,
+            "{NAK_COUNT_REASON}"
+        );
+        assert_eq!(
+            logs.matches(FAILED_ATTEMPT_LINE).count(),
+            MAX_ATTEMPTS as usize,
+            "{logs}"
+        );
+        assert!(files(ctx.backups.dir())?.is_empty());
+        assert!(partials(&ctx)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_definitive_sign_on_failure_is_one_attempt() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let mut ctx = ctx(&tmp)?;
+        ctx.config.password = "not-the-sim-password".into();
+        let (logs, guard) = super::log_redaction_tests::capture();
+        let outcome = run_backup(&ctx, "job-definitive", OperationalMode::Testing).await;
+        drop(guard);
+        let logs = logs.text();
+        assert!(matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"));
+        assert_eq!(logs.matches("login failed").count(), 1, "{logs}");
+        assert_eq!(logs.matches(FAILED_ATTEMPT_LINE).count(), 1, "{logs}");
+        assert!(logs.contains("failed_at=sign-on"), "{logs}");
+        assert!(logs.contains("backup read failed") && logs.contains("attempts=1"));
+        assert!(files(ctx.backups.dir())?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_file_of_a_backup_is_private_from_creation_and_synced() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = ctx(&tmp)?;
+        let umask = PermissiveUmask::set();
+        let outcome = run_backup(&ctx, "job-private", OperationalMode::Testing).await;
+        drop(umask);
+        assert!(matches!(outcome, JobOutcome::BackupNow(_)), "{outcome:?}");
+        let meta = only_backup(&ctx)?;
+        let partial = ctx.config.profile_data_dir().join("job-private.partial");
+        let meta_path = ctx.backups.dir().join(format!("{}.meta", meta.id));
+        private_from_creation_and_synced(tmp.path(), &[&partial, &meta.path, &meta_path])?;
+        assert_eq!(
+            meta.path.extension().and_then(|e| e.to_str()),
+            Some(DBH_EXTENSION)
+        );
+        assert!(!partial.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_or_missing_table_fails_the_job_and_commits_nothing() -> TestResult {
+        const TAIL: [u8; crate::dbh::HEADER_TAIL_LEN] = [0x5A; crate::dbh::HEADER_TAIL_LEN];
+        let spec = TABLES.get(TABLES.len() / 2).ok_or("no middle table")?;
+        let mut short = synthetic_db();
+        short.entry(spec.id).and_modify(|bytes| {
+            bytes.pop();
+        });
+        let mut missing = synthetic_db();
+        missing.remove(&spec.id);
+
+        for header_tail in [None, Some(&TAIL)] {
+            for wire in [&short, &missing] {
+                let tmp = tempfile::tempdir()?;
+                let ctx = ctx(&tmp)?;
+                let temp = ctx.config.profile_data_dir().join("job-short.partial");
+                let commit = BackupCommit {
+                    temp: &temp,
+                    wire,
+                    header_tail,
+                    operational_mode: OperationalMode::Testing,
+                };
+                let Err((code, message)) = commit_backup(&ctx, commit) else {
+                    return Err("a backup with a wrong-length table was saved".into());
+                };
+                assert_eq!(code, "backup");
+                assert!(
+                    message.starts_with(&format!("table {:#04x} is ", spec.id)),
+                    "{message}"
+                );
+                assert!(files(ctx.backups.dir())?.is_empty());
+                assert!(partials(&ctx)?.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_removes_the_partial_file_and_reports_an_error() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = ctx(&tmp)?;
+        std::fs::remove_dir_all(ctx.backups.dir())?;
+        std::fs::write(ctx.backups.dir(), b"not a directory")?;
+        let outcome = run_backup(&ctx, "job-unsaved", OperationalMode::Testing).await;
+        assert!(matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"));
+        assert!(partials(&ctx)?.is_empty());
+        let partial = ctx.config.profile_data_dir().join("job-unsaved.partial");
+        assert!(observed::under(tmp.path())
+            .iter()
+            .any(|w| w.path == partial));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    mod on_the_serial_transport {
+        use super::{ctx, files, only_backup, partials, TestResult};
+        use crate::backup::{table_manifest, BackupHeader, WIRE_EXTENSION};
+        use crate::worker::{run_backup, JobOutcome};
+        use kxprov_api::OperationalMode;
+        use kxtd1232_sim::{synthetic_db, SimPbx};
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const SHORT_PRESEND_QUIET_MS: u64 = 2;
+        const SHORT_QUIET_MS: u64 = 5;
+        const SHORT_WAKE_INTERVAL_MS: u64 = 50;
+
+        fn play_simulator(
+            master: std::fs::File,
+            line: kxtd1232::Timing,
+            stop: Arc<AtomicBool>,
+        ) -> std::thread::JoinHandle<std::io::Result<()>> {
+            std::thread::spawn(move || {
+                let mut master = master;
+                nix::fcntl::fcntl(
+                    master.as_raw_fd(),
+                    nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+                )?;
+                let mut pbx = SimPbx::default();
+                pbx.latency_ms = line.reply_guard_ms + 5;
+                pbx.dtr_up();
+                let mut chunk = [0u8; 512];
+                let mut heard_since_reply = 0;
+                while !stop.load(Ordering::SeqCst) {
+                    match master.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            heard_since_reply += n;
+                            for (delay_ms, reply) in pbx.feed(&chunk[..n], 0) {
+                                let on_the_line = line.tx_ms(heard_since_reply);
+                                std::thread::sleep(Duration::from_millis(on_the_line + delay_ms));
+                                master.write_all(&reply)?;
+                                heard_since_reply = 0;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })
+        }
+
+        #[tokio::test]
+        async fn the_first_backup_is_a_headerless_wire_image_with_all_75_tables() -> TestResult {
+            let tmp = tempfile::tempdir()?;
+            let mut ctx = ctx(&tmp)?;
+            let pty = nix::pty::openpty(None, None)?;
+            ctx.config.transport = crate::config::TransportKind::Serial;
+            ctx.config.serial_device = nix::unistd::ttyname(&pty.slave)?;
+            ctx.config.timing.wake_interval_ms = SHORT_WAKE_INTERVAL_MS;
+            ctx.config.timing.presend_quiet_ms = SHORT_PRESEND_QUIET_MS;
+            ctx.config.timing.quiet_ms = SHORT_QUIET_MS;
+            ctx.port = crate::transport::device_arbiter(&ctx.config);
+            let stop = Arc::new(AtomicBool::new(false));
+            let simulator = play_simulator(
+                std::fs::File::from(pty.master),
+                ctx.config.timing,
+                Arc::clone(&stop),
+            );
+
+            let umask = super::PermissiveUmask::set();
+            let outcome = run_backup(&ctx, "job-first", OperationalMode::Production).await;
+            drop(umask);
+            stop.store(true, Ordering::SeqCst);
+            match simulator.join() {
+                Ok(played) => played?,
+                Err(_) => return Err("the simulator thread panicked".into()),
+            }
+
+            let JobOutcome::BackupNow(done) = outcome else {
+                return Err(format!("backup failed: {outcome:?}").into());
+            };
+            assert!(!done.backup.has_header);
+            let meta = only_backup(&ctx)?;
+            assert_eq!(meta.header, BackupHeader::None);
+            assert_eq!(
+                meta.path.extension().and_then(|e| e.to_str()),
+                Some(WIRE_EXTENSION)
+            );
+            assert_eq!(meta.tables, table_manifest(&synthetic_db())?);
+            assert_eq!(meta.tables.len(), 75);
+            let mode = std::fs::metadata(&meta.path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let partial = ctx.config.profile_data_dir().join("job-first.partial");
+            let meta_path = ctx.backups.dir().join(format!("{}.meta", meta.id));
+            super::private_from_creation_and_synced(
+                tmp.path(),
+                &[&partial, &meta.path, &meta_path],
+            )?;
+            let image = std::fs::read(&meta.path)?;
+            assert_eq!(image.len(), kxtd1232::wire_image::encoded_len());
+            let saved: Vec<String> = files(ctx.backups.dir())?
+                .iter()
+                .filter_map(|p| p.extension().and_then(|e| e.to_str()).map(str::to_string))
+                .collect();
+            assert_eq!(saved, ["meta", "wire"]);
+            assert!(partials(&ctx)?.is_empty());
+            assert!(ctx.backups.latest_prod_caller_id_digest().is_some());
+            assert!(ctx
+                .backups
+                .require_backup_for_write(kxprov_api::Profile::Prod)
+                .is_err());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_extensions_name_the_two_kinds_of_backup() {
+        assert_eq!((DBH_EXTENSION, WIRE_EXTENSION), ("dbh", "wire"));
     }
 }

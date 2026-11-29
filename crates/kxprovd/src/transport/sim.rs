@@ -55,7 +55,8 @@ impl Transport for SimTransportBridge {
     }
 
     fn cycle_dtr(&mut self) -> Result<bool, TransportError> {
-        self.inner.lock().expect("sim transport lock").cycle_dtr()
+        self.inner.lock().expect("sim transport lock").reconnect();
+        Ok(true)
     }
 
     fn modem_lines(&mut self) -> kxtd1232::ModemLines {

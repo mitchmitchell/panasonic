@@ -132,7 +132,15 @@ fn open_serial(
 
 pub fn login(client: &mut Client<AnyTransport>, password: &str) -> Result<(), kxtd1232::Error> {
     let result = client.login(password);
-    if let (Err(e), Some(t)) = (&result, client.login_trace()) {
+    if let Err(e) = &result {
+        log_login_failure(client, e);
+    }
+    result
+}
+
+/// Logs the trace of the client's last sign-on, which failed with `e`.
+pub fn log_login_failure(client: &Client<AnyTransport>, e: &kxtd1232::Error) {
+    if let Some(t) = client.login_trace() {
         tracing::warn!(
             error_kind = e.kind(),
             bytes_received = t.bytes_received,
@@ -145,7 +153,6 @@ pub fn login(client: &mut Client<AnyTransport>, password: &str) -> Result<(), kx
             "login failed"
         );
     }
-    result
 }
 
 pub fn client(config: &Config, transport: AnyTransport, access: Access) -> Client<AnyTransport> {

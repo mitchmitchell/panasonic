@@ -4,6 +4,7 @@
 //! from the latest verified backup, or from the PBX/sim upload before the first backup.
 
 use kxtd1232::tables::{self, TableSpec, NEVER_WRITTEN, TABLES};
+use kxtd1232::wire_image::{full_table, TableImageError};
 use thiserror::Error;
 
 pub const DBH_SIZE: usize = 60_692;
@@ -20,6 +21,8 @@ pub enum DbhError {
     Layout(String),
     #[error("header tail must be {HEADER_TAIL_LEN} bytes")]
     BadHeaderTail,
+    #[error("{0}")]
+    Table(#[from] TableImageError),
 }
 
 fn tag_of(table: u8) -> u8 {
@@ -40,16 +43,18 @@ fn wire_to_disk(wire: &[u8]) -> Vec<u8> {
     out
 }
 
-fn append_table_body(out: &mut Vec<u8>, spec: &TableSpec, wire: &[u8]) {
-    let want = spec.wire_bytes();
-    if wire.len() != want {
-        return;
-    }
+fn append_table_body(
+    out: &mut Vec<u8>,
+    spec: &TableSpec,
+    wire: Option<&[u8]>,
+) -> Result<(), TableImageError> {
+    let wire = full_table(spec, wire)?;
     let mut disk = wire_to_disk(wire);
     if spec.id >= tables::HALF_TABLE_THRESHOLD {
-        disk.extend(std::iter::repeat_n(0xFF, want));
+        disk.extend(std::iter::repeat_n(0xFF, wire.len()));
     }
     out.extend_from_slice(&disk);
+    Ok(())
 }
 
 fn directory_tables() -> Vec<&'static TableSpec> {
@@ -96,29 +101,10 @@ pub fn assemble_with_tail(
     let mut out = Vec::with_capacity(DBH_SIZE);
     out.extend_from_slice(&header);
 
-    for spec in &dir_specs {
-        let wire = wire_by_table
-            .get(&spec.id)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        if wire.len() == spec.wire_bytes() {
-            append_table_body(&mut out, spec, wire);
-        } else {
-            let zeros = vec![0u8; spec.wire_bytes()];
-            append_table_body(&mut out, spec, &zeros);
-        }
-    }
-    for spec in trailing_tables() {
-        let wire = wire_by_table
-            .get(&spec.id)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        if wire.len() == spec.wire_bytes() {
-            append_table_body(&mut out, spec, wire);
-        } else {
-            let zeros = vec![0u8; spec.wire_bytes()];
-            append_table_body(&mut out, spec, &zeros);
-        }
+    let trailing = trailing_tables();
+    for spec in dir_specs.iter().copied().chain(trailing) {
+        let wire = wire_by_table.get(&spec.id).map(Vec::as_slice);
+        append_table_body(&mut out, spec, wire)?;
     }
 
     if out.len() != DBH_SIZE {
@@ -149,5 +135,66 @@ mod tests {
         fixed.copy_from_slice(tail);
         let bh = assemble_with_tail(&db, &fixed).expect("assemble");
         parse_size(&bh).expect("60692");
+    }
+}
+
+#[cfg(all(test, feature = "inprocess-sim"))]
+mod wrong_length_tests {
+    use super::{assemble_with_tail, directory_tables, trailing_tables, DbhError, HEADER_TAIL_LEN};
+    use kxtd1232::wire_image::TableImageError;
+    use kxtd1232_sim::synthetic_db;
+
+    const TAIL: [u8; HEADER_TAIL_LEN] = [0x5A; HEADER_TAIL_LEN];
+
+    fn table_error(db: &std::collections::HashMap<u8, Vec<u8>>) -> Option<TableImageError> {
+        match assemble_with_tail(db, &TAIL) {
+            Err(DbhError::Table(e)) => Some(e),
+            Ok(_) | Err(_) => None,
+        }
+    }
+
+    fn one_from_each_group() -> [u8; 2] {
+        let directory = directory_tables().first().map_or(0, |spec| spec.id);
+        [directory, trailing_tables()[2].id]
+    }
+
+    #[test]
+    fn a_table_one_byte_short_fails_assembly_and_is_named() {
+        for id in one_from_each_group() {
+            let mut db = synthetic_db();
+            let expected = db.get(&id).map_or(0, Vec::len);
+            db.entry(id).and_modify(|bytes| {
+                bytes.pop();
+            });
+            assert_eq!(
+                table_error(&db),
+                Some(TableImageError {
+                    table: id,
+                    expected,
+                    got: Some(expected - 1)
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_table_fails_assembly_and_is_named() {
+        for id in one_from_each_group() {
+            let mut db = synthetic_db();
+            let expected = db.remove(&id).map_or(0, |bytes| bytes.len());
+            assert_eq!(
+                table_error(&db),
+                Some(TableImageError {
+                    table: id,
+                    expected,
+                    got: None
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn every_table_at_full_length_still_assembles() {
+        assert!(assemble_with_tail(&synthetic_db(), &TAIL).is_ok());
     }
 }
