@@ -308,10 +308,9 @@ fn a_failed_recorded_sign_on_never_writes_an_echoed_password_anywhere() -> TestR
         "dtr_cycle cycled=true",
         "tx kind=wake len=2 term=crlf",
         &format!("tx kind=password len={} term=crlf", password_line().len()),
-        &format!(
-            "rx len={} redacted=password_echo_window",
-            password_line().len()
-        ),
+        &format!("rx len={} held=echo_check", password_line().len()),
+        &format!("rx_checked echo_len={} len=0 hex=\n", password_line().len()),
+        "echo_check ended",
         "step from=WaitEia to=Failed by=silence failure=NoResponseAfterPassword",
         "release start session=signed_out",
         "dtr low speed=b0",
@@ -358,6 +357,12 @@ fn a_recorded_sign_on_names_each_send_and_ends_hex_in_binary_mode() -> TestResul
     let order = [
         "tx kind=wake len=2 term=crlf",
         "tx kind=password len=",
+        &format!(
+            "rx_checked echo_len=0 len={} hex={}",
+            MODE_START.len() + 2,
+            hex(format!("{MODE_START}\r\n").as_bytes())
+        ),
+        "echo_check ended",
         "tx kind=ecs_of len=8 term=crlf",
         "tx kind=prg len=5 term=crlf",
         "step from=WaitPrgOk to=Binary by=ok_line",

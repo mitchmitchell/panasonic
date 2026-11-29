@@ -16,6 +16,14 @@ enum Mute {
     After(SendKind),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Echo {
+    None,
+    Whole,
+    UpperCase,
+    First(usize),
+}
+
 struct Sent {
     at_ms: u64,
     kind: SendKind,
@@ -26,6 +34,8 @@ struct Unit {
     sim: SimTransport,
     mute: Mute,
     muted: bool,
+    echo: Echo,
+    echo_pending: Option<Vec<u8>>,
     silent_ms: u64,
     announced: Option<SendKind>,
     sent: Vec<Sent>,
@@ -40,6 +50,8 @@ impl Unit {
             sim: SimTransport::new(pbx),
             mute,
             muted: mute == Mute::FromStart,
+            echo: Echo::None,
+            echo_pending: None,
             silent_ms: 0,
             announced: None,
             sent: Vec::new(),
@@ -79,6 +91,14 @@ impl Transport for Unit {
             kind,
             bytes: data.to_vec(),
         });
+        if kind == SendKind::Password {
+            self.echo_pending = match self.echo {
+                Echo::None => None,
+                Echo::Whole => Some(data.to_vec()),
+                Echo::UpperCase => Some(data.to_ascii_uppercase()),
+                Echo::First(n) => Some(data[..n.min(data.len())].to_vec()),
+            };
+        }
         let sent = self.sim.send(data);
         if self.mute == Mute::After(kind) {
             self.muted = true;
@@ -87,6 +107,11 @@ impl Transport for Unit {
     }
 
     fn recv(&mut self, timeout_ms: u64) -> Result<Vec<u8>, TransportError> {
+        if let Some(echo) = self.echo_pending.take() {
+            let at_ms = self.now_ms();
+            self.arrivals.push((at_ms, echo.clone()));
+            return Ok(echo);
+        }
         if self.muted {
             self.silent_ms += timeout_ms;
             return Err(TransportError::Timeout);
@@ -341,4 +366,140 @@ fn a_failure_after_the_password_never_shows_it_in_the_error() {
     };
     assert!(shown.contains("no reply after the password line"));
     assert!(!shown.contains(SENTINEL_PASSWORD));
+}
+
+fn echoing(echo: Echo, mute: Mute) -> Client<Unit> {
+    let mut unit = Unit::new(SimPbx::new(synthetic_db(), SENTINEL_PASSWORD), mute);
+    unit.echo = echo;
+    Client::with(unit, Access::ReadOnly, Timing::default())
+}
+
+fn echo_notes(c: &Client<Unit>) -> Vec<SignOnNote> {
+    c.transport()
+        .notes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n,
+                SignOnNote::EchoChecked { .. } | SignOnNote::EchoCheckEnded
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+fn sentinel_line() -> Vec<u8> {
+    format!("{SENTINEL_PASSWORD}\r\n").into_bytes()
+}
+
+fn mode_start_line() -> Vec<u8> {
+    format!("{}\r\n", SignOn::default().mode_start).into_bytes()
+}
+
+fn assert_notes_hold_no_password(c: &Client<Unit>) {
+    let shown = format!("{:?}", c.transport().notes).to_lowercase();
+    assert!(!shown.contains(&SENTINEL_PASSWORD.to_lowercase()));
+    for note in &c.transport().notes {
+        if let SignOnNote::EchoChecked { clear, .. } = note {
+            let lowered = clear.to_ascii_lowercase();
+            let password = SENTINEL_PASSWORD.to_ascii_lowercase();
+            assert!(!lowered
+                .windows(password.len())
+                .any(|w| w == password.as_bytes()));
+        }
+    }
+}
+
+#[test]
+fn with_no_echo_the_reply_to_the_password_line_is_passed_on_in_full() -> TestResult {
+    let mut c = echoing(Echo::None, Mute::Never);
+    c.login(SENTINEL_PASSWORD)?;
+    assert_eq!(
+        echo_notes(&c),
+        [
+            SignOnNote::EchoChecked {
+                echo: 0,
+                clear: mode_start_line(),
+            },
+            SignOnNote::EchoCheckEnded,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_whole_echo_of_the_password_line_is_withheld_and_the_reply_is_not() -> TestResult {
+    let mut c = echoing(Echo::Whole, Mute::Never);
+    c.login(SENTINEL_PASSWORD)?;
+    assert_eq!(
+        echo_notes(&c),
+        [
+            SignOnNote::EchoChecked {
+                echo: sentinel_line().len(),
+                clear: Vec::new(),
+            },
+            SignOnNote::EchoCheckEnded,
+        ]
+    );
+    assert_notes_hold_no_password(&c);
+    Ok(())
+}
+
+#[test]
+fn an_echo_in_the_other_letter_case_is_withheld_too() -> TestResult {
+    let mut c = echoing(Echo::UpperCase, Mute::Never);
+    c.login(SENTINEL_PASSWORD)?;
+    assert_eq!(
+        echo_notes(&c).first(),
+        Some(&SignOnNote::EchoChecked {
+            echo: sentinel_line().len(),
+            clear: Vec::new(),
+        })
+    );
+    assert_notes_hold_no_password(&c);
+    Ok(())
+}
+
+#[test]
+fn a_partial_echo_then_silence_keeps_the_check_open_until_the_sign_on_ends() {
+    let mut c = echoing(Echo::First(5), Mute::After(SendKind::Password));
+    assert_eq!(
+        failure(&mut c, SENTINEL_PASSWORD),
+        Some(LoginFailure::NoResponseAfterPassword)
+    );
+    assert_eq!(
+        echo_notes(&c),
+        [
+            SignOnNote::EchoChecked {
+                echo: 5,
+                clear: Vec::new(),
+            },
+            SignOnNote::EchoCheckEnded,
+        ]
+    );
+    assert_eq!(
+        c.transport().notes.last(),
+        Some(&SignOnNote::EchoCheckEnded)
+    );
+    assert_notes_hold_no_password(&c);
+}
+
+#[test]
+fn the_reply_to_a_wrong_password_is_passed_on_in_full() {
+    let mut c = client(SimPbx::default(), Mute::Never);
+    assert_eq!(
+        failure(&mut c, "9999"),
+        Some(LoginFailure::PasswordRejected)
+    );
+    let prompt = format!("{}\r\n", SignOn::default().password_prompt).into_bytes();
+    assert_eq!(
+        echo_notes(&c),
+        [
+            SignOnNote::EchoChecked {
+                echo: 0,
+                clear: prompt,
+            },
+            SignOnNote::EchoCheckEnded,
+        ]
+    );
 }

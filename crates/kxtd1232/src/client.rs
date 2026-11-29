@@ -4,7 +4,7 @@
 
 use crate::error::{Error, FrameError, LoginFailure, Op, UnackedReason, UnackedWrite};
 use crate::frame::{self, Access, Cmd, Encoder, Reply, ReplyKind};
-use crate::session::{Login, LoginState, Seen, SendKind, XON};
+use crate::session::{Login, LoginState, Seen, SendKind, XOFF, XON};
 use crate::signon::SignOn;
 use crate::tables;
 
@@ -90,8 +90,56 @@ pub enum SignOnNote {
         to: LoginState,
         by: Trigger,
     },
-    /// The next send, announced before its settle wait and before any byte leaves.
+    /// The next send, announced after its settle wait and before any byte leaves.
     Sending { kind: SendKind, len: usize },
+    /// Bytes received while an echo of the password line could still arrive. The first
+    /// `echo` bytes that matched the sent line, in order and in either letter case, are
+    /// withheld; `clear` holds every other byte.
+    EchoChecked { echo: usize, clear: Vec<u8> },
+    /// No echo of the password line can arrive any more: the whole line came back, a
+    /// received byte did not match it, or the sign-on is over. A record may hold
+    /// received bytes in full again.
+    EchoCheckEnded,
+}
+
+struct EchoCheck {
+    sent: Vec<u8>,
+    matched: usize,
+}
+
+struct Checked {
+    echo: usize,
+    clear: Vec<u8>,
+    ended: bool,
+}
+
+impl EchoCheck {
+    fn check(&mut self, data: &[u8]) -> Checked {
+        let mut checked = Checked {
+            echo: 0,
+            clear: Vec::new(),
+            ended: false,
+        };
+        for (at, byte) in data.iter().enumerate() {
+            let expected = self.sent.get(self.matched);
+            if expected.is_some_and(|e| e.eq_ignore_ascii_case(byte)) {
+                self.matched += 1;
+                checked.echo += 1;
+                if self.matched == self.sent.len() {
+                    checked.clear.extend_from_slice(&data[at + 1..]);
+                    checked.ended = true;
+                    break;
+                }
+            } else if matches!(*byte, XON | XOFF | 0x00) {
+                checked.clear.push(*byte);
+            } else {
+                checked.clear.extend_from_slice(&data[at..]);
+                checked.ended = true;
+                break;
+            }
+        }
+        checked
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -318,6 +366,7 @@ pub struct Client<T: Transport> {
     needs_drain: bool,
     signon: SignOn,
     login_trace: Option<LoginTrace>,
+    signon_echo: Option<EchoCheck>,
 }
 
 impl<T: Transport> Client<T> {
@@ -338,6 +387,7 @@ impl<T: Transport> Client<T> {
             needs_drain: false,
             signon: SignOn::default(),
             login_trace: None,
+            signon_echo: None,
         }
     }
 
@@ -436,6 +486,7 @@ impl<T: Transport> Client<T> {
     pub fn login(&mut self, password: &str) -> Result<(), Error> {
         let mut trace = LoginTrace::default();
         let result = self.login_traced(password, &mut trace);
+        self.end_echo_check();
         if result.is_err() {
             trace.lines = self.t.modem_lines();
         }
@@ -461,8 +512,7 @@ impl<T: Transport> Client<T> {
             if let Some(step) = sm.step() {
                 self.note_step(from, sm.state(), Trigger::Seen(step.seen));
                 if let Some(send) = step.send {
-                    let early = self.signon_send(send.kind(), send.bytes())?;
-                    self.signon_received(&mut sm, trace, &early);
+                    self.signon_send(&mut sm, trace, send.kind(), send.bytes())?;
                 }
                 continue;
             }
@@ -478,8 +528,7 @@ impl<T: Transport> Client<T> {
                 Err(Error::Timeout) if can_wake => {
                     let wake = sm.wake();
                     self.note_step(from, sm.state(), Trigger::WakeDue);
-                    let early = self.signon_send(SendKind::Wake, &wake)?;
-                    self.signon_received(&mut sm, trace, &early);
+                    self.signon_send(&mut sm, trace, SendKind::Wake, &wake)?;
                     trace.wake_sent = true;
                     wake_due = false;
                 }
@@ -516,9 +565,27 @@ impl<T: Transport> Client<T> {
     }
 
     fn signon_received(&mut self, sm: &mut Login, trace: &mut LoginTrace, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if let Some(checked) = self.signon_echo.as_mut().map(|e| e.check(data)) {
+            self.t.signon_note(SignOnNote::EchoChecked {
+                echo: checked.echo,
+                clear: checked.clear,
+            });
+            if checked.ended {
+                self.end_echo_check();
+            }
+        }
         trace.bytes_received += data.len();
         trace.xon_seen |= data.contains(&XON);
         sm.push(data);
+    }
+
+    fn end_echo_check(&mut self) {
+        if self.signon_echo.take().is_some() {
+            self.t.signon_note(SignOnNote::EchoCheckEnded);
+        }
     }
 
     fn note_step(&mut self, from: LoginState, to: &LoginState, by: Trigger) {
@@ -538,19 +605,31 @@ impl<T: Transport> Client<T> {
         Error::Login(failure)
     }
 
-    fn signon_send(&mut self, kind: SendKind, bytes: &[u8]) -> Result<Vec<u8>, Error> {
-        self.t.signon_note(SignOnNote::Sending {
-            kind,
-            len: bytes.len(),
-        });
+    fn signon_send(
+        &mut self,
+        sm: &mut Login,
+        trace: &mut LoginTrace,
+        kind: SendKind,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
         let settle_ms = match kind {
             SendKind::LineStart => self.timing.xon_settle_ms,
             SendKind::Password => self.timing.prompt_settle_ms,
             SendKind::Wake | SendKind::EchoOff | SendKind::Program => 0,
         };
         let early = self.settle(settle_ms)?;
-        self.send(bytes)?;
-        Ok(early)
+        self.signon_received(sm, trace, &early);
+        self.t.signon_note(SignOnNote::Sending {
+            kind,
+            len: bytes.len(),
+        });
+        if kind == SendKind::Password {
+            self.signon_echo = Some(EchoCheck {
+                sent: bytes.to_vec(),
+                matched: 0,
+            });
+        }
+        self.send(bytes)
     }
 
     fn settle(&mut self, ms: u64) -> Result<Vec<u8>, Error> {
@@ -1245,5 +1324,86 @@ mod tests {
         assert!(want.is_some());
         assert_eq!(r.ok(), want);
         assert_eq!(c.drained().first().map(|d| d.bytes.clone()), Some(stale));
+    }
+}
+
+#[cfg(test)]
+mod echo_check_tests {
+    use super::EchoCheck;
+    use crate::session::{XOFF, XON};
+
+    const LINE: &[u8] = b"s3cr3t\r\n";
+
+    fn check() -> EchoCheck {
+        EchoCheck {
+            sent: LINE.to_vec(),
+            matched: 0,
+        }
+    }
+
+    fn checked(echo: &mut EchoCheck, data: &[u8]) -> (usize, Vec<u8>, bool) {
+        let c = echo.check(data);
+        (c.echo, c.clear, c.ended)
+    }
+
+    #[test]
+    fn the_whole_line_coming_back_is_all_echo_and_ends_the_check() {
+        assert_eq!(checked(&mut check(), LINE), (LINE.len(), Vec::new(), true));
+    }
+
+    #[test]
+    fn bytes_after_the_whole_echo_are_passed_on() {
+        let mut data = LINE.to_vec();
+        data.extend_from_slice(b"<MODE>\r\n");
+        assert_eq!(
+            checked(&mut check(), &data),
+            (LINE.len(), b"<MODE>\r\n".to_vec(), true)
+        );
+    }
+
+    #[test]
+    fn an_echo_split_over_reads_is_withheld_in_each() {
+        let mut echo = check();
+        assert_eq!(checked(&mut echo, b"s3c"), (3, Vec::new(), false));
+        assert_eq!(checked(&mut echo, b"r3t\r"), (4, Vec::new(), false));
+        assert_eq!(checked(&mut echo, b"\n"), (1, Vec::new(), true));
+    }
+
+    #[test]
+    fn the_first_byte_that_does_not_match_ends_the_check_and_is_passed_on() {
+        assert_eq!(
+            checked(&mut check(), b"<MODE>\r\n"),
+            (0, b"<MODE>\r\n".to_vec(), true)
+        );
+        assert_eq!(
+            checked(&mut check(), b"s3c<MODE>\r\n"),
+            (3, b"<MODE>\r\n".to_vec(), true)
+        );
+    }
+
+    #[test]
+    fn an_echo_in_the_other_letter_case_is_still_echo() {
+        assert_eq!(
+            checked(&mut check(), b"S3CR3T\r\n"),
+            (LINE.len(), Vec::new(), true)
+        );
+    }
+
+    #[test]
+    fn flow_control_bytes_inside_an_echo_are_passed_on_without_ending_the_check() {
+        let mut echo = check();
+        assert_eq!(
+            checked(&mut echo, &[XOFF, b's', b'3', XON, 0x00, b'c']),
+            (3, vec![XOFF, XON, 0x00], false)
+        );
+        assert_eq!(checked(&mut echo, b"r3t\r\n"), (5, Vec::new(), true));
+    }
+
+    #[test]
+    fn a_line_that_only_shares_its_first_bytes_with_the_password_loses_only_those() {
+        assert_eq!(
+            checked(&mut check(), b"s3 is not an echo\r\n"),
+            (2, b" is not an echo\r\n".to_vec(), true)
+        );
     }
 }
