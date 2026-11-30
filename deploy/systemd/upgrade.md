@@ -12,10 +12,16 @@ opens no device. Run it with the new binary, before the service is restarted.
    - If the service gets `KXPROV_DAEMON_CONFIG` from its `EnvironmentFile`, give the
      check the same value.
 3. Read the result.
+   - A line on stderr that starts `kxprovd: warning:` means that `--config` and
+     `KXPROV_DAEMON_CONFIG` name different files. It names both and says which one is
+     read: the `--config` one. It comes before anything else the check prints, and it
+     does not change the exit status. Do not restart until the unit's `--config` names
+     the file you mean. "Which config file is read" below says how.
    - Exit status 0 and `config ok: <path> (from <source>)`: the config loads. Confirm
      that the path is the file you meant, and that the source is the one you expect.
-   - Exit status 1 and one line on stderr: it does not load. The line names the file
-     and the rule it breaks. It never shows what a secret file holds.
+   - Exit status 1 and a line on stderr that starts `kxprovd: config check failed:`: it
+     does not load. The line names the file and the rule it breaks. It never shows what
+     a secret file holds.
    - `password differs from what a version that trimmed it loaded: yes`: see the next
      section. Do not restart until this is settled.
 4. Restart the service.
@@ -69,7 +75,32 @@ both set and name different files, `--config` is the one read, and one warning s
 and names both.
 
 **From the version with #151 on, `--config` is read.** Before it, the daemon ignored
-its arguments and read the variable's path or the default. The unit file here passes
-the default path, so a host that uses it reads the same file as before. A host whose
-`ExecStart` passes another path with `--config` will start reading that file: run the
-check there first and confirm the path on its `config ok:` line.
+its arguments and read the variable's path, or the default when the variable was not
+set. So what a host reads after the upgrade depends on what its unit passes and on what
+its `EnvironmentFile` sets.
+
+The unit file here passes `--config /etc/kx-provision/kxprovd.json` and loads
+`/etc/kx-provision/daemon.env`. For a host that uses it:
+
+- If `daemon.env` does not set `KXPROV_DAEMON_CONFIG`, or sets it to that same path,
+  the host reads the same file as before.
+- If `daemon.env` sets `KXPROV_DAEMON_CONFIG` to another file, the host read that file
+  before, and from this version on it reads the `--config` file. The check shows this
+  state: it prints the warning, and its `config ok:` line ends `(from --config)`.
+
+In the second case, do one of these before the restart, then run the check again:
+
+- Make the unit's `--config` name the file you mean, with a drop-in that clears
+  `ExecStart` and sets it again:
+
+  ```ini
+  [Service]
+  ExecStart=
+  ExecStart=/usr/bin/kxprovd --config <path>
+  ```
+
+- Or take `KXPROV_DAEMON_CONFIG` out of `daemon.env`, if the `--config` file is the
+  one you mean.
+
+A host whose own `ExecStart` passes another path with `--config` starts reading that
+path. Run the check there first and confirm the path on its `config ok:` line.
