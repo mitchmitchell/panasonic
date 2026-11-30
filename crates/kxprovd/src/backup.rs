@@ -174,7 +174,7 @@ impl From<ReadRefused> for NotCounted {
             ReadRefused::Unreadable(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Self::ImageMissing
             }
-            ReadRefused::NotAFile => Self::ImageNotAFile,
+            ReadRefused::NotAFile | ReadRefused::TargetGone => Self::ImageNotAFile,
             ReadRefused::TooLong { .. } => Self::ImageTooLong,
             ReadRefused::Unreadable(_) => Self::ImageUnreadable,
             not_yet_known => {
@@ -1133,6 +1133,32 @@ mod save_tests {
             Err(NotCounted::ImageUnreadable)
         );
         Ok(())
+    }
+
+    #[test]
+    fn every_refusal_of_a_read_has_its_own_reason_for_not_counting() {
+        use kxprov_api::bounded_read::ReadRefused;
+        let refused_as = |refused: ReadRefused| NotCounted::from(refused);
+        let io = |kind: std::io::ErrorKind| ReadRefused::Unreadable(std::io::Error::from(kind));
+
+        assert_eq!(
+            refused_as(io(std::io::ErrorKind::NotFound)),
+            NotCounted::ImageMissing
+        );
+        assert_eq!(
+            refused_as(io(std::io::ErrorKind::PermissionDenied)),
+            NotCounted::ImageUnreadable
+        );
+        assert_eq!(refused_as(ReadRefused::NotAFile), NotCounted::ImageNotAFile);
+        assert_eq!(
+            refused_as(ReadRefused::TargetGone),
+            NotCounted::ImageNotAFile,
+            "a link to nothing is a link, whichever read met it"
+        );
+        assert_eq!(
+            refused_as(ReadRefused::TooLong { limit: 1 }),
+            NotCounted::ImageTooLong
+        );
     }
 
     fn rewritten(fx: &Fixture, meta: &BackupMeta) -> TestResult {

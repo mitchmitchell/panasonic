@@ -58,7 +58,9 @@ fn read_within(from: impl Read, limit: usize) -> std::io::Result<Option<Vec<u8>>
 /// it.
 ///
 /// With [`Links::Refused`] the open does not follow a link at the path either, so a link
-/// put there after the path was checked fails the open and is never read through.
+/// put there after the path was checked fails the open and is never read through. That
+/// holds on unix only: elsewhere the open is a plain one, and the check of the path
+/// before it is all that refuses a link.
 #[cfg(unix)]
 fn open_without_waiting(path: &Path, links: Links) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -109,9 +111,10 @@ pub fn read_regular_file(path: &Path, limit: usize) -> Result<Vec<u8>, ReadRefus
 
 /// As [`read_regular_file`], for a place that holds only files it wrote itself, such as
 /// a backup directory. A link at the path is refused as [`ReadRefused::NotAFile`],
-/// wherever it leads and whether or not anything is there, and it is not followed even
-/// if it is put at the path between the check and the open. So nothing outside the
-/// directory is ever read through a name inside it.
+/// wherever it leads and whether or not anything is there. On unix it is not followed
+/// even if it is put at the path between the check and the open, so nothing outside
+/// the directory is ever read through a name inside it. On other systems only the check
+/// before the open refuses a link, and one swapped in after it would be followed.
 ///
 /// # Errors
 ///
