@@ -153,7 +153,7 @@ pub fn verify_enter_production(
     backups: &BackupStore,
 ) -> Result<(), TransitionError> {
     let expected = backups
-        .latest_prod_caller_id_digest()
+        .latest_prod_caller_id_digest(config.transport)
         .ok_or(TransitionError::NoDigest)?;
     let live = live_caller_id_digest(config, port, &set_mode_holder())?;
     if live != expected {

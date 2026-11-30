@@ -247,8 +247,10 @@ The digest has one source: the tables in the image (#162). A save works it out f
 image it is about to write and records it. A listing works it out again from the image
 it has just checked, and a backup whose metadata records another digest does not count
 (`DigestNotItsImage`), like one whose image no longer hashes to its id. The switch to
-Production asks for the digest of the latest Production backup and gets the one worked
-out from that backup's image, never the recorded one. Metadata that records no digest,
+Production asks for the digest of the latest Production backup taken on the daemon's own
+line and gets the one worked out from that backup's image, never the recorded one. A
+backup taken on the other line is passed over, however new it is: its tables are not
+the tables of what this daemon talks to. Metadata that records no digest,
 from before the field existed, is not refused for that. If the latest Production backup
 has no digest to give, because its image does not decode, there is none: an older
 backup does not answer for it. The mode a backup was taken in and its time are not in

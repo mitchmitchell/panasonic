@@ -840,15 +840,17 @@ impl BackupStore {
         })
     }
 
-    /// The caller-ID digest of the latest Production backup, worked out from that
-    /// backup's image and never taken from its metadata. It is of table bodies only, so
-    /// a headerless backup can supply it. `None` when there is no such backup, or when
-    /// the latest one's image does not decode: an older backup never answers for it.
-    pub fn latest_prod_caller_id_digest(&self) -> Option<String> {
-        let (latest, image) =
-            self.counted().ok()?.into_iter().find(|(meta, _image)| {
-                meta.operational_mode == Some(OperationalMode::Production)
-            })?;
+    /// The caller-ID digest of the latest Production backup taken on `line`, worked out
+    /// from that backup's image and never taken from its metadata. It is of table bodies
+    /// only, so a headerless backup can supply it. A backup taken on the other line is
+    /// passed over, however new it is: its tables are not this line's. `None` when
+    /// there is no such backup, or when the latest one's image does not decode: an older
+    /// backup never answers for it.
+    pub fn latest_prod_caller_id_digest(&self, line: TransportKind) -> Option<String> {
+        let wanted = BackupLine::from(line);
+        let (latest, image) = self.counted().ok()?.into_iter().find(|(meta, _image)| {
+            meta.operational_mode == Some(OperationalMode::Production) && meta.taken_on() == wanted
+        })?;
         caller_id_digest_in(&image, latest.header).ok()
     }
 
@@ -1162,8 +1164,12 @@ mod save_tests {
 
     fn nothing_counts(fx: &Fixture) -> TestResult {
         assert!(fx.store.list()?.is_empty());
-        assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
         for line in [TransportKind::Sim, TransportKind::Serial] {
+            assert_eq!(
+                fx.store.latest_prod_caller_id_digest(line),
+                None,
+                "{line:?}"
+            );
             let gate = fx.store.require_backup_for_write(Profile::Prod, line);
             assert!(
                 matches!(gate, Err(BackupError::NoBackupForWrite)),
@@ -1285,12 +1291,14 @@ mod save_tests {
             let of_its_tables = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
             assert_eq!(saved.caller_id_digest.as_ref(), Some(&of_its_tables));
             assert_eq!(fx.store.list()?, vec![saved]);
-            assert_eq!(
-                fx.store.latest_prod_caller_id_digest(),
-                Some(of_its_tables),
-                "{:?}",
-                image.header
-            );
+            for line in [TransportKind::Sim, TransportKind::Serial] {
+                assert_eq!(
+                    fx.store.latest_prod_caller_id_digest(line),
+                    (BackupLine::from(line) == line_of(&image)).then(|| of_its_tables.clone()),
+                    "{:?} {line:?}: on the line it was taken on and on no other",
+                    image.header
+                );
+            }
         }
         Ok(())
     }
@@ -1937,8 +1945,12 @@ mod save_tests {
                 image.header
             );
             assert_eq!(fx.store.list()?, vec![records_none], "{:?}", image.header);
+            let its_line = match line_of(&image) {
+                BackupLine::Simulator => TransportKind::Sim,
+                BackupLine::Serial => TransportKind::Serial,
+            };
             assert_eq!(
-                fx.store.latest_prod_caller_id_digest(),
+                fx.store.latest_prod_caller_id_digest(its_line),
                 Some(of_its_tables.clone()),
                 "{:?}: from the image, since the metadata has none to give",
                 image.header
@@ -1977,7 +1989,7 @@ mod save_tests {
             "it lists no tables and records no digest, so it counts on its length alone"
         );
         assert_eq!(
-            fx.store.latest_prod_caller_id_digest(),
+            fx.store.latest_prod_caller_id_digest(TransportKind::Sim),
             None,
             "and it has no digest to give, because it does not decode"
         );
@@ -2000,7 +2012,10 @@ mod save_tests {
         let fx = fixture()?;
         let [image, _headerless] = images()?;
         let older = save_for_production(&fx, &image)?;
-        assert!(fx.store.latest_prod_caller_id_digest().is_some());
+        assert!(fx
+            .store
+            .latest_prod_caller_id_digest(TransportKind::Sim)
+            .is_some());
 
         let written_on = last_byte_changed(&image.bytes)?;
         let placed = placed_by_hand(&fx, &written_on, BackupHeader::Simulator, &[])?;
@@ -2016,7 +2031,47 @@ mod save_tests {
             "both count, the placed one first"
         );
 
-        assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
+        assert_eq!(
+            fx.store.latest_prod_caller_id_digest(TransportKind::Sim),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_backup_of_the_other_line_does_not_answer_for_this_one() -> TestResult {
+        let mut other_numbers = synthetic_db();
+        let table = other_numbers.get_mut(&0x24).ok_or("no table 0x24")?;
+        *table.first_mut().ok_or("table 0x24 is empty")? ^= 0x01;
+        let of_the_simulators = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
+        let of_the_units = crate::caller_id::caller_id_wire_digest(&other_numbers)?;
+        assert_ne!(of_the_simulators, of_the_units);
+
+        let fx = fixture()?;
+        let [on_the_simulator, _headerless] = images()?;
+        let older = save_for_production(&fx, &on_the_simulator)?;
+        let newer = save_for_production(&fx, &image_from_wire(&other_numbers, None)?)?;
+        let newer = BackupMeta {
+            created_at_ms: older.created_at_ms + 1,
+            ..newer
+        };
+        rewritten(&fx, &newer)?;
+        assert_eq!(
+            (older.taken_on(), newer.taken_on()),
+            (BackupLine::Simulator, BackupLine::Serial)
+        );
+        let listed: Vec<String> = fx.store.list()?.into_iter().map(|meta| meta.id).collect();
+        assert_eq!(listed, [newer.id, older.id]);
+
+        assert_eq!(
+            fx.store.latest_prod_caller_id_digest(TransportKind::Sim),
+            Some(of_the_simulators),
+            "the newer backup is of the serial line, and is passed over"
+        );
+        assert_eq!(
+            fx.store.latest_prod_caller_id_digest(TransportKind::Serial),
+            Some(of_the_units)
+        );
         Ok(())
     }
 

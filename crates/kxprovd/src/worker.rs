@@ -1972,7 +1972,8 @@ mod backup_job_tests {
             assert_eq!(saved, ["meta", "wire"]);
             assert!(partials(&ctx)?.is_empty());
             assert_eq!(
-                ctx.backups.latest_prod_caller_id_digest(),
+                ctx.backups
+                    .latest_prod_caller_id_digest(TransportKind::Serial),
                 Some(crate::transition::caller_id_wire_digest(&synthetic_db())?)
             );
             assert_eq!(meta.line, Some(BackupLine::Serial));

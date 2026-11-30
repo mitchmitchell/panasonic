@@ -327,7 +327,10 @@ fn a_newer_headerless_backup_never_becomes_the_header_source() -> TestResult {
 #[test]
 fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestResult {
     let fx = fixture()?;
-    assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
+    assert_eq!(
+        fx.store.latest_prod_caller_id_digest(TransportKind::Serial),
+        None
+    );
     let mut other_numbers = db_marked(2)?;
     let table = other_numbers.get_mut(&0x24).ok_or("no table 0x24")?;
     *table.first_mut().ok_or("table 0x24 is empty")? ^= 0x01;
@@ -336,7 +339,7 @@ fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestR
     assert_ne!(testing.caller_id_digest, production.caller_id_digest);
 
     assert_eq!(
-        fx.store.latest_prod_caller_id_digest(),
+        fx.store.latest_prod_caller_id_digest(TransportKind::Serial),
         Some(caller_id_wire_digest(&db_marked(1)?)?),
         "of the Production backup, though the Testing one is newer"
     );
@@ -350,6 +353,8 @@ fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestR
     Ok(())
 }
 
+/// A Production backup recorded as taken on the fixture's own line, whatever kind of
+/// image it is, so that the fixture's switch to Production looks at it.
 fn save_production(
     fx: &Fixture,
     wire: &Wire,
@@ -359,7 +364,10 @@ fn save_production(
     let meta = fx.store.save_verified(
         &image,
         &fx.goliath,
-        taken(&image, OperationalMode::Production),
+        Taken {
+            line: fx.config.transport.into(),
+            operational_mode: OperationalMode::Production,
+        },
     )?;
     std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
     Ok(meta)
@@ -411,13 +419,14 @@ fn the_switch_to_production_passes_on_a_headerless_production_backup_alone() -> 
         Err(TransitionError::NoDigest)
     ));
 
-    save_production(&fx, &synthetic_db(), None)?;
+    let headerless = save_production(&fx, &synthetic_db(), None)?;
+    assert_eq!(headerless.header, BackupHeader::None);
     verify_enter_production(&fx.config, &port, &fx.store)?;
-    assert!(matches!(
-        fx.store
-            .require_backup_for_write(Profile::Prod, TransportKind::Sim),
-        Err(BackupError::NoSimulatorBackup)
-    ));
+    assert_eq!(
+        fx.store.latest_prod_caller_id_digest(TransportKind::Serial),
+        None,
+        "it was taken on the fixture's line, and gives no digest for the other"
+    );
 
     let mut other_numbers = synthetic_db();
     let table = other_numbers.get_mut(&0x24).ok_or("no table 0x24")?;
@@ -522,7 +531,10 @@ fn the_switch_to_production_takes_no_digest_from_metadata_that_records_another()
     };
     std::fs::write(&meta_path, serde_json::to_vec_pretty(&records_another)?)?;
     assert!(fx.store.list()?.is_empty(), "the image is untouched");
-    assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
+    assert_eq!(
+        fx.store.latest_prod_caller_id_digest(fx.config.transport),
+        None
+    );
     assert!(matches!(
         verify_enter_production(&fx.config, &port, &fx.store),
         Err(TransitionError::NoDigest)
@@ -545,7 +557,10 @@ fn the_switch_to_production_takes_no_digest_from_a_backup_whose_image_is_gone() 
     verify_enter_production(&fx.config, &port, &fx.store)?;
 
     std::fs::remove_file(&saved.path)?;
-    assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
+    assert_eq!(
+        fx.store.latest_prod_caller_id_digest(fx.config.transport),
+        None
+    );
     assert!(matches!(
         verify_enter_production(&fx.config, &port, &fx.store),
         Err(TransitionError::NoDigest)
