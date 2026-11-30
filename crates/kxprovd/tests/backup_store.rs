@@ -78,11 +78,10 @@ fn line_of(image: &BackupImage) -> BackupLine {
     }
 }
 
-fn taken(image: &BackupImage, mode: OperationalMode, digest: Option<String>) -> Taken {
+fn taken(image: &BackupImage, mode: OperationalMode) -> Taken {
     Taken {
         line: line_of(image),
         operational_mode: mode,
-        caller_id_digest: digest,
         profile: Profile::Prod,
     }
 }
@@ -132,11 +131,9 @@ fn save(
     mode: OperationalMode,
 ) -> Result<BackupMeta, TestError> {
     let image = image_from_wire(wire, header_tail)?;
-    let meta = fx.store.save_verified(
-        &image,
-        &fx.goliath,
-        taken(&image, mode, Some("digest".into())),
-    )?;
+    let meta = fx
+        .store
+        .save_verified(&image, &fx.goliath, taken(&image, mode))?;
     std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
     Ok(meta)
 }
@@ -331,12 +328,17 @@ fn a_newer_headerless_backup_never_becomes_the_header_source() -> TestResult {
 fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestResult {
     let fx = fixture()?;
     assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
-    save(&fx, &db_marked(1)?, None, OperationalMode::Production)?;
-    save(&fx, &db_marked(2)?, None, OperationalMode::Testing)?;
+    let mut other_numbers = db_marked(2)?;
+    let table = other_numbers.get_mut(&0x24).ok_or("no table 0x24")?;
+    *table.first_mut().ok_or("table 0x24 is empty")? ^= 0x01;
+    let production = save(&fx, &db_marked(1)?, None, OperationalMode::Production)?;
+    let testing = save(&fx, &other_numbers, None, OperationalMode::Testing)?;
+    assert_ne!(testing.caller_id_digest, production.caller_id_digest);
 
     assert_eq!(
-        fx.store.latest_prod_caller_id_digest().as_deref(),
-        Some("digest")
+        fx.store.latest_prod_caller_id_digest(),
+        Some(caller_id_wire_digest(&db_marked(1)?)?),
+        "of the Production backup, though the Testing one is newer"
     );
     fx.store
         .require_backup_for_write(Profile::Prod, TransportKind::Serial)?;
@@ -354,11 +356,10 @@ fn save_production(
     header_tail: Option<&HeaderTail>,
 ) -> Result<BackupMeta, TestError> {
     let image = image_from_wire(wire, header_tail)?;
-    let digest = Some(caller_id_wire_digest(wire)?);
     let meta = fx.store.save_verified(
         &image,
         &fx.goliath,
-        taken(&image, OperationalMode::Production, digest),
+        taken(&image, OperationalMode::Production),
     )?;
     std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
     Ok(meta)
@@ -504,6 +505,35 @@ fn an_apply_is_refused_on_prod_once_the_only_backups_image_is_gone_or_changed() 
         );
         assert!(fx.store.list()?.is_empty(), "{damage:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn the_switch_to_production_takes_no_digest_from_metadata_that_records_another() -> TestResult {
+    let fx = fixture()?;
+    let port = device_arbiter(&fx.config);
+    let saved = save_production(&fx, &synthetic_db(), None)?;
+    verify_enter_production(&fx.config, &port, &fx.store)?;
+    let meta_path = fx.store.dir().join(format!("{}.meta", saved.id));
+
+    let records_another = BackupMeta {
+        caller_id_digest: Some("0".repeat(64)),
+        ..saved.clone()
+    };
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&records_another)?)?;
+    assert!(fx.store.list()?.is_empty(), "the image is untouched");
+    assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
+    assert!(matches!(
+        verify_enter_production(&fx.config, &port, &fx.store),
+        Err(TransitionError::NoDigest)
+    ));
+
+    let records_none = BackupMeta {
+        caller_id_digest: None,
+        ..saved
+    };
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&records_none)?)?;
+    verify_enter_production(&fx.config, &port, &fx.store)?;
     Ok(())
 }
 
@@ -677,11 +707,8 @@ fn an_image_that_does_not_match_what_describes_it_is_not_saved() -> TestResult {
     };
 
     let refused = |image: &BackupImage| {
-        fx.store.save_verified(
-            image,
-            &fx.goliath,
-            taken(image, OperationalMode::Testing, None),
-        )
+        fx.store
+            .save_verified(image, &fx.goliath, taken(image, OperationalMode::Testing))
     };
     assert!(matches!(refused(&wrong_manifest), Err(BackupError::Verify)));
     assert!(matches!(
@@ -752,11 +779,9 @@ fn a_failed_save_keeps_its_image_when_the_metadata_path_cannot_be_cleared() -> T
         let cannot_be_replaced_or_removed = fx.store.dir().join(format!("{id}.meta"));
         std::fs::create_dir(&cannot_be_replaced_or_removed)?;
 
-        let saved = fx.store.save_verified(
-            &image,
-            &fx.goliath,
-            taken(&image, OperationalMode::Testing, None),
-        );
+        let saved =
+            fx.store
+                .save_verified(&image, &fx.goliath, taken(&image, OperationalMode::Testing));
         assert!(matches!(saved, Err(BackupError::Io(_))), "{saved:?}");
         let kept = with_extension(fx.store.dir(), extension)?;
         let [image_path] = kept.as_slice() else {

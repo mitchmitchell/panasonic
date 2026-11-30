@@ -353,16 +353,12 @@ fn commit_backup(
     let image = image_from_wire(wire, header_tail).map_err(|e| ("backup", e.to_string()))?;
     crate::atomic_write::create_private(temp, &image.bytes)
         .map_err(|e| ("io", format!("temp backup write failed: {:?}", e.kind())))?;
-    let digest = crate::transition::caller_id_wire_digest(wire)
-        .map(Some)
-        .map_err(|e| ("backup", e.to_string()))?;
     let saved = ctx.backups.save_verified(
         &image,
         &ctx.goliath,
         Taken {
             line: ctx.config.transport.into(),
             operational_mode,
-            caller_id_digest: digest,
             profile,
         },
     );
@@ -1592,7 +1588,6 @@ mod backup_job_tests {
             Taken {
                 line: crate::backup::BackupLine::Serial,
                 operational_mode: OperationalMode::Testing,
-                caller_id_digest: None,
                 profile: Profile::Test,
             },
         )?;

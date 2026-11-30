@@ -238,10 +238,21 @@ source (`HeaderlessOnly`), the simulator's header is never used on the serial li
 simulator backups taken in a directory of real ones can in time push the real ones out
 (#137), so the simulator is better given a data directory of its own.
 
-The caller-ID digest is computed from the wire bytes of tables 0x24 and 0x25 only,
-never from the image, so it is the same for a `.dbh` and a `.wire` backup of the same
-tables, and the switch to Production may read it from a headerless Production backup.
-A caller-ID table that is missing or short is an error, not a digest of what is left.
+The caller-ID digest is of the wire bytes of tables 0x24 and 0x25 only, not of the
+whole file, so it is the same for a `.dbh` and a `.wire` backup of the same tables, and
+the switch to Production may take it from a headerless Production backup. A caller-ID
+table that is missing or short is an error, not a digest of what is left.
+
+The digest has one source: the tables in the image (#162). A save works it out from the
+image it is about to write and records it. A listing works it out again from the image
+it has just checked, and a backup whose metadata records another digest does not count
+(`DigestNotItsImage`), like one whose image no longer hashes to its id. The switch to
+Production asks for the digest of the latest Production backup and gets the one worked
+out from that backup's image, never the recorded one. Metadata that records no digest,
+from before the field existed, is not refused for that. If the latest Production backup
+has no digest to give, because its image does not decode, there is none: an older
+backup does not answer for it. The mode a backup was taken in and its time are not in
+the image, and are believed as the metadata records them.
 
 ## Checking a backup: `kxprov backup verify`
 
