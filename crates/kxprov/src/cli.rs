@@ -46,7 +46,8 @@ pub enum Command {
         index: u16,
         value: String,
     },
-    /// Clear persisted LOCKED state (root admin, after verified backup).
+    /// Clear the persisted LOCKED state (root admin). Nothing is checked first: find
+    /// out what the unit holds, and take a backup, before you unlock.
     Unlock {
         #[arg(long)]
         job: String,
