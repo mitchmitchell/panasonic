@@ -54,7 +54,8 @@ impl LockedStore {
     /// has [`UNREADABLE_REASON`] for its reason, and why the file could not be read is
     /// logged, so that whoever unlocks knows the file was bad and not what locked it.
     /// It is logged when the file first fails to read and not again until it has read
-    /// well in between, because every request asks.
+    /// well in between, because every request asks. So if the file goes on failing for
+    /// another cause, that second cause is not logged.
     pub fn in_force(&self) -> LockedState {
         let read = self.load();
         let news = self.failure_is_news(read.is_err());
@@ -122,6 +123,7 @@ impl LockedStore {
 #[cfg(test)]
 mod tests {
     use super::{LockedState, LockedStore, UNREADABLE_REASON};
+    use crate::test_log::logged;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -164,24 +166,35 @@ mod tests {
         Ok(())
     }
 
+    fn warnings_in(log: &str) -> usize {
+        log.matches("the LOCKED state cannot be read").count()
+    }
+
     #[test]
-    fn a_lock_file_that_stays_unreadable_is_reported_once_until_it_reads_again() -> TestResult {
+    fn a_lock_file_that_stays_unreadable_is_logged_once_until_it_reads_again() -> TestResult {
         let dir = tempfile::tempdir()?;
         let store = LockedStore::new(dir.path());
-        std::fs::write(dir.path().join("locked.json"), b"not json")?;
+        let lock_file = dir.path().join("locked.json");
+        std::fs::write(&lock_file, b"not json")?;
 
-        assert!(store.in_force().locked);
-        assert!(
-            !store.failure_is_news(true),
-            "the reading above was the news; one more failure is not"
-        );
-        assert!(store.in_force().locked);
+        let (read_three_times, log) =
+            logged(|| [store.in_force(), store.in_force(), store.in_force()]);
+        assert!(read_three_times.iter().all(|state| state.locked));
+        assert_eq!(warnings_in(&log), 1, "{log}");
+        assert!(log.contains(" WARN "), "{log}");
 
         store.clear()?;
-        assert!(!store.in_force().locked);
-        assert!(
-            store.failure_is_news(true),
-            "after a good reading a failure is news again"
+        let (readable_again, log) = logged(|| store.in_force());
+        assert!(!readable_again.locked);
+        assert_eq!(warnings_in(&log), 0, "{log}");
+
+        std::fs::write(&lock_file, b"not json")?;
+        let (read_twice, log) = logged(|| [store.in_force(), store.in_force()]);
+        assert!(read_twice.iter().all(|state| state.locked));
+        assert_eq!(
+            warnings_in(&log),
+            1,
+            "a failure after a good reading is logged again, once: {log}"
         );
         Ok(())
     }
