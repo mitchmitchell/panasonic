@@ -17,7 +17,8 @@ was recorded reads as `simulator`: until now a backup could only be taken throug
 simulator, so no earlier `.dbh` can hold a real unit's header.
 
 A header is used only on the kind of line it came from. Which backup may supply a
-header, or stand as the backup a write needs, depends on the transport:
+header depends on the transport. (Whether a backup stands as the backup a write needs
+does not depend on its header at all: see "What the write gate asks of a backup".)
 
 | Transport | A header may come from | So a backup taken there is |
 |---|---|---|
@@ -30,10 +31,11 @@ the unit over the serial transport. A backup taken on the simulator is never rec
 
 The daemon never makes up a header. No placeholder, zeros or simulator header is ever
 combined with tables read from a real unit, including a simulator header sitting in a
-`.dbh` that an earlier simulator run left in the same directory. The header bytes for a
-real unit come from outside the repository (an operator-supplied file, or a PBX upload
-command once it is specified). Neither is implemented here, so every serial backup is
-headerless for now, and nothing turns a `.wire` into a `.dbh`.
+`.dbh` that an earlier simulator run left in the same directory. Nothing supplies a
+real unit's header: the unit never sends one over the line, and none is taken from an
+operator's file (the rulings on #154). So every serial backup is headerless for now, and
+nothing turns a `.wire` into a `.dbh`. Generating a header when a backup is saved is
+#155.
 
 ## The wire image
 
@@ -117,6 +119,12 @@ Metadata alone is not a backup. The daemon counts one only while all of this hol
 - The image is a regular file exactly as long as a backup of its kind, and hashes to
   that SHA-256. A `.wire` is shorter than a `.dbh`, so wire bytes under a `.dbh` name,
   or the reverse, do not count, whatever metadata is written to match them.
+- Its image holds the tables the metadata lists (the manifest check that a save makes).
+  One kind of backup is let off: a `.dbh` with the simulator's header that was saved
+  before tables were listed, which is checked for its length alone. Its metadata lists
+  no tables and records no line, because the line was recorded only later. A `.dbh`
+  recorded as a unit's, a `.wire`, or metadata that records a line does not count if it
+  lists no tables.
 - Neither the metadata file nor the image is a link. A link is not followed, wherever
   it leads, and does not count.
 
@@ -145,30 +153,42 @@ Pruning removes a backup's metadata first, syncs the directory, and removes the 
 only once the metadata is gone for good. A prune that stops halfway, or a crash in the
 middle of one, leaves no metadata without its image.
 
-## What a headerless backup blocks
+## What the write gate asks of a backup
 
-`BackupStore::require_backup_for_write` needs a backup whose header may be used on the
-transport in question. When the only backups are headerless it refuses on every
-profile (`HeaderlessOnly`). It also refuses when the only headers are from the other
-kind of line: the simulator's on the serial transport (`NoUnitHeader`), or a unit's on
-the simulator (`NoSimulatorHeader`). `run_apply` checks it before it looks at
-the plan. `header_tail_from_backup` and `pre_write_header_tail` skip the same backups,
-however recent they are.
+`BackupStore::require_backup_for_write` asks one thing, and only on the prod profile:
+that a backup which counts was taken on the line the write goes to. `run_apply` checks
+it before it looks at the plan.
 
-On the simulator transport this has one consequence that is meant. With an empty store
-a write to the simulator is allowed off the prod profile, because only the prod profile
-needs a backup to exist. In a profile whose directory holds only backups of the real
-unit, headerless or with the unit's header, the same write is refused, although the
-simulator could still supply its own header for it. The test profile gets there after
-live tests over the serial line and a switch back to the simulator. The refusal says
-that the directory holds a real unit's backups. There are two ways out, and the first
-is the better one:
+- **Headers play no part.** No write sends a header: an apply sends table words and
+  reads each one back. So a `.wire` backup stands for a write exactly as a `.dbh` does.
+  What shows that a backup matches the unit is its tables: the manifest check, the
+  image that still hashes to its id, and the read-back of every word a write touches.
+- **The line is recorded.** A backup's metadata says which line its tables were read
+  from: `line` is `simulator` or `serial`. Metadata written before the field existed
+  says it through its header. Only the simulator ever saved a backup with the
+  simulator's header, and only the serial line saved one with no header or with the
+  unit's own.
+- **A backup never stands for the other line.** A backup taken on the simulator does
+  not count for a write to the unit (`NoSerialBackup`), and a backup of a unit does not
+  count for a write to the simulator (`NoSimulatorBackup`). With no backup at all the
+  refusal is `NoBackupForWrite`.
+- **Off the prod profile no backup is needed** (v2.9), whatever the directory holds. A
+  directory of headerless backups, or of another line's backups, refuses no more than
+  an empty one.
 
-1. Give the simulator a data directory of its own.
-2. Take one backup on the simulator. It is recorded as `simulator` and serves the
-   simulator from then on. But pruning keeps the newest backups whatever they are, so
-   simulator backups taken in a directory of real ones can in time push the real ones
-   out (#137).
+Not yet done: on the prod profile a write to the unit has to take its own backup in the
+same session, after the approval and before the first write (#159). Until then the gate
+accepts any backup that counts and was taken on that line. Writes over the serial line
+are refused with `NotSim` on every profile in any case.
+
+The header lookups are a separate matter. `backup_header_tail` and
+`header_tail_from_backup` decide only whether a backup is saved as a `.dbh` or as a
+`.wire`, and they keep their own rules for that: a headerless backup is never a header
+source (`HeaderlessOnly`), the simulator's header is never used on the serial line
+(`NoUnitHeader`), and a unit's header is never used on the simulator
+(`NoSimulatorHeader`). Since pruning keeps the newest backups whatever they are,
+simulator backups taken in a directory of real ones can in time push the real ones out
+(#137), so the simulator is better given a data directory of its own.
 
 The caller-ID digest is computed from the wire bytes of tables 0x24 and 0x25 only,
 never from the image, so it is the same for a `.dbh` and a `.wire` backup of the same

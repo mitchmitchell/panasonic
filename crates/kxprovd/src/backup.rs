@@ -35,12 +35,16 @@ pub enum BackupError {
     Json(#[from] serde_json::Error),
     #[error("no verified backup; header tail unavailable for writes")]
     NoBackupForWrite,
-    #[error("only headerless backups exist; a write needs a backup that has the unit's header")]
+    #[error("only headerless backups exist, so there is no header to copy")]
     HeaderlessOnly,
     #[error("{0}")]
     Table(#[from] TableImageError),
     #[error("wire image: {0}")]
     WireImage(#[from] WireImageError),
+    #[error("dbh image: {0}")]
+    DbhImage(#[from] dbh_image::DbhImageError),
+    #[error("an image that lists no tables is not saved")]
+    NoTablesListed,
     #[error("read gave up after {attempts} attempts; the last one ended with {}", last.kind())]
     RetriesExhausted {
         attempts: usize,
@@ -60,6 +64,34 @@ pub enum BackupError {
          backup on the simulator"
     )]
     NoSimulatorHeader,
+    #[error(
+        "no backup here was taken on the serial line, and a backup taken on the simulator \
+         never stands for the unit"
+    )]
+    NoSerialBackup,
+    #[error(
+        "no backup here was taken on the simulator, and a backup of a real unit never \
+         stands for the simulator; point the simulator at its own data directory, or take \
+         a backup on the simulator"
+    )]
+    NoSimulatorBackup,
+}
+
+/// The line a backup's tables were read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupLine {
+    Simulator,
+    Serial,
+}
+
+impl From<TransportKind> for BackupLine {
+    fn from(line: TransportKind) -> Self {
+        match line {
+            TransportKind::Sim => Self::Simulator,
+            TransportKind::Serial => Self::Serial,
+        }
+    }
 }
 
 /// Whether a backup carries a `.DBH` header, and whose.
@@ -143,6 +175,10 @@ pub struct BackupMeta {
     /// Every table in table order. Empty in metadata written before this field existed.
     #[serde(default)]
     pub tables: Vec<TableDigest>,
+    /// The line the tables were read from. Absent in metadata written before this field
+    /// existed; [`BackupMeta::taken_on`] says what it was then.
+    #[serde(default)]
+    pub line: Option<BackupLine>,
 }
 
 /// Why metadata in the backup directory does not stand for a backup. A backup counts
@@ -168,6 +204,10 @@ enum NotCounted {
     ImageUnreadable,
     #[error("its image is not the one that was saved")]
     ImageChanged,
+    #[error("its image does not decode as a backup of its kind")]
+    ImageUndecodable,
+    #[error("its image does not hold the tables its metadata lists")]
+    NotItsTables,
 }
 
 impl From<ReadRefused> for NotCounted {
@@ -207,6 +247,98 @@ fn extension_of(header: BackupHeader) -> &'static str {
         BackupHeader::Simulator | BackupHeader::Unit => DBH_EXTENSION,
         BackupHeader::None => WIRE_EXTENSION,
     }
+}
+
+impl BackupMeta {
+    /// The line this backup was taken on. Metadata written before the line was recorded
+    /// says it through its header: only the simulator ever saved a backup with the
+    /// simulator's header, and only the serial line saved one with no header or with the
+    /// unit's own.
+    pub fn taken_on(&self) -> BackupLine {
+        self.line.unwrap_or(match self.header {
+            BackupHeader::Simulator => BackupLine::Simulator,
+            BackupHeader::None | BackupHeader::Unit => BackupLine::Serial,
+        })
+    }
+
+    /// Whether this is metadata from before tables were listed: it has the simulator's
+    /// header, lists no tables and records no line. Only the simulator ever saved a
+    /// backup so described. `line` is the newer field of the two, so metadata that
+    /// records a line and lists no tables was written by no daemon and is not let off,
+    /// whichever line it names.
+    fn is_from_before_tables_were_listed(&self) -> bool {
+        self.header == BackupHeader::Simulator && self.tables.is_empty() && self.line.is_none()
+    }
+}
+
+/// Why an image is not the one that its header kind and its list of tables describe.
+#[derive(Debug)]
+enum NotAsListed {
+    /// The image does not decode as an image of its kind, and this is why.
+    Undecodable(BackupError),
+    /// The image decodes, and its tables are not the ones listed.
+    OtherTables,
+}
+
+impl NotAsListed {
+    fn undecodable(cause: impl Into<BackupError>) -> Self {
+        Self::Undecodable(cause.into())
+    }
+}
+
+impl From<NotAsListed> for BackupError {
+    fn from(not_as_listed: NotAsListed) -> Self {
+        match not_as_listed {
+            NotAsListed::Undecodable(cause) => cause,
+            NotAsListed::OtherTables => Self::Verify,
+        }
+    }
+}
+
+/// The manifest check: an image of this kind decodes, and holds the tables listed.
+///
+/// An image that lists no tables fails it, because every image holds tables. The one
+/// kind of backup that is let off its tables never comes here: see
+/// [`BackupStore::image_of`].
+///
+/// # Errors
+///
+/// [`NotAsListed::Undecodable`] when the image does not decode as an image of its kind,
+/// with the cause. [`NotAsListed::OtherTables`] when it decodes and its tables are not
+/// the ones listed.
+fn check_manifest(
+    bytes: &[u8],
+    header: BackupHeader,
+    tables: &[TableDigest],
+) -> Result<(), NotAsListed> {
+    let decoded: HashMap<u8, Vec<u8>> = match header {
+        BackupHeader::Simulator | BackupHeader::Unit => {
+            parse_size(bytes).map_err(NotAsListed::undecodable)?;
+            dbh_image::tables(bytes)
+                .map_err(NotAsListed::undecodable)?
+                .into_iter()
+                .collect()
+        }
+        BackupHeader::None => wire_image::decode(bytes)
+            .map_err(NotAsListed::undecodable)?
+            .into_iter()
+            .collect(),
+    };
+    if table_manifest(&decoded).map_err(NotAsListed::undecodable)? == tables {
+        Ok(())
+    } else {
+        Err(NotAsListed::OtherTables)
+    }
+}
+
+/// What a backup's metadata records about how it was taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taken {
+    /// The line the tables were read from.
+    pub line: BackupLine,
+    pub operational_mode: OperationalMode,
+    /// SHA-256 of the wire bytes of 0x24 and 0x25 when the backup was taken.
+    pub caller_id_digest: Option<String>,
 }
 
 /// The bytes of a backup about to be saved, with what describes them.
@@ -395,9 +527,16 @@ impl BackupStore {
     /// were saved, or why the metadata does not stand for a backup. The id has to be an
     /// id and the start of the recorded hash, the recorded path has to be the image's
     /// place in this directory, and the file there, which may not be a link, has to be
-    /// exactly as long as an image of its kind and hash to the recorded hash. So wire
-    /// bytes under a `.dbh` name, or the reverse, never count, whatever the metadata
-    /// says of them.
+    /// exactly as long as an image of its kind, hash to the recorded hash and hold the
+    /// tables the metadata lists. So wire bytes under a `.dbh` name, or the reverse, never
+    /// count, whatever the metadata says of them.
+    ///
+    /// One kind of backup is let off its tables: a `.dbh` the simulator saved before
+    /// tables were listed, whose metadata has the simulator's header, lists no tables and
+    /// records no line. Its length and its hash, checked above, are all that is asked of
+    /// it. A `.dbh` recorded as a unit's, a `.wire`, or metadata that records a line is
+    /// never let off. No save writes such metadata any more:
+    /// [`BackupStore::save_verified`] refuses an image that lists no tables.
     fn image_of(&self, meta: &BackupMeta) -> Result<Vec<u8>, NotCounted> {
         if !kxprov_api::is_backup_id(&meta.id) || !meta.sha256.starts_with(&meta.id) {
             return Err(NotCounted::NotItsId);
@@ -410,10 +549,18 @@ impl BackupStore {
         if bytes.len() != image_len(meta.header) {
             return Err(NotCounted::ImageTooShort);
         }
-        if hex::encode(Sha256::digest(&bytes)) == meta.sha256 {
-            Ok(bytes)
+        if hex::encode(Sha256::digest(&bytes)) != meta.sha256 {
+            return Err(NotCounted::ImageChanged);
+        }
+        let as_described = if meta.is_from_before_tables_were_listed() {
+            Ok(())
         } else {
-            Err(NotCounted::ImageChanged)
+            check_manifest(&bytes, meta.header, &meta.tables)
+        };
+        match as_described {
+            Ok(()) => Ok(bytes),
+            Err(NotAsListed::OtherTables) => Err(NotCounted::NotItsTables),
+            Err(NotAsListed::Undecodable(_)) => Err(NotCounted::ImageUndecodable),
         }
     }
 
@@ -570,21 +717,29 @@ impl BackupStore {
         }
     }
 
-    /// Pre-write backup gate for a write on `line`. A write never proceeds when no
-    /// backup has a header that may be used there: only headerless backups, or only
-    /// backups from the other kind of line (the simulator's on the serial transport, the
-    /// unit's on the simulator). On the prod profile it also needs a backup to exist
-    /// (v2.9).
+    /// Pre-write backup gate for a write on `line`. Only the prod profile needs a backup
+    /// (v2.9): one that counts and was taken on that line. A backup taken on the
+    /// simulator never stands for the unit, and a backup of a unit never stands for the
+    /// simulator. Whether a backup has a header plays no part, because no write sends
+    /// one.
     pub fn require_backup_for_write(
         &self,
         profile: Profile,
         line: TransportKind,
     ) -> Result<(), BackupError> {
-        match self.latest_header_for(line) {
-            Ok(_) => Ok(()),
-            Err(BackupError::NoBackupForWrite) if profile != Profile::Prod => Ok(()),
-            Err(e) => Err(e),
+        if profile != Profile::Prod {
+            return Ok(());
         }
+        let counted = self.list()?;
+        let wanted = BackupLine::from(line);
+        if counted.iter().any(|meta| meta.taken_on() == wanted) {
+            return Ok(());
+        }
+        Err(match (counted.is_empty(), wanted) {
+            (true, _) => BackupError::NoBackupForWrite,
+            (false, BackupLine::Serial) => BackupError::NoSerialBackup,
+            (false, BackupLine::Simulator) => BackupError::NoSimulatorBackup,
+        })
     }
 
     /// The caller-ID digest of the latest Production backup. It is computed from table
@@ -639,21 +794,6 @@ impl BackupStore {
         }
     }
 
-    fn verify(image: &BackupImage) -> Result<(), BackupError> {
-        match image.header {
-            BackupHeader::Simulator | BackupHeader::Unit => Ok(parse_size(&image.bytes)?),
-            BackupHeader::None => {
-                let decoded: HashMap<u8, Vec<u8>> =
-                    wire_image::decode(&image.bytes)?.into_iter().collect();
-                if table_manifest(&decoded)? == image.tables {
-                    Ok(())
-                } else {
-                    Err(BackupError::Verify)
-                }
-            }
-        }
-    }
-
     /// What is at `path` before an image with the hash `hash` and the id `id` is saved.
     fn on_disk(path: &Path, hash: &str, id: &str) -> Result<OnDisk, BackupError> {
         match std::fs::read(path) {
@@ -693,25 +833,22 @@ impl BackupStore {
         &self,
         image: &BackupImage,
         goliath: &GoliathQueue,
-        caller_id_digest: Option<String>,
-        operational_mode: OperationalMode,
+        taken: Taken,
     ) -> Result<BackupMeta, BackupError> {
-        self.save_with(
-            image,
-            goliath,
-            (caller_id_digest, operational_mode),
-            &Files::committed(),
-        )
+        self.save_with(image, goliath, taken, &Files::committed())
     }
 
     fn save_with(
         &self,
         image: &BackupImage,
         goliath: &GoliathQueue,
-        (caller_id_digest, operational_mode): (Option<String>, OperationalMode),
+        taken: Taken,
         files: &Files<'_>,
     ) -> Result<BackupMeta, BackupError> {
-        Self::verify(image)?;
+        if image.tables.is_empty() {
+            return Err(BackupError::NoTablesListed);
+        }
+        check_manifest(&image.bytes, image.header, &image.tables)?;
         let hash = hex::encode(Sha256::digest(&image.bytes));
         let id: String = hash.chars().take(ID_HEX_DIGITS).collect();
         let path = self.image_path(&id, image.header);
@@ -734,10 +871,11 @@ impl BackupStore {
             bytes: image.bytes.len() as u64,
             sha256: hash,
             path: path.clone(),
-            caller_id_digest,
-            operational_mode: Some(operational_mode),
+            caller_id_digest: taken.caller_id_digest,
+            operational_mode: Some(taken.operational_mode),
             header: image.header,
             tables: image.tables.clone(),
+            line: Some(taken.line),
         };
         let saved = serde_json::to_vec_pretty(&meta)
             .map_err(BackupError::from)
@@ -777,14 +915,16 @@ pub fn goliath_status(meta: &BackupMeta, goliath: &GoliathQueue) -> GoliathCopyS
 #[cfg(all(test, feature = "inprocess-sim"))]
 mod save_tests {
     use super::{
-        image_from_wire, BackupError, BackupHeader, BackupImage, BackupMeta, BackupStore, Files,
-        HeaderSource, HeaderTail, NotCounted, OnDisk, DBH_EXTENSION, ID_HEX_DIGITS,
+        image_from_wire, BackupError, BackupHeader, BackupImage, BackupLine, BackupMeta,
+        BackupStore, Files, HeaderSource, HeaderTail, NotCounted, OnDisk, TableDigest, Taken,
+        DBH_EXTENSION, ID_HEX_DIGITS,
     };
     use crate::atomic_write::Removal;
     use crate::config::TransportKind;
     use crate::dbh::HEADER_TAIL_LEN;
     use crate::goliath::GoliathQueue;
     use kxprov_api::OperationalMode;
+    use kxtd1232::{dbh_image, wire_image};
     use kxtd1232_sim::synthetic_db;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
@@ -865,6 +1005,23 @@ mod save_tests {
         Err(not_durable())
     }
 
+    /// The line an image of this kind comes from: the simulator saves its own header,
+    /// and only the serial line saves an image with no header or with the unit's.
+    fn line_of(image: &BackupImage) -> BackupLine {
+        match image.header {
+            BackupHeader::Simulator => BackupLine::Simulator,
+            BackupHeader::None | BackupHeader::Unit => BackupLine::Serial,
+        }
+    }
+
+    fn taken(image: &BackupImage, mode: OperationalMode, digest: Option<&str>) -> Taken {
+        Taken {
+            line: line_of(image),
+            operational_mode: mode,
+            caller_id_digest: digest.map(str::to_string),
+        }
+    }
+
     fn save_through(
         fx: &Fixture,
         image: &BackupImage,
@@ -873,7 +1030,7 @@ mod save_tests {
         fx.store.save_with(
             image,
             &fx.goliath,
-            (Some("digest".into()), OperationalMode::Production),
+            taken(image, OperationalMode::Production, Some("digest")),
             &Files {
                 write,
                 ..Files::committed()
@@ -882,8 +1039,11 @@ mod save_tests {
     }
 
     fn save(fx: &Fixture, image: &BackupImage) -> Result<BackupMeta, BackupError> {
-        fx.store
-            .save_verified(image, &fx.goliath, None, OperationalMode::Testing)
+        fx.store.save_verified(
+            image,
+            &fx.goliath,
+            taken(image, OperationalMode::Testing, None),
+        )
     }
 
     fn save_with_no_room_for_the_metadata(
@@ -893,7 +1053,7 @@ mod save_tests {
         fx.store.save_with(
             image,
             &fx.goliath,
-            (None, OperationalMode::Production),
+            taken(image, OperationalMode::Production, None),
             &Files {
                 write: &no_room_for_the_metadata,
                 ..Files::committed()
@@ -934,8 +1094,7 @@ mod save_tests {
         fx.store.save_verified(
             image,
             &fx.goliath,
-            Some("digest".into()),
-            OperationalMode::Production,
+            taken(image, OperationalMode::Production, Some("digest")),
         )
     }
 
@@ -1175,11 +1334,12 @@ mod save_tests {
     }
 
     /// Puts `bytes` in the store by hand as an image of the kind `header`, in its own
-    /// place, under metadata that describes those bytes truly.
+    /// place, under metadata that hashes to those bytes and lists `tables`.
     fn placed_by_hand(
         fx: &Fixture,
         bytes: &[u8],
         header: BackupHeader,
+        tables: &[TableDigest],
     ) -> Result<BackupMeta, TestError> {
         let sha256 = hex::encode(Sha256::digest(bytes));
         let id: String = sha256.chars().take(ID_HEX_DIGITS).collect();
@@ -1192,7 +1352,8 @@ mod save_tests {
             caller_id_digest: Some("digest".into()),
             operational_mode: Some(OperationalMode::Production),
             header,
-            tables: Vec::new(),
+            tables: tables.to_vec(),
+            line: None,
         };
         std::fs::write(&meta.path, bytes)?;
         rewritten(fx, &meta)?;
@@ -1206,7 +1367,7 @@ mod save_tests {
 
         for image in every_kind_of_image()? {
             let fx = fixture()?;
-            let of_its_own_kind = placed_by_hand(&fx, &image.bytes, image.header)?;
+            let of_its_own_kind = placed_by_hand(&fx, &image.bytes, image.header, &image.tables)?;
             assert_eq!(
                 fx.store.image_of(&of_its_own_kind),
                 Ok(image.bytes.clone()),
@@ -1218,7 +1379,7 @@ mod save_tests {
             let fx = fixture()?;
             let whole = image.bytes.as_slice();
             let (_, cut) = whole.split_last().ok_or("an empty image")?;
-            let cut_and_described_truly = placed_by_hand(&fx, cut, image.header)?;
+            let cut_and_described_truly = placed_by_hand(&fx, cut, image.header, &image.tables)?;
             assert_eq!(
                 fx.store.image_of(&cut_and_described_truly),
                 Err(NotCounted::ImageTooShort),
@@ -1230,7 +1391,8 @@ mod save_tests {
 
         for header in [BackupHeader::Simulator, BackupHeader::Unit] {
             let fx = fixture()?;
-            let wire_bytes_called_a_dbh = placed_by_hand(&fx, &headerless.bytes, header)?;
+            let wire_bytes_called_a_dbh =
+                placed_by_hand(&fx, &headerless.bytes, header, &headerless.tables)?;
             assert_eq!(
                 wire_bytes_called_a_dbh.path.extension(),
                 Some(std::ffi::OsStr::new(DBH_EXTENSION))
@@ -1258,8 +1420,12 @@ mod save_tests {
         }
 
         let fx = fixture()?;
-        let dbh_bytes_called_a_wire =
-            placed_by_hand(&fx, &with_a_header.bytes, BackupHeader::None)?;
+        let dbh_bytes_called_a_wire = placed_by_hand(
+            &fx,
+            &with_a_header.bytes,
+            BackupHeader::None,
+            &with_a_header.tables,
+        )?;
         assert_eq!(
             fx.store.image_of(&dbh_bytes_called_a_wire),
             Err(NotCounted::ImageTooLong)
@@ -1446,6 +1612,265 @@ mod save_tests {
             assert!(log.contains(&expected), "{expected:?} is not in:\n{log}");
             std::fs::remove_file(&a_copy)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_line_of_a_transport_is_the_line_a_backup_records() {
+        assert_eq!(BackupLine::from(TransportKind::Sim), BackupLine::Simulator);
+        assert_eq!(BackupLine::from(TransportKind::Serial), BackupLine::Serial);
+    }
+
+    #[test]
+    fn a_saved_backup_records_the_line_it_was_taken_on() -> TestResult {
+        for line in [BackupLine::Simulator, BackupLine::Serial] {
+            for image in every_kind_of_image()? {
+                let fx = fixture()?;
+                let saved = fx.store.save_verified(
+                    &image,
+                    &fx.goliath,
+                    Taken {
+                        line,
+                        operational_mode: OperationalMode::Testing,
+                        caller_id_digest: None,
+                    },
+                )?;
+                assert_eq!(saved.line, Some(line));
+                assert_eq!(saved.taken_on(), line);
+                let [read_back] = fx.store.list()?.try_into().map_err(|_| "not one backup")?;
+                assert_eq!(read_back, saved);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_from_before_the_line_was_recorded_says_it_through_its_header() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save(&fx, &image)?;
+        for (header, line) in [
+            (BackupHeader::Simulator, BackupLine::Simulator),
+            (BackupHeader::None, BackupLine::Serial),
+            (BackupHeader::Unit, BackupLine::Serial),
+        ] {
+            let older = BackupMeta {
+                header,
+                line: None,
+                ..saved.clone()
+            };
+            assert_eq!(older.taken_on(), line, "{header:?}");
+            for recorded in [BackupLine::Simulator, BackupLine::Serial] {
+                let newer = BackupMeta {
+                    line: Some(recorded),
+                    ..older.clone()
+                };
+                assert_eq!(
+                    newer.taken_on(),
+                    recorded,
+                    "{header:?}: the recorded line is the line, whatever the header"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_line_is_written_in_words_and_metadata_without_one_still_reads() -> TestResult {
+        let fx = fixture()?;
+        let [image, headerless] = images()?;
+        for (image, word) in [(&image, "simulator"), (&headerless, "serial")] {
+            let saved = save(&fx, image)?;
+            let written: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(meta_path_of(&fx, &saved))?)?;
+            assert_eq!(written["line"], word);
+
+            let mut without = written.clone();
+            without
+                .as_object_mut()
+                .ok_or("metadata is not an object")?
+                .remove("line");
+            let older: BackupMeta = serde_json::from_value(without)?;
+            assert_eq!(older.line, None);
+            assert_eq!(older.taken_on(), saved.taken_on());
+        }
+        Ok(())
+    }
+
+    fn with_the_first_table_listed_wrongly(saved: &BackupMeta) -> Result<BackupMeta, TestError> {
+        let mut tables = saved.tables.clone();
+        let first = tables.first_mut().ok_or("no tables listed")?;
+        first.sha256 = "0".repeat(first.sha256.len());
+        Ok(BackupMeta {
+            tables,
+            ..saved.clone()
+        })
+    }
+
+    #[test]
+    fn a_backup_counts_only_if_its_image_holds_the_tables_its_metadata_lists() -> TestResult {
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let saved = save_for_production(&fx, &image)?;
+            assert_eq!(saved.tables.len(), 75);
+            let listed_wrongly = with_the_first_table_listed_wrongly(&saved)?;
+            assert_eq!(listed_wrongly.sha256, saved.sha256);
+            assert_eq!(
+                fx.store.image_of(&listed_wrongly),
+                Err(NotCounted::NotItsTables)
+            );
+
+            std::fs::write(
+                meta_path_of(&fx, &saved),
+                serde_json::to_vec_pretty(&listed_wrongly)?,
+            )?;
+            nothing_counts(&fx)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_image_that_does_not_decode_is_told_apart_from_one_with_other_tables() -> TestResult {
+        let [with_a_header, headerless] = images()?;
+
+        let (first, rest) = headerless.bytes.split_first().ok_or("an empty image")?;
+        let wire_with_another_first_byte = [[!first].as_slice(), rest].concat();
+        assert!(wire_image::decode(&wire_with_another_first_byte).is_err());
+        let fx = fixture()?;
+        let placed = placed_by_hand(
+            &fx,
+            &wire_with_another_first_byte,
+            BackupHeader::None,
+            &headerless.tables,
+        )?;
+        assert_eq!(
+            fx.store.image_of(&placed),
+            Err(NotCounted::ImageUndecodable)
+        );
+        nothing_counts(&fx)?;
+
+        let (last, rest) = with_a_header.bytes.split_last().ok_or("an empty image")?;
+        let dbh_with_its_second_half_written_on = [rest, [!last].as_slice()].concat();
+        assert!(matches!(
+            dbh_image::tables(&dbh_with_its_second_half_written_on),
+            Err(dbh_image::DbhImageError::SecondHalfNotBlank { .. })
+        ));
+        for header in [BackupHeader::Simulator, BackupHeader::Unit] {
+            let fx = fixture()?;
+            let placed = placed_by_hand(
+                &fx,
+                &dbh_with_its_second_half_written_on,
+                header,
+                &with_a_header.tables,
+            )?;
+            assert_eq!(
+                fx.store.image_of(&placed),
+                Err(NotCounted::ImageUndecodable),
+                "{header:?}"
+            );
+            nothing_counts(&fx)?;
+        }
+
+        let fx = fixture()?;
+        let saved = save_for_production(&fx, &headerless)?;
+        let listed_wrongly = with_the_first_table_listed_wrongly(&saved)?;
+        assert_eq!(
+            fx.store.image_of(&listed_wrongly),
+            Err(NotCounted::NotItsTables),
+            "an image that decodes and holds other tables is the other reason"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_dbh_from_before_tables_were_listed_counts_on_its_length_alone() -> TestResult {
+        let fx = fixture()?;
+        let [image, headerless] = images()?;
+        let saved = save_for_production(&fx, &image)?;
+        assert_eq!(saved.line, Some(BackupLine::Simulator));
+        let from_before = BackupMeta {
+            tables: Vec::new(),
+            line: None,
+            ..saved.clone()
+        };
+        assert_eq!(fx.store.image_of(&from_before), Ok(image.bytes.clone()));
+
+        for named in [BackupLine::Serial, BackupLine::Simulator] {
+            let fx = fixture()?;
+            let lists_none_and_records_a_line = BackupMeta {
+                tables: Vec::new(),
+                line: Some(named),
+                ..save_for_production(&fx, &image)?
+            };
+            rewritten(&fx, &lists_none_and_records_a_line)?;
+            assert_eq!(
+                fx.store.image_of(&lists_none_and_records_a_line),
+                Err(NotCounted::NotItsTables),
+                "{named:?}: the line was recorded only after tables were listed, so this is \
+                 not metadata from before, and it is not let off"
+            );
+            nothing_counts(&fx)?;
+        }
+
+        let wire = save_for_production(&fx, &headerless)?;
+        let a_wire_that_lists_none = BackupMeta {
+            tables: Vec::new(),
+            ..wire
+        };
+        assert_eq!(
+            fx.store.image_of(&a_wire_that_lists_none),
+            Err(NotCounted::NotItsTables),
+            "a wire image was never saved without its tables listed"
+        );
+
+        let fx = fixture()?;
+        let units = save_for_production(&fx, &image_with_the_units_own_header()?)?;
+        assert_eq!(units.header, BackupHeader::Unit);
+        let a_units_dbh_that_lists_none = BackupMeta {
+            tables: Vec::new(),
+            line: None,
+            ..units
+        };
+        assert_eq!(a_units_dbh_that_lists_none.taken_on(), BackupLine::Serial);
+        rewritten(&fx, &a_units_dbh_that_lists_none)?;
+        assert_eq!(
+            fx.store.image_of(&a_units_dbh_that_lists_none),
+            Err(NotCounted::NotItsTables),
+            "no .dbh with a unit's header was ever saved without its tables listed"
+        );
+        nothing_counts(&fx)?;
+
+        let fx = fixture()?;
+        let units_image = image_with_the_units_own_header()?;
+        let written_on = last_byte_changed(&units_image.bytes)?;
+        assert!(dbh_image::tables(&written_on).is_err());
+        let recorded_on_the_serial_line = BackupMeta {
+            line: Some(BackupLine::Serial),
+            ..placed_by_hand(&fx, &written_on, BackupHeader::Unit, &[])?
+        };
+        rewritten(&fx, &recorded_on_the_serial_line)?;
+        assert_eq!(
+            fx.store.image_of(&recorded_on_the_serial_line),
+            Err(NotCounted::ImageUndecodable),
+            "a unit's .dbh that lists none is decoded like any other, whatever line it records"
+        );
+        nothing_counts(&fx)?;
+
+        let fx = fixture()?;
+        let simulators = save_for_production(&fx, &image)?;
+        let the_simulators_dbh_that_lists_none = BackupMeta {
+            tables: Vec::new(),
+            line: None,
+            ..simulators
+        };
+        rewritten(&fx, &the_simulators_dbh_that_lists_none)?;
+        assert_eq!(
+            fx.store.list()?,
+            vec![the_simulators_dbh_that_lists_none],
+            "through the listing too, the simulator's own counts"
+        );
+        fx.store
+            .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Sim)?;
         Ok(())
     }
 
@@ -1664,7 +2089,7 @@ mod save_tests {
             let failed = fx.store.save_with(
                 &image,
                 &fx.goliath,
-                (Some("digest".into()), OperationalMode::Production),
+                taken(&image, OperationalMode::Production, Some("digest")),
                 &Files {
                     write: &the_metadata_lands_but_is_not_durable,
                     remove_committed: &removed_but_not_for_good,
@@ -1693,7 +2118,7 @@ mod save_tests {
             fx.store.save_with(
                 &image,
                 &fx.goliath,
-                (None, OperationalMode::Testing),
+                taken(&image, OperationalMode::Testing, None),
                 &Files {
                     write: &the_metadata_lands_but_is_not_durable,
                     remove_committed: &removed_but_not_for_good,
@@ -1741,7 +2166,7 @@ mod save_tests {
             let failed = fx.store.save_with(
                 &image,
                 &fx.goliath,
-                (None, OperationalMode::Testing),
+                taken(&image, OperationalMode::Testing, None),
                 &Files {
                     write: &the_metadata_lands_but_is_not_durable,
                     remove_committed: &watched,
@@ -1829,8 +2254,7 @@ mod save_tests {
         let second = fx.store.save_verified(
             &image,
             &fx.goliath,
-            Some("digest".into()),
-            OperationalMode::Production,
+            taken(&image, OperationalMode::Production, Some("digest")),
         )?;
         assert_eq!(second.id, first.id);
         assert!(second.created_at_ms > first.created_at_ms);

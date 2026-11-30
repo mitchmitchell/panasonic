@@ -1,6 +1,6 @@
 use crate::apply::{lock_on_apply_failure, run_apply};
 use crate::approval::ApprovalBook;
-use crate::backup::{image_from_wire, BackupMeta, BackupStore, HeaderTail};
+use crate::backup::{image_from_wire, BackupMeta, BackupStore, HeaderTail, Taken};
 use crate::config::Config;
 use crate::gates::{prod_write_gate, GateState, ProdWriteGate};
 use crate::journal::{Journal, JournalEntry};
@@ -354,9 +354,15 @@ fn commit_backup(
     let digest = crate::transition::caller_id_wire_digest(wire)
         .map(Some)
         .map_err(|e| ("backup", e.to_string()))?;
-    let saved = ctx
-        .backups
-        .save_verified(&image, &ctx.goliath, digest, operational_mode);
+    let saved = ctx.backups.save_verified(
+        &image,
+        &ctx.goliath,
+        Taken {
+            line: ctx.config.transport.into(),
+            operational_mode,
+            caller_id_digest: digest,
+        },
+    );
     crate::discard::remove_leftover_best_effort(temp);
     saved.map_err(|e| ("backup", e.to_string()))
 }
@@ -833,7 +839,7 @@ mod backup_job_tests {
     #[tokio::test]
     async fn a_backup_taken_on_the_simulator_is_the_simulators_whatever_header_is_in_the_store(
     ) -> TestResult {
-        use crate::backup::{image_from_wire, HeaderSource, HeaderTail};
+        use crate::backup::{image_from_wire, HeaderSource, HeaderTail, Taken};
         use crate::config::TransportKind;
         use crate::dbh::{copy_header_tail_from_dbh, HEADER_TAIL_LEN};
 
@@ -846,8 +852,11 @@ mod backup_job_tests {
         let from_the_unit = ctx.backups.save_verified(
             &image_from_wire(&synthetic_db(), Some(&units_own))?,
             &ctx.goliath,
-            None,
-            OperationalMode::Testing,
+            Taken {
+                line: crate::backup::BackupLine::Serial,
+                operational_mode: OperationalMode::Testing,
+                caller_id_digest: None,
+            },
         )?;
         assert_eq!(from_the_unit.header, BackupHeader::Unit);
 
@@ -1070,7 +1079,8 @@ mod backup_job_tests {
     #[cfg(target_os = "linux")]
     mod on_the_serial_transport {
         use super::{ctx, files, only_backup, partials, TestError, TestResult};
-        use crate::backup::{table_manifest, BackupHeader, WIRE_EXTENSION};
+        use crate::backup::{table_manifest, BackupHeader, BackupLine, BackupMeta, WIRE_EXTENSION};
+        use crate::config::TransportKind;
         use crate::worker::{run_backup, JobOutcome, WorkerCtx};
         use kxprov_api::OperationalMode;
         use kxtd1232_sim::{synthetic_db, SimPbx};
@@ -1178,13 +1188,17 @@ mod backup_job_tests {
                 Some(WIRE_EXTENSION)
             );
             assert_eq!(newest.tables, table_manifest(&synthetic_db())?);
-            for profile in [kxprov_api::Profile::Prod, kxprov_api::Profile::Sim] {
-                assert!(matches!(
-                    ctx.backups
-                        .require_backup_for_write(profile, crate::config::TransportKind::Serial),
-                    Err(crate::backup::BackupError::NoUnitHeader)
-                ));
+            let lines: Vec<BackupLine> = listed.iter().map(BackupMeta::taken_on).collect();
+            assert_eq!(lines, [BackupLine::Serial, BackupLine::Simulator]);
+            assert!(listed.iter().all(|meta| meta.line.is_some()));
+            for line in [TransportKind::Serial, TransportKind::Sim] {
+                ctx.backups
+                    .require_backup_for_write(kxprov_api::Profile::Prod, line)?;
             }
+            assert!(matches!(
+                ctx.backups.header_tail_from_backup(TransportKind::Serial),
+                Err(crate::backup::BackupError::NoUnitHeader)
+            ));
             Ok(())
         }
 
@@ -1222,13 +1236,19 @@ mod backup_job_tests {
                 ctx.backups.latest_prod_caller_id_digest(),
                 Some(crate::transition::caller_id_wire_digest(&synthetic_db())?)
             );
-            assert!(ctx
+            assert_eq!(meta.line, Some(BackupLine::Serial));
+            ctx.backups
+                .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Serial)?;
+            let for_the_simulator = ctx
                 .backups
-                .require_backup_for_write(
-                    kxprov_api::Profile::Prod,
-                    crate::config::TransportKind::Serial,
-                )
-                .is_err());
+                .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Sim);
+            assert!(
+                matches!(
+                    for_the_simulator,
+                    Err(crate::backup::BackupError::NoSimulatorBackup)
+                ),
+                "{for_the_simulator:?}"
+            );
             Ok(())
         }
     }

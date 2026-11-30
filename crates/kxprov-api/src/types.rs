@@ -158,8 +158,9 @@ pub struct BackupInfo {
     pub bytes: u64,
     pub sha256: String,
     pub goliath: GoliathCopyStatus,
-    /// False for a headerless backup: raw tables with no `.DBH` header. Writes refuse
-    /// to use one. Absent in older replies, where every backup had a header.
+    /// False for a headerless backup: raw tables with no `.DBH` header. Whether a backup
+    /// stands for a write does not depend on it. Absent in older replies, where every
+    /// backup had a header.
     #[serde(default = "backup_has_header")]
     pub has_header: bool,
 }

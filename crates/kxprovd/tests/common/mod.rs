@@ -86,9 +86,9 @@ pub fn init_test_daemon_local_readonly(
 }
 
 /// A stand-in backup the daemon counts: a whole `.dbh` image of the simulator's
-/// synthetic tables under a header tail of `tail_fill`, and metadata whose hash and id
-/// are that image's own. Two stand-ins with different fills are two backups. It stands
-/// in only for when it was taken, in which mode, and with which caller-ID digest.
+/// synthetic tables under a header tail of `tail_fill`, and metadata that describes it
+/// truly. Two stand-ins with different fills are two backups. It stands in only for
+/// when it was taken, in which mode, and with which caller-ID digest.
 fn write_stand_in_backup(
     backups_dir: &Path,
     tail_fill: u8,
@@ -96,16 +96,14 @@ fn write_stand_in_backup(
     digest: &str,
     operational_mode: OperationalMode,
 ) {
-    use kxprovd::backup::{image_from_wire, BackupMeta, HeaderSource, HeaderTail};
+    use kxprovd::backup::{image_from_wire, BackupLine, BackupMeta, HeaderSource, HeaderTail};
     use sha2::{Digest, Sha256};
     let tail = HeaderTail {
         bytes: [tail_fill; kxprovd::dbh::HEADER_TAIL_LEN],
         source: HeaderSource::Simulator,
     };
-    let image = image_from_wire(&kxtd1232_sim::synthetic_db(), Some(&tail))
-        .unwrap()
-        .bytes;
-    let sha256 = hex::encode(Sha256::digest(&image));
+    let image = image_from_wire(&kxtd1232_sim::synthetic_db(), Some(&tail)).unwrap();
+    let sha256 = hex::encode(Sha256::digest(&image.bytes));
     let id: String = sha256
         .chars()
         .take(kxprov_api::BACKUP_ID_HEX_DIGITS)
@@ -113,20 +111,21 @@ fn write_stand_in_backup(
     let meta = BackupMeta {
         id: id.clone(),
         created_at_ms,
-        bytes: image.len() as u64,
+        bytes: image.bytes.len() as u64,
         sha256,
         path: backups_dir.join(format!("{id}.dbh")),
         caller_id_digest: Some(digest.into()),
         operational_mode: Some(operational_mode),
-        header: kxprovd::backup::BackupHeader::Simulator,
-        tables: Vec::new(),
+        header: image.header,
+        tables: image.tables,
+        line: Some(BackupLine::Simulator),
     };
     std::fs::write(
         backups_dir.join(format!("{id}.meta")),
         serde_json::to_vec_pretty(&meta).unwrap(),
     )
     .unwrap();
-    kxprovd::test_util::write_bytes_best_effort(&meta.path, image);
+    kxprovd::test_util::write_bytes_best_effort(&meta.path, image.bytes);
 }
 
 pub fn write_testing_mode_backup_meta(backups_dir: &Path, digest: &str) {
