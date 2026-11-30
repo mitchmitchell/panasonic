@@ -1,11 +1,14 @@
+use crate::atomic_write::Removal;
 use crate::config::TransportKind;
 use crate::dbh::{self, parse_size, HEADER_TAIL_LEN};
 use crate::goliath::GoliathQueue;
 use crate::time::now_ms;
 use crate::transport::AnyTransport;
+use kxprov_api::bounded_read::{read_regular_file, ReadRefused};
 use kxprov_api::DEFAULT_BACKUP_KEEP;
 use kxprov_api::{GoliathCopyStatus, OperationalMode, Profile};
 use kxtd1232::attempts::{read_tables, AttemptRecord, Disposition, ReadFailure};
+use kxtd1232::dbh_image;
 use kxtd1232::tables::TABLES;
 use kxtd1232::wire_image::{self, full_table, TableImageError, WireImageError};
 use kxtd1232::Client;
@@ -142,6 +145,74 @@ pub struct BackupMeta {
     pub tables: Vec<TableDigest>,
 }
 
+/// Why metadata in the backup directory does not stand for a backup. A backup counts
+/// only while its image is at the path its metadata records and is still the image that
+/// was saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+enum NotCounted {
+    #[error("its id is not the start of its own hash")]
+    NotItsId,
+    #[error("its image is not there")]
+    ImageMissing,
+    #[error("its image is not a regular file")]
+    ImageNotAFile,
+    #[error("its image is longer than any backup of its kind")]
+    ImageTooLong,
+    #[error("its image cannot be read")]
+    ImageUnreadable,
+    #[error("its image is not the one that was saved")]
+    ImageChanged,
+}
+
+impl From<ReadRefused> for NotCounted {
+    fn from(refused: ReadRefused) -> Self {
+        match refused {
+            ReadRefused::TargetGone => Self::ImageMissing,
+            ReadRefused::Unreadable(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Self::ImageMissing
+            }
+            ReadRefused::NotAFile => Self::ImageNotAFile,
+            ReadRefused::TooLong { .. } => Self::ImageTooLong,
+            ReadRefused::Unreadable(_) => Self::ImageUnreadable,
+            not_yet_known => {
+                tracing::warn!(
+                    reason = %not_yet_known,
+                    "a backup image was refused for a reason this version does not know"
+                );
+                Self::ImageUnreadable
+            }
+        }
+    }
+}
+
+/// The most that is read of a backup's metadata file. Metadata is a few kilobytes.
+const META_LIMIT: usize = 1 << 20;
+
+/// The length of an image of this kind. No image is read past it.
+fn image_len(header: BackupHeader) -> usize {
+    match header {
+        BackupHeader::Simulator | BackupHeader::Unit => dbh_image::file_len(),
+        BackupHeader::None => wire_image::encoded_len(),
+    }
+}
+
+impl BackupMeta {
+    /// The image this metadata records, read from its path: the bytes that were saved,
+    /// or why the metadata does not stand for a backup any more. The id has to be the
+    /// start of the recorded hash, and the file has to hash to it.
+    fn image(&self) -> Result<Vec<u8>, NotCounted> {
+        if self.id.len() != ID_HEX_DIGITS || !self.sha256.starts_with(&self.id) {
+            return Err(NotCounted::NotItsId);
+        }
+        let bytes = read_regular_file(&self.path, image_len(self.header))?;
+        if hex::encode(Sha256::digest(&bytes)) == self.sha256 {
+            Ok(bytes)
+        } else {
+            Err(NotCounted::ImageChanged)
+        }
+    }
+}
+
 /// The bytes of a backup about to be saved, with what describes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupImage {
@@ -264,6 +335,29 @@ pub fn wait_between_attempts(ms: u64) {
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
+/// How a save writes its files and takes them back. The store passes
+/// [`Files::committed`]; a test passes one whose writes or directory syncs fail.
+struct Files<'a> {
+    write: &'a dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+    remove_committed: &'a dyn Fn(&Path) -> Removal,
+}
+
+impl Files<'static> {
+    fn committed() -> Self {
+        Self {
+            write: &crate::atomic_write::write_committed,
+            remove_committed: &crate::atomic_write::remove_committed,
+        }
+    }
+}
+
+/// The backup a save is writing: its id, and where its image and its metadata go.
+struct Saving<'a> {
+    id: &'a str,
+    path: &'a Path,
+    meta_path: &'a Path,
+}
+
 pub struct BackupStore {
     dir: PathBuf,
 }
@@ -274,34 +368,79 @@ impl BackupStore {
         Ok(Self { dir })
     }
 
+    /// The backups that count, newest first: metadata that can be read and whose image
+    /// is at its path and is still the image that was saved. Metadata that does not
+    /// count is logged with its name and the reason, and left where it is. Only a
+    /// directory that cannot be listed is an error.
     pub fn list(&self) -> Result<Vec<BackupMeta>, std::io::Error> {
+        Ok(self.counted()?.into_iter().map(|(meta, _)| meta).collect())
+    }
+
+    /// The backups that count, newest first, each with its image as it was read and
+    /// checked. A caller that needs the image uses these bytes and does not read the
+    /// file again.
+    fn counted(&self) -> Result<Vec<(BackupMeta, Vec<u8>)>, std::io::Error> {
         let mut out = Vec::new();
         for ent in std::fs::read_dir(&self.dir)? {
-            let ent = ent?;
-            let path = ent.path();
+            let path = ent?.path();
             if path.extension().is_some_and(|e| e == "meta") {
-                let data = std::fs::read(&path)?;
-                if let Ok(m) = serde_json::from_slice::<BackupMeta>(&data) {
-                    out.push(m);
-                }
+                out.extend(Self::counted_at(&path));
             }
         }
-        out.sort_by_key(|b| std::cmp::Reverse(b.created_at_ms));
+        out.sort_by_key(|(meta, _)| std::cmp::Reverse(meta.created_at_ms));
         Ok(out)
     }
 
-    /// The latest backup whose header may be used on `line`, with whose header it is.
+    /// The backup that the metadata file at `meta_path` stands for, with its image, if
+    /// it counts.
+    fn counted_at(meta_path: &Path) -> Option<(BackupMeta, Vec<u8>)> {
+        let named = meta_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let data = match read_regular_file(meta_path, META_LIMIT) {
+            Ok(data) => data,
+            Err(refused) => {
+                tracing::warn!(
+                    metadata = %named,
+                    reason = %refused,
+                    "backup metadata is skipped: it could not be read"
+                );
+                return None;
+            }
+        };
+        let Ok(meta) = serde_json::from_slice::<BackupMeta>(&data) else {
+            tracing::warn!(metadata = %named, "backup metadata is skipped: it does not parse");
+            return None;
+        };
+        match meta.image() {
+            Ok(image) => Some((meta, image)),
+            Err(why) => {
+                tracing::warn!(
+                    metadata = %named,
+                    backup_id = %meta.id,
+                    reason = %why,
+                    "backup metadata does not count as a backup"
+                );
+                None
+            }
+        }
+    }
+
+    /// The image of the latest backup whose header may be used on `line`, with whose
+    /// header it is.
     fn latest_header_for(
         &self,
         line: TransportKind,
-    ) -> Result<(BackupMeta, HeaderSource), BackupError> {
-        let list = self.list()?;
-        let none_at_all = list.is_empty();
-        let only_the_wrong_header = list.iter().any(|meta| meta.header.is_present());
-        list.into_iter()
-            .find_map(|meta| {
+    ) -> Result<(Vec<u8>, HeaderSource), BackupError> {
+        let counted = self.counted()?;
+        let none_at_all = counted.is_empty();
+        let only_the_wrong_header = counted.iter().any(|(meta, _)| meta.header.is_present());
+        counted
+            .into_iter()
+            .find_map(|(meta, image)| {
                 let source = meta.header.source_on(line)?;
-                Some((meta, source))
+                Some((image, source))
             })
             .ok_or(if none_at_all {
                 BackupError::NoBackupForWrite
@@ -320,10 +459,9 @@ impl BackupStore {
     /// made with the simulator's header on the serial transport, nor one with the unit's
     /// own header on the simulator.
     pub fn header_tail_from_backup(&self, line: TransportKind) -> Result<HeaderTail, BackupError> {
-        let (latest, source) = self.latest_header_for(line)?;
-        let data = std::fs::read(&latest.path)?;
+        let (image, source) = self.latest_header_for(line)?;
         Ok(HeaderTail {
-            bytes: dbh::copy_header_tail_from_dbh(&data)?,
+            bytes: dbh::copy_header_tail_from_dbh(&image)?,
             source,
         })
     }
@@ -463,22 +601,24 @@ impl BackupStore {
     }
 
     /// Takes back what a failed save may have left, when nothing was at the data path
-    /// before it: the metadata first and then the image, so that a backup is never
-    /// listed without its image. A write can fail after its file is already in place
-    /// (the directory sync that follows the rename), so both are removed whichever of
-    /// them failed. If the metadata path cannot be cleared, the image is kept: metadata
-    /// that may still be listed must keep its image. An image that an earlier save
+    /// before it. A write can fail after its file is already in place (the directory
+    /// sync that follows the rename), so both files are taken back whichever of them
+    /// failed. The order is fixed: the metadata is removed, the directory is synced, and
+    /// only then is the image removed. If the metadata cannot be removed, or its removal
+    /// cannot be made to last, the image is kept: metadata that may come back must find
+    /// its image. [`BackupStore::list`] does not count metadata without its image in
+    /// any case; this order means none is left to find. An image that an earlier save
     /// committed is never touched, and neither is its metadata.
-    fn take_back(before: OnDisk, path: &Path, meta_path: &Path) {
+    fn take_back(before: OnDisk, saving: &Saving<'_>, files: &Files<'_>) {
         if before != OnDisk::Nothing {
             return;
         }
-        if crate::atomic_write::remove_if_present(meta_path) {
-            crate::atomic_write::remove_if_present(path);
-        } else {
-            tracing::warn!(
-                "the metadata path of a failed save could not be cleared, so its image is kept"
-            );
+        match (files.remove_committed)(saving.meta_path) {
+            Removal::Gone => crate::discard::remove_leftover_best_effort(saving.path),
+            Removal::MayRemain => tracing::warn!(
+                backup_id = saving.id,
+                "the metadata of a failed save could not be removed for good, so its image is kept"
+            ),
         }
     }
 
@@ -497,7 +637,7 @@ impl BackupStore {
             image,
             goliath,
             (caller_id_digest, operational_mode),
-            &crate::atomic_write::write_committed,
+            &Files::committed(),
         )
     }
 
@@ -506,7 +646,7 @@ impl BackupStore {
         image: &BackupImage,
         goliath: &GoliathQueue,
         (caller_id_digest, operational_mode): (Option<String>, OperationalMode),
-        write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+        files: &Files<'_>,
     ) -> Result<BackupMeta, BackupError> {
         Self::verify(image)?;
         let hash = hex::encode(Sha256::digest(&image.bytes));
@@ -517,10 +657,15 @@ impl BackupStore {
         };
         let path = self.dir.join(format!("{id}.{extension}"));
         let meta_path = self.dir.join(format!("{id}.meta"));
+        let saving = Saving {
+            id: &id,
+            path: &path,
+            meta_path: &meta_path,
+        };
         let before = Self::on_disk(&path, &hash, &id)?;
         if before != OnDisk::ThisImage {
-            if let Err(e) = write(&path, &image.bytes) {
-                Self::take_back(before, &path, &meta_path);
+            if let Err(e) = (files.write)(&path, &image.bytes) {
+                Self::take_back(before, &saving, files);
                 return Err(e.into());
             }
         }
@@ -537,9 +682,9 @@ impl BackupStore {
         };
         let saved = serde_json::to_vec_pretty(&meta)
             .map_err(BackupError::from)
-            .and_then(|json| Ok(write(&meta_path, &json)?));
+            .and_then(|json| Ok((files.write)(&meta_path, &json)?));
         if let Err(e) = saved {
-            Self::take_back(before, &path, &meta_path);
+            Self::take_back(before, &saving, files);
             return Err(e);
         }
         goliath.enqueue_copy(&meta);
@@ -571,9 +716,10 @@ pub fn goliath_status(meta: &BackupMeta, goliath: &GoliathQueue) -> GoliathCopyS
 #[cfg(all(test, feature = "inprocess-sim"))]
 mod save_tests {
     use super::{
-        image_from_wire, BackupError, BackupImage, BackupMeta, BackupStore, HeaderSource,
-        HeaderTail, OnDisk, ID_HEX_DIGITS,
+        image_from_wire, BackupError, BackupImage, BackupMeta, BackupStore, Files, HeaderSource,
+        HeaderTail, NotCounted, OnDisk, ID_HEX_DIGITS,
     };
+    use crate::atomic_write::Removal;
     use crate::config::TransportKind;
     use crate::dbh::HEADER_TAIL_LEN;
     use crate::goliath::GoliathQueue;
@@ -666,7 +812,10 @@ mod save_tests {
             image,
             &fx.goliath,
             (Some("digest".into()), OperationalMode::Production),
-            write,
+            &Files {
+                write,
+                ..Files::committed()
+            },
         )
     }
 
@@ -683,12 +832,14 @@ mod save_tests {
             image,
             &fx.goliath,
             (None, OperationalMode::Production),
-            &no_room_for_the_metadata,
+            &Files {
+                write: &no_room_for_the_metadata,
+                ..Files::committed()
+            },
         )
     }
 
-    fn nothing_is_left_or_listed(fx: &Fixture) -> TestResult {
-        assert_eq!(std::fs::read_dir(fx.store.dir())?.count(), 0);
+    fn nothing_counts(fx: &Fixture) -> TestResult {
         assert!(fx.store.list()?.is_empty());
         assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
         for line in [TransportKind::Sim, TransportKind::Serial] {
@@ -699,8 +850,46 @@ mod save_tests {
                 matches!(gate, Err(BackupError::NoBackupForWrite)),
                 "{line:?}: {gate:?}"
             );
+            let tail = fx.store.header_tail_from_backup(line);
+            assert!(
+                matches!(tail, Err(BackupError::NoBackupForWrite)),
+                "{line:?}: {tail:?}"
+            );
         }
         Ok(())
+    }
+
+    fn nothing_is_left_or_listed(fx: &Fixture) -> TestResult {
+        assert_eq!(std::fs::read_dir(fx.store.dir())?.count(), 0);
+        nothing_counts(fx)
+    }
+
+    fn meta_path_of(fx: &Fixture, saved: &BackupMeta) -> std::path::PathBuf {
+        fx.store.dir().join(format!("{}.meta", saved.id))
+    }
+
+    fn save_for_production(fx: &Fixture, image: &BackupImage) -> Result<BackupMeta, BackupError> {
+        fx.store.save_verified(
+            image,
+            &fx.goliath,
+            Some("digest".into()),
+            OperationalMode::Production,
+        )
+    }
+
+    fn every_kind_of_image() -> Result<[BackupImage; 3], TestError> {
+        let [made_on_the_simulator, headerless] = images()?;
+        Ok([
+            made_on_the_simulator,
+            headerless,
+            image_with_the_units_own_header()?,
+        ])
+    }
+
+    fn last_byte_changed(bytes: &[u8]) -> Result<Vec<u8>, TestError> {
+        let mut changed = bytes.to_vec();
+        *changed.last_mut().ok_or("an empty image")? ^= 0x01;
+        Ok(changed)
     }
 
     #[test]
@@ -758,10 +947,442 @@ mod save_tests {
         let [image, _headerless] = images()?;
         let saved = save(&fx, &image)?;
         std::fs::remove_file(&saved.path)?;
-        assert_eq!(fx.store.list()?.len(), 1, "listed, with no image behind it");
+        assert!(
+            fx.store.list()?.is_empty(),
+            "metadata with no image behind it is not listed"
+        );
+        assert!(meta_path_of(&fx, &saved).exists());
 
         assert!(save_through(&fx, &image, &the_image_lands_but_is_not_durable).is_err());
         nothing_is_left_or_listed(&fx)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_counts_while_its_image_is_the_one_that_was_saved() -> TestResult {
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let saved = save_for_production(&fx, &image)?;
+            assert_eq!(saved.image(), Ok(image.bytes.clone()));
+            assert_eq!(fx.store.list()?, vec![saved]);
+            assert_eq!(
+                fx.store.latest_prod_caller_id_digest(),
+                Some("digest".to_string())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_whose_image_is_gone_counts_for_nothing() -> TestResult {
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let saved = save_for_production(&fx, &image)?;
+            std::fs::remove_file(&saved.path)?;
+            assert_eq!(saved.image(), Err(NotCounted::ImageMissing));
+            nothing_counts(&fx)?;
+            assert!(
+                meta_path_of(&fx, &saved).exists(),
+                "metadata that does not count is left where it is"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_whose_image_was_changed_counts_for_nothing() -> TestResult {
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let saved = save_for_production(&fx, &image)?;
+            std::fs::write(&saved.path, last_byte_changed(&image.bytes)?)?;
+            assert_eq!(saved.image(), Err(NotCounted::ImageChanged));
+            nothing_counts(&fx)?;
+
+            std::fs::write(&saved.path, &image.bytes)?;
+            assert_eq!(
+                fx.store.list()?,
+                vec![saved],
+                "and counts again once it is back"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_at_the_image_path_says_why_a_backup_does_not_count() -> TestResult {
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let saved = save_for_production(&fx, &image)?;
+            let whole = image.bytes.as_slice();
+            let cut = whole.get(..whole.len() - 1).ok_or("an empty image")?;
+            let longer = [whole, [0u8].as_slice()].concat();
+
+            std::fs::write(&saved.path, cut)?;
+            assert_eq!(saved.image(), Err(NotCounted::ImageChanged), "cut short");
+            std::fs::write(&saved.path, &longer)?;
+            assert_eq!(
+                saved.image(),
+                Err(NotCounted::ImageTooLong),
+                "one byte more"
+            );
+            std::fs::remove_file(&saved.path)?;
+            assert_eq!(saved.image(), Err(NotCounted::ImageMissing), "removed");
+            std::os::unix::fs::symlink(fx.store.dir().join("nothing-here"), &saved.path)?;
+            assert_eq!(
+                saved.image(),
+                Err(NotCounted::ImageMissing),
+                "a link to nothing"
+            );
+            std::fs::remove_file(&saved.path)?;
+            std::fs::create_dir(&saved.path)?;
+            assert_eq!(saved.image(), Err(NotCounted::ImageNotAFile), "a directory");
+            nothing_counts(&fx)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_image_path_that_cannot_be_looked_at_is_not_a_missing_image() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save_for_production(&fx, &image)?;
+        let under_a_file = BackupMeta {
+            path: saved.path.join("inside"),
+            ..saved
+        };
+        assert_eq!(under_a_file.image(), Err(NotCounted::ImageUnreadable));
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_whose_id_is_not_the_start_of_its_hash_does_not_count() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save_for_production(&fx, &image)?;
+        let one_short: String = saved.sha256.chars().take(ID_HEX_DIGITS - 1).collect();
+        let one_more: String = saved.sha256.chars().take(ID_HEX_DIGITS + 1).collect();
+        let last_digit_changed = format!(
+            "{one_short}{}",
+            if saved.id.ends_with('0') { '1' } else { '0' }
+        );
+        for id in [String::new(), one_short, one_more, last_digit_changed] {
+            let renamed = BackupMeta {
+                id: id.clone(),
+                ..saved.clone()
+            };
+            assert_eq!(renamed.image(), Err(NotCounted::NotItsId), "{id:?}");
+        }
+        let another_hash_with_this_id = BackupMeta {
+            sha256: format!("{}{}", saved.id, "0".repeat(64 - ID_HEX_DIGITS)),
+            ..saved.clone()
+        };
+        assert_ne!(another_hash_with_this_id.sha256, saved.sha256);
+        assert_eq!(
+            another_hash_with_this_id.image(),
+            Err(NotCounted::ImageChanged)
+        );
+        assert_eq!(saved.image(), Ok(image.bytes));
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_backup_that_does_not_count_leaves_the_older_one_in_charge() -> TestResult {
+        const NEWER_TAIL: HeaderTail = HeaderTail {
+            bytes: [0xA5; HEADER_TAIL_LEN],
+            source: HeaderSource::Simulator,
+        };
+        let fx = fixture()?;
+        let [older_image, _headerless] = images()?;
+        let older = save_for_production(&fx, &older_image)?;
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let newer_image = image_from_wire(&synthetic_db(), Some(&NEWER_TAIL))?;
+        let newer = save_for_production(&fx, &newer_image)?;
+        assert_ne!(newer.id, older.id);
+        assert_eq!(
+            fx.store.header_tail_from_backup(TransportKind::Sim)?,
+            NEWER_TAIL
+        );
+
+        std::fs::write(&newer.path, last_byte_changed(&newer_image.bytes)?)?;
+        assert_eq!(fx.store.list()?, vec![older]);
+        assert_eq!(fx.store.header_tail_from_backup(TransportKind::Sim)?, TAIL);
+        fx.store
+            .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Sim)?;
+        Ok(())
+    }
+
+    fn a_fifo_at(path: &Path) -> TestResult {
+        nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU)?;
+        Ok(())
+    }
+
+    const LISTING_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Lists `dir` on another thread. If the listing has not ended by the deadline,
+    /// every FIFO in `fifos` gets a writer so that a listing stuck opening one ends, and
+    /// the test fails.
+    fn listed_within_the_deadline(
+        dir: &Path,
+        fifos: &[std::path::PathBuf],
+    ) -> Result<Vec<BackupMeta>, TestError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let (done, listed) = std::sync::mpsc::channel();
+        let store = BackupStore::new(dir.to_path_buf())?;
+        let listing = std::thread::spawn(move || done.send(store.list()));
+        let outcome = listed.recv_timeout(LISTING_DEADLINE);
+        if outcome.is_err() {
+            for fifo in fifos {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(fifo)?;
+            }
+        }
+        listing
+            .join()
+            .map_err(|_| "the listing thread panicked")?
+            .map_err(|_| "the listing's answer was not taken")?;
+        Ok(outcome.map_err(|_| "the listing did not end: it waited on a FIFO")??)
+    }
+
+    #[test]
+    fn metadata_that_cannot_be_read_or_parsed_is_skipped_and_the_rest_is_listed() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let good = save_for_production(&fx, &image)?;
+        let dir = fx.store.dir();
+        std::fs::write(dir.join("not-json.meta"), b"not json")?;
+        std::fs::create_dir(dir.join("a-directory.meta"))?;
+        std::os::unix::fs::symlink(dir.join("nothing-here"), dir.join("a-link-to-nothing.meta"))?;
+        let fifo = dir.join("a-fifo.meta");
+        a_fifo_at(&fifo)?;
+
+        assert_eq!(listed_within_the_deadline(dir, &[fifo])?, vec![good]);
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_is_read_up_to_its_length_limit_and_not_past_it() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save_for_production(&fx, &image)?;
+        let meta_path = meta_path_of(&fx, &saved);
+        let mut padded = std::fs::read(&meta_path)?;
+        padded.resize(super::META_LIMIT, b' ');
+        std::fs::write(&meta_path, &padded)?;
+        assert_eq!(fx.store.list()?, vec![saved], "at the limit");
+
+        padded.push(b' ');
+        std::fs::write(&meta_path, &padded)?;
+        nothing_counts(&fx)?;
+        Ok(())
+    }
+
+    #[derive(Clone, Default)]
+    struct LogLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `run` logs on this thread, as text without timestamps or colours.
+    fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+        let lines = LogLines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        let ran = tracing::subscriber::with_default(subscriber, run);
+        let text = String::from_utf8_lossy(
+            &lines
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned();
+        (ran, text)
+    }
+
+    #[test]
+    fn metadata_that_does_not_count_is_logged_by_name_with_the_reason_and_no_path() -> TestResult {
+        let fx = fixture()?;
+        let [image, headerless] = images()?;
+        let gone = save_for_production(&fx, &image)?;
+        std::fs::remove_file(&gone.path)?;
+        let changed = save_for_production(&fx, &headerless)?;
+        std::fs::write(&changed.path, last_byte_changed(&headerless.bytes)?)?;
+        let dir = fx.store.dir();
+        std::fs::write(dir.join("not-json.meta"), b"not json")?;
+        std::fs::create_dir(dir.join("a-directory.meta"))?;
+
+        let (listed, log) = logged(|| fx.store.list());
+        assert!(listed?.is_empty());
+        for expected in [
+            format!("backup_id={} reason=its image is not there", gone.id),
+            format!(
+                "backup_id={} reason=its image is not the one that was saved",
+                changed.id
+            ),
+            "backup metadata is skipped: it does not parse metadata=not-json".to_string(),
+            "backup metadata is skipped: it could not be read metadata=a-directory \
+             reason=it is not a regular file"
+                .to_string(),
+        ] {
+            assert!(log.contains(&expected), "{expected:?} is not in:\n{log}");
+        }
+        let host_path = dir.to_string_lossy();
+        assert!(!log.contains(host_path.as_ref()), "{log}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_listing_of_backups_that_all_count_logs_nothing() -> TestResult {
+        let fx = fixture()?;
+        let both = images()?;
+        for image in &both {
+            save_for_production(&fx, image)?;
+        }
+        let (listed, log) = logged(|| fx.store.list());
+        assert_eq!(listed?.len(), both.len());
+        assert_eq!(log, "");
+        Ok(())
+    }
+
+    fn removed_but_not_for_good(path: &Path) -> Removal {
+        match std::fs::remove_file(path) {
+            Ok(()) | Err(_) => Removal::MayRemain,
+        }
+    }
+
+    #[test]
+    fn a_failed_save_keeps_its_image_when_its_metadata_may_come_back() -> TestResult {
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let failed = fx.store.save_with(
+                &image,
+                &fx.goliath,
+                (Some("digest".into()), OperationalMode::Production),
+                &Files {
+                    write: &the_metadata_lands_but_is_not_durable,
+                    remove_committed: &removed_but_not_for_good,
+                },
+            );
+            assert!(matches!(failed, Err(BackupError::Io(_))), "{failed:?}");
+            let mut left = Vec::new();
+            for entry in std::fs::read_dir(fx.store.dir())? {
+                left.push(entry?.path());
+            }
+            let [kept] = left.as_slice() else {
+                return Err(format!("expected only the image, found {}", left.len()).into());
+            };
+            assert!(!is_metadata(kept));
+            assert_eq!(std::fs::read(kept)?, image.bytes);
+            nothing_counts(&fx)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_warning_for_an_image_kept_without_metadata_names_the_backup() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let (failed, log) = logged(|| {
+            fx.store.save_with(
+                &image,
+                &fx.goliath,
+                (None, OperationalMode::Testing),
+                &Files {
+                    write: &the_metadata_lands_but_is_not_durable,
+                    remove_committed: &removed_but_not_for_good,
+                },
+            )
+        });
+        assert!(matches!(failed, Err(BackupError::Io(_))), "{failed:?}");
+        let mut kept = Vec::new();
+        for entry in std::fs::read_dir(fx.store.dir())? {
+            kept.push(entry?.path());
+        }
+        let [image_path] = kept.as_slice() else {
+            return Err(format!("expected only the image, found {}", kept.len()).into());
+        };
+        let id = image_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or("the image has no name")?;
+        assert_eq!(id.len(), ID_HEX_DIGITS);
+        let expected = format!(
+            "the metadata of a failed save could not be removed for good, so its image is kept \
+             backup_id=\"{id}\""
+        );
+        assert!(log.contains(&expected), "{expected:?} is not in:\n{log}");
+        Ok(())
+    }
+
+    #[test]
+    fn taking_a_save_back_removes_the_metadata_for_good_before_the_image() -> TestResult {
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let images_there_when_the_metadata_went = std::cell::Cell::new(None);
+            let dir = fx.store.dir().to_path_buf();
+            let watched = |meta_path: &Path| {
+                let images = std::fs::read_dir(&dir).map_or(0, |entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|entry| !is_metadata(&entry.path()))
+                        .count()
+                });
+                images_there_when_the_metadata_went.set(Some(images));
+                crate::atomic_write::remove_committed(meta_path)
+            };
+            let syncs_before = crate::atomic_write::observed::directory_syncs(&dir);
+            let failed = fx.store.save_with(
+                &image,
+                &fx.goliath,
+                (None, OperationalMode::Testing),
+                &Files {
+                    write: &the_metadata_lands_but_is_not_durable,
+                    remove_committed: &watched,
+                },
+            );
+            assert!(matches!(failed, Err(BackupError::Io(_))), "{failed:?}");
+            assert_eq!(
+                images_there_when_the_metadata_went.get(),
+                Some(1),
+                "the image is still there while the metadata is removed"
+            );
+            assert_eq!(
+                crate::atomic_write::observed::directory_syncs(&dir) - syncs_before,
+                3,
+                "one sync for each of the two writes, and one after the metadata is removed"
+            );
+            nothing_is_left_or_listed(&fx)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_store_takes_a_save_back_with_the_removal_that_syncs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("backup.meta");
+        std::fs::write(&path, b"metadata")?;
+        let before = crate::atomic_write::observed::directory_syncs(dir.path());
+        assert_eq!((Files::committed().remove_committed)(&path), Removal::Gone);
+        assert_eq!(
+            crate::atomic_write::observed::directory_syncs(dir.path()),
+            before + 1
+        );
         Ok(())
     }
 

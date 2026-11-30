@@ -107,7 +107,7 @@ fn fill_or_remove(
     data: &[u8],
 ) -> std::io::Result<()> {
     if let Err(e) = write_durably(&mut file, data) {
-        remove_if_present(at);
+        crate::discard::remove_leftover_best_effort(at);
         return Err(e);
     }
     observed::synced(recorded_as);
@@ -127,7 +127,7 @@ fn replace(
     let file = open_private(&tmp, path)?;
     fill_or_remove(file, &tmp, path, data)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
-        remove_if_present(&tmp);
+        crate::discard::remove_leftover_best_effort(&tmp);
         return Err(e);
     }
     sync_directory_as(dir, need, sync)
@@ -175,22 +175,76 @@ fn create_private_with(path: &Path, data: &[u8], sync: SyncDirectory<'_>) -> std
     let file = open_private(path, path)?;
     fill_or_remove(file, path, path, data)?;
     if let Err(e) = sync_directory_as(dir, DirectorySync::Required, sync) {
-        remove_if_present(path);
+        crate::discard::remove_leftover_best_effort(path);
         return Err(e);
     }
     Ok(())
 }
 
-/// Removes a file that may not be there, and says whether the path is clear now: true
-/// if the file was removed or was never there. Any other failure is logged and gives
-/// false, and whatever is at the path is still there.
-pub fn remove_if_present(path: &Path) -> bool {
+/// What a caller may rely on after asking for a file to be removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "what may be removed next can depend on whether this file is gone"]
+pub enum Removal {
+    /// Nothing is at the path. After [`remove_committed`] that also holds after a crash.
+    Gone,
+    /// The file may be there: it could not be removed, or, after [`remove_committed`],
+    /// its directory could not be synced and a crash may bring it back.
+    MayRemain,
+}
+
+/// What `std::fs::remove_file` left at a path it was asked to clear.
+enum Unlinked {
+    Removed,
+    WasNotThere,
+    StillThere,
+}
+
+fn unlink(path: &Path) -> Unlinked {
     match std::fs::remove_file(path) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(()) => Unlinked::Removed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Unlinked::WasNotThere,
         Err(e) => {
             tracing::warn!(error_kind = ?e.kind(), "a leftover file could not be removed");
-            false
+            Unlinked::StillThere
+        }
+    }
+}
+
+/// Removes a file that may not be there, and says whether the path is clear now:
+/// [`Removal::Gone`] if the file was removed or was never there. Any other failure is
+/// logged and gives [`Removal::MayRemain`], and whatever is at the path is still there.
+pub fn remove_if_present(path: &Path) -> Removal {
+    match unlink(path) {
+        Unlinked::Removed | Unlinked::WasNotThere => Removal::Gone,
+        Unlinked::StillThere => Removal::MayRemain,
+    }
+}
+
+/// Removes a file that may not be there and syncs its directory, so that the file stays
+/// gone after a crash. [`Removal::Gone`] only if the file was removed and the directory
+/// synced, or if the file was never there, which leaves nothing to sync. A removal
+/// whose directory could not be synced gives [`Removal::MayRemain`] although the path
+/// is clear now, and the failed sync is logged.
+pub fn remove_committed(path: &Path) -> Removal {
+    remove_committed_with(path, &sync_directory)
+}
+
+fn remove_committed_with(path: &Path, sync: SyncDirectory<'_>) -> Removal {
+    match unlink(path) {
+        Unlinked::WasNotThere => Removal::Gone,
+        Unlinked::StillThere => Removal::MayRemain,
+        Unlinked::Removed => {
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            match sync_directory_as(dir, DirectorySync::Required, sync) {
+                Ok(()) => Removal::Gone,
+                Err(e) => {
+                    tracing::warn!(
+                        error_kind = ?e.kind(),
+                        "the directory of a removed file could not be synced"
+                    );
+                    Removal::MayRemain
+                }
+            }
         }
     }
 }
@@ -308,8 +362,9 @@ mod tests {
 mod private_file_tests {
     use super::{
         create_private, create_private_with, directory_sync_outcome, fill_or_remove, observed,
-        remove_if_present, write, write_committed, write_committed_with, write_durably, write_with,
-        DirectorySync, Durable, PRIVATE_MODE,
+        remove_committed_with, remove_if_present, sync_directory, write, write_committed,
+        write_committed_with, write_durably, write_with, DirectorySync, Durable, Removal,
+        PRIVATE_MODE,
     };
     use std::os::unix::fs::PermissionsExt;
 
@@ -586,17 +641,64 @@ mod private_file_tests {
             Some(std::io::ErrorKind::AlreadyExists)
         );
         assert_eq!(std::fs::read(&path)?, b"first");
-        assert!(remove_if_present(&path));
-        assert!(
+        assert_eq!(remove_if_present(&path), Removal::Gone);
+        assert_eq!(
             remove_if_present(&path),
+            Removal::Gone,
             "nothing there is also a clear path"
         );
         assert!(!path.exists());
-        assert!(
-            !remove_if_present(dir.path()),
+        assert_eq!(
+            remove_if_present(dir.path()),
+            Removal::MayRemain,
             "a directory is not removed, and the answer says the path is not clear"
         );
         assert!(dir.path().is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn a_committed_removal_syncs_the_directory_the_file_was_in() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("backup.meta");
+        std::fs::write(&path, b"metadata")?;
+        let before = observed::directory_syncs(dir.path());
+        assert_eq!(remove_committed_with(&path, &sync_directory), Removal::Gone);
+        assert!(!path.exists());
+        assert_eq!(observed::directory_syncs(dir.path()), before + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_removal_whose_directory_cannot_be_synced_may_not_last() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("backup.meta");
+        std::fs::write(&path, b"metadata")?;
+        assert_eq!(remove_committed_with(&path, &refused), Removal::MayRemain);
+        assert!(!path.exists(), "the file is removed all the same");
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_was_never_there_is_gone_with_nothing_to_sync() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("backup.meta");
+        assert_eq!(remove_committed_with(&path, &refused), Removal::Gone);
+        Ok(())
+    }
+
+    #[test]
+    fn a_committed_removal_that_removes_nothing_says_so_and_syncs_nothing() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let inside = dir.path().join("not-a-file");
+        std::fs::create_dir(&inside)?;
+        let before = observed::directory_syncs(dir.path());
+        assert_eq!(
+            remove_committed_with(&inside, &sync_directory),
+            Removal::MayRemain
+        );
+        assert!(inside.is_dir());
+        assert_eq!(observed::directory_syncs(dir.path()), before);
         Ok(())
     }
 }

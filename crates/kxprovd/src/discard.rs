@@ -6,6 +6,7 @@ use std::sync::mpsc::SyncSender;
 use tokio::sync::oneshot;
 
 use crate::apply::lock_on_apply_failure;
+use crate::atomic_write::Removal;
 use crate::audit::{AuditEntry, AuditLog};
 use crate::journal::{Journal, JournalEntry};
 use crate::locked::LockedStore;
@@ -101,10 +102,20 @@ pub fn transition_alert_sent_persist_best_effort(path: &Path, bytes: &[u8]) {
     let _ = std::fs::write(path, bytes);
 }
 
-/// Prune keeps the newest backups; missing files are already gone.
-pub fn remove_pruned_backup_pair_best_effort(dbh: &Path, meta: &Path) {
-    let _ = std::fs::remove_file(dbh);
-    let _ = std::fs::remove_file(meta);
+/// Prune keeps the newest backups. The metadata goes first and the image only once the
+/// metadata is gone, so a prune that stops halfway never leaves metadata without its
+/// image. A file that stays is logged by `remove_if_present`, and a pair that is still
+/// listed is tried again by the next prune.
+pub fn remove_pruned_backup_pair_best_effort(image: &Path, meta: &Path) {
+    if crate::atomic_write::remove_if_present(meta) == Removal::Gone {
+        let _ = crate::atomic_write::remove_if_present(image);
+    }
+}
+
+/// The caller has already failed, or already has its answer. A file that could not be
+/// removed is logged by `remove_if_present` and stays where it is; nothing reads it.
+pub fn remove_leftover_best_effort(path: &Path) {
+    let _ = crate::atomic_write::remove_if_present(path);
 }
 
 /// Drop closes the fifo read fd; EINTR/EBADF on close are harmless during probe teardown.
@@ -115,4 +126,47 @@ pub fn close_fifo_read_fd_best_effort(fd: nix::libc::c_int) {
 /// Stale or wrong-build sim marks are removed best-effort during read/clear.
 pub fn remove_stale_sim_mark_best_effort(path: &Path) {
     let _ = std::fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remove_pruned_backup_pair_best_effort;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_pruned_pair_is_removed_whole() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("0123456789abcdef.wire");
+        let meta = dir.path().join("0123456789abcdef.meta");
+        std::fs::write(&image, b"image")?;
+        std::fs::write(&meta, b"metadata")?;
+        remove_pruned_backup_pair_best_effort(&image, &meta);
+        assert!(!image.exists());
+        assert!(!meta.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_pruned_image_stays_while_its_metadata_cannot_be_removed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("0123456789abcdef.wire");
+        let cannot_be_removed = dir.path().join("0123456789abcdef.meta");
+        std::fs::write(&image, b"image")?;
+        std::fs::create_dir(&cannot_be_removed)?;
+        remove_pruned_backup_pair_best_effort(&image, &cannot_be_removed);
+        assert_eq!(std::fs::read(&image)?, b"image");
+        assert!(cannot_be_removed.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn a_pruned_image_goes_when_its_metadata_was_already_gone() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("0123456789abcdef.wire");
+        std::fs::write(&image, b"image")?;
+        remove_pruned_backup_pair_best_effort(&image, &dir.path().join("0123456789abcdef.meta"));
+        assert!(!image.exists());
+        Ok(())
+    }
 }

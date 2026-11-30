@@ -1,6 +1,8 @@
 //! The backup store with headerless wire images next to `.dbh` backups.
 
-use kxprov_api::{DiffHash, OperationalMode, PlanId, Profile, TokenId, DEFAULT_BACKUP_KEEP};
+use kxprov_api::{
+    DiffHash, OperationalMode, PlanId, Profile, TokenId, BACKUP_ID_HEX_DIGITS, DEFAULT_BACKUP_KEEP,
+};
 use kxprovd::apply::{run_apply, ApplyError, ApplyJob};
 use kxprovd::backup::{
     image_from_wire, table_manifest, BackupError, BackupHeader, BackupImage, BackupMeta,
@@ -14,6 +16,7 @@ use kxprovd::transport::{device_arbiter, open};
 use kxtd1232::tables::TABLES;
 use kxtd1232::wire_image;
 use kxtd1232_sim::synthetic_db;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -331,16 +334,18 @@ fn metadata_written_before_the_header_was_recorded_reads_as_the_simulators() -> 
     let fx = fixture()?;
     let tail = simulator_header_tail()?;
     let image = image_from_wire(&synthetic_db(), Some(&tail))?;
-    let path = fx.store.dir().join("old.dbh");
+    let sha256 = hex::encode(Sha256::digest(&image.bytes));
+    let id = sha256.get(..BACKUP_ID_HEX_DIGITS).ok_or("a short hash")?;
+    let path = fx.store.dir().join(format!("{id}.dbh"));
     std::fs::write(&path, &image.bytes)?;
     let old = serde_json::json!({
-        "id": "old",
+        "id": id,
         "created_at_ms": 1,
         "bytes": image.bytes.len(),
-        "sha256": "0".repeat(64),
+        "sha256": sha256,
         "path": path,
     });
-    std::fs::write(fx.store.dir().join("old.meta"), old.to_string())?;
+    std::fs::write(fx.store.dir().join(format!("{id}.meta")), old.to_string())?;
 
     let listed = fx.store.list()?;
     let [meta] = listed.as_slice() else {
@@ -360,6 +365,79 @@ fn metadata_written_before_the_header_was_recorded_reads_as_the_simulators() -> 
             .require_backup_for_write(Profile::Prod, TransportKind::Serial),
         Err(BackupError::NoUnitHeader)
     ));
+    Ok(())
+}
+
+#[test]
+fn an_apply_is_refused_on_prod_once_the_only_backups_image_is_gone_or_changed() -> TestResult {
+    let tail = simulator_header_tail()?;
+    for damage in [None, Some(b"not the image".as_slice())] {
+        let fx = fixture()?;
+        let saved = save(
+            &fx,
+            &synthetic_db(),
+            Some(&tail),
+            OperationalMode::Production,
+        )?;
+        fx.store
+            .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+        assert!(
+            matches!(
+                apply_with_no_plan(&fx, Profile::Prod),
+                Err(ApplyError::Plan(_))
+            ),
+            "with its backup whole, an apply gets as far as its plan"
+        );
+
+        match damage {
+            None => std::fs::remove_file(&saved.path)?,
+            Some(other) => std::fs::write(&saved.path, other)?,
+        }
+        assert!(
+            matches!(
+                apply_with_no_plan(&fx, Profile::Prod),
+                Err(ApplyError::Backup(BackupError::NoBackupForWrite))
+            ),
+            "{damage:?}"
+        );
+        assert!(fx.store.list()?.is_empty(), "{damage:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_switch_to_production_takes_no_digest_from_a_backup_whose_image_is_gone() -> TestResult {
+    let fx = fixture()?;
+    let port = device_arbiter(&fx.config);
+    let saved = save_production(&fx, &synthetic_db(), None)?;
+    verify_enter_production(&fx.config, &port, &fx.store)?;
+
+    std::fs::remove_file(&saved.path)?;
+    assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
+    assert!(matches!(
+        verify_enter_production(&fx.config, &port, &fx.store),
+        Err(TransitionError::NoDigest)
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_backup_that_does_not_count_takes_no_place_from_one_that_does() -> TestResult {
+    let fx = fixture()?;
+    let mut saved = Vec::new();
+    for marker in 0..DEFAULT_BACKUP_KEEP {
+        saved.push(save_headerless(&fx, u8::try_from(marker + 1)?)?);
+    }
+    let newest = saved.last().ok_or("nothing saved")?;
+    std::fs::remove_file(&newest.path)?;
+
+    save_headerless(&fx, u8::try_from(DEFAULT_BACKUP_KEEP + 1)?)?;
+    let oldest = saved.first().ok_or("nothing saved")?;
+    assert!(
+        oldest.path.exists(),
+        "the oldest backup is not pruned to make room for metadata that does not count"
+    );
+    assert_eq!(fx.store.list()?.len(), DEFAULT_BACKUP_KEEP);
     Ok(())
 }
 
@@ -477,7 +555,6 @@ fn an_image_that_does_not_match_what_describes_it_is_not_saved() -> TestResult {
 
 #[test]
 fn a_failed_save_keeps_its_image_when_the_metadata_path_cannot_be_cleared() -> TestResult {
-    use sha2::{Digest, Sha256};
     let tail = simulator_header_tail()?;
     for (header_tail, extension) in [(None, WIRE_EXTENSION), (Some(&tail), DBH_EXTENSION)] {
         let fx = fixture()?;
