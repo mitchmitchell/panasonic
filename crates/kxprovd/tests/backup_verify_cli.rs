@@ -64,7 +64,15 @@ fn headerless_backup_of_the_simulator(dir: &Path) -> Result<(BackupMeta, Goliath
     let store = BackupStore::new(dir.join("headerless"))?;
     let copies = GoliathQueue::new(dir.join("headerless-copies"))?;
     let image = image_from_wire(&synthetic_db(), None)?;
-    let meta = store.save_verified(&image, &copies, None, kxprov_api::OperationalMode::Testing)?;
+    let meta = store.save_verified(
+        &image,
+        &copies,
+        kxprovd::backup::Taken {
+            line: kxprovd::config::TransportKind::Serial,
+            operational_mode: kxprov_api::OperationalMode::Testing,
+            caller_id_digest: None,
+        },
+    )?;
     Ok((meta, copies))
 }
 
