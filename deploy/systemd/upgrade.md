@@ -82,8 +82,10 @@ its `EnvironmentFile` sets.
 The unit file here passes `--config /etc/kx-provision/kxprovd.json` and loads
 `/etc/kx-provision/daemon.env`. For a host that uses it:
 
-- If `daemon.env` does not set `KXPROV_DAEMON_CONFIG`, or sets it to that same path,
-  the host reads the same file as before.
+- If `daemon.env` does not set `KXPROV_DAEMON_CONFIG`, or sets it to that same path
+  spelled the same way, the host reads the same file as before. The two paths are
+  compared as they are written: another way to the same file, such as a link to it,
+  gets the warning although the file read is the same.
 - If `daemon.env` sets `KXPROV_DAEMON_CONFIG` to another file, the host read that file
   before, and from this version on it reads the `--config` file. The check shows this
   state: it prints the warning, and its `config ok:` line ends `(from --config)`.

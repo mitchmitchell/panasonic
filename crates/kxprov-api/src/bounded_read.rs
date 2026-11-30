@@ -197,6 +197,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_socket_is_refused_at_its_path_before_anything_opens_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("socket");
+        let _listening = std::os::unix::net::UnixListener::bind(&socket)?;
+        let refused = read_regular_file(&socket, 16);
+        assert!(
+            matches!(refused, Err(ReadRefused::NotAFile)),
+            "a socket cannot be opened as a file, so any other answer means an open was \
+             tried: {refused:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_fifo_with_no_writer_is_opened_at_once() -> TestResult {
         use std::os::unix::fs::OpenOptionsExt;
         use std::sync::mpsc;

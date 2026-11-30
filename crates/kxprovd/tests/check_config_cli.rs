@@ -146,10 +146,16 @@ fn a_config_that_does_not_load_fails_the_check_with_the_error_and_nothing_else()
     std::fs::create_dir(&a_directory)?;
     let too_long = etc.dir.path().join("long.json");
     std::fs::write(&too_long, vec![b' '; 64 * 1024 + 1])?;
+    let a_link_to_nothing = etc.dir.path().join("link.json");
+    std::os::unix::fs::symlink(&no_config, &a_link_to_nothing)?;
     for (config, why) in [
         (&no_config, "it cannot be read: "),
         (&a_directory, "it is not a regular file\n"),
         (&too_long, "it is longer than 65536 bytes\n"),
+        (
+            &a_link_to_nothing,
+            "it cannot be read: it is a link, and what it links to is not there\n",
+        ),
     ] {
         let output = kxprovd(&["--check-config"], config)?;
         assert_eq!(output.status.code(), Some(1), "{why}");
