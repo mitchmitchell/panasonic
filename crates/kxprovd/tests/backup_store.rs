@@ -649,7 +649,7 @@ fn an_image_that_does_not_match_what_describes_it_is_not_saved() -> TestResult {
             header_tail.source
         );
         let second_half_written_on = BackupImage {
-            bytes: last_byte_cleared(&with_a_header_bytes)?,
+            bytes: last_byte_written_over(&with_a_header_bytes)?,
             ..a_dbh_that_lists_none.clone()
         };
         let its_true_tables = BackupImage {
@@ -711,11 +711,11 @@ fn a_failed_save_keeps_its_image_when_the_metadata_path_cannot_be_cleared() -> T
     Ok(())
 }
 
-/// A `.dbh` image with its last byte cleared. The last byte of a `.dbh` is in the half
-/// of a table that never goes over the wire, which a `.dbh` keeps blank.
-fn last_byte_cleared(dbh: &[u8]) -> Result<Vec<u8>, TestError> {
-    let (_, rest) = dbh.split_last().ok_or("an empty image")?;
-    Ok([rest, [0x00].as_slice()].concat())
+/// A `.dbh` image with its last byte written over. The last byte of a `.dbh` is in the
+/// half of a table that never goes over the wire, which a `.dbh` keeps blank.
+fn last_byte_written_over(dbh: &[u8]) -> Result<Vec<u8>, TestError> {
+    let (last, rest) = dbh.split_last().ok_or("an empty image")?;
+    Ok([rest, [!last].as_slice()].concat())
 }
 
 fn the_units_own(tail: &HeaderTail) -> HeaderTail {

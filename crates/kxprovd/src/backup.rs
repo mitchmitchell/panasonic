@@ -262,6 +262,30 @@ impl BackupMeta {
     }
 }
 
+/// Why an image is not the one that its header kind and its list of tables describe.
+#[derive(Debug)]
+enum NotAsListed {
+    /// The image does not decode as an image of its kind, and this is why.
+    Undecodable(BackupError),
+    /// The image decodes, and its tables are not the ones listed.
+    OtherTables,
+}
+
+impl NotAsListed {
+    fn undecodable(cause: impl Into<BackupError>) -> Self {
+        Self::Undecodable(cause.into())
+    }
+}
+
+impl From<NotAsListed> for BackupError {
+    fn from(not_as_listed: NotAsListed) -> Self {
+        match not_as_listed {
+            NotAsListed::Undecodable(cause) => cause,
+            NotAsListed::OtherTables => Self::Verify,
+        }
+    }
+}
+
 /// The manifest check: an image of this kind decodes, and holds the tables listed. A
 /// `.dbh` whose metadata lists no tables was saved before tables were listed, and is
 /// checked for its length alone. No save writes such metadata: [`BackupStore::save_verified`]
@@ -269,27 +293,34 @@ impl BackupMeta {
 ///
 /// # Errors
 ///
-/// [`BackupError::Verify`] when the image decodes and its tables are not the ones
-/// listed. Any other error says why the image does not decode as an image of its kind.
+/// [`NotAsListed::Undecodable`] when the image does not decode as an image of its kind,
+/// with the cause. [`NotAsListed::OtherTables`] when it decodes and its tables are not
+/// the ones listed.
 fn check_manifest(
     bytes: &[u8],
     header: BackupHeader,
     tables: &[TableDigest],
-) -> Result<(), BackupError> {
+) -> Result<(), NotAsListed> {
     let decoded: HashMap<u8, Vec<u8>> = match header {
         BackupHeader::Simulator | BackupHeader::Unit => {
-            parse_size(bytes)?;
+            parse_size(bytes).map_err(NotAsListed::undecodable)?;
             if tables.is_empty() {
                 return Ok(());
             }
-            dbh_image::tables(bytes)?.into_iter().collect()
+            dbh_image::tables(bytes)
+                .map_err(NotAsListed::undecodable)?
+                .into_iter()
+                .collect()
         }
-        BackupHeader::None => wire_image::decode(bytes)?.into_iter().collect(),
+        BackupHeader::None => wire_image::decode(bytes)
+            .map_err(NotAsListed::undecodable)?
+            .into_iter()
+            .collect(),
     };
-    if table_manifest(&decoded)? == tables {
+    if table_manifest(&decoded).map_err(NotAsListed::undecodable)? == tables {
         Ok(())
     } else {
-        Err(BackupError::Verify)
+        Err(NotAsListed::OtherTables)
     }
 }
 
@@ -509,8 +540,8 @@ impl BackupStore {
         }
         match check_manifest(&bytes, meta.header, &meta.tables) {
             Ok(()) => Ok(bytes),
-            Err(BackupError::Verify) => Err(NotCounted::NotItsTables),
-            Err(_) => Err(NotCounted::ImageUndecodable),
+            Err(NotAsListed::OtherTables) => Err(NotCounted::NotItsTables),
+            Err(NotAsListed::Undecodable(_)) => Err(NotCounted::ImageUndecodable),
         }
     }
 
