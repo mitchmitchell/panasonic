@@ -153,7 +153,14 @@ async fn testing_to_production_mismatch_blocks_writes() {
         })
         .await
         .expect_err("tables differ from first backup digest");
-    assert!(err.to_string().contains("transition") || err.to_string().contains("verify"));
+    assert!(
+        matches!(
+            &err,
+            kxprov_api::ApiError::Remote { code, .. } if code == "transition_mismatch"
+        ),
+        "the tables differ from the production backup's digest, which is a mismatch and not \
+         a missing digest: {err:?}"
+    );
 
     assert!(TransitionBlockStore::new(&sim_root).writes_blocked());
     let audit = ModeStore::new(tmp.path(), Profile::Sim)

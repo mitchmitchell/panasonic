@@ -352,15 +352,6 @@ fn name_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Whether a file name is one the daemon gives a backup: the first hex digits of the
-/// image's SHA-256, in lower case.
-fn is_a_backup_id(name: &str) -> bool {
-    name.len() == kxprov_api::BACKUP_ID_HEX_DIGITS
-        && name
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// The length of the longer kind of backup. No backup is longer.
 fn longest_backup() -> usize {
     dbh_image::file_len().max(wire_image::encoded_len())
@@ -435,7 +426,7 @@ pub fn verify_file(path: &Path) -> Result<Verified, VerifyError> {
     let file = read_at_most(path, longest_backup())?;
     let verified = verify(&file)?;
     let named = name_of(path);
-    if is_a_backup_id(&named) && !verified.file_sha256.to_string().starts_with(&named) {
+    if kxprov_api::is_backup_id(&named) && !verified.file_sha256.to_string().starts_with(&named) {
         return Err(VerifyError::NotItsName { id: named });
     }
     Ok(verified)
