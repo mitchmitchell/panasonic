@@ -85,20 +85,26 @@ pub fn init_test_daemon_local_readonly(
     )
 }
 
-/// A stand-in backup the daemon counts: an image of `STAND_IN_IMAGE_LEN` bytes of
-/// `fill`, and metadata whose hash and id are that image's own. It is not a table image;
-/// it only carries a caller-ID digest and an operational mode.
+/// A stand-in backup the daemon counts: a whole `.dbh` image of the simulator's
+/// synthetic tables under a header tail of `tail_fill`, and metadata whose hash and id
+/// are that image's own. Two stand-ins with different fills are two backups. It stands
+/// in only for when it was taken, in which mode, and with which caller-ID digest.
 fn write_stand_in_backup(
     backups_dir: &Path,
-    fill: u8,
+    tail_fill: u8,
     created_at_ms: u64,
     digest: &str,
     operational_mode: OperationalMode,
 ) {
-    use kxprovd::backup::BackupMeta;
+    use kxprovd::backup::{image_from_wire, BackupMeta, HeaderSource, HeaderTail};
     use sha2::{Digest, Sha256};
-    const STAND_IN_IMAGE_LEN: usize = 100;
-    let image = vec![fill; STAND_IN_IMAGE_LEN];
+    let tail = HeaderTail {
+        bytes: [tail_fill; kxprovd::dbh::HEADER_TAIL_LEN],
+        source: HeaderSource::Simulator,
+    };
+    let image = image_from_wire(&kxtd1232_sim::synthetic_db(), Some(&tail))
+        .unwrap()
+        .bytes;
     let sha256 = hex::encode(Sha256::digest(&image));
     let id: String = sha256
         .chars()

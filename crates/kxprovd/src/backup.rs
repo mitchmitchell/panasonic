@@ -162,6 +162,8 @@ enum NotCounted {
     ImageNotAFile,
     #[error("its image is longer than any backup of its kind")]
     ImageTooLong,
+    #[error("its image is shorter than a backup of its kind")]
+    ImageTooShort,
     #[error("its image cannot be read")]
     ImageUnreadable,
     #[error("its image is not the one that was saved")]
@@ -392,8 +394,10 @@ impl BackupStore {
     /// The image `meta` records, read from this store's own place for it: the bytes that
     /// were saved, or why the metadata does not stand for a backup. The id has to be an
     /// id and the start of the recorded hash, the recorded path has to be the image's
-    /// place in this directory, and the file there, which may not be a link, has to hash
-    /// to the recorded hash.
+    /// place in this directory, and the file there, which may not be a link, has to be
+    /// exactly as long as an image of its kind and hash to the recorded hash. So wire
+    /// bytes under a `.dbh` name, or the reverse, never count, whatever the metadata
+    /// says of them.
     fn image_of(&self, meta: &BackupMeta) -> Result<Vec<u8>, NotCounted> {
         if !kxprov_api::is_backup_id(&meta.id) || !meta.sha256.starts_with(&meta.id) {
             return Err(NotCounted::NotItsId);
@@ -403,6 +407,9 @@ impl BackupStore {
             return Err(NotCounted::NotItsPath);
         }
         let bytes = read_regular_file_not_a_link(&its_place, image_len(meta.header))?;
+        if bytes.len() != image_len(meta.header) {
+            return Err(NotCounted::ImageTooShort);
+        }
         if hex::encode(Sha256::digest(&bytes)) == meta.sha256 {
             Ok(bytes)
         } else {
@@ -770,8 +777,8 @@ pub fn goliath_status(meta: &BackupMeta, goliath: &GoliathQueue) -> GoliathCopyS
 #[cfg(all(test, feature = "inprocess-sim"))]
 mod save_tests {
     use super::{
-        image_from_wire, BackupError, BackupImage, BackupMeta, BackupStore, Files, HeaderSource,
-        HeaderTail, NotCounted, OnDisk, ID_HEX_DIGITS,
+        image_from_wire, BackupError, BackupHeader, BackupImage, BackupMeta, BackupStore, Files,
+        HeaderSource, HeaderTail, NotCounted, OnDisk, DBH_EXTENSION, ID_HEX_DIGITS,
     };
     use crate::atomic_write::Removal;
     use crate::config::TransportKind;
@@ -779,6 +786,7 @@ mod save_tests {
     use crate::goliath::GoliathQueue;
     use kxprov_api::OperationalMode;
     use kxtd1232_sim::synthetic_db;
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
@@ -1074,7 +1082,7 @@ mod save_tests {
             std::fs::write(&saved.path, cut)?;
             assert_eq!(
                 fx.store.image_of(&saved),
-                Err(NotCounted::ImageChanged),
+                Err(NotCounted::ImageTooShort),
                 "cut short"
             );
             std::fs::write(&saved.path, &longer)?;
@@ -1163,6 +1171,100 @@ mod save_tests {
 
     fn rewritten(fx: &Fixture, meta: &BackupMeta) -> TestResult {
         std::fs::write(meta_path_of(fx, meta), serde_json::to_vec_pretty(meta)?)?;
+        Ok(())
+    }
+
+    /// Puts `bytes` in the store by hand as an image of the kind `header`, in its own
+    /// place, under metadata that describes those bytes truly.
+    fn placed_by_hand(
+        fx: &Fixture,
+        bytes: &[u8],
+        header: BackupHeader,
+    ) -> Result<BackupMeta, TestError> {
+        let sha256 = hex::encode(Sha256::digest(bytes));
+        let id: String = sha256.chars().take(ID_HEX_DIGITS).collect();
+        let meta = BackupMeta {
+            path: fx.store.image_path(&id, header),
+            id,
+            created_at_ms: 1,
+            bytes: u64::try_from(bytes.len())?,
+            sha256,
+            caller_id_digest: Some("digest".into()),
+            operational_mode: Some(OperationalMode::Production),
+            header,
+            tables: Vec::new(),
+        };
+        std::fs::write(&meta.path, bytes)?;
+        rewritten(fx, &meta)?;
+        Ok(meta)
+    }
+
+    #[test]
+    fn an_image_of_the_other_kind_does_not_count_whatever_its_metadata_says() -> TestResult {
+        let [with_a_header, headerless] = images()?;
+        assert!(headerless.bytes.len() < with_a_header.bytes.len());
+
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let of_its_own_kind = placed_by_hand(&fx, &image.bytes, image.header)?;
+            assert_eq!(
+                fx.store.image_of(&of_its_own_kind),
+                Ok(image.bytes.clone()),
+                "{:?}: what is placed by hand counts when it is what it says",
+                image.header
+            );
+            assert_eq!(fx.store.list()?, vec![of_its_own_kind]);
+
+            let fx = fixture()?;
+            let whole = image.bytes.as_slice();
+            let cut = whole.get(..whole.len() - 1).ok_or("an empty image")?;
+            let cut_and_described_truly = placed_by_hand(&fx, cut, image.header)?;
+            assert_eq!(
+                fx.store.image_of(&cut_and_described_truly),
+                Err(NotCounted::ImageTooShort),
+                "{:?}: one byte short, under metadata that hashes to it",
+                image.header
+            );
+            nothing_counts(&fx)?;
+        }
+
+        for header in [BackupHeader::Simulator, BackupHeader::Unit] {
+            let fx = fixture()?;
+            let wire_bytes_called_a_dbh = placed_by_hand(&fx, &headerless.bytes, header)?;
+            assert_eq!(
+                wire_bytes_called_a_dbh.path.extension(),
+                Some(std::ffi::OsStr::new(DBH_EXTENSION))
+            );
+            assert_eq!(
+                fx.store.image_of(&wire_bytes_called_a_dbh),
+                Err(NotCounted::ImageTooShort),
+                "{header:?}"
+            );
+            nothing_counts(&fx)?;
+
+            let fx = fixture()?;
+            let saved = save_for_production(&fx, &headerless)?;
+            let only_the_header_changed = BackupMeta {
+                header,
+                ..saved.clone()
+            };
+            rewritten(&fx, &only_the_header_changed)?;
+            assert_eq!(
+                fx.store.image_of(&only_the_header_changed),
+                Err(NotCounted::NotItsPath),
+                "{header:?}: a .wire whose metadata is edited to claim a header"
+            );
+            nothing_counts(&fx)?;
+        }
+
+        let fx = fixture()?;
+        let dbh_bytes_called_a_wire =
+            placed_by_hand(&fx, &with_a_header.bytes, BackupHeader::None)?;
+        assert_eq!(
+            fx.store.image_of(&dbh_bytes_called_a_wire),
+            Err(NotCounted::ImageTooLong)
+        );
+        nothing_counts(&fx)?;
         Ok(())
     }
 
@@ -1274,6 +1376,27 @@ mod save_tests {
             Err(NotCounted::ImageChanged)
         );
         assert_eq!(fx.store.image_of(&saved), Ok(image.bytes));
+
+        let from_inside_the_hash = saved.sha256.get(1..=ID_HEX_DIGITS);
+        let from_its_end = saved.sha256.get(saved.sha256.len() - ID_HEX_DIGITS..);
+        for from_elsewhere in [from_inside_the_hash, from_its_end] {
+            let id = from_elsewhere.ok_or("a hash too short")?.to_owned();
+            assert!(saved.sha256.contains(&id) && id != saved.id, "{id}");
+            let its_image = fx.store.image_path(&id, saved.header);
+            std::fs::copy(&saved.path, &its_image)?;
+            let named_from_elsewhere_in_its_hash = BackupMeta {
+                id: id.clone(),
+                path: its_image,
+                ..saved.clone()
+            };
+            rewritten(&fx, &named_from_elsewhere_in_its_hash)?;
+            assert_eq!(
+                fx.store.image_of(&named_from_elsewhere_in_its_hash),
+                Err(NotCounted::NotItsId),
+                "{id}: an id is the start of the hash, not any 16 digits of it"
+            );
+            assert_eq!(fx.store.list()?, vec![saved.clone()], "{id}");
+        }
         Ok(())
     }
 
@@ -1301,7 +1424,28 @@ mod save_tests {
         nothing_counts(&fx)?;
 
         std::fs::rename(&another_name, &its_own_name)?;
-        assert_eq!(fx.store.list()?, vec![saved]);
+        assert_eq!(fx.store.list()?, vec![saved.clone()]);
+
+        for stem in [
+            format!("{}-copy", saved.id),
+            format!("copy-{}", saved.id),
+            format!("{}.bak", saved.id),
+        ] {
+            let a_copy = fx.store.dir().join(format!("{stem}.meta"));
+            std::fs::copy(&its_own_name, &a_copy)?;
+            let (listed, log) = logged(|| fx.store.list());
+            assert_eq!(
+                listed?,
+                vec![saved.clone()],
+                "{stem}: a name that only has the id in it is not the id's own name"
+            );
+            let expected = format!(
+                "metadata={stem} backup_id={} reason=its file is not named for its id",
+                saved.id
+            );
+            assert!(log.contains(&expected), "{expected:?} is not in:\n{log}");
+            std::fs::remove_file(&a_copy)?;
+        }
         Ok(())
     }
 
