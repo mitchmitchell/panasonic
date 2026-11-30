@@ -1076,7 +1076,7 @@ mod save_tests {
             let fx = fixture()?;
             let saved = save_for_production(&fx, &image)?;
             let whole = image.bytes.as_slice();
-            let cut = whole.get(..whole.len() - 1).ok_or("an empty image")?;
+            let (_, cut) = whole.split_last().ok_or("an empty image")?;
             let longer = [whole, [0u8].as_slice()].concat();
 
             std::fs::write(&saved.path, cut)?;
@@ -1217,7 +1217,7 @@ mod save_tests {
 
             let fx = fixture()?;
             let whole = image.bytes.as_slice();
-            let cut = whole.get(..whole.len() - 1).ok_or("an empty image")?;
+            let (_, cut) = whole.split_last().ok_or("an empty image")?;
             let cut_and_described_truly = placed_by_hand(&fx, cut, image.header)?;
             assert_eq!(
                 fx.store.image_of(&cut_and_described_truly),
@@ -1572,21 +1572,22 @@ mod save_tests {
         }
     }
 
-    /// Keeps two dispatchers registered for as long as the tests run, so that `tracing`
-    /// asks every registered dispatcher what it wants of a callsite. With only one
-    /// registered it asks the default of whichever thread meets the callsite first, and
-    /// a test thread with no subscriber answers "never". That answer is cached for the
-    /// callsite, and the thread that is capturing then loses the event.
-    fn every_dispatcher_is_asked() {
-        static KEPT: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
-        KEPT.get_or_init(|| {
-            [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
-        });
+    /// Keeps one dispatcher that does nothing registered for as long as the tests run, so
+    /// that a capture is never the only dispatcher registered. While only one is
+    /// registered, `tracing` works out a new callsite's interest from the default of
+    /// whichever thread meets the callsite first, and a test thread with no subscriber
+    /// answers "never". That answer is cached for the callsite, and the thread that is
+    /// capturing then loses the event. With more than one registered, `tracing` asks
+    /// every one of them. One kept dispatcher is enough for that, and it has to stay
+    /// alive: a dispatcher that has been dropped no longer counts.
+    fn a_capture_is_never_the_only_dispatcher() {
+        static KEPT: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEPT.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     }
 
     /// What `run` logs on this thread, as text without timestamps or colours.
     fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
-        every_dispatcher_is_asked();
+        a_capture_is_never_the_only_dispatcher();
         let lines = LogLines::default();
         let writer = lines.clone();
         let subscriber = tracing_subscriber::fmt()
