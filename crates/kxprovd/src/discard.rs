@@ -102,12 +102,13 @@ pub fn transition_alert_sent_persist_best_effort(path: &Path, bytes: &[u8]) {
     let _ = std::fs::write(path, bytes);
 }
 
-/// Prune keeps the newest backups. The metadata goes first and the image only once the
-/// metadata is gone, so a prune that stops halfway never leaves metadata without its
-/// image. A file that stays is logged by `remove_if_present`, and a pair that is still
-/// listed is tried again by the next prune.
+/// Prune keeps the newest backups. The metadata goes first, its directory is synced,
+/// and the image goes only once the metadata is gone for good, so a prune that stops
+/// halfway, or a crash in the middle of one, never leaves metadata without its image. A
+/// file that stays is logged where its removal failed, and a pair that is still listed
+/// is tried again by the next prune.
 pub fn remove_pruned_backup_pair_best_effort(image: &Path, meta: &Path) {
-    if crate::atomic_write::remove_if_present(meta) == Removal::Gone {
+    if crate::atomic_write::remove_committed(meta) == Removal::Gone {
         let _ = crate::atomic_write::remove_if_present(image);
     }
 }
@@ -141,9 +142,15 @@ mod tests {
         let meta = dir.path().join("0123456789abcdef.meta");
         std::fs::write(&image, b"image")?;
         std::fs::write(&meta, b"metadata")?;
+        let syncs_before = crate::atomic_write::observed::directory_syncs(dir.path());
         remove_pruned_backup_pair_best_effort(&image, &meta);
         assert!(!image.exists());
         assert!(!meta.exists());
+        assert_eq!(
+            crate::atomic_write::observed::directory_syncs(dir.path()) - syncs_before,
+            1,
+            "the directory is synced once, after the metadata is removed"
+        );
         Ok(())
     }
 

@@ -150,7 +150,9 @@ pub struct BackupMeta {
 /// was saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 enum NotCounted {
-    #[error("its id is not the start of its own hash")]
+    #[error("its file is not named for its id")]
+    NotItsName,
+    #[error("its id is not 16 hex digits that start its own hash")]
     NotItsId,
     #[error("its image is not there")]
     ImageMissing,
@@ -185,6 +187,15 @@ impl From<ReadRefused> for NotCounted {
     }
 }
 
+/// Whether `id` has the form of a backup id: [`ID_HEX_DIGITS`] hex digits, in lower case
+/// as a hash is written.
+fn is_an_id(id: &str) -> bool {
+    id.len() == ID_HEX_DIGITS
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The most that is read of a backup's metadata file. Metadata is a few kilobytes.
 const META_LIMIT: usize = 1 << 20;
 
@@ -201,7 +212,7 @@ impl BackupMeta {
     /// or why the metadata does not stand for a backup any more. The id has to be the
     /// start of the recorded hash, and the file has to hash to it.
     fn image(&self) -> Result<Vec<u8>, NotCounted> {
-        if self.id.len() != ID_HEX_DIGITS || !self.sha256.starts_with(&self.id) {
+        if !is_an_id(&self.id) || !self.sha256.starts_with(&self.id) {
             return Err(NotCounted::NotItsId);
         }
         let bytes = read_regular_file(&self.path, image_len(self.header))?;
@@ -373,20 +384,38 @@ impl BackupStore {
     /// count is logged with its name and the reason, and left where it is. Only a
     /// directory that cannot be listed is an error.
     pub fn list(&self) -> Result<Vec<BackupMeta>, std::io::Error> {
-        Ok(self.counted()?.into_iter().map(|(meta, _)| meta).collect())
+        let mut out: Vec<BackupMeta> = self
+            .meta_paths()?
+            .iter()
+            .filter_map(|path| Self::counted_at(path))
+            .map(|(meta, _image)| meta)
+            .collect();
+        out.sort_by_key(|meta| std::cmp::Reverse(meta.created_at_ms));
+        Ok(out)
+    }
+
+    /// Every metadata file in the directory, whether or not it counts.
+    fn meta_paths(&self) -> Result<Vec<PathBuf>, std::io::Error> {
+        let mut found = Vec::new();
+        for ent in std::fs::read_dir(&self.dir)? {
+            let path = ent?.path();
+            if path.extension().is_some_and(|e| e == "meta") {
+                found.push(path);
+            }
+        }
+        Ok(found)
     }
 
     /// The backups that count, newest first, each with its image as it was read and
     /// checked. A caller that needs the image uses these bytes and does not read the
-    /// file again.
+    /// file again. [`BackupStore::list`] is the same listing with each image dropped as
+    /// soon as it is checked.
     fn counted(&self) -> Result<Vec<(BackupMeta, Vec<u8>)>, std::io::Error> {
-        let mut out = Vec::new();
-        for ent in std::fs::read_dir(&self.dir)? {
-            let path = ent?.path();
-            if path.extension().is_some_and(|e| e == "meta") {
-                out.extend(Self::counted_at(&path));
-            }
-        }
+        let mut out: Vec<(BackupMeta, Vec<u8>)> = self
+            .meta_paths()?
+            .iter()
+            .filter_map(|path| Self::counted_at(path))
+            .collect();
         out.sort_by_key(|(meta, _)| std::cmp::Reverse(meta.created_at_ms));
         Ok(out)
     }
@@ -413,7 +442,12 @@ impl BackupStore {
             tracing::warn!(metadata = %named, "backup metadata is skipped: it does not parse");
             return None;
         };
-        match meta.image() {
+        let checked = if named == meta.id {
+            meta.image()
+        } else {
+            Err(NotCounted::NotItsName)
+        };
+        match checked {
             Ok(image) => Some((meta, image)),
             Err(why) => {
                 tracing::warn!(
@@ -1072,6 +1106,23 @@ mod save_tests {
             };
             assert_eq!(renamed.image(), Err(NotCounted::NotItsId), "{id:?}");
         }
+        for not_hex in ["z".repeat(ID_HEX_DIGITS), saved.id.to_uppercase()] {
+            let starts_its_own_hash = BackupMeta {
+                id: not_hex.clone(),
+                sha256: format!("{not_hex}{}", "0".repeat(64 - ID_HEX_DIGITS)),
+                ..saved.clone()
+            };
+            assert_eq!(
+                starts_its_own_hash.image(),
+                Err(NotCounted::NotItsId),
+                "{not_hex:?}"
+            );
+        }
+        assert!(
+            saved.id.chars().any(|digit| digit.is_ascii_lowercase()),
+            "the upper-case case above needs an id with a letter in it: {}",
+            saved.id
+        );
         let another_hash_with_this_id = BackupMeta {
             sha256: format!("{}{}", saved.id, "0".repeat(64 - ID_HEX_DIGITS)),
             ..saved.clone()
@@ -1086,6 +1137,30 @@ mod save_tests {
     }
 
     #[test]
+    fn metadata_in_a_file_not_named_for_its_id_does_not_count() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save_for_production(&fx, &image)?;
+        let its_own_name = meta_path_of(&fx, &saved);
+        let another_name = fx.store.dir().join("0123456789abcdef.meta");
+        std::fs::rename(&its_own_name, &another_name)?;
+        assert_eq!(saved.image(), Ok(image.bytes), "the image itself is whole");
+
+        let (listed, log) = logged(|| fx.store.list());
+        assert!(listed?.is_empty());
+        let expected = format!(
+            "metadata=0123456789abcdef backup_id={} reason=its file is not named for its id",
+            saved.id
+        );
+        assert!(log.contains(&expected), "{expected:?} is not in:\n{log}");
+        nothing_counts(&fx)?;
+
+        std::fs::rename(&another_name, &its_own_name)?;
+        assert_eq!(fx.store.list()?, vec![saved]);
+        Ok(())
+    }
+
+    #[test]
     fn a_newer_backup_that_does_not_count_leaves_the_older_one_in_charge() -> TestResult {
         const NEWER_TAIL: HeaderTail = HeaderTail {
             bytes: [0xA5; HEADER_TAIL_LEN],
@@ -1094,10 +1169,17 @@ mod save_tests {
         let fx = fixture()?;
         let [older_image, _headerless] = images()?;
         let older = save_for_production(&fx, &older_image)?;
-        std::thread::sleep(std::time::Duration::from_millis(3));
         let newer_image = image_from_wire(&synthetic_db(), Some(&NEWER_TAIL))?;
-        let newer = save_for_production(&fx, &newer_image)?;
-        assert_ne!(newer.id, older.id);
+        let saved_second = save_for_production(&fx, &newer_image)?;
+        assert_ne!(saved_second.id, older.id);
+        let newer = BackupMeta {
+            created_at_ms: older.created_at_ms + 1,
+            ..saved_second
+        };
+        std::fs::write(
+            meta_path_of(&fx, &newer),
+            serde_json::to_vec_pretty(&newer)?,
+        )?;
         assert_eq!(
             fx.store.header_tail_from_backup(TransportKind::Sim)?,
             NEWER_TAIL

@@ -108,9 +108,10 @@ The off-site copy keeps the backup's file name, so a `.wire` backup is copied as
 
 Metadata alone is not a backup. The daemon counts one only while all of this holds:
 
-- Its metadata file is a regular file of at most 1 MiB, and it parses.
-- The id in the metadata is 16 hex digits and is the start of the SHA-256 the metadata
-  records.
+- Its metadata file is a regular file of at most 1 MiB, it parses, and it is named
+  `<id>.meta` for the id it records.
+- The id in the metadata is 16 hex digits, in lower case, and is the start of the
+  SHA-256 the metadata records.
 - Its image is at the path the metadata records, is a regular file no longer than a
   backup of its kind, and hashes to that SHA-256.
 
@@ -118,15 +119,18 @@ Metadata that fails any of these is not listed. It is never a header source, sup
 no caller-ID digest, does not stand as the backup a write needs, and takes no place
 when the oldest backups are pruned. An older backup that does count is used in its
 place. Each time the directory is listed, metadata that does not count is logged with
-its name and the reason. It is left where it is: nothing removes it, and it counts
-again if its image is put back. `kxprov backup verify` makes the same check offline.
+its name and the reason. It is left where it is: nothing removes it, not even pruning,
+and it counts again if its image is put back. So clearing out what does not count is
+done by hand, and until it is done each listing logs it again. `kxprov backup verify`
+makes the same check offline.
 
 The image is read once for each listing, and never past the length of a backup of its
 kind. The header for a write is taken from the bytes that were checked, not from a
 second read of the file.
 
-Pruning removes a backup's metadata first, and its image only once the metadata is
-gone, so a prune that stops halfway leaves no metadata without its image.
+Pruning removes a backup's metadata first, syncs the directory, and removes the image
+only once the metadata is gone for good. A prune that stops halfway, or a crash in the
+middle of one, leaves no metadata without its image.
 
 ## What a headerless backup blocks
 
