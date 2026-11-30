@@ -41,6 +41,10 @@ pub enum BackupError {
     Table(#[from] TableImageError),
     #[error("wire image: {0}")]
     WireImage(#[from] WireImageError),
+    #[error("dbh image: {0}")]
+    DbhImage(#[from] dbh_image::DbhImageError),
+    #[error("an image that lists no tables is not saved")]
+    NoTablesListed,
     #[error("read gave up after {attempts} attempts; the last one ended with {}", last.kind())]
     RetriesExhausted {
         attempts: usize,
@@ -200,6 +204,8 @@ enum NotCounted {
     ImageUnreadable,
     #[error("its image is not the one that was saved")]
     ImageChanged,
+    #[error("its image does not decode as a backup of its kind")]
+    ImageUndecodable,
     #[error("its image does not hold the tables its metadata lists")]
     NotItsTables,
 }
@@ -260,6 +266,11 @@ impl BackupMeta {
 /// `.dbh` whose metadata lists no tables was saved before tables were listed, and is
 /// checked for its length alone. No save writes such metadata: [`BackupStore::save_verified`]
 /// refuses an image that lists no tables before it makes this check.
+///
+/// # Errors
+///
+/// [`BackupError::Verify`] when the image decodes and its tables are not the ones
+/// listed. Any other error says why the image does not decode as an image of its kind.
 fn check_manifest(
     bytes: &[u8],
     header: BackupHeader,
@@ -271,10 +282,7 @@ fn check_manifest(
             if tables.is_empty() {
                 return Ok(());
             }
-            dbh_image::tables(bytes)
-                .map_err(|_| BackupError::Verify)?
-                .into_iter()
-                .collect()
+            dbh_image::tables(bytes)?.into_iter().collect()
         }
         BackupHeader::None => wire_image::decode(bytes)?.into_iter().collect(),
     };
@@ -289,7 +297,7 @@ fn check_manifest(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Taken {
     /// The line the tables were read from.
-    pub line: TransportKind,
+    pub line: BackupLine,
     pub operational_mode: OperationalMode,
     /// SHA-256 of the wire bytes of 0x24 and 0x25 when the backup was taken.
     pub caller_id_digest: Option<String>,
@@ -501,7 +509,8 @@ impl BackupStore {
         }
         match check_manifest(&bytes, meta.header, &meta.tables) {
             Ok(()) => Ok(bytes),
-            Err(_) => Err(NotCounted::NotItsTables),
+            Err(BackupError::Verify) => Err(NotCounted::NotItsTables),
+            Err(_) => Err(NotCounted::ImageUndecodable),
         }
     }
 
@@ -787,7 +796,7 @@ impl BackupStore {
         files: &Files<'_>,
     ) -> Result<BackupMeta, BackupError> {
         if image.tables.is_empty() {
-            return Err(BackupError::Verify);
+            return Err(BackupError::NoTablesListed);
         }
         check_manifest(&image.bytes, image.header, &image.tables)?;
         let hash = hex::encode(Sha256::digest(&image.bytes));
@@ -816,7 +825,7 @@ impl BackupStore {
             operational_mode: Some(taken.operational_mode),
             header: image.header,
             tables: image.tables.clone(),
-            line: Some(taken.line.into()),
+            line: Some(taken.line),
         };
         let saved = serde_json::to_vec_pretty(&meta)
             .map_err(BackupError::from)
@@ -865,6 +874,7 @@ mod save_tests {
     use crate::dbh::HEADER_TAIL_LEN;
     use crate::goliath::GoliathQueue;
     use kxprov_api::OperationalMode;
+    use kxtd1232::{dbh_image, wire_image};
     use kxtd1232_sim::synthetic_db;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
@@ -947,10 +957,10 @@ mod save_tests {
 
     /// The line an image of this kind comes from: the simulator saves its own header,
     /// and only the serial line saves an image with no header or with the unit's.
-    fn line_of(image: &BackupImage) -> TransportKind {
+    fn line_of(image: &BackupImage) -> BackupLine {
         match image.header {
-            BackupHeader::Simulator => TransportKind::Sim,
-            BackupHeader::None | BackupHeader::Unit => TransportKind::Serial,
+            BackupHeader::Simulator => BackupLine::Simulator,
+            BackupHeader::None | BackupHeader::Unit => BackupLine::Serial,
         }
     }
 
@@ -1556,8 +1566,14 @@ mod save_tests {
     }
 
     #[test]
+    fn the_line_of_a_transport_is_the_line_a_backup_records() {
+        assert_eq!(BackupLine::from(TransportKind::Sim), BackupLine::Simulator);
+        assert_eq!(BackupLine::from(TransportKind::Serial), BackupLine::Serial);
+    }
+
+    #[test]
     fn a_saved_backup_records_the_line_it_was_taken_on() -> TestResult {
-        for line in [TransportKind::Sim, TransportKind::Serial] {
+        for line in [BackupLine::Simulator, BackupLine::Serial] {
             for image in every_kind_of_image()? {
                 let fx = fixture()?;
                 let saved = fx.store.save_verified(
@@ -1569,8 +1585,8 @@ mod save_tests {
                         caller_id_digest: None,
                     },
                 )?;
-                assert_eq!(saved.line, Some(BackupLine::from(line)));
-                assert_eq!(saved.taken_on(), BackupLine::from(line));
+                assert_eq!(saved.line, Some(line));
+                assert_eq!(saved.taken_on(), line);
                 let [read_back] = fx.store.list()?.try_into().map_err(|_| "not one backup")?;
                 assert_eq!(read_back, saved);
             }
@@ -1660,6 +1676,59 @@ mod save_tests {
             )?;
             nothing_counts(&fx)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_image_that_does_not_decode_is_told_apart_from_one_with_other_tables() -> TestResult {
+        let [with_a_header, headerless] = images()?;
+
+        let (first, rest) = headerless.bytes.split_first().ok_or("an empty image")?;
+        let wire_with_another_first_byte = [[!first].as_slice(), rest].concat();
+        assert!(wire_image::decode(&wire_with_another_first_byte).is_err());
+        let fx = fixture()?;
+        let placed = placed_by_hand(
+            &fx,
+            &wire_with_another_first_byte,
+            BackupHeader::None,
+            &headerless.tables,
+        )?;
+        assert_eq!(
+            fx.store.image_of(&placed),
+            Err(NotCounted::ImageUndecodable)
+        );
+        nothing_counts(&fx)?;
+
+        let (last, rest) = with_a_header.bytes.split_last().ok_or("an empty image")?;
+        let dbh_with_its_second_half_written_on = [rest, [!last].as_slice()].concat();
+        assert!(matches!(
+            dbh_image::tables(&dbh_with_its_second_half_written_on),
+            Err(dbh_image::DbhImageError::SecondHalfNotBlank { .. })
+        ));
+        for header in [BackupHeader::Simulator, BackupHeader::Unit] {
+            let fx = fixture()?;
+            let placed = placed_by_hand(
+                &fx,
+                &dbh_with_its_second_half_written_on,
+                header,
+                &with_a_header.tables,
+            )?;
+            assert_eq!(
+                fx.store.image_of(&placed),
+                Err(NotCounted::ImageUndecodable),
+                "{header:?}"
+            );
+            nothing_counts(&fx)?;
+        }
+
+        let fx = fixture()?;
+        let saved = save_for_production(&fx, &headerless)?;
+        let listed_wrongly = with_the_first_table_listed_wrongly(&saved)?;
+        assert_eq!(
+            fx.store.image_of(&listed_wrongly),
+            Err(NotCounted::NotItsTables),
+            "an image that decodes and holds other tables is the other reason"
+        );
         Ok(())
     }
 

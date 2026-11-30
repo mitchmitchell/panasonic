@@ -358,7 +358,7 @@ fn commit_backup(
         &image,
         &ctx.goliath,
         Taken {
-            line: ctx.config.transport,
+            line: ctx.config.transport.into(),
             operational_mode,
             caller_id_digest: digest,
         },
@@ -853,7 +853,7 @@ mod backup_job_tests {
             &image_from_wire(&synthetic_db(), Some(&units_own))?,
             &ctx.goliath,
             Taken {
-                line: TransportKind::Serial,
+                line: crate::backup::BackupLine::Serial,
                 operational_mode: OperationalMode::Testing,
                 caller_id_digest: None,
             },

@@ -60,7 +60,9 @@ fn saved_meta(backups: &Path, id: &str) -> Result<BackupMeta, TestError> {
     Ok(serde_json::from_slice(&text)?)
 }
 
-fn headerless_backup_of_the_simulator(dir: &Path) -> Result<(BackupMeta, GoliathQueue), TestError> {
+fn headerless_backup_of_the_serial_line(
+    dir: &Path,
+) -> Result<(BackupMeta, GoliathQueue), TestError> {
     let store = BackupStore::new(dir.join("headerless"))?;
     let copies = GoliathQueue::new(dir.join("headerless-copies"))?;
     let image = image_from_wire(&synthetic_db(), None)?;
@@ -68,7 +70,7 @@ fn headerless_backup_of_the_simulator(dir: &Path) -> Result<(BackupMeta, Goliath
         &image,
         &copies,
         kxprovd::backup::Taken {
-            line: kxprovd::config::TransportKind::Serial,
+            line: kxprovd::backup::BackupLine::Serial,
             operational_mode: kxprov_api::OperationalMode::Testing,
             caller_id_digest: None,
         },
@@ -179,7 +181,7 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
     assert!(stdout(&again)
         .ends_with("against meta matches\nagainst meta header simulator\nagainst identical\n"));
 
-    let (headerless, copies) = headerless_backup_of_the_simulator(tmp.path())?;
+    let (headerless, copies) = headerless_backup_of_the_serial_line(tmp.path())?;
     let across_kinds = verify(&meta.path, Some(&headerless.path))?;
     assert_eq!(across_kinds.status.code(), Some(0), "{across_kinds:?}");
     let headerless_and_identical =

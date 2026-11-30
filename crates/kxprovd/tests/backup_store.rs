@@ -13,6 +13,7 @@ use kxprovd::goliath::GoliathQueue;
 use kxprovd::plan_store::PlanStore;
 use kxprovd::transition::{caller_id_wire_digest, verify_enter_production, TransitionError};
 use kxprovd::transport::{device_arbiter, open};
+use kxtd1232::dbh_image;
 use kxtd1232::tables::TABLES;
 use kxtd1232::wire_image;
 use kxtd1232_sim::synthetic_db;
@@ -69,10 +70,10 @@ fn simulator_header_tail() -> Result<HeaderTail, TestError> {
 
 /// The line an image of this kind comes from: the simulator saves its own header, and
 /// only the serial line saves an image with no header or with the unit's.
-fn line_of(image: &BackupImage) -> TransportKind {
+fn line_of(image: &BackupImage) -> BackupLine {
     match image.header {
-        BackupHeader::Simulator => TransportKind::Sim,
-        BackupHeader::None | BackupHeader::Unit => TransportKind::Serial,
+        BackupHeader::Simulator => BackupLine::Simulator,
+        BackupHeader::None | BackupHeader::Unit => BackupLine::Serial,
     }
 }
 
@@ -636,6 +637,7 @@ fn an_image_that_does_not_match_what_describes_it_is_not_saved() -> TestResult {
             tables: table_manifest(&db_marked(2)?)?,
             ..with_a_header.clone()
         };
+        let with_a_header_bytes = with_a_header.bytes.clone();
         let a_dbh_that_lists_none = BackupImage {
             tables: Vec::new(),
             ..with_a_header
@@ -646,9 +648,29 @@ fn an_image_that_does_not_match_what_describes_it_is_not_saved() -> TestResult {
             "{:?}: a .dbh is saved only with the tables it holds: {refused_for_its_tables:?}",
             header_tail.source
         );
+        let second_half_written_on = BackupImage {
+            bytes: last_byte_cleared(&with_a_header_bytes)?,
+            ..a_dbh_that_lists_none.clone()
+        };
+        let its_true_tables = BackupImage {
+            tables: table_manifest(&db_marked(1)?)?,
+            ..second_half_written_on
+        };
+        let refused_for_its_second_half = refused(&its_true_tables);
+        assert!(
+            matches!(
+                refused_for_its_second_half,
+                Err(BackupError::DbhImage(
+                    dbh_image::DbhImageError::SecondHalfNotBlank { .. }
+                ))
+            ),
+            "{:?}: a .dbh that does not decode says why, and is not \"verify failed\": \
+             {refused_for_its_second_half:?}",
+            header_tail.source
+        );
         let refused_for_listing_none = refused(&a_dbh_that_lists_none);
         assert!(
-            matches!(refused_for_listing_none, Err(BackupError::Verify)),
+            matches!(refused_for_listing_none, Err(BackupError::NoTablesListed)),
             "{:?}: only metadata from before tables were listed lists none, and no save \
              writes that any more: {refused_for_listing_none:?}",
             header_tail.source
@@ -687,6 +709,13 @@ fn a_failed_save_keeps_its_image_when_the_metadata_path_cannot_be_cleared() -> T
         assert!(fx.store.list()?.is_empty());
     }
     Ok(())
+}
+
+/// A `.dbh` image with its last byte cleared. The last byte of a `.dbh` is in the half
+/// of a table that never goes over the wire, which a `.dbh` keeps blank.
+fn last_byte_cleared(dbh: &[u8]) -> Result<Vec<u8>, TestError> {
+    let (_, rest) = dbh.split_last().ok_or("an empty image")?;
+    Ok([rest, [0x00].as_slice()].concat())
 }
 
 fn the_units_own(tail: &HeaderTail) -> HeaderTail {
