@@ -383,7 +383,7 @@ fn apply_job_approval_gate(
 }
 
 fn apply_job_prod_gate(ctx: &WorkerCtx, profile: Profile) -> Option<JobOutcome> {
-    let locked = ctx.locked.load().map(|s| s.locked).unwrap_or(true);
+    let locked = ctx.locked.in_force().locked;
     let live_writes = ctx
         .gates
         .try_read()

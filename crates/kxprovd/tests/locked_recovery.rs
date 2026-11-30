@@ -6,7 +6,7 @@ use kxprov_api::{
     resolve_profile_data_dir, ApiClient, ApiError, ApplyPlanParams, FieldKindWire,
     PlanChangeParams, PlanChangeResult, Profile, RequestBody, ResponseResult,
 };
-use kxprovd::journal::{Journal, JournalEntry};
+use kxprovd::journal::{Journal, JournalEntry, JournalError};
 use kxprovd::locked::LockedStore;
 use std::path::{Path, PathBuf};
 
@@ -191,11 +191,14 @@ fn a_daemon_that_cannot_record_the_lock_does_not_start() -> TestResult {
 
         let why = match refused {
             Ok(_) => return Err(format!("{profile:?}: the daemon started unlocked").into()),
-            Err(why) => why.to_string(),
+            Err(why) => why,
         };
         assert!(
-            why.contains("LOCKED could not be recorded"),
-            "{profile:?}: {why}"
+            matches!(
+                why.downcast_ref::<JournalError>(),
+                Some(JournalError::LockNotRecorded(_))
+            ),
+            "{profile:?}: {why:?}"
         );
         assert_eq!(
             std::fs::read_to_string(data_dir.join("journal.jsonl"))?,

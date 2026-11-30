@@ -373,13 +373,7 @@ impl Daemon {
         peer_uid: u32,
         profile: kxprov_api::Profile,
     ) -> (Self, std::path::PathBuf) {
-        Self::sim_for_tests_profile_peers(
-            data_dir,
-            peer_uid,
-            profile,
-            peer_uid.wrapping_add(1),
-            peer_uid,
-        )
+        Self::try_sim_for_tests_profile(data_dir, peer_uid, profile).expect("daemon starts")
     }
 
     /// Same as [`sim_for_tests_profile`], but `peer_uid` is the connecting UID while admin/gateway differ.
@@ -391,14 +385,13 @@ impl Daemon {
         gateway_uid: u32,
         admin_uid: u32,
     ) -> (Self, std::path::PathBuf) {
-        let (cfg, socket) =
-            Self::sim_test_config(data_dir.as_ref(), peer_uid, profile, gateway_uid, admin_uid);
-        let daemon = Self::start_test(cfg).expect("daemon starts");
-        (daemon, socket)
+        Self::try_sim_for_tests_profile_peers(data_dir, peer_uid, profile, gateway_uid, admin_uid)
+            .expect("daemon starts")
     }
 
     /// As [`Self::sim_for_tests_profile`], for a test of a daemon that must not start:
-    /// the reason it did not start is returned and nothing panics.
+    /// the reason it did not start is returned and nothing panics. The peer that
+    /// connects is the admin, and the gateway is another uid.
     ///
     /// # Errors
     ///
@@ -409,13 +402,30 @@ impl Daemon {
         peer_uid: u32,
         profile: kxprov_api::Profile,
     ) -> Result<(Self, std::path::PathBuf), Box<dyn std::error::Error + Send + Sync>> {
-        let (cfg, socket) = Self::sim_test_config(
-            data_dir.as_ref(),
+        Self::try_sim_for_tests_profile_peers(
+            data_dir,
             peer_uid,
             profile,
             peer_uid.wrapping_add(1),
             peer_uid,
-        );
+        )
+    }
+
+    /// As [`Self::sim_for_tests_profile_peers`], returning why the daemon did not start.
+    ///
+    /// # Errors
+    ///
+    /// Whatever stopped the daemon from starting.
+    #[cfg(feature = "test-util")]
+    pub fn try_sim_for_tests_profile_peers(
+        data_dir: impl AsRef<std::path::Path>,
+        peer_uid: u32,
+        profile: kxprov_api::Profile,
+        gateway_uid: u32,
+        admin_uid: u32,
+    ) -> Result<(Self, std::path::PathBuf), Box<dyn std::error::Error + Send + Sync>> {
+        let (cfg, socket) =
+            Self::sim_test_config(data_dir.as_ref(), peer_uid, profile, gateway_uid, admin_uid);
         Ok((Self::start_test(cfg)?, socket))
     }
 

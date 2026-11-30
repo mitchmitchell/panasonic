@@ -206,10 +206,13 @@ async fn dispatch(
         tracing::info!(%audit, "gateway audit (not used for authorization)");
     }
     let role = state.peer_policy.role(cred);
-    let locked = state.locked.load().map(|s| s.locked).unwrap_or(true);
+    let lock_in_force = state.locked.in_force();
+    let locked = lock_in_force.locked;
 
     let result = match &env.body {
-        RequestBody::Status => Ok(ResponseResult::Status(status_snapshot(state, locked).await)),
+        RequestBody::Status => Ok(ResponseResult::Status(
+            status_snapshot(state, lock_in_force).await,
+        )),
         RequestBody::ReadFields { params } => {
             let token = match require_access(state, cred, role, &env.auth, Scope::Read) {
                 Ok(t) => t,
@@ -615,13 +618,17 @@ fn require_backup_access(
         .map(|_| ())
 }
 
-async fn status_snapshot(state: &ApiState, locked: bool) -> kxprov_api::StatusResponse {
+async fn status_snapshot(
+    state: &ApiState,
+    lock_in_force: crate::locked::LockedState,
+) -> kxprov_api::StatusResponse {
+    let locked = lock_in_force.locked;
     let gates = state.gates.read().await;
     state.transition.maybe_fire_alert();
     let profile = *state.profile.read().await;
     let effective = state.mode.effective(profile);
     let locked_alert = if locked {
-        let st = state.locked.load().ok().unwrap_or_default();
+        let st = lock_in_force;
         let now = chrono::Utc::now();
         let may_fire = crate::alert::locked_alert_may_fire_utc(now);
         if may_fire && !st.alert_sent {

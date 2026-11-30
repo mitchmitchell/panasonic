@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum JournalError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
@@ -97,7 +98,9 @@ impl Journal {
     ///
     /// An apply that was started and never finished leaves the unit in a state nobody
     /// has checked. The daemon is then locked in `locked`, which has to be the store its
-    /// write gates read, and only after that is the journal closed and emptied.
+    /// write gates read, and only after that is the journal closed and emptied. A lock
+    /// that is already in force is left as it is: the failure that set it says more than
+    /// "an apply was cut short" does. A lock file that cannot be read is written anew.
     ///
     /// # Errors
     ///
@@ -120,13 +123,16 @@ impl Journal {
             }
         }
         if let Some(job_id) = &pending_apply {
-            locked
-                .set_locked(
-                    "recovered incomplete apply after restart",
-                    Some(job_id),
-                    crate::time::now_ms(),
-                )
-                .map_err(JournalError::LockNotRecorded)?;
+            let locked_already = locked.load().is_ok_and(|state| state.locked);
+            if !locked_already {
+                locked
+                    .set_locked(
+                        "recovered incomplete apply after restart",
+                        Some(job_id),
+                        crate::time::now_ms(),
+                    )
+                    .map_err(JournalError::LockNotRecorded)?;
+            }
         }
         if let Some(temp) = pending_backup {
             let p = PathBuf::from(temp);
@@ -258,6 +264,47 @@ mod tests {
         assert_eq!(locked.load()?.job_id.as_deref(), Some("job-2"));
         assert_eq!(journal_text(dir.path())?, "");
         assert!(!temp.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lock_already_in_force_keeps_its_reason_when_an_apply_was_also_cut_short() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal::new(dir.path());
+        journal.append(&apply_started("job-2"))?;
+        let locked = LockedStore::new(dir.path());
+        locked.set_locked("the rollback failed", Some("job-1"), 5)?;
+        locked.mark_alert_sent()?;
+        let before = locked.load()?;
+
+        journal.replay(&locked)?;
+
+        assert_eq!(
+            locked.load()?,
+            before,
+            "the first reason, its job, its time and its alert"
+        );
+        assert_eq!(journal_text(dir.path())?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn a_lock_that_was_cleared_or_cannot_be_read_is_written_anew() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal::new(dir.path());
+        let locked = LockedStore::new(dir.path());
+        locked.set_locked("an earlier failure", Some("job-1"), 5)?;
+        locked.clear()?;
+        journal.append(&apply_started("job-2"))?;
+        journal.replay(&locked)?;
+        assert!(locked.load()?.locked);
+        assert_eq!(locked.load()?.job_id.as_deref(), Some("job-2"));
+
+        std::fs::write(dir.path().join("locked.json"), b"not json")?;
+        assert!(locked.load().is_err());
+        journal.append(&apply_started("job-3"))?;
+        journal.replay(&locked)?;
+        assert_eq!(locked.load()?.job_id.as_deref(), Some("job-3"));
         Ok(())
     }
 
