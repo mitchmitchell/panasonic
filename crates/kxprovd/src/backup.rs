@@ -534,10 +534,9 @@ impl BackupStore {
     /// One kind of backup is let off its tables: a `.dbh` the simulator saved before
     /// tables were listed, whose metadata has the simulator's header, lists no tables and
     /// records no line. Its length and its hash, checked above, are all that is asked of
-    /// it. A `.dbh` recorded as a
-    /// unit's, a `.wire`, or metadata that records a line is never let off. No save
-    /// writes such metadata any more: [`BackupStore::save_verified`] refuses an image
-    /// that lists no tables.
+    /// it. A `.dbh` recorded as a unit's, a `.wire`, or metadata that records a line is
+    /// never let off. No save writes such metadata any more:
+    /// [`BackupStore::save_verified`] refuses an image that lists no tables.
     fn image_of(&self, meta: &BackupMeta) -> Result<Vec<u8>, NotCounted> {
         if !kxprov_api::is_backup_id(&meta.id) || !meta.sha256.starts_with(&meta.id) {
             return Err(NotCounted::NotItsId);
