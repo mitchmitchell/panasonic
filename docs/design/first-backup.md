@@ -121,8 +121,10 @@ Metadata alone is not a backup. The daemon counts one only while all of this hol
   or the reverse, do not count, whatever metadata is written to match them.
 - Its image holds the tables the metadata lists (the manifest check that a save makes).
   One kind of backup is let off: a `.dbh` with the simulator's header that was saved
-  before tables were listed, which is checked for its length alone. A `.dbh` recorded
-  as a unit's, or a `.wire`, that lists no tables does not count.
+  before tables were listed, which is checked for its length alone. Its metadata lists
+  no tables and records no line, because the line was recorded only later. A `.dbh`
+  recorded as a unit's, a `.wire`, or metadata that records a line does not count if it
+  lists no tables.
 - Neither the metadata file nor the image is a link. A link is not followed, wherever
   it leads, and does not count.
 

@@ -260,6 +260,15 @@ impl BackupMeta {
             BackupHeader::None | BackupHeader::Unit => BackupLine::Serial,
         })
     }
+
+    /// Whether this is metadata from before tables were listed: it has the simulator's
+    /// header, lists no tables and records no line. Only the simulator ever saved a
+    /// backup so described. `line` is the newer field of the two, so metadata that
+    /// records a line and lists no tables was written by no daemon and is not let off,
+    /// whichever line it names.
+    fn is_from_before_tables_were_listed(&self) -> bool {
+        self.header == BackupHeader::Simulator && self.tables.is_empty() && self.line.is_none()
+    }
 }
 
 /// Why an image is not the one that its header kind and its list of tables describe.
@@ -288,12 +297,9 @@ impl From<NotAsListed> for BackupError {
 
 /// The manifest check: an image of this kind decodes, and holds the tables listed.
 ///
-/// One kind of image is let off the tables: a `.dbh` with the simulator's header whose
-/// metadata lists none. It was saved before tables were listed, and is checked for its
-/// length alone. Only the simulator ever saved such a file, so a `.dbh` recorded as a
-/// unit's that lists no tables is not let off, and neither is a `.wire`. No save writes
-/// such metadata any more: [`BackupStore::save_verified`] refuses an image that lists no
-/// tables before it makes this check.
+/// An image that lists no tables fails it, because every image holds tables. The one
+/// kind of backup that is let off its tables never comes here: see
+/// [`BackupStore::image_of`].
 ///
 /// # Errors
 ///
@@ -308,9 +314,6 @@ fn check_manifest(
     let decoded: HashMap<u8, Vec<u8>> = match header {
         BackupHeader::Simulator | BackupHeader::Unit => {
             parse_size(bytes).map_err(NotAsListed::undecodable)?;
-            if header == BackupHeader::Simulator && tables.is_empty() {
-                return Ok(());
-            }
             dbh_image::tables(bytes)
                 .map_err(NotAsListed::undecodable)?
                 .into_iter()
@@ -527,6 +530,14 @@ impl BackupStore {
     /// exactly as long as an image of its kind, hash to the recorded hash and hold the
     /// tables the metadata lists. So wire bytes under a `.dbh` name, or the reverse, never
     /// count, whatever the metadata says of them.
+    ///
+    /// One kind of backup is let off its tables: a `.dbh` the simulator saved before
+    /// tables were listed, whose metadata has the simulator's header, lists no tables and
+    /// records no line. Its length and its hash, checked above, are all that is asked of
+    /// it. A `.dbh` recorded as a
+    /// unit's, a `.wire`, or metadata that records a line is never let off. No save
+    /// writes such metadata any more: [`BackupStore::save_verified`] refuses an image
+    /// that lists no tables.
     fn image_of(&self, meta: &BackupMeta) -> Result<Vec<u8>, NotCounted> {
         if !kxprov_api::is_backup_id(&meta.id) || !meta.sha256.starts_with(&meta.id) {
             return Err(NotCounted::NotItsId);
@@ -542,7 +553,12 @@ impl BackupStore {
         if hex::encode(Sha256::digest(&bytes)) != meta.sha256 {
             return Err(NotCounted::ImageChanged);
         }
-        match check_manifest(&bytes, meta.header, &meta.tables) {
+        let as_described = if meta.is_from_before_tables_were_listed() {
+            Ok(())
+        } else {
+            check_manifest(&bytes, meta.header, &meta.tables)
+        };
+        match as_described {
             Ok(()) => Ok(bytes),
             Err(NotAsListed::OtherTables) => Err(NotCounted::NotItsTables),
             Err(NotAsListed::Undecodable(_)) => Err(NotCounted::ImageUndecodable),
@@ -1772,11 +1788,30 @@ mod save_tests {
         let fx = fixture()?;
         let [image, headerless] = images()?;
         let saved = save_for_production(&fx, &image)?;
-        let lists_none = BackupMeta {
+        assert_eq!(saved.line, Some(BackupLine::Simulator));
+        let from_before = BackupMeta {
             tables: Vec::new(),
+            line: None,
             ..saved.clone()
         };
-        assert_eq!(fx.store.image_of(&lists_none), Ok(image.bytes.clone()));
+        assert_eq!(fx.store.image_of(&from_before), Ok(image.bytes.clone()));
+
+        for named in [BackupLine::Serial, BackupLine::Simulator] {
+            let fx = fixture()?;
+            let lists_none_and_records_a_line = BackupMeta {
+                tables: Vec::new(),
+                line: Some(named),
+                ..save_for_production(&fx, &image)?
+            };
+            rewritten(&fx, &lists_none_and_records_a_line)?;
+            assert_eq!(
+                fx.store.image_of(&lists_none_and_records_a_line),
+                Err(NotCounted::NotItsTables),
+                "{named:?}: the line was recorded only after tables were listed, so this is \
+                 not metadata from before, and it is not let off"
+            );
+            nothing_counts(&fx)?;
+        }
 
         let wire = save_for_production(&fx, &headerless)?;
         let a_wire_that_lists_none = BackupMeta {
