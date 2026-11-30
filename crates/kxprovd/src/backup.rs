@@ -286,10 +286,14 @@ impl From<NotAsListed> for BackupError {
     }
 }
 
-/// The manifest check: an image of this kind decodes, and holds the tables listed. A
-/// `.dbh` whose metadata lists no tables was saved before tables were listed, and is
-/// checked for its length alone. No save writes such metadata: [`BackupStore::save_verified`]
-/// refuses an image that lists no tables before it makes this check.
+/// The manifest check: an image of this kind decodes, and holds the tables listed.
+///
+/// One kind of image is let off the tables: a `.dbh` with the simulator's header whose
+/// metadata lists none. It was saved before tables were listed, and is checked for its
+/// length alone. Only the simulator ever saved such a file, so a `.dbh` recorded as a
+/// unit's that lists no tables is not let off, and neither is a `.wire`. No save writes
+/// such metadata any more: [`BackupStore::save_verified`] refuses an image that lists no
+/// tables before it makes this check.
 ///
 /// # Errors
 ///
@@ -304,7 +308,7 @@ fn check_manifest(
     let decoded: HashMap<u8, Vec<u8>> = match header {
         BackupHeader::Simulator | BackupHeader::Unit => {
             parse_size(bytes).map_err(NotAsListed::undecodable)?;
-            if tables.is_empty() {
+            if header == BackupHeader::Simulator && tables.is_empty() {
                 return Ok(());
             }
             dbh_image::tables(bytes)
@@ -1772,7 +1776,7 @@ mod save_tests {
             tables: Vec::new(),
             ..saved.clone()
         };
-        assert_eq!(fx.store.image_of(&lists_none), Ok(image.bytes));
+        assert_eq!(fx.store.image_of(&lists_none), Ok(image.bytes.clone()));
 
         let wire = save_for_production(&fx, &headerless)?;
         let a_wire_that_lists_none = BackupMeta {
@@ -1784,6 +1788,39 @@ mod save_tests {
             Err(NotCounted::NotItsTables),
             "a wire image was never saved without its tables listed"
         );
+
+        let fx = fixture()?;
+        let units = save_for_production(&fx, &image_with_the_units_own_header()?)?;
+        assert_eq!(units.header, BackupHeader::Unit);
+        let a_units_dbh_that_lists_none = BackupMeta {
+            tables: Vec::new(),
+            line: None,
+            ..units
+        };
+        assert_eq!(a_units_dbh_that_lists_none.taken_on(), BackupLine::Serial);
+        rewritten(&fx, &a_units_dbh_that_lists_none)?;
+        assert_eq!(
+            fx.store.image_of(&a_units_dbh_that_lists_none),
+            Err(NotCounted::NotItsTables),
+            "no .dbh with a unit's header was ever saved without its tables listed"
+        );
+        nothing_counts(&fx)?;
+
+        let fx = fixture()?;
+        let simulators = save_for_production(&fx, &image)?;
+        let the_simulators_dbh_that_lists_none = BackupMeta {
+            tables: Vec::new(),
+            line: None,
+            ..simulators
+        };
+        rewritten(&fx, &the_simulators_dbh_that_lists_none)?;
+        assert_eq!(
+            fx.store.list()?,
+            vec![the_simulators_dbh_that_lists_none],
+            "through the listing too, the simulator's own counts"
+        );
+        fx.store
+            .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Sim)?;
         Ok(())
     }
 

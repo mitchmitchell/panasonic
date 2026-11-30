@@ -120,7 +120,9 @@ Metadata alone is not a backup. The daemon counts one only while all of this hol
   that SHA-256. A `.wire` is shorter than a `.dbh`, so wire bytes under a `.dbh` name,
   or the reverse, do not count, whatever metadata is written to match them.
 - Its image holds the tables the metadata lists (the manifest check that a save makes).
-  A `.dbh` saved before tables were listed is checked for its length alone.
+  One kind of backup is let off: a `.dbh` with the simulator's header that was saved
+  before tables were listed, which is checked for its length alone. A `.dbh` recorded
+  as a unit's, or a `.wire`, that lists no tables does not count.
 - Neither the metadata file nor the image is a link. A link is not followed, wherever
   it leads, and does not count.
 
