@@ -17,8 +17,8 @@ EnvironmentFile=-/etc/kx-provision/daemon.env
 ExecStart=/usr/bin/kxprovd --config /etc/kx-provision/kxprovd.json
 Restart=on-failure
 RestartSec=5
-# 78: kxprovd refused its config. A restart cannot change what the files hold.
-RestartPreventExitStatus=78
+# 78: kxprovd refused its config. 2: it refused its arguments. A restart changes neither.
+RestartPreventExitStatus=2 78
 
 ProtectSystem=strict
 ProtectHome=yes

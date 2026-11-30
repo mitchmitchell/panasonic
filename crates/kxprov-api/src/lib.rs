@@ -3,6 +3,7 @@
 //! v2.3: per-plan [`Approval`] (no daemon-wide arm), immutable plans tied to [`TokenId`],
 //! [`PlanId`] + [`DiffHash`] + [`Profile`]; daemon enforces scope from SO_PEERCRED.
 
+pub mod bounded_read;
 mod client;
 mod ids;
 mod paths;
