@@ -60,7 +60,13 @@ fn sync_directory_as(
     need: DirectorySync,
     sync: SyncDirectory<'_>,
 ) -> std::io::Result<()> {
-    let synced = sync(dir);
+    let synced = if observed::sync_is_refused(dir) {
+        Err(std::io::Error::other(
+            "a test refused the sync of this directory",
+        ))
+    } else {
+        sync(dir)
+    };
     if synced.is_ok() {
         observed::directory_synced(dir);
     }
@@ -259,6 +265,10 @@ mod observed {
     pub(super) fn synced(_path: &Path) {}
 
     pub(super) fn directory_synced(_dir: &Path) {}
+
+    pub(super) fn sync_is_refused(_dir: &Path) -> bool {
+        false
+    }
 }
 
 /// What the writers here did, for tests that pin the mode at creation and the sync.
@@ -282,6 +292,41 @@ pub mod observed {
 
     static WRITTEN: Mutex<VecDeque<Written>> = Mutex::new(VecDeque::new());
     static DIRECTORIES: Mutex<VecDeque<PathBuf>> = Mutex::new(VecDeque::new());
+    static REFUSED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// While it lives, every sync of one directory fails, as on a disk that cannot make
+    /// a rename durable. A test holds it to see what a writer does then.
+    #[derive(Debug)]
+    pub struct RefusedSyncs(PathBuf);
+
+    impl Drop for RefusedSyncs {
+        fn drop(&mut self) {
+            let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(at) = refused.iter().position(|dir| *dir == self.0) {
+                refused.swap_remove(at);
+            }
+        }
+    }
+
+    /// Makes every sync of `dir` itself fail until the value returned is dropped. Only
+    /// that directory is touched, so tests that each use a directory of their own do
+    /// not disturb one another.
+    #[must_use]
+    pub fn refuse_syncs_of(dir: &Path) -> RefusedSyncs {
+        REFUSED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(dir.to_path_buf());
+        RefusedSyncs(dir.to_path_buf())
+    }
+
+    pub(super) fn sync_is_refused(dir: &Path) -> bool {
+        REFUSED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|refused| refused == dir)
+    }
 
     fn mode(file: &File) -> Option<u32> {
         use std::os::unix::fs::PermissionsExt;

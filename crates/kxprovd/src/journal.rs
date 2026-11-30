@@ -99,13 +99,13 @@ impl Journal {
     /// An apply that was started and never finished leaves the unit in a state nobody
     /// has checked. The daemon is then locked in `locked`, which has to be the store its
     /// write gates read, and only after that is the journal closed and emptied. A lock
-    /// that is already in force is left as it is: the failure that set it says more than
-    /// "an apply was cut short" does. A lock file that cannot be read is written anew.
+    /// that is already in force keeps what it says, and is made durable again before the
+    /// journal goes. A lock file that cannot be read is written anew.
     ///
     /// # Errors
     ///
     /// [`JournalError::LockNotRecorded`] when an apply was cut short and the lock cannot
-    /// be written. Nothing is appended and nothing is removed then, so the journal still
+    /// be written or cannot be made durable. Nothing is appended and nothing is removed then, so the journal still
     /// holds the unfinished apply and the next start meets it again. A daemon that
     /// cannot record LOCKED does not go on to serve unlocked.
     pub fn replay(&self, locked: &LockedStore) -> Result<(), JournalError> {
@@ -123,16 +123,9 @@ impl Journal {
             }
         }
         if let Some(job_id) = &pending_apply {
-            let locked_already = locked.load().is_ok_and(|state| state.locked);
-            if !locked_already {
-                locked
-                    .set_locked(
-                        "recovered incomplete apply after restart",
-                        Some(job_id),
-                        crate::time::now_ms(),
-                    )
-                    .map_err(JournalError::LockNotRecorded)?;
-            }
+            locked
+                .lock_for_cut_short_apply(job_id, crate::time::now_ms())
+                .map_err(JournalError::LockNotRecorded)?;
         }
         if let Some(temp) = pending_backup {
             let p = PathBuf::from(temp);
@@ -305,6 +298,40 @@ mod tests {
         journal.append(&apply_started("job-3"))?;
         journal.replay(&locked)?;
         assert_eq!(locked.load()?.job_id.as_deref(), Some("job-3"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_made_durable_leaves_the_journal_as_it_was() -> TestResult {
+        for locked_already in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let journal = Journal::new(dir.path());
+            journal.append(&apply_started("job-2"))?;
+            let locked = LockedStore::new(dir.path());
+            if locked_already {
+                locked.set_locked("the rollback failed", Some("job-2"), 5)?;
+            }
+            let before = journal_text(dir.path())?;
+
+            let syncs_refused = crate::atomic_write::observed::refuse_syncs_of(dir.path());
+            let refused = journal.replay(&locked);
+            drop(syncs_refused);
+
+            assert!(
+                matches!(refused, Err(JournalError::LockNotRecorded(_))),
+                "locked already: {locked_already}: {refused:?}"
+            );
+            assert_eq!(
+                journal_text(dir.path())?,
+                before,
+                "locked already: {locked_already}: the journal proves the apply was cut \
+                 short, and stays until the lock is known to be durable"
+            );
+
+            journal.replay(&locked)?;
+            assert!(locked.load()?.locked);
+            assert_eq!(journal_text(dir.path())?, "");
+        }
         Ok(())
     }
 
