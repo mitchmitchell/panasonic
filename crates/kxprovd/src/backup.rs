@@ -1572,8 +1572,21 @@ mod save_tests {
         }
     }
 
+    /// Keeps two dispatchers registered for as long as the tests run, so that `tracing`
+    /// asks every registered dispatcher what it wants of a callsite. With only one
+    /// registered it asks the default of whichever thread meets the callsite first, and
+    /// a test thread with no subscriber answers "never". That answer is cached for the
+    /// callsite, and the thread that is capturing then loses the event.
+    fn every_dispatcher_is_asked() {
+        static KEPT: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+        KEPT.get_or_init(|| {
+            [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
+        });
+    }
+
     /// What `run` logs on this thread, as text without timestamps or colours.
     fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+        every_dispatcher_is_asked();
         let lines = LogLines::default();
         let writer = lines.clone();
         let subscriber = tracing_subscriber::fmt()
