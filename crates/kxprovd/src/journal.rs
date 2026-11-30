@@ -273,7 +273,7 @@ mod tests {
         let journal = Journal::new(dir.path());
         journal.append(&apply_started("job-2"))?;
         let locked = LockedStore::new(dir.path());
-        locked.set_locked("the rollback failed", Some("job-1"), 5)?;
+        locked.set_locked("the rollback failed", Some("job-2"), 5)?;
         locked.mark_alert_sent()?;
         let before = locked.load()?;
 

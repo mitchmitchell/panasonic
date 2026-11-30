@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -28,12 +29,16 @@ pub const UNREADABLE_REASON: &str = "the LOCKED state file cannot be read";
 
 pub struct LockedStore {
     path: PathBuf,
+    /// Whether the last reading for [`LockedStore::in_force`] failed. A lock file that
+    /// stays unreadable is reported once, not at every request that asks.
+    unreadable: AtomicBool,
 }
 
 impl LockedStore {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join("locked.json"),
+            unreadable: AtomicBool::new(false),
         }
     }
 
@@ -48,14 +53,20 @@ impl LockedStore {
     /// is a lock: nobody can say the daemon is free to write, so it is not. That state
     /// has [`UNREADABLE_REASON`] for its reason, and why the file could not be read is
     /// logged, so that whoever unlocks knows the file was bad and not what locked it.
+    /// It is logged when the file first fails to read and not again until it has read
+    /// well in between, because every request asks.
     pub fn in_force(&self) -> LockedState {
-        match self.load() {
+        let read = self.load();
+        let news = self.failure_is_news(read.is_err());
+        match read {
             Ok(state) => state,
             Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "the LOCKED state cannot be read, so the daemon counts as locked"
-                );
+                if news {
+                    tracing::warn!(
+                        error = %e,
+                        "the LOCKED state cannot be read, so the daemon counts as locked"
+                    );
+                }
                 LockedState {
                     locked: true,
                     reason: UNREADABLE_REASON.to_string(),
@@ -63,6 +74,13 @@ impl LockedStore {
                 }
             }
         }
+    }
+
+    /// Notes whether a reading failed, and says whether that is worth reporting: only a
+    /// failure that follows a good reading, or is the first reading of all, is.
+    fn failure_is_news(&self, failed: bool) -> bool {
+        let was_failing = self.unreadable.swap(failed, Ordering::Relaxed);
+        failed && !was_failing
     }
 
     pub fn set_locked(
@@ -129,6 +147,42 @@ mod tests {
 
         store.clear()?;
         assert!(!store.in_force().locked);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_failed_reading_that_follows_a_good_one_is_news() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = LockedStore::new(dir.path());
+        let readings = [true, true, false, true, true, false, false, true];
+        let news = readings.map(|failed| store.failure_is_news(failed));
+        assert_eq!(
+            news,
+            [true, false, false, true, false, false, false, true],
+            "failed readings: {readings:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_lock_file_that_stays_unreadable_is_reported_once_until_it_reads_again() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = LockedStore::new(dir.path());
+        std::fs::write(dir.path().join("locked.json"), b"not json")?;
+
+        assert!(store.in_force().locked);
+        assert!(
+            !store.failure_is_news(true),
+            "the reading above was the news; one more failure is not"
+        );
+        assert!(store.in_force().locked);
+
+        store.clear()?;
+        assert!(!store.in_force().locked);
+        assert!(
+            store.failure_is_news(true),
+            "after a good reading a failure is news again"
+        );
         Ok(())
     }
 
