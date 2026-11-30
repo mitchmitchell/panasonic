@@ -636,11 +636,45 @@ mod prod_gate_tests {
         );
     }
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     #[tokio::test]
-    async fn apply_job_prod_gate_skipped_for_non_prod_profile() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = test_worker_ctx(&tmp, true);
-        assert!(apply_job_prod_gate(&ctx, Profile::Sim).is_none());
+    async fn a_locked_apply_is_refused_at_execution_on_every_profile() -> TestResult {
+        for profile in [Profile::Prod, Profile::Test, Profile::Sim] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = test_worker_ctx(&tmp, true);
+            let outcome = apply_job_prod_gate(&ctx, profile).ok_or("the apply was not gated")?;
+            assert!(
+                matches!(outcome, JobOutcome::Err { ref code, .. } if code == "locked"),
+                "{profile:?}: {outcome:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unlocked_apply_is_not_gated_off_the_prod_profile_on_the_simulator() -> TestResult {
+        for profile in [Profile::Test, Profile::Sim] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = test_worker_ctx(&tmp, false);
+            assert!(apply_job_prod_gate(&ctx, profile).is_none(), "{profile:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lock_file_that_cannot_be_read_counts_as_locked_on_every_profile() -> TestResult {
+        for profile in [Profile::Prod, Profile::Test, Profile::Sim] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = test_worker_ctx(&tmp, false);
+            std::fs::write(tmp.path().join("locked.json"), b"not json")?;
+            let outcome = apply_job_prod_gate(&ctx, profile).ok_or("the apply was not gated")?;
+            assert!(
+                matches!(outcome, JobOutcome::Err { ref code, .. } if code == "locked"),
+                "{profile:?}: {outcome:?}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

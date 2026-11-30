@@ -206,7 +206,7 @@ async fn dispatch(
         tracing::info!(%audit, "gateway audit (not used for authorization)");
     }
     let role = state.peer_policy.role(cred);
-    let locked = state.locked.load().ok().is_some_and(|s| s.locked);
+    let locked = state.locked.load().map(|s| s.locked).unwrap_or(true);
 
     let result = match &env.body {
         RequestBody::Status => Ok(ResponseResult::Status(status_snapshot(state, locked).await)),
