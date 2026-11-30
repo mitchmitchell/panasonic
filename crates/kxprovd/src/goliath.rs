@@ -3,7 +3,7 @@
 use crate::backup::BackupMeta;
 use kxprov_api::GoliathCopyStatus;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -29,13 +29,16 @@ impl GoliathQueue {
         self.fail_next_copy.store(true, Ordering::SeqCst);
     }
 
-    pub fn enqueue_copy(&self, meta: &BackupMeta) {
+    /// Queues the off-site copy of the backup `meta`, whose image is at `image`. The
+    /// store passes its own place for the image; the path a metadata file records is
+    /// never what is copied.
+    pub fn enqueue_copy(&self, meta: &BackupMeta, image: &Path) {
         let mut st = self.state.lock().expect("goliath lock");
         st.insert(meta.id.clone(), GoliathCopyStatus::Pending);
         drop(st);
         let target = self.target.clone();
         let id = meta.id.clone();
-        let src = meta.path.clone();
+        let src = image.to_path_buf();
         let sha = meta.sha256.clone();
         let state = Arc::clone(&self.state);
         let fail = self.fail_next_copy.swap(false, Ordering::SeqCst);

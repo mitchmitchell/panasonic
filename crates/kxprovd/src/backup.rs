@@ -4,7 +4,7 @@ use crate::dbh::{self, parse_size, HEADER_TAIL_LEN};
 use crate::goliath::GoliathQueue;
 use crate::time::now_ms;
 use crate::transport::AnyTransport;
-use kxprov_api::bounded_read::{read_regular_file, ReadRefused};
+use kxprov_api::bounded_read::{read_regular_file_not_a_link, ReadRefused};
 use kxprov_api::DEFAULT_BACKUP_KEEP;
 use kxprov_api::{GoliathCopyStatus, OperationalMode, Profile};
 use kxtd1232::attempts::{read_tables, AttemptRecord, Disposition, ReadFailure};
@@ -154,6 +154,8 @@ enum NotCounted {
     NotItsName,
     #[error("its id is not 16 hex digits that start its own hash")]
     NotItsId,
+    #[error("the path it records is not its image's place in this directory")]
+    NotItsPath,
     #[error("its image is not there")]
     ImageMissing,
     #[error("its image is not a regular file")]
@@ -169,7 +171,6 @@ enum NotCounted {
 impl From<ReadRefused> for NotCounted {
     fn from(refused: ReadRefused) -> Self {
         match refused {
-            ReadRefused::TargetGone => Self::ImageMissing,
             ReadRefused::Unreadable(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Self::ImageMissing
             }
@@ -187,15 +188,6 @@ impl From<ReadRefused> for NotCounted {
     }
 }
 
-/// Whether `id` has the form of a backup id: [`ID_HEX_DIGITS`] hex digits, in lower case
-/// as a hash is written.
-fn is_an_id(id: &str) -> bool {
-    id.len() == ID_HEX_DIGITS
-        && id
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// The most that is read of a backup's metadata file. Metadata is a few kilobytes.
 const META_LIMIT: usize = 1 << 20;
 
@@ -207,20 +199,11 @@ fn image_len(header: BackupHeader) -> usize {
     }
 }
 
-impl BackupMeta {
-    /// The image this metadata records, read from its path: the bytes that were saved,
-    /// or why the metadata does not stand for a backup any more. The id has to be the
-    /// start of the recorded hash, and the file has to hash to it.
-    fn image(&self) -> Result<Vec<u8>, NotCounted> {
-        if !is_an_id(&self.id) || !self.sha256.starts_with(&self.id) {
-            return Err(NotCounted::NotItsId);
-        }
-        let bytes = read_regular_file(&self.path, image_len(self.header))?;
-        if hex::encode(Sha256::digest(&bytes)) == self.sha256 {
-            Ok(bytes)
-        } else {
-            Err(NotCounted::ImageChanged)
-        }
+/// The extension of an image of this kind.
+fn extension_of(header: BackupHeader) -> &'static str {
+    match header {
+        BackupHeader::Simulator | BackupHeader::Unit => DBH_EXTENSION,
+        BackupHeader::None => WIRE_EXTENSION,
     }
 }
 
@@ -369,6 +352,11 @@ struct Saving<'a> {
     meta_path: &'a Path,
 }
 
+/// The key that sorts backups newest first.
+fn newest_first(meta: &BackupMeta) -> std::cmp::Reverse<u64> {
+    std::cmp::Reverse(meta.created_at_ms)
+}
+
 pub struct BackupStore {
     dir: PathBuf,
 }
@@ -384,14 +372,42 @@ impl BackupStore {
     /// count is logged with its name and the reason, and left where it is. Only a
     /// directory that cannot be listed is an error.
     pub fn list(&self) -> Result<Vec<BackupMeta>, std::io::Error> {
-        let mut out: Vec<BackupMeta> = self
-            .meta_paths()?
-            .iter()
-            .filter_map(|path| Self::counted_at(path))
-            .map(|(meta, _image)| meta)
-            .collect();
-        out.sort_by_key(|meta| std::cmp::Reverse(meta.created_at_ms));
+        let mut out: Vec<BackupMeta> = self.counted_each()?.map(|(meta, _image)| meta).collect();
+        out.sort_by_key(newest_first);
         Ok(out)
+    }
+
+    /// Where this store keeps the image of the backup `id` whose header is `header`. It
+    /// is the only place an image is ever written to, read from or removed from: the id
+    /// and the kind of image decide it, and nothing a metadata file says can move it.
+    fn image_path(&self, id: &str, header: BackupHeader) -> PathBuf {
+        self.dir.join(format!("{id}.{}", extension_of(header)))
+    }
+
+    /// Where this store keeps the metadata of the backup `id`.
+    fn meta_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.meta"))
+    }
+
+    /// The image `meta` records, read from this store's own place for it: the bytes that
+    /// were saved, or why the metadata does not stand for a backup. The id has to be an
+    /// id and the start of the recorded hash, the recorded path has to be the image's
+    /// place in this directory, and the file there, which may not be a link, has to hash
+    /// to the recorded hash.
+    fn image_of(&self, meta: &BackupMeta) -> Result<Vec<u8>, NotCounted> {
+        if !kxprov_api::is_backup_id(&meta.id) || !meta.sha256.starts_with(&meta.id) {
+            return Err(NotCounted::NotItsId);
+        }
+        let its_place = self.image_path(&meta.id, meta.header);
+        if meta.path != its_place {
+            return Err(NotCounted::NotItsPath);
+        }
+        let bytes = read_regular_file_not_a_link(&its_place, image_len(meta.header))?;
+        if hex::encode(Sha256::digest(&bytes)) == meta.sha256 {
+            Ok(bytes)
+        } else {
+            Err(NotCounted::ImageChanged)
+        }
     }
 
     /// Every metadata file in the directory, whether or not it counts.
@@ -406,28 +422,34 @@ impl BackupStore {
         Ok(found)
     }
 
+    /// Each backup that counts, in no order, with its image as it was read and checked.
+    /// An image lives only as long as the caller holds on to it.
+    fn counted_each(
+        &self,
+    ) -> Result<impl Iterator<Item = (BackupMeta, Vec<u8>)> + '_, std::io::Error> {
+        Ok(self
+            .meta_paths()?
+            .into_iter()
+            .filter_map(|path| self.counted_at(&path)))
+    }
+
     /// The backups that count, newest first, each with its image as it was read and
     /// checked. A caller that needs the image uses these bytes and does not read the
-    /// file again. [`BackupStore::list`] is the same listing with each image dropped as
-    /// soon as it is checked.
+    /// file again.
     fn counted(&self) -> Result<Vec<(BackupMeta, Vec<u8>)>, std::io::Error> {
-        let mut out: Vec<(BackupMeta, Vec<u8>)> = self
-            .meta_paths()?
-            .iter()
-            .filter_map(|path| Self::counted_at(path))
-            .collect();
-        out.sort_by_key(|(meta, _)| std::cmp::Reverse(meta.created_at_ms));
+        let mut out: Vec<(BackupMeta, Vec<u8>)> = self.counted_each()?.collect();
+        out.sort_by_key(|(meta, _)| newest_first(meta));
         Ok(out)
     }
 
     /// The backup that the metadata file at `meta_path` stands for, with its image, if
-    /// it counts.
-    fn counted_at(meta_path: &Path) -> Option<(BackupMeta, Vec<u8>)> {
+    /// it counts. A link at the metadata path is not followed and does not count.
+    fn counted_at(&self, meta_path: &Path) -> Option<(BackupMeta, Vec<u8>)> {
         let named = meta_path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let data = match read_regular_file(meta_path, META_LIMIT) {
+        let data = match read_regular_file_not_a_link(meta_path, META_LIMIT) {
             Ok(data) => data,
             Err(refused) => {
                 tracing::warn!(
@@ -443,7 +465,7 @@ impl BackupStore {
             return None;
         };
         let checked = if named == meta.id {
-            meta.image()
+            self.image_of(&meta)
         } else {
             Err(NotCounted::NotItsName)
         };
@@ -685,12 +707,8 @@ impl BackupStore {
         Self::verify(image)?;
         let hash = hex::encode(Sha256::digest(&image.bytes));
         let id: String = hash.chars().take(ID_HEX_DIGITS).collect();
-        let extension = match image.header {
-            BackupHeader::Simulator | BackupHeader::Unit => DBH_EXTENSION,
-            BackupHeader::None => WIRE_EXTENSION,
-        };
-        let path = self.dir.join(format!("{id}.{extension}"));
-        let meta_path = self.dir.join(format!("{id}.meta"));
+        let path = self.image_path(&id, image.header);
+        let meta_path = self.meta_path(&id);
         let saving = Saving {
             id: &id,
             path: &path,
@@ -721,7 +739,7 @@ impl BackupStore {
             Self::take_back(before, &saving, files);
             return Err(e);
         }
-        goliath.enqueue_copy(&meta);
+        goliath.enqueue_copy(&meta, &path);
         self.prune_to_keep(DEFAULT_BACKUP_KEEP)?;
         Ok(meta)
     }
@@ -732,8 +750,10 @@ impl BackupStore {
             let Some(old) = list.pop() else {
                 break;
             };
-            let meta_path = self.dir.join(format!("{}.meta", old.id));
-            crate::discard::remove_pruned_backup_pair_best_effort(&old.path, &meta_path);
+            crate::discard::remove_pruned_backup_pair_best_effort(
+                &self.image_path(&old.id, old.header),
+                &self.meta_path(&old.id),
+            );
         }
         Ok(())
     }
@@ -997,7 +1017,7 @@ mod save_tests {
         for image in every_kind_of_image()? {
             let fx = fixture()?;
             let saved = save_for_production(&fx, &image)?;
-            assert_eq!(saved.image(), Ok(image.bytes.clone()));
+            assert_eq!(fx.store.image_of(&saved), Ok(image.bytes.clone()));
             assert_eq!(fx.store.list()?, vec![saved]);
             assert_eq!(
                 fx.store.latest_prod_caller_id_digest(),
@@ -1013,7 +1033,7 @@ mod save_tests {
             let fx = fixture()?;
             let saved = save_for_production(&fx, &image)?;
             std::fs::remove_file(&saved.path)?;
-            assert_eq!(saved.image(), Err(NotCounted::ImageMissing));
+            assert_eq!(fx.store.image_of(&saved), Err(NotCounted::ImageMissing));
             nothing_counts(&fx)?;
             assert!(
                 meta_path_of(&fx, &saved).exists(),
@@ -1029,7 +1049,7 @@ mod save_tests {
             let fx = fixture()?;
             let saved = save_for_production(&fx, &image)?;
             std::fs::write(&saved.path, last_byte_changed(&image.bytes)?)?;
-            assert_eq!(saved.image(), Err(NotCounted::ImageChanged));
+            assert_eq!(fx.store.image_of(&saved), Err(NotCounted::ImageChanged));
             nothing_counts(&fx)?;
 
             std::fs::write(&saved.path, &image.bytes)?;
@@ -1052,24 +1072,45 @@ mod save_tests {
             let longer = [whole, [0u8].as_slice()].concat();
 
             std::fs::write(&saved.path, cut)?;
-            assert_eq!(saved.image(), Err(NotCounted::ImageChanged), "cut short");
+            assert_eq!(
+                fx.store.image_of(&saved),
+                Err(NotCounted::ImageChanged),
+                "cut short"
+            );
             std::fs::write(&saved.path, &longer)?;
             assert_eq!(
-                saved.image(),
+                fx.store.image_of(&saved),
                 Err(NotCounted::ImageTooLong),
                 "one byte more"
             );
             std::fs::remove_file(&saved.path)?;
-            assert_eq!(saved.image(), Err(NotCounted::ImageMissing), "removed");
+            assert_eq!(
+                fx.store.image_of(&saved),
+                Err(NotCounted::ImageMissing),
+                "removed"
+            );
             std::os::unix::fs::symlink(fx.store.dir().join("nothing-here"), &saved.path)?;
             assert_eq!(
-                saved.image(),
-                Err(NotCounted::ImageMissing),
+                fx.store.image_of(&saved),
+                Err(NotCounted::ImageNotAFile),
                 "a link to nothing"
             );
             std::fs::remove_file(&saved.path)?;
+            let elsewhere = fx.store.dir().join("the-image-under-another-name");
+            std::fs::write(&elsewhere, whole)?;
+            std::os::unix::fs::symlink(&elsewhere, &saved.path)?;
+            assert_eq!(
+                fx.store.image_of(&saved),
+                Err(NotCounted::ImageNotAFile),
+                "a link to the very image that was saved"
+            );
+            std::fs::remove_file(&saved.path)?;
             std::fs::create_dir(&saved.path)?;
-            assert_eq!(saved.image(), Err(NotCounted::ImageNotAFile), "a directory");
+            assert_eq!(
+                fx.store.image_of(&saved),
+                Err(NotCounted::ImageNotAFile),
+                "a directory"
+            );
             nothing_counts(&fx)?;
         }
         Ok(())
@@ -1080,11 +1121,81 @@ mod save_tests {
         let fx = fixture()?;
         let [image, _headerless] = images()?;
         let saved = save_for_production(&fx, &image)?;
-        let under_a_file = BackupMeta {
-            path: saved.path.join("inside"),
+        let not_a_directory = BackupStore {
+            dir: saved.path.clone(),
+        };
+        let kept_under_a_file = BackupMeta {
+            path: not_a_directory.image_path(&saved.id, saved.header),
             ..saved
         };
-        assert_eq!(under_a_file.image(), Err(NotCounted::ImageUnreadable));
+        assert_eq!(
+            not_a_directory.image_of(&kept_under_a_file),
+            Err(NotCounted::ImageUnreadable)
+        );
+        Ok(())
+    }
+
+    fn rewritten(fx: &Fixture, meta: &BackupMeta) -> TestResult {
+        std::fs::write(meta_path_of(fx, meta), serde_json::to_vec_pretty(meta)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_that_records_another_path_does_not_count_wherever_the_image_is() -> TestResult {
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let saved = save_for_production(&fx, &image)?;
+            let outside = tempfile::tempdir()?;
+            let file_name = saved.path.file_name().ok_or("the image has no name")?;
+            let a_copy_outside = outside.path().join(file_name);
+            std::fs::write(&a_copy_outside, &image.bytes)?;
+            let another_name_inside = fx.store.dir().join("a-copy-of-the-image");
+            std::fs::write(&another_name_inside, &image.bytes)?;
+
+            for elsewhere in [
+                a_copy_outside.clone(),
+                another_name_inside.clone(),
+                std::path::PathBuf::from(file_name),
+                fx.store.dir().join("..").join("backups").join(file_name),
+            ] {
+                let records_elsewhere = BackupMeta {
+                    path: elsewhere.clone(),
+                    ..saved.clone()
+                };
+                assert_eq!(
+                    fx.store.image_of(&records_elsewhere),
+                    Err(NotCounted::NotItsPath),
+                    "{}: with the image in its place",
+                    elsewhere.display()
+                );
+                rewritten(&fx, &records_elsewhere)?;
+                let (listed, log) = logged(|| fx.store.list());
+                assert!(listed?.is_empty(), "{}", elsewhere.display());
+                let expected = format!(
+                    "backup_id={} reason=the path it records is not its image's place in this \
+                     directory",
+                    saved.id
+                );
+                assert!(log.contains(&expected), "{expected:?} is not in:\n{log}");
+                assert!(
+                    !log.contains(outside.path().to_string_lossy().as_ref()),
+                    "{log}"
+                );
+                nothing_counts(&fx)?;
+            }
+
+            std::fs::remove_file(&saved.path)?;
+            let records_the_copy_outside = BackupMeta {
+                path: a_copy_outside.clone(),
+                ..saved.clone()
+            };
+            assert_eq!(
+                fx.store.image_of(&records_the_copy_outside),
+                Err(NotCounted::NotItsPath),
+                "with the image only where the metadata says"
+            );
+            assert_eq!(std::fs::read(&a_copy_outside)?, image.bytes);
+        }
         Ok(())
     }
 
@@ -1104,7 +1215,11 @@ mod save_tests {
                 id: id.clone(),
                 ..saved.clone()
             };
-            assert_eq!(renamed.image(), Err(NotCounted::NotItsId), "{id:?}");
+            assert_eq!(
+                fx.store.image_of(&renamed),
+                Err(NotCounted::NotItsId),
+                "{id:?}"
+            );
         }
         for not_hex in ["z".repeat(ID_HEX_DIGITS), saved.id.to_uppercase()] {
             let starts_its_own_hash = BackupMeta {
@@ -1113,7 +1228,7 @@ mod save_tests {
                 ..saved.clone()
             };
             assert_eq!(
-                starts_its_own_hash.image(),
+                fx.store.image_of(&starts_its_own_hash),
                 Err(NotCounted::NotItsId),
                 "{not_hex:?}"
             );
@@ -1129,10 +1244,10 @@ mod save_tests {
         };
         assert_ne!(another_hash_with_this_id.sha256, saved.sha256);
         assert_eq!(
-            another_hash_with_this_id.image(),
+            fx.store.image_of(&another_hash_with_this_id),
             Err(NotCounted::ImageChanged)
         );
-        assert_eq!(saved.image(), Ok(image.bytes));
+        assert_eq!(fx.store.image_of(&saved), Ok(image.bytes));
         Ok(())
     }
 
@@ -1144,7 +1259,11 @@ mod save_tests {
         let its_own_name = meta_path_of(&fx, &saved);
         let another_name = fx.store.dir().join("0123456789abcdef.meta");
         std::fs::rename(&its_own_name, &another_name)?;
-        assert_eq!(saved.image(), Ok(image.bytes), "the image itself is whole");
+        assert_eq!(
+            fx.store.image_of(&saved),
+            Ok(image.bytes),
+            "the image itself is whole"
+        );
 
         let (listed, log) = logged(|| fx.store.list());
         assert!(listed?.is_empty());
@@ -1237,6 +1356,12 @@ mod save_tests {
         std::fs::create_dir(dir.join("a-directory.meta"))?;
         std::os::unix::fs::symlink(dir.join("nothing-here"), dir.join("a-link-to-nothing.meta"))?;
         let fifo = dir.join("a-fifo.meta");
+        let [_with_header, headerless] = images()?;
+        let behind_a_link = save_for_production(&fx, &headerless)?;
+        let its_metadata = meta_path_of(&fx, &behind_a_link);
+        let moved_out = fx._dir.path().join("metadata-kept-elsewhere");
+        std::fs::rename(&its_metadata, &moved_out)?;
+        std::os::unix::fs::symlink(&moved_out, &its_metadata)?;
         a_fifo_at(&fifo)?;
 
         assert_eq!(listed_within_the_deadline(dir, &[fifo])?, vec![good]);

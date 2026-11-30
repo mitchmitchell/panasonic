@@ -56,18 +56,34 @@ fn read_within(from: impl Read, limit: usize) -> std::io::Result<Option<Vec<u8>>
 /// open would wait for one; a terminal or serial line that was swapped in for the file
 /// does not become this process's terminal before the check on the open file refuses
 /// it.
+///
+/// With [`Links::Refused`] the open does not follow a link at the path either, so a link
+/// put there after the path was checked fails the open and is never read through.
 #[cfg(unix)]
-fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_without_waiting(path: &Path, links: Links) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
+    let never_through_a_link = match links {
+        Links::Followed => 0,
+        Links::Refused => nix::libc::O_NOFOLLOW,
+    };
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY | never_through_a_link)
         .open(path)
 }
 
 #[cfg(not(unix))]
-fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_without_waiting(path: &Path, _links: Links) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
+}
+
+/// What a read does with a link at the path it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Links {
+    /// The link is followed, and the file it names is the file that is read.
+    Followed,
+    /// The link is refused, wherever it leads: only the file itself will do.
+    Refused,
 }
 
 fn is_a_link(path: &Path) -> bool {
@@ -88,17 +104,38 @@ fn is_a_link(path: &Path) -> bool {
 /// - [`ReadRefused::NotAFile`]: the path is not a regular file.
 /// - [`ReadRefused::TooLong`]: the file is longer than `limit` bytes.
 pub fn read_regular_file(path: &Path, limit: usize) -> Result<Vec<u8>, ReadRefused> {
-    let at_the_path = std::fs::metadata(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound && is_a_link(path) {
-            ReadRefused::TargetGone
-        } else {
-            ReadRefused::Unreadable(error)
-        }
-    })?;
+    read_file(path, limit, Links::Followed)
+}
+
+/// As [`read_regular_file`], for a place that holds only files it wrote itself, such as
+/// a backup directory. A link at the path is refused as [`ReadRefused::NotAFile`],
+/// wherever it leads and whether or not anything is there, and it is not followed even
+/// if it is put at the path between the check and the open. So nothing outside the
+/// directory is ever read through a name inside it.
+///
+/// # Errors
+///
+/// As [`read_regular_file`], except that it never gives [`ReadRefused::TargetGone`]: a
+/// link is not a regular file, and is refused as one.
+pub fn read_regular_file_not_a_link(path: &Path, limit: usize) -> Result<Vec<u8>, ReadRefused> {
+    read_file(path, limit, Links::Refused)
+}
+
+fn read_file(path: &Path, limit: usize, links: Links) -> Result<Vec<u8>, ReadRefused> {
+    let at_the_path = match links {
+        Links::Followed => std::fs::metadata(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound && is_a_link(path) {
+                ReadRefused::TargetGone
+            } else {
+                ReadRefused::Unreadable(error)
+            }
+        })?,
+        Links::Refused => std::fs::symlink_metadata(path).map_err(ReadRefused::Unreadable)?,
+    };
     if !at_the_path.is_file() {
         return Err(ReadRefused::NotAFile);
     }
-    let opened = open_without_waiting(path).map_err(ReadRefused::Unreadable)?;
+    let opened = open_without_waiting(path, links).map_err(ReadRefused::Unreadable)?;
     if !opened
         .metadata()
         .map_err(ReadRefused::Unreadable)?
@@ -113,7 +150,7 @@ pub fn read_regular_file(path: &Path, limit: usize) -> Result<Vec<u8>, ReadRefus
 
 #[cfg(test)]
 mod tests {
-    use super::{read_regular_file, read_within, ReadRefused};
+    use super::{read_regular_file, read_regular_file_not_a_link, read_within, ReadRefused};
     use std::io::Read;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -197,6 +234,76 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_link_is_followed_only_by_the_read_that_follows_links() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"whole")?;
+        let to_the_file = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &to_the_file)?;
+        let to_nothing = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &to_nothing)?;
+
+        assert_eq!(read_regular_file(&to_the_file, 16)?, b"whole");
+        assert_eq!(read_regular_file_not_a_link(&file, 16)?, b"whole");
+        for link in [&to_the_file, &to_nothing] {
+            let refused = read_regular_file_not_a_link(link, 16);
+            assert!(
+                matches!(refused, Err(ReadRefused::NotAFile)),
+                "{}: {refused:?}",
+                link.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_open_itself_does_not_go_through_a_link_when_links_are_refused() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"whole")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link)?;
+
+        assert!(super::open_without_waiting(&link, super::Links::Followed).is_ok());
+        assert!(super::open_without_waiting(&file, super::Links::Refused).is_ok());
+        let through_the_link = super::open_without_waiting(&link, super::Links::Refused);
+        assert!(
+            through_the_link.is_err(),
+            "a link put at the path after it was checked must fail the open"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_read_that_refuses_links_refuses_what_the_other_refuses() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("file");
+        std::fs::write(&file, [9u8; 16])?;
+        assert!(matches!(
+            read_regular_file_not_a_link(&file, 15),
+            Err(ReadRefused::TooLong { limit: 15 })
+        ));
+        assert!(matches!(
+            read_regular_file_not_a_link(dir.path(), 16),
+            Err(ReadRefused::NotAFile)
+        ));
+        assert!(matches!(
+            read_regular_file_not_a_link(&dir.path().join("absent"), 16),
+            Err(ReadRefused::Unreadable(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        let socket = dir.path().join("socket");
+        let _listening = std::os::unix::net::UnixListener::bind(&socket)?;
+        assert!(matches!(
+            read_regular_file_not_a_link(&socket, 16),
+            Err(ReadRefused::NotAFile)
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_socket_is_refused_at_its_path_before_anything_opens_it() -> TestResult {
         let dir = tempfile::tempdir()?;
         let socket = dir.path().join("socket");
@@ -218,34 +325,37 @@ mod tests {
         use std::time::Duration;
 
         const AT_ONCE: Duration = Duration::from_secs(5);
-        let dir = tempfile::tempdir()?;
-        let fifo = dir.path().join("fifo");
-        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)?;
+        for links in [super::Links::Followed, super::Links::Refused] {
+            let dir = tempfile::tempdir()?;
+            let fifo = dir.path().join("fifo");
+            nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)?;
 
-        let (opened, when_opened) = mpsc::channel();
-        let to_open = fifo.clone();
-        let opening = std::thread::spawn(move || {
-            let sent = opened.send(
-                super::open_without_waiting(&to_open)
-                    .and_then(|file| file.metadata())
-                    .map(|open_file| open_file.is_file()),
+            let (opened, when_opened) = mpsc::channel();
+            let to_open = fifo.clone();
+            let opening = std::thread::spawn(move || {
+                let sent = opened.send(
+                    super::open_without_waiting(&to_open, links)
+                        .and_then(|file| file.metadata())
+                        .map(|open_file| open_file.is_file()),
+                );
+                drop(sent);
+            });
+            let outcome = when_opened.recv_timeout(AT_ONCE);
+            if outcome.is_err() {
+                let a_writer_lets_the_open_end = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(&fifo);
+                drop(a_writer_lets_the_open_end);
+            }
+            drop(opening.join());
+            let is_a_regular_file =
+                outcome.map_err(|_| format!("{links:?}: the open waited for a writer"))??;
+            assert!(
+                !is_a_regular_file,
+                "{links:?}: and the open file is seen for what it is"
             );
-            drop(sent);
-        });
-        let outcome = when_opened.recv_timeout(AT_ONCE);
-        if outcome.is_err() {
-            let a_writer_lets_the_open_end = std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(nix::libc::O_NONBLOCK)
-                .open(&fifo);
-            drop(a_writer_lets_the_open_end);
         }
-        drop(opening.join());
-        let is_a_regular_file = outcome.map_err(|_| "the open waited for a writer")??;
-        assert!(
-            !is_a_regular_file,
-            "and the open file is seen for what it is"
-        );
         Ok(())
     }
 }

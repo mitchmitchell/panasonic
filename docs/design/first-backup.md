@@ -112,8 +112,19 @@ Metadata alone is not a backup. The daemon counts one only while all of this hol
   `<id>.meta` for the id it records.
 - The id in the metadata is 16 hex digits, in lower case, and is the start of the
   SHA-256 the metadata records.
-- Its image is at the path the metadata records, is a regular file no longer than a
-  backup of its kind, and hashes to that SHA-256.
+- Its image is in this directory under the name the store gives it, `<id>.dbh` or
+  `<id>.wire` by its kind, and the path the metadata records is that same place.
+- The image is a regular file no longer than a backup of its kind, and hashes to that
+  SHA-256.
+- Neither the metadata file nor the image is a link. A link is not followed, wherever
+  it leads, and does not count.
+
+So where an image is does not depend on what a metadata file says. The id and the kind
+of image decide it, and the store reads, prunes and copies off-site only from that
+place. Metadata that records any other path, inside the directory or outside it, does
+not count, even if a file that hashes rightly is there. A data directory that was moved
+therefore counts nothing its metadata still records under the old location, until a
+new backup is taken.
 
 Metadata that fails any of these is not listed. It is never a header source, supplies
 no caller-ID digest, does not stand as the backup a write needs, and takes no place
@@ -122,7 +133,8 @@ place. Each time the directory is listed, metadata that does not count is logged
 its name and the reason. It is left where it is: nothing removes it, not even pruning,
 and it counts again if its image is put back. So clearing out what does not count is
 done by hand, and until it is done each listing logs it again. `kxprov backup verify`
-makes the same check offline.
+checks a file and the metadata beside it offline, with the same rule for what an id
+is.
 
 The image is read once for each listing, and never past the length of a backup of its
 kind. The header for a write is taken from the bytes that were checked, not from a

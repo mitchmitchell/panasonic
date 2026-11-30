@@ -442,6 +442,43 @@ fn a_backup_that_does_not_count_takes_no_place_from_one_that_does() -> TestResul
 }
 
 #[test]
+fn pruning_never_touches_a_file_outside_the_directory_whatever_metadata_says() -> TestResult {
+    let fx = fixture()?;
+    let oldest = save_headerless(&fx, 1)?;
+    let image = std::fs::read(&oldest.path)?;
+    let outside = tempfile::tempdir()?;
+    let moved_out = outside
+        .path()
+        .join(oldest.path.file_name().ok_or("the image has no name")?);
+    std::fs::rename(&oldest.path, &moved_out)?;
+    let its_metadata = fx.store.dir().join(format!("{}.meta", oldest.id));
+    let points_outside = BackupMeta {
+        path: moved_out.clone(),
+        ..oldest.clone()
+    };
+    std::fs::write(&its_metadata, serde_json::to_vec_pretty(&points_outside)?)?;
+    assert!(
+        fx.store.list()?.is_empty(),
+        "an image that hashes rightly, but outside the directory, is not this store's backup"
+    );
+
+    for marker in 0..=DEFAULT_BACKUP_KEEP {
+        save_headerless(&fx, u8::try_from(marker + 2)?)?;
+    }
+    assert_eq!(
+        fx.store.list()?.len(),
+        DEFAULT_BACKUP_KEEP,
+        "one more than is kept was saved, so pruning has run"
+    );
+    assert_eq!(std::fs::read(&moved_out)?, image);
+    assert!(
+        its_metadata.exists(),
+        "metadata that does not count is left where it is"
+    );
+    Ok(())
+}
+
+#[test]
 fn pruning_removes_the_oldest_wire_files_with_their_metadata() -> TestResult {
     let fx = fixture()?;
     let extra = 2;
