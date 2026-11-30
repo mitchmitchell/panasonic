@@ -895,6 +895,12 @@ mod apply_outcome_tests {
         Ok(())
     }
 
+    /// The sign-on that fails here is the first one an apply makes, for the check of the
+    /// unit against the plan. No test fails the write session's own sign-on, which comes
+    /// after it with the same password: the simulator's sign-on fault is used up by the
+    /// next frame of any kind, so it cannot be aimed at a later sign-on. That step is
+    /// kept on the side that does not lock by its type: it is in `ready_to_write`, which
+    /// can fail with nothing but `BeforeAnyWrite`.
     #[tokio::test]
     async fn an_apply_refused_at_sign_on_does_not_lock_on_any_profile() -> TestResult {
         for profile in EVERY_PROFILE {

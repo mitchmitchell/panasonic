@@ -33,22 +33,15 @@ pub enum ApplyError {
 
 /// How an apply failed, by whether anything that could change the unit was sent. LOCKED
 /// means the unit's state is not known, so only [`ApplyFailure::MayHaveSent`] locks.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum ApplyFailure {
     /// The apply stopped before its first write frame. The unit is as it was.
+    #[error(transparent)]
     NothingSent(ApplyError),
     /// The apply stopped at its first write frame or after it. What the unit holds is
     /// not known.
+    #[error(transparent)]
     MayHaveSent(ApplyError),
-}
-
-impl ApplyFailure {
-    /// Why the apply failed, whichever side of the first write frame it failed on.
-    pub fn error(&self) -> &ApplyError {
-        match self {
-            Self::NothingSent(e) | Self::MayHaveSent(e) => e,
-        }
-    }
 }
 
 /// A failure of one of the steps before the first write frame. It turns into
@@ -164,4 +157,29 @@ pub fn lock_on_apply_failure(
     job_id: &str,
 ) -> Result<(), crate::locked::LockedError> {
     locked.set_locked(reason, Some(job_id), now_ms())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApplyError, ApplyFailure};
+    use crate::backup::BackupError;
+    use std::error::Error;
+
+    #[test]
+    fn a_failure_reads_as_its_cause_on_either_side_of_the_first_write_frame() {
+        let on_both_sides = [ApplyFailure::NothingSent, ApplyFailure::MayHaveSent];
+        for failed in on_both_sides {
+            let plain = failed(ApplyError::NotSim);
+            assert_eq!(plain.to_string(), ApplyError::NotSim.to_string());
+            assert!(plain.source().is_none(), "{plain:?}");
+
+            let with_a_cause = failed(ApplyError::Backup(BackupError::NoBackupForWrite));
+            assert_eq!(
+                with_a_cause.to_string(),
+                ApplyError::Backup(BackupError::NoBackupForWrite).to_string()
+            );
+            let cause = with_a_cause.source().map(ToString::to_string);
+            assert_eq!(cause, Some(BackupError::NoBackupForWrite.to_string()));
+        }
+    }
 }

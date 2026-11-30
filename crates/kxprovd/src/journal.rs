@@ -105,9 +105,9 @@ impl Journal {
     /// # Errors
     ///
     /// [`JournalError::LockNotRecorded`] when an apply was cut short and the lock cannot
-    /// be written or cannot be made durable. Nothing is appended and nothing is removed then, so the journal still
-    /// holds the unfinished apply and the next start meets it again. A daemon that
-    /// cannot record LOCKED does not go on to serve unlocked.
+    /// be written or cannot be made durable. Nothing is appended and nothing is removed
+    /// then, so the journal still holds the unfinished apply and the next start meets it
+    /// again. A daemon that cannot record LOCKED does not go on to serve unlocked.
     pub fn replay(&self, locked: &LockedStore) -> Result<(), JournalError> {
         let entries = self.load()?;
         let mut pending_backup: Option<String> = None;
