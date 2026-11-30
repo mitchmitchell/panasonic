@@ -3,7 +3,7 @@
 use kxprov_api::{
     DiffHash, OperationalMode, PlanId, Profile, TokenId, BACKUP_ID_HEX_DIGITS, DEFAULT_BACKUP_KEEP,
 };
-use kxprovd::apply::{run_apply, ApplyError, ApplyJob};
+use kxprovd::apply::{run_apply, ApplyError, ApplyFailure, ApplyJob};
 use kxprovd::backup::{
     image_from_wire, table_manifest, BackupError, BackupHeader, BackupImage, BackupMeta,
     BackupStore, HeaderSource, HeaderTail, DBH_EXTENSION, WIRE_EXTENSION,
@@ -101,6 +101,9 @@ fn mode_of(path: &Path) -> std::io::Result<u32> {
     Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
 }
 
+/// An apply of a plan that does not exist. It can only be refused before any write, and
+/// the refusal is what comes back. A failure that may have sent a write comes back as a
+/// transport error that says so, which no test here expects.
 fn apply_with_no_plan(fx: &Fixture, profile: Profile) -> Result<usize, ApplyError> {
     run_apply(
         &fx.config,
@@ -115,6 +118,12 @@ fn apply_with_no_plan(fx: &Fixture, profile: Profile) -> Result<usize, ApplyErro
             token: &TokenId("t".into()),
         },
     )
+    .map_err(|failure| match failure {
+        ApplyFailure::NothingSent(refused) => refused,
+        ApplyFailure::MayHaveSent(failed) => {
+            ApplyError::Transport(format!("an apply with no plan sent a write: {failed}"))
+        }
+    })
 }
 
 #[test]

@@ -4,7 +4,7 @@
 )]
 
 use kxprov_api::{DiffHash, PlanId, Profile, TokenId};
-use kxprovd::apply::{run_apply, ApplyError, ApplyJob};
+use kxprovd::apply::{run_apply, ApplyError, ApplyFailure, ApplyJob};
 use kxprovd::backup::BackupStore;
 use kxprovd::config::{Config, ConfigError, TransportKind};
 use kxprovd::plan_store::PlanStore;
@@ -123,7 +123,10 @@ fn apply_is_refused_on_the_serial_transport_before_any_io() {
         },
     )
     .unwrap_err();
-    assert!(matches!(err, ApplyError::NotSim), "{err}");
+    assert!(
+        matches!(err, ApplyFailure::NothingSent(ApplyError::NotSim)),
+        "{err:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
