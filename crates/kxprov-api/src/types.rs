@@ -141,6 +141,16 @@ pub struct SetModeResult {
 /// the name of the backup's file, without its extension.
 pub const BACKUP_ID_HEX_DIGITS: usize = 16;
 
+/// Whether `text` has the form of a backup id: [`BACKUP_ID_HEX_DIGITS`] hex digits, in
+/// lower case as a hash is written. The daemon and `kxprov backup verify` both ask this
+/// one question, so they cannot come to disagree about what an id looks like.
+pub fn is_backup_id(text: &str) -> bool {
+    text.len() == BACKUP_ID_HEX_DIGITS
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupInfo {
     pub id: String,

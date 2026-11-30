@@ -86,10 +86,13 @@ after the rename or the create. So a failed job leaves nothing of its own behind
 whichever step failed:
 
 - The temporary file is removed again if its directory cannot be synced.
-- A first save that fails takes back both its metadata and its image, the metadata
-  first, so a backup is never listed without its image. That holds when the image
-  could not be made durable, when the metadata could not be written, and when the
-  metadata was in place but could not be made durable.
+- A first save that fails takes back both its metadata and its image, in a fixed
+  order: the metadata is removed, the directory is synced, and only then is the image
+  removed. That holds when the image could not be made durable, when the metadata
+  could not be written, and when the metadata was in place but could not be made
+  durable. If the metadata cannot be removed, or the directory cannot be synced after
+  it, the image is kept and a warning names the backup: metadata that may come back
+  after a crash must find its image.
 
 A backup's id is the start of its image's SHA-256, so a second backup of an unchanged
 unit has the same id and the same file name. The image already saved is then left as
@@ -100,6 +103,47 @@ content does not hash to the name is a damaged copy and is replaced.
 
 The off-site copy keeps the backup's file name, so a `.wire` backup is copied as
 `.wire`.
+
+## What counts as a backup
+
+Metadata alone is not a backup. The daemon counts one only while all of this holds:
+
+- Its metadata file is a regular file of at most 1 MiB, it parses, and it is named
+  `<id>.meta` for the id it records.
+- The id in the metadata is 16 hex digits, in lower case, and is the start of the
+  SHA-256 the metadata records.
+- Its image is in this directory under the name the store gives it, `<id>.dbh` or
+  `<id>.wire` by its kind, and the path the metadata records is that same place.
+- The image is a regular file exactly as long as a backup of its kind, and hashes to
+  that SHA-256. A `.wire` is shorter than a `.dbh`, so wire bytes under a `.dbh` name,
+  or the reverse, do not count, whatever metadata is written to match them.
+- Neither the metadata file nor the image is a link. A link is not followed, wherever
+  it leads, and does not count.
+
+So where an image is does not depend on what a metadata file says. The id and the kind
+of image decide it, and the store reads, prunes and copies off-site only from that
+place. Metadata that records any other path, inside the directory or outside it, does
+not count, even if a file that hashes rightly is there. A data directory that was moved
+therefore counts nothing its metadata still records under the old location, until a
+new backup is taken.
+
+Metadata that fails any of these is not listed. It is never a header source, supplies
+no caller-ID digest, does not stand as the backup a write needs, and takes no place
+when the oldest backups are pruned. An older backup that does count is used in its
+place. Each time the directory is listed, metadata that does not count is logged with
+its name and the reason. It is left where it is: nothing removes it, not even pruning,
+and it counts again if its image is put back. So clearing out what does not count is
+done by hand, and until it is done each listing logs it again. `kxprov backup verify`
+checks a file and the metadata beside it offline, with the same rule for what an id
+is.
+
+The image is read once for each listing, and never past the length of a backup of its
+kind. The header for a write is taken from the bytes that were checked, not from a
+second read of the file.
+
+Pruning removes a backup's metadata first, syncs the directory, and removes the image
+only once the metadata is gone for good. A prune that stops halfway, or a crash in the
+middle of one, leaves no metadata without its image.
 
 ## What a headerless backup blocks
 

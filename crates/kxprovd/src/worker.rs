@@ -357,7 +357,7 @@ fn commit_backup(
     let saved = ctx
         .backups
         .save_verified(&image, &ctx.goliath, digest, operational_mode);
-    crate::atomic_write::remove_if_present(temp);
+    crate::discard::remove_leftover_best_effort(temp);
     saved.map_err(|e| ("backup", e.to_string()))
 }
 

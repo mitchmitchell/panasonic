@@ -26,3 +26,20 @@ fn a_headerless_backup_says_so_on_the_wire() -> TestResult {
     assert_eq!(serde_json::from_str::<BackupInfo>(&text)?, headerless);
     Ok(())
 }
+
+#[test]
+fn a_backup_id_is_sixteen_hex_digits_in_lower_case() {
+    assert_eq!(kxprov_api::BACKUP_ID_HEX_DIGITS, 16);
+    assert!(kxprov_api::is_backup_id("0123456789abcdef"));
+    for not_an_id in [
+        "",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789ABCDEF",
+        "0123456789abcdeg",
+        "0123456789abcde ",
+        "../../../../etc/x",
+    ] {
+        assert!(!kxprov_api::is_backup_id(not_an_id), "{not_an_id:?}");
+    }
+}

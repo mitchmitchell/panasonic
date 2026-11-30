@@ -85,17 +85,39 @@ pub fn init_test_daemon_local_readonly(
     )
 }
 
-pub fn write_testing_mode_backup_meta(backups_dir: &Path, digest: &str) {
-    use kxprovd::backup::BackupMeta;
-    let id = "testingmodebackup";
+/// A stand-in backup the daemon counts: a whole `.dbh` image of the simulator's
+/// synthetic tables under a header tail of `tail_fill`, and metadata whose hash and id
+/// are that image's own. Two stand-ins with different fills are two backups. It stands
+/// in only for when it was taken, in which mode, and with which caller-ID digest.
+fn write_stand_in_backup(
+    backups_dir: &Path,
+    tail_fill: u8,
+    created_at_ms: u64,
+    digest: &str,
+    operational_mode: OperationalMode,
+) {
+    use kxprovd::backup::{image_from_wire, BackupMeta, HeaderSource, HeaderTail};
+    use sha2::{Digest, Sha256};
+    let tail = HeaderTail {
+        bytes: [tail_fill; kxprovd::dbh::HEADER_TAIL_LEN],
+        source: HeaderSource::Simulator,
+    };
+    let image = image_from_wire(&kxtd1232_sim::synthetic_db(), Some(&tail))
+        .unwrap()
+        .bytes;
+    let sha256 = hex::encode(Sha256::digest(&image));
+    let id: String = sha256
+        .chars()
+        .take(kxprov_api::BACKUP_ID_HEX_DIGITS)
+        .collect();
     let meta = BackupMeta {
-        id: id.into(),
-        created_at_ms: 9_000_000,
-        bytes: 100,
-        sha256: "aa".repeat(32),
+        id: id.clone(),
+        created_at_ms,
+        bytes: image.len() as u64,
+        sha256,
         path: backups_dir.join(format!("{id}.dbh")),
         caller_id_digest: Some(digest.into()),
-        operational_mode: Some(OperationalMode::Testing),
+        operational_mode: Some(operational_mode),
         header: kxprovd::backup::BackupHeader::Simulator,
         tables: Vec::new(),
     };
@@ -104,29 +126,27 @@ pub fn write_testing_mode_backup_meta(backups_dir: &Path, digest: &str) {
         serde_json::to_vec_pretty(&meta).unwrap(),
     )
     .unwrap();
-    kxprovd::test_util::write_bytes_best_effort(&meta.path, vec![0u8; 100]);
+    kxprovd::test_util::write_bytes_best_effort(&meta.path, image);
+}
+
+pub fn write_testing_mode_backup_meta(backups_dir: &Path, digest: &str) {
+    write_stand_in_backup(
+        backups_dir,
+        0xAA,
+        9_000_000,
+        digest,
+        OperationalMode::Testing,
+    );
 }
 
 pub fn write_prod_mode_backup_meta(backups_dir: &Path, digest: &str) {
-    use kxprovd::backup::BackupMeta;
-    let id = "prodmodebackup";
-    let meta = BackupMeta {
-        id: id.into(),
-        created_at_ms: 10_000_000,
-        bytes: 100,
-        sha256: "bb".repeat(32),
-        path: backups_dir.join(format!("{id}.dbh")),
-        caller_id_digest: Some(digest.into()),
-        operational_mode: Some(OperationalMode::Production),
-        header: kxprovd::backup::BackupHeader::Simulator,
-        tables: Vec::new(),
-    };
-    std::fs::write(
-        backups_dir.join(format!("{id}.meta")),
-        serde_json::to_vec_pretty(&meta).unwrap(),
-    )
-    .unwrap();
-    kxprovd::test_util::write_bytes_best_effort(&meta.path, vec![0u8; 100]);
+    write_stand_in_backup(
+        backups_dir,
+        0xBB,
+        10_000_000,
+        digest,
+        OperationalMode::Production,
+    );
 }
 
 use kxprov_api::{ApiClient, DiffHash, RequestBody};
