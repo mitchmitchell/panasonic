@@ -518,6 +518,32 @@ fn an_apply_is_refused_on_prod_once_the_only_backups_image_is_gone_or_changed() 
 }
 
 #[test]
+fn the_switch_to_production_looks_only_at_backups_of_the_daemons_own_line() -> TestResult {
+    let fx = fixture()?;
+    let port = device_arbiter(&fx.config);
+    let tail = simulator_header_tail()?;
+    let on_the_simulator = save(
+        &fx,
+        &synthetic_db(),
+        Some(&tail),
+        OperationalMode::Production,
+    )?;
+    assert_eq!(on_the_simulator.line, Some(BackupLine::Simulator));
+    assert_eq!(fx.config.transport, TransportKind::Sim);
+    verify_enter_production(&fx.config, &port, &fx.store)?;
+
+    let mut on_a_serial_line = fx.config.clone();
+    on_a_serial_line.transport = TransportKind::Serial;
+    let refused = verify_enter_production(&on_a_serial_line, &port, &fx.store);
+    assert!(
+        matches!(refused, Err(TransitionError::NoDigest)),
+        "a daemon on a serial line has no backup of its own line here, and says so before \
+         it opens the line: {refused:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn the_switch_to_production_takes_no_digest_from_metadata_that_records_another() -> TestResult {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
