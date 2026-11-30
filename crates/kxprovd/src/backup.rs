@@ -1807,6 +1807,22 @@ mod save_tests {
         nothing_counts(&fx)?;
 
         let fx = fixture()?;
+        let units_image = image_with_the_units_own_header()?;
+        let written_on = last_byte_changed(&units_image.bytes)?;
+        assert!(dbh_image::tables(&written_on).is_err());
+        let recorded_on_the_serial_line = BackupMeta {
+            line: Some(BackupLine::Serial),
+            ..placed_by_hand(&fx, &written_on, BackupHeader::Unit, &[])?
+        };
+        rewritten(&fx, &recorded_on_the_serial_line)?;
+        assert_eq!(
+            fx.store.image_of(&recorded_on_the_serial_line),
+            Err(NotCounted::ImageUndecodable),
+            "a unit's .dbh that lists none is decoded like any other, whatever line it records"
+        );
+        nothing_counts(&fx)?;
+
+        let fx = fixture()?;
         let simulators = save_for_production(&fx, &image)?;
         let the_simulators_dbh_that_lists_none = BackupMeta {
             tables: Vec::new(),
