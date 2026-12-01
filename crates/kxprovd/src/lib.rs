@@ -35,6 +35,8 @@ pub mod smdr_health;
 pub mod smdr_loop;
 pub mod smdr_reader;
 pub mod smdr_store;
+#[cfg(test)]
+mod test_log;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 pub mod time;
@@ -210,6 +212,19 @@ impl Daemon {
     }
 
     pub fn start(config: Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::start_with(config, Self::load_tokens)
+    }
+
+    /// Starts the daemon with the token store `load_tokens` gives it. Everything else a
+    /// start does is here, so that the daemon the tests start and the daemon that ships
+    /// replay the journal, build their stores and open their gates with the same code.
+    fn start_with(
+        config: Config,
+        load_tokens: impl FnOnce(
+            &Config,
+        )
+            -> Result<TokenStore, Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         config.validate()?;
         let process_lock = lock::ProcessLock::acquire(&config.data_dir)?;
         std::fs::create_dir_all(&config.data_dir)?;
@@ -217,13 +232,13 @@ impl Daemon {
         std::fs::create_dir_all(config.data_dir.join("backups"))?;
 
         let journal = Journal::new(&config.data_dir);
-        journal.replay(config.data_dir.join("backups").as_path())?;
+        let locked = LockedStore::new(&config.data_dir);
+        journal.replay(&locked)?;
 
         let plans = PlanStore::new(config.data_dir.join("plans"))?;
         let backups = BackupStore::new(config.data_dir.join("backups"))?;
         let goliath = GoliathQueue::new(config.goliath_target.clone())?;
         let approvals = ApprovalBook::new(&config.data_dir);
-        let locked = LockedStore::new(&config.data_dir);
         let transition = transition::TransitionBlockStore::new(&config.data_dir);
         let mode = mode::ModeStore::new_with_epoch_root(
             &config.data_dir,
@@ -238,7 +253,7 @@ impl Daemon {
         let (job_tx, job_rx) = mpsc::channel(32);
         let queue = Arc::new(queue::JobQueue::new(job_tx));
 
-        let tokens = Self::load_tokens(&config)?;
+        let tokens = load_tokens(&config)?;
         tokens.attach_job_queue(Arc::downgrade(&queue));
         let gates = Arc::new(RwLock::new(GateState {
             config: config.gates,
@@ -360,13 +375,7 @@ impl Daemon {
         peer_uid: u32,
         profile: kxprov_api::Profile,
     ) -> (Self, std::path::PathBuf) {
-        Self::sim_for_tests_profile_peers(
-            data_dir,
-            peer_uid,
-            profile,
-            peer_uid.wrapping_add(1),
-            peer_uid,
-        )
+        Self::try_sim_for_tests_profile(data_dir, peer_uid, profile).expect("daemon starts")
     }
 
     /// Same as [`sim_for_tests_profile`], but `peer_uid` is the connecting UID while admin/gateway differ.
@@ -378,7 +387,59 @@ impl Daemon {
         gateway_uid: u32,
         admin_uid: u32,
     ) -> (Self, std::path::PathBuf) {
-        let data_dir = data_dir.as_ref().to_path_buf();
+        Self::try_sim_for_tests_profile_peers(data_dir, peer_uid, profile, gateway_uid, admin_uid)
+            .expect("daemon starts")
+    }
+
+    /// As [`Self::sim_for_tests_profile`], for a test of a daemon that must not start:
+    /// the reason it did not start is returned and nothing panics. The peer that
+    /// connects is the admin, and the gateway is another uid.
+    ///
+    /// # Errors
+    ///
+    /// Whatever stopped the daemon from starting.
+    #[cfg(feature = "test-util")]
+    pub fn try_sim_for_tests_profile(
+        data_dir: impl AsRef<std::path::Path>,
+        peer_uid: u32,
+        profile: kxprov_api::Profile,
+    ) -> Result<(Self, std::path::PathBuf), Box<dyn std::error::Error + Send + Sync>> {
+        Self::try_sim_for_tests_profile_peers(
+            data_dir,
+            peer_uid,
+            profile,
+            peer_uid.wrapping_add(1),
+            peer_uid,
+        )
+    }
+
+    /// As [`Self::sim_for_tests_profile_peers`], returning why the daemon did not start.
+    ///
+    /// # Errors
+    ///
+    /// Whatever stopped the daemon from starting.
+    #[cfg(feature = "test-util")]
+    pub fn try_sim_for_tests_profile_peers(
+        data_dir: impl AsRef<std::path::Path>,
+        peer_uid: u32,
+        profile: kxprov_api::Profile,
+        gateway_uid: u32,
+        admin_uid: u32,
+    ) -> Result<(Self, std::path::PathBuf), Box<dyn std::error::Error + Send + Sync>> {
+        let (cfg, socket) =
+            Self::sim_test_config(data_dir.as_ref(), peer_uid, profile, gateway_uid, admin_uid);
+        Ok((Self::start_test(cfg)?, socket))
+    }
+
+    #[cfg(feature = "test-util")]
+    fn sim_test_config(
+        data_dir: &std::path::Path,
+        peer_uid: u32,
+        profile: kxprov_api::Profile,
+        gateway_uid: u32,
+        admin_uid: u32,
+    ) -> (Config, std::path::PathBuf) {
+        let data_dir = data_dir.to_path_buf();
         test_util::write_integration_tokens(&data_dir.join("tokens.json"));
         let socket = data_dir.join("kxprovd.sock");
         let mut cfg = Config::sim_test(data_dir, socket.clone(), peer_uid);
@@ -391,106 +452,13 @@ impl Daemon {
         if profile == Profile::Prod {
             cfg.gates.live_writes_approved = true;
         }
-        let daemon = Self::start_test(cfg).expect("daemon starts");
-        (daemon, socket)
+        (cfg, socket)
     }
 
     #[cfg(feature = "test-util")]
     fn start_test(config: Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        config.validate()?;
-        let process_lock = lock::ProcessLock::acquire(&config.data_dir)?;
-        std::fs::create_dir_all(&config.data_dir)?;
-        std::fs::create_dir_all(config.data_dir.join("plans"))?;
-        std::fs::create_dir_all(config.data_dir.join("backups"))?;
-
-        let journal = Journal::new(&config.data_dir);
-        journal.replay(config.data_dir.join("backups").as_path())?;
-
-        let plans = PlanStore::new(config.data_dir.join("plans"))?;
-        let backups = BackupStore::new(config.data_dir.join("backups"))?;
-        let goliath = GoliathQueue::new(config.goliath_target.clone())?;
-        let approvals = ApprovalBook::new(&config.data_dir);
-        let locked = LockedStore::new(&config.data_dir);
-        let transition = transition::TransitionBlockStore::new(&config.data_dir);
-        let mode = mode::ModeStore::new_with_epoch_root(
-            &config.data_dir,
-            &config.provision_root,
-            config.profile,
-        );
-        crate::discard::sim_mark_clear_stale_on_boot(&sim_mark::SimMarkStore::new(
-            &config.provision_root,
-        ));
-        let profile = Arc::new(RwLock::new(mode.load_profile()));
-
-        let (job_tx, job_rx) = mpsc::channel(32);
-        let queue = Arc::new(queue::JobQueue::new(job_tx));
-
-        let tokens = TokenStore::load_insecure(config.tokens_path.clone())?;
-        tokens.attach_job_queue(Arc::downgrade(&queue));
-        let gates = Arc::new(RwLock::new(GateState {
-            config: config.gates,
-        }));
-
-        let transport_label = match config.transport {
-            TransportKind::Sim => "sim".into(),
-            TransportKind::Serial => "serial".into(),
-        };
-
-        let port = transport::device_arbiter(&config);
-        let worker_ctx = Arc::new(worker::WorkerCtx {
-            config: config.clone(),
-            port: Arc::clone(&port),
-            profile: Arc::clone(&profile),
-            plans: PlanStore::new(config.data_dir.join("plans"))?,
-            backups: BackupStore::new(config.data_dir.join("backups"))?,
-            journal: Journal::new(&config.data_dir),
-            goliath: goliath.clone(),
-            locked: LockedStore::new(&config.data_dir),
-            gates: Arc::clone(&gates),
-            transition: transition::TransitionBlockStore::new(&config.data_dir),
-            approvals: approvals.clone(),
-            read_backoff: backup::wait_between_attempts,
-        });
-
-        let q = Arc::clone(&queue);
-        let smdr = Arc::new(smdr_bus::SmdrLive::new());
-        let smdr_reader =
-            smdr_loop::SmdrReaderTask::spawn(config.clone(), Arc::clone(&port), Arc::clone(&smdr));
-        let api_state = Arc::new(ApiState {
-            config: config.clone(),
-            port,
-            smdr: Arc::clone(&smdr),
-            profile: Arc::clone(&profile),
-            transport_label,
-            gates,
-            peer_policy: config.peer_policy.clone(),
-            tokens,
-            queue,
-            backups,
-            plans,
-            approvals,
-            locked,
-            goliath,
-            mode,
-            transition,
-        });
-
-        let prepared_socket =
-            prepare_daemon_unix_socket(&config.socket_path, &config.daemon_socket_group)?;
-        let socket_path = config.socket_path.clone();
-        let thread = match spawn_daemon_thread(prepared_socket, job_rx, worker_ctx, q, api_state) {
-            Ok(t) => t,
-            Err(e) => {
-                crate::discard::remove_file_best_effort(&socket_path);
-                return Err(e);
-            }
-        };
-
-        Ok(Self {
-            _process_lock: process_lock,
-            _thread: thread,
-            _smdr_reader: Some(smdr_reader),
-            smdr,
+        Self::start_with(config, |config| {
+            Ok(TokenStore::load_insecure(config.tokens_path.clone())?)
         })
     }
 }

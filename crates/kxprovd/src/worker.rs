@@ -1,4 +1,4 @@
-use crate::apply::{lock_on_apply_failure, run_apply};
+use crate::apply::{lock_on_apply_failure, run_apply, ApplyFailure};
 use crate::approval::ApprovalBook;
 use crate::backup::{image_from_wire, BackupMeta, BackupStore, HeaderTail, Taken};
 use crate::config::Config;
@@ -389,7 +389,7 @@ fn apply_job_approval_gate(
 }
 
 fn apply_job_prod_gate(ctx: &WorkerCtx, profile: Profile) -> Option<JobOutcome> {
-    let locked = ctx.locked.load().map(|s| s.locked).unwrap_or(true);
+    let locked = ctx.locked.in_force().locked;
     let live_writes = ctx
         .gates
         .try_read()
@@ -482,41 +482,44 @@ async fn run_apply_job(
             }
             JobOutcome::ApplyPlan { plan_id, diff_hash }
         }
-        Err(e) => {
-            if matches!(e, crate::apply::ApplyError::NotSim) {
-                if let Err(je) = ctx.journal.append(&JournalEntry::ApplyAbort {
-                    job_id: job_id.to_string(),
-                }) {
-                    return JobOutcome::Err {
-                        code: "journal".into(),
-                        message: format!("ApplyAbort not persisted: {je}"),
-                    };
-                }
-                return JobOutcome::Err {
-                    code: "apply".into(),
-                    message: e.to_string(),
-                };
+        Err(ApplyFailure::NothingSent(refused)) => {
+            if let Some(not_journaled) = journal_apply_abort(ctx, job_id) {
+                return not_journaled;
             }
-            if lock_on_apply_failure(&ctx.locked, &e.to_string(), job_id).is_err() {
+            JobOutcome::Err {
+                code: "apply".into(),
+                message: refused.to_string(),
+            }
+        }
+        Err(ApplyFailure::MayHaveSent(failed)) => {
+            if lock_on_apply_failure(&ctx.locked, &failed.to_string(), job_id).is_err() {
                 return JobOutcome::Err {
                     code: "locked".into(),
                     message: "apply failed and LOCKED could not be persisted".into(),
                 };
             }
-            if let Err(je) = ctx.journal.append(&JournalEntry::ApplyAbort {
-                job_id: job_id.to_string(),
-            }) {
-                return JobOutcome::Err {
-                    code: "journal".into(),
-                    message: format!("ApplyAbort not persisted: {je}"),
-                };
+            if let Some(not_journaled) = journal_apply_abort(ctx, job_id) {
+                return not_journaled;
             }
             JobOutcome::Err {
                 code: "apply".into(),
-                message: e.to_string(),
+                message: failed.to_string(),
             }
         }
     }
+}
+
+/// Closes an apply in the journal, so that the next start does not take it for one that
+/// was cut short. Gives the job's outcome when the journal cannot be written; the apply
+/// then stays open there, and the next start locks.
+fn journal_apply_abort(ctx: &WorkerCtx, job_id: &str) -> Option<JobOutcome> {
+    let aborted = ctx.journal.append(&JournalEntry::ApplyAbort {
+        job_id: job_id.to_string(),
+    });
+    aborted.err().map(|e| JobOutcome::Err {
+        code: "journal".into(),
+        message: format!("ApplyAbort not persisted: {e}"),
+    })
 }
 
 pub fn backup_info(
@@ -642,11 +645,45 @@ mod prod_gate_tests {
         );
     }
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     #[tokio::test]
-    async fn apply_job_prod_gate_skipped_for_non_prod_profile() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = test_worker_ctx(&tmp, true);
-        assert!(apply_job_prod_gate(&ctx, Profile::Sim).is_none());
+    async fn a_locked_apply_is_refused_at_execution_on_every_profile() -> TestResult {
+        for profile in [Profile::Prod, Profile::Test, Profile::Sim] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = test_worker_ctx(&tmp, true);
+            let outcome = apply_job_prod_gate(&ctx, profile).ok_or("the apply was not gated")?;
+            assert!(
+                matches!(outcome, JobOutcome::Err { ref code, .. } if code == "locked"),
+                "{profile:?}: {outcome:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unlocked_apply_is_not_gated_off_the_prod_profile_on_the_simulator() -> TestResult {
+        for profile in [Profile::Test, Profile::Sim] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = test_worker_ctx(&tmp, false);
+            assert!(apply_job_prod_gate(&ctx, profile).is_none(), "{profile:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lock_file_that_cannot_be_read_counts_as_locked_on_every_profile() -> TestResult {
+        for profile in [Profile::Prod, Profile::Test, Profile::Sim] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = test_worker_ctx(&tmp, false);
+            std::fs::write(tmp.path().join("locked.json"), b"not json")?;
+            let outcome = apply_job_prod_gate(&ctx, profile).ok_or("the apply was not gated")?;
+            assert!(
+                matches!(outcome, JobOutcome::Err { ref code, .. } if code == "locked"),
+                "{profile:?}: {outcome:?}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -734,6 +771,273 @@ mod log_redaction_tests {
         assert!(!out.contains("222"), "{out}");
         assert!(!out.contains("173"), "{out}");
         assert!(!out.contains("unexpected reply"), "{out}");
+    }
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod apply_outcome_tests {
+    use super::prod_gate_tests::test_worker_ctx;
+    use super::{run_apply_job, run_backup, run_plan, JobOutcome, WorkerCtx};
+    use crate::journal::JournalEntry;
+    use kxprov_api::{
+        DiffHash, FieldKindWire, OperationalMode, PlanChangeParams, PlanId, Profile, TokenId,
+    };
+    use kxtd1232_sim::Fault;
+
+    type TestError = Box<dyn std::error::Error>;
+    type TestResult = Result<(), TestError>;
+
+    const EVERY_PROFILE: [Profile; 3] = [Profile::Sim, Profile::Test, Profile::Prod];
+    const APPLY_JOB: &str = "job-apply";
+
+    fn writer() -> TokenId {
+        TokenId("writer".into())
+    }
+
+    /// An unlocked worker on `profile` with the simulator behind it. On the prod profile
+    /// it has taken the backup the write gate asks for, unless `with_backup` is false.
+    async fn worker_on(
+        tmp: &tempfile::TempDir,
+        profile: Profile,
+        with_backup: bool,
+    ) -> Result<WorkerCtx, TestError> {
+        let ctx = test_worker_ctx(tmp, false);
+        std::fs::create_dir_all(ctx.config.profile_data_dir())?;
+        *ctx.profile.write().await = profile;
+        if with_backup && profile == Profile::Prod {
+            let backup = run_backup(&ctx, "job-backup", OperationalMode::Production).await;
+            if !matches!(backup, JobOutcome::BackupNow(_)) {
+                return Err(format!("no backup: {backup:?}").into());
+            }
+        }
+        Ok(ctx)
+    }
+
+    async fn planned(ctx: &WorkerCtx) -> Result<(PlanId, DiffHash), TestError> {
+        let params = PlanChangeParams {
+            kind: FieldKindWire::CidName,
+            index: 2,
+            value: "CHANGED".into(),
+        };
+        match run_plan(ctx, "job-plan", params, writer()).await {
+            JobOutcome::PlanChange(plan) => Ok((plan.plan_id, plan.diff_hash)),
+            other => Err(format!("no plan: {other:?}").into()),
+        }
+    }
+
+    /// Lets an apply of `plan` past the approval that the prod profile asks for.
+    async fn approved(ctx: &WorkerCtx, plan: &(PlanId, DiffHash)) -> TestResult {
+        let profile = *ctx.profile.read().await;
+        if profile != Profile::Prod {
+            return Ok(());
+        }
+        let now = crate::time::now_ms();
+        let approver = TokenId("approver".into());
+        ctx.approvals.submit(
+            plan.0.clone(),
+            plan.1.clone(),
+            profile,
+            &writer(),
+            approver,
+            now,
+        )?;
+        ctx.approvals.consume(&plan.0, &plan.1, profile, now)?;
+        Ok(())
+    }
+
+    async fn apply(ctx: &WorkerCtx, plan: &(PlanId, DiffHash)) -> JobOutcome {
+        run_apply_job(ctx, APPLY_JOB, plan.0.clone(), plan.1.clone(), writer()).await
+    }
+
+    fn failed_as_an_apply(outcome: &JobOutcome, saying: &str) -> bool {
+        matches!(
+            outcome,
+            JobOutcome::Err { code, message } if code == "apply" && message.contains(saying)
+        )
+    }
+
+    fn inject(ctx: &WorkerCtx, fault: Fault) -> TestResult {
+        let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+        simulator
+            .lock()
+            .map_err(|_| "the simulator's lock is poisoned")?
+            .inject(fault);
+        Ok(())
+    }
+
+    /// The apply job's last word in the journal is that it was aborted.
+    fn closed_in_the_journal(ctx: &WorkerCtx) -> Result<bool, TestError> {
+        Ok(matches!(
+            ctx.journal.load()?.last(),
+            Some(JournalEntry::ApplyAbort { job_id }) if job_id == APPLY_JOB
+        ))
+    }
+
+    /// The daemon is unlocked, and would still be after a restart: the apply is closed
+    /// in the journal, so a replay does not take it for one cut short.
+    fn left_unlocked(ctx: &WorkerCtx) -> Result<bool, TestError> {
+        let unlocked_now = !ctx.locked.in_force().locked;
+        let closed = closed_in_the_journal(ctx)?;
+        ctx.journal.replay(&ctx.locked)?;
+        Ok(unlocked_now && closed && !ctx.locked.in_force().locked)
+    }
+
+    #[tokio::test]
+    async fn an_apply_refused_at_the_plan_check_does_not_lock_on_any_profile() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let no_such_plan = (PlanId("0".repeat(32)), DiffHash("0".repeat(64)));
+            approved(&ctx, &no_such_plan).await?;
+
+            let outcome = apply(&ctx, &no_such_plan).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "plan"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(left_unlocked(&ctx)?, "{profile:?}");
+        }
+        Ok(())
+    }
+
+    /// The sign-on that fails here is the first one an apply makes, for the check of the
+    /// unit against the plan. No test fails the write session's own sign-on, which comes
+    /// after it with the same password: the simulator's sign-on fault is used up by the
+    /// next frame of any kind, so it cannot be aimed at a later sign-on. That step is
+    /// kept on the side that does not lock by its type: it is in `ready_to_write`, which
+    /// can fail with nothing but `BeforeAnyWrite`.
+    #[tokio::test]
+    async fn an_apply_refused_at_sign_on_does_not_lock_on_any_profile() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let mut ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            approved(&ctx, &plan).await?;
+            ctx.config.password = "not-the-password".into();
+
+            let outcome = apply(&ctx, &plan).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "plan"),
+                "{profile:?}: the sign-on that fails is the one for the check of the unit \
+                 against the plan, which reports every failure as the plan's: {outcome:?}"
+            );
+            assert!(left_unlocked(&ctx)?, "{profile:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_refused_at_the_backup_gate_does_not_lock() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, false).await?;
+        let plan = planned(&ctx).await?;
+        approved(&ctx, &plan).await?;
+
+        let outcome = apply(&ctx, &plan).await;
+
+        assert!(failed_as_an_apply(&outcome, "backup"), "{outcome:?}");
+        assert!(left_unlocked(&ctx)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_fails_once_a_write_was_sent_locks_on_every_profile() -> TestResult {
+        let faults = [
+            (Fault::SilentWrite, "read-back mismatch"),
+            (Fault::LinkDropMidSend { after_bytes: 1 }, "protocol"),
+        ];
+        for profile in EVERY_PROFILE {
+            for (fault, saying) in &faults {
+                let tmp = tempfile::tempdir()?;
+                let ctx = worker_on(&tmp, profile, true).await?;
+                let plan = planned(&ctx).await?;
+                approved(&ctx, &plan).await?;
+                inject(&ctx, fault.clone())?;
+
+                let outcome = apply(&ctx, &plan).await;
+
+                assert!(
+                    failed_as_an_apply(&outcome, saying),
+                    "{profile:?} {fault:?}: {outcome:?}"
+                );
+                let lock = ctx.locked.in_force();
+                assert!(lock.locked, "{profile:?} {fault:?}");
+                assert_eq!(
+                    lock.job_id.as_deref(),
+                    Some(APPLY_JOB),
+                    "{profile:?} {fault:?}"
+                );
+                assert!(
+                    lock.reason.contains(saying),
+                    "{profile:?} {fault:?}: {lock:?}"
+                );
+                assert!(closed_in_the_journal(&ctx)?, "{profile:?} {fault:?}");
+                ctx.journal.replay(&ctx.locked)?;
+                assert_eq!(
+                    ctx.locked.in_force(),
+                    lock,
+                    "{profile:?} {fault:?}: the apply is closed in the journal, and a restart \
+                     keeps the lock as the failure set it"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_succeeds_leaves_the_daemon_unlocked_on_every_profile() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            approved(&ctx, &plan).await?;
+
+            let outcome = apply(&ctx, &plan).await;
+
+            assert!(
+                matches!(outcome, JobOutcome::ApplyPlan { .. }),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(!ctx.locked.in_force().locked, "{profile:?}");
+            assert!(ctx.journal.load()?.is_empty(), "{profile:?}");
+            ctx.journal.replay(&ctx.locked)?;
+            assert!(!ctx.locked.in_force().locked, "{profile:?}");
+        }
+        Ok(())
+    }
+
+    /// Tester drop-in (D55 #163 @ 5bd55e6): kills X1 (the call site in `run_apply_job`
+    /// skipped). The lock lands after the plan is made and approved, as if set between
+    /// the API's accept and the worker's turn. The job itself must refuse, write nothing
+    /// to the journal, and leave the lock as it was.
+    #[tokio::test]
+    async fn a_lock_set_after_the_apply_was_accepted_stops_the_job_itself_on_every_profile(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            approved(&ctx, &plan).await?;
+            ctx.locked
+                .set_locked("set after accept", None, crate::time::now_ms())?;
+            let journal_before = ctx.journal.load()?.len();
+
+            let outcome = apply(&ctx, &plan).await;
+
+            assert!(
+                matches!(&outcome, JobOutcome::Err { code, .. } if code == "locked"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(ctx.journal.load()?.len(), journal_before, "{profile:?}");
+            let lock = ctx.locked.in_force();
+            assert!(
+                lock.locked && lock.reason == "set after accept",
+                "{profile:?}: {lock:?}"
+            );
+        }
+        Ok(())
     }
 }
 

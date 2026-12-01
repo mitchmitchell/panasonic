@@ -57,21 +57,6 @@ pub fn lock_on_apply_failure_best_effort(locked: &LockedStore, reason: &str, job
     }
 }
 
-/// Journal replay locks after an incomplete apply; serve must still start if lock write fails.
-pub fn lock_after_journal_recovered_apply(locked: &LockedStore, job_id: &str, now_ms: u64) {
-    if let Err(e) = locked.set_locked(
-        "recovered incomplete apply after restart",
-        Some(job_id),
-        now_ms,
-    ) {
-        tracing::error!(
-            job_id,
-            error = %e,
-            "failed to persist LOCKED after journal recovered incomplete apply"
-        );
-    }
-}
-
 /// Backup proceeds when journal append fails; replay may not see this operation.
 pub fn journal_append_best_effort(journal: &Journal, entry: JournalEntry) {
     let _ = journal.append(&entry);

@@ -31,6 +31,42 @@ pub enum ApplyError {
     Transport(String),
 }
 
+/// How an apply failed, by whether anything that could change the unit was sent. LOCKED
+/// means the unit's state is not known, so only [`ApplyFailure::MayHaveSent`] locks.
+#[derive(Debug, Error)]
+pub enum ApplyFailure {
+    /// The apply stopped before its first write frame. The unit is as it was.
+    #[error(transparent)]
+    NothingSent(ApplyError),
+    /// The apply stopped at its first write frame or after it. What the unit holds is
+    /// not known.
+    #[error(transparent)]
+    MayHaveSent(ApplyError),
+}
+
+/// A failure of one of the steps before the first write frame. It turns into
+/// [`ApplyFailure::NothingSent`] and into nothing else, and [`ready_to_write`] can fail
+/// with nothing else, so a step put there cannot be taken for one that sent a write.
+struct BeforeAnyWrite(ApplyError);
+
+impl<E: Into<ApplyError>> From<E> for BeforeAnyWrite {
+    fn from(e: E) -> Self {
+        Self(e.into())
+    }
+}
+
+impl From<BeforeAnyWrite> for ApplyFailure {
+    fn from(refused: BeforeAnyWrite) -> Self {
+        Self::NothingSent(refused.0)
+    }
+}
+
+/// A session signed on for writing, and the writes it is about to send.
+struct ReadyToWrite {
+    client: Client<AnyTransport>,
+    writes: Vec<ChunkWrite>,
+}
+
 pub struct ApplyJob<'a> {
     pub job_id: &'a str,
     pub plan_id: &'a kxprov_api::PlanId,
@@ -38,6 +74,14 @@ pub struct ApplyJob<'a> {
     pub token: &'a kxprov_api::TokenId,
 }
 
+/// Applies a plan: every write is sent and read back.
+///
+/// # Errors
+///
+/// [`ApplyFailure::NothingSent`] when a step before the first write frame failed: the
+/// transport, the backup gate, the plan, the check of the unit against the plan, opening
+/// the line or signing on. [`ApplyFailure::MayHaveSent`] for any failure from the first
+/// write frame on, whether or not that frame reached the unit.
 pub fn run_apply(
     config: &Config,
     port: &crate::port::DeviceArbiter,
@@ -45,7 +89,26 @@ pub fn run_apply(
     plans: &PlanStore,
     backups: &BackupStore,
     job: ApplyJob<'_>,
-) -> Result<usize, ApplyError> {
+) -> Result<usize, ApplyFailure> {
+    let ReadyToWrite { mut client, writes } =
+        ready_to_write(config, port, profile, plans, backups, job)?;
+    for w in &writes {
+        apply_one_write(&mut client, w).map_err(ApplyFailure::MayHaveSent)?;
+    }
+    crate::discard::end_kxtd_session_binary(&mut client);
+    Ok(writes.len())
+}
+
+/// Everything an apply does before its first write frame. Nothing here sends a frame
+/// that can change the unit: the two sessions it opens read and sign on, and no more.
+fn ready_to_write(
+    config: &Config,
+    port: &crate::port::DeviceArbiter,
+    profile: Profile,
+    plans: &PlanStore,
+    backups: &BackupStore,
+    job: ApplyJob<'_>,
+) -> Result<ReadyToWrite, BeforeAnyWrite> {
     let ApplyJob {
         job_id,
         plan_id,
@@ -54,7 +117,7 @@ pub fn run_apply(
     } = job;
     let sim_transport = config.transport == crate::config::TransportKind::Sim;
     if !sim_transport {
-        return Err(ApplyError::NotSim);
+        return Err(ApplyError::NotSim.into());
     }
     backups.require_backup_for_write(profile, config.transport)?;
     let now = now_ms();
@@ -75,11 +138,7 @@ pub fn run_apply(
     let transport = open(config, port, job_id).map_err(ApplyError::Transport)?;
     let mut client = crate::transport::client(config, transport, Access::ReadWrite);
     crate::transport::login(&mut client, &pwd)?;
-    for w in &writes {
-        apply_one_write(&mut client, w)?;
-    }
-    crate::discard::end_kxtd_session_binary(&mut client);
-    Ok(writes.len())
+    Ok(ReadyToWrite { client, writes })
 }
 
 fn apply_one_write(client: &mut Client<AnyTransport>, w: &ChunkWrite) -> Result<(), ApplyError> {
@@ -98,4 +157,29 @@ pub fn lock_on_apply_failure(
     job_id: &str,
 ) -> Result<(), crate::locked::LockedError> {
     locked.set_locked(reason, Some(job_id), now_ms())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApplyError, ApplyFailure};
+    use crate::backup::BackupError;
+    use std::error::Error;
+
+    #[test]
+    fn a_failure_reads_as_its_cause_on_either_side_of_the_first_write_frame() {
+        let on_both_sides = [ApplyFailure::NothingSent, ApplyFailure::MayHaveSent];
+        for failed in on_both_sides {
+            let plain = failed(ApplyError::NotSim);
+            assert_eq!(plain.to_string(), ApplyError::NotSim.to_string());
+            assert!(plain.source().is_none(), "{plain:?}");
+
+            let with_a_cause = failed(ApplyError::Backup(BackupError::NoBackupForWrite));
+            assert_eq!(
+                with_a_cause.to_string(),
+                ApplyError::Backup(BackupError::NoBackupForWrite).to_string()
+            );
+            let cause = with_a_cause.source().map(ToString::to_string);
+            assert_eq!(cause, Some(BackupError::NoBackupForWrite.to_string()));
+        }
+    }
 }

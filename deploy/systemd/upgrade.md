@@ -106,3 +106,24 @@ In the second case, do one of these before the restart, then run the check again
 
 A host whose own `ExecStart` passes another path with `--config` starts reading that
 path. Run the check there first and confirm the path on its `config ok:` line.
+
+## LOCKED, from the version with #156 and #118 on
+
+LOCKED means read-only on every profile. A locked daemon refuses every apply, whether
+its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
+
+- **A daemon that starts after an apply was cut short is locked.** If it cannot record
+  that lock so that it survives a crash, it does not start: it exits with a message
+  that LOCKED could not be recorded, and leaves its journal as it was. Put right what
+  stops the write (a full or read-only disk, or a directory where `locked.json` should
+  be) and start it again; the next start records the lock.
+- **A lock file that cannot be read is a lock.** `locked.json` in the data directory
+  has to be a regular file that holds a lock state. A link, a directory, a FIFO or a
+  file that does not parse all count as locked, and the daemon logs why once.
+  `kxprov unlock` writes a good file over it. A directory in its place has to be
+  removed by hand first.
+- **A failed apply locks only if a write may have been sent.** An apply that is refused
+  before its first write (no backup, a plan that does not match, a failed sign-on) is
+  reported and leaves the daemon unlocked. A failure from the first write on locks.
+- **A file `backups/locked.json` can be deleted.** Earlier versions wrote the lock for
+  a cut-short apply there by mistake. Nothing reads it.
