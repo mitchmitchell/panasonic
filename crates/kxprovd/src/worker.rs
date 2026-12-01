@@ -1001,6 +1001,38 @@ mod apply_outcome_tests {
         }
         Ok(())
     }
+
+    /// Tester drop-in (D55 #163 @ 5bd55e6): kills X1 (the call site in `run_apply_job`
+    /// skipped). The lock lands after the plan is made and approved, as if set between
+    /// the API's accept and the worker's turn. The job itself must refuse, write nothing
+    /// to the journal, and leave the lock as it was.
+    #[tokio::test]
+    async fn a_lock_set_after_the_apply_was_accepted_stops_the_job_itself_on_every_profile(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            approved(&ctx, &plan).await?;
+            ctx.locked
+                .set_locked("set after accept", None, crate::time::now_ms())?;
+            let journal_before = ctx.journal.load()?.len();
+
+            let outcome = apply(&ctx, &plan).await;
+
+            assert!(
+                matches!(&outcome, JobOutcome::Err { code, .. } if code == "locked"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(ctx.journal.load()?.len(), journal_before, "{profile:?}");
+            let lock = ctx.locked.in_force();
+            assert!(
+                lock.locked && lock.reason == "set after accept",
+                "{profile:?}: {lock:?}"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "test-util"))]
