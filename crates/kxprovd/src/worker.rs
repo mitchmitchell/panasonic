@@ -1192,14 +1192,18 @@ mod apply_outcome_tests {
         assert!(says_only_why(&given_back), "{given_back:?}");
         assert!(approval_is_back(&ctx, &plan));
 
-        let a_second_time = give_approval_back(&ctx.approvals, Some(approval), why());
+        let spent_again =
+            ctx.approvals
+                .consume(&plan.0, &plan.1, Profile::Prod, crate::time::now_ms())?;
+        std::fs::write(tmp.path().join("approvals.json"), br#"{"items":[]}"#)?;
+        let with_its_row_gone = give_approval_back(&ctx.approvals, Some(spent_again), why());
         assert!(
             failed_as(
-                &a_second_time,
+                &with_its_row_gone,
                 "backup",
                 "why; its approval could not be given back"
             ),
-            "it is not spent any more, so there is nothing to give back: {a_second_time:?}"
+            "the book no longer holds the row the lease names: {with_its_row_gone:?}"
         );
         Ok(())
     }

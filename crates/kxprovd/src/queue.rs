@@ -125,6 +125,23 @@ impl JobQueue {
         principal: Option<JobPrincipal>,
         now_ms: u64,
     ) -> Result<(String, oneshot::Receiver<JobOutcome>), QueueError> {
+        self.enqueue_or_hand_back(kind, principal, now_ms)
+            .await
+            .map_err(|not_queued| not_queued.error)
+    }
+
+    /// As [`Self::enqueue`], and a job that is not queued comes back with the reason, so
+    /// that the caller can undo what it did for the job.
+    ///
+    /// # Errors
+    ///
+    /// [`NotQueued`], which holds the job and why the queue did not take it.
+    pub async fn enqueue_or_hand_back(
+        &self,
+        kind: JobKind,
+        principal: Option<JobPrincipal>,
+        now_ms: u64,
+    ) -> Result<(String, oneshot::Receiver<JobOutcome>), NotQueued> {
         let id = next_job_id();
         let (reply_tx, reply_rx) = oneshot::channel();
         let token_epoch = principal
@@ -142,19 +159,25 @@ impl JobQueue {
                         .map(|(_, st)| st.active)
                         .sum();
                     if non_root_active >= self.non_root_slots {
-                        return Err(QueueError::RateLimit);
+                        return Err(NotQueued {
+                            error: QueueError::RateLimit,
+                            kind,
+                        });
                     }
                 }
                 let st = rates.entry(key).or_default();
-                st.try_reserve(now_ms).map_err(|e| match e {
-                    RateLimitError::QueueDepth | RateLimitError::JobsPerMinute => {
-                        QueueError::RateLimit
-                    }
-                })?;
+                if let Err(refused) = st.try_reserve(now_ms) {
+                    let error = match refused {
+                        RateLimitError::QueueDepth | RateLimitError::JobsPerMinute => {
+                            QueueError::RateLimit
+                        }
+                    };
+                    return Err(NotQueued { error, kind });
+                }
             }
         }
         self.jobs.lock().await.insert(id.clone(), JobState::Queued);
-        if self
+        let sent = self
             .tx
             .send(JobRequest {
                 id: id.clone(),
@@ -163,9 +186,8 @@ impl JobQueue {
                 token_epoch,
                 reply: reply_tx,
             })
-            .await
-            .is_err()
-        {
+            .await;
+        if let Err(mpsc::error::SendError(not_sent)) = sent {
             if let Some(ref p) = principal {
                 if let Some(key) = p.rate_limit_key() {
                     let mut rates = self.token_rates.lock().await;
@@ -175,7 +197,10 @@ impl JobQueue {
                 }
             }
             self.jobs.lock().await.remove(&id);
-            return Err(QueueError::Shutdown);
+            return Err(NotQueued {
+                error: QueueError::Shutdown,
+                kind: not_sent.kind,
+            });
         }
         Ok((id, reply_rx))
     }
@@ -233,6 +258,13 @@ pub enum QueueError {
     RateLimit,
 }
 
+/// A job the queue did not take, handed back with the reason.
+#[derive(Debug)]
+pub struct NotQueued {
+    pub error: QueueError,
+    pub kind: JobKind,
+}
+
 pub fn field_kind_wire(w: FieldKindWire) -> kxtd1232::FieldKind {
     match w {
         FieldKindWire::CidName => kxtd1232::FieldKind::CidName,
@@ -277,6 +309,50 @@ mod tests {
     use crate::job_principal::JobPrincipal;
     use crate::rate_limit::QUEUE_DEPTH_MAX;
     use kxprov_api::ReadFieldsParams;
+
+    #[tokio::test]
+    async fn a_job_that_is_not_queued_comes_back_with_the_reason() {
+        let read_of = |first: u16| JobKind::ReadFields {
+            params: ReadFieldsParams {
+                kind: FieldKindWire::CidName,
+                first,
+                count: 1,
+            },
+        };
+        let came_back_as = |not_queued: &NotQueued, error: QueueError, its_first: u16| {
+            not_queued.error == error
+                && matches!(
+                    &not_queued.kind,
+                    JobKind::ReadFields { params } if params.first == its_first
+                )
+        };
+        let now = crate::time::now_ms();
+        let writer = JobPrincipal::Token(TokenId("writer".into()));
+
+        let (tx, rx) = mpsc::channel(64);
+        let q = JobQueue::new(tx);
+        for nth in 0..QUEUE_DEPTH_MAX {
+            let queued = q
+                .enqueue_or_hand_back(read_of(0), Some(writer.clone()), now)
+                .await;
+            assert!(queued.is_ok(), "{nth}: {queued:?}");
+        }
+        let over_the_limit = q
+            .enqueue_or_hand_back(read_of(7), Some(writer.clone()), now)
+            .await;
+        assert!(
+            matches!(&over_the_limit, Err(back) if came_back_as(back, QueueError::RateLimit, 7)),
+            "{over_the_limit:?}"
+        );
+
+        drop(rx);
+        let root = JobPrincipal::SyntheticRoot;
+        let with_no_worker = q.enqueue_or_hand_back(read_of(9), Some(root), now).await;
+        assert!(
+            matches!(&with_no_worker, Err(back) if came_back_as(back, QueueError::Shutdown, 9)),
+            "{with_no_worker:?}"
+        );
+    }
 
     #[tokio::test]
     async fn writer_token_queue_depth_cap_at_enqueue() {
