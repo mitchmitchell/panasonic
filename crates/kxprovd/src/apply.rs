@@ -81,7 +81,7 @@ pub struct ApplyJob<'a> {
     /// is journaled, so that the journal names the backup the gate accepted.
     pub backup: &'a BackupForWrite,
     /// Where each write is recorded before it is sent and again once it is read back.
-    pub log: JobWriteLog<'a>,
+    pub log: &'a JobWriteLog<'a>,
 }
 
 /// Refuses an apply on any transport but the simulator.
@@ -110,7 +110,9 @@ pub fn refuse_off_the_simulator(config: &Config) -> Result<(), ApplyError> {
 /// once it is read back. No frame is sent whose intent could not be recorded: when that
 /// is the first write it is [`ApplyFailure::NothingSent`], and when a write was already
 /// sent it is [`ApplyFailure::MayHaveSent`]. A write that was read back and could not be
-/// recorded so is [`ApplyFailure::MayHaveSent`].
+/// recorded so is [`ApplyFailure::MayHaveSent`]. A write with no true target (an odd
+/// number of bytes, or more words than a target counts) refuses the apply before its
+/// first frame.
 pub fn run_apply(
     config: &Config,
     port: &crate::port::DeviceArbiter,
@@ -120,8 +122,12 @@ pub fn run_apply(
 ) -> Result<usize, ApplyFailure> {
     let log = job.log;
     let ReadyToWrite { mut client, writes } = ready_to_write(config, port, profile, plans, job)?;
-    for (sent_before, w) in writes.iter().enumerate() {
-        let target = WriteTarget::from(w);
+    let targets = writes
+        .iter()
+        .map(WriteTarget::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ApplyFailure::NothingSent(e.into()))?;
+    for (sent_before, (w, target)) in writes.iter().zip(targets).enumerate() {
         let intent = log.record(WriteEvent::WriteIntent { target });
         match intent.map_err(ApplyError::WriteLog) {
             Ok(()) => {}

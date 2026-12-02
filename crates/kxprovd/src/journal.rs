@@ -1,7 +1,7 @@
 //! Write-ahead journal for crash recovery (replay before any job on startup).
 
 use crate::locked::LockedStore;
-use crate::write_log::{ApplyEnd, WriteLog, WriteLogError};
+use crate::write_log::{WriteLog, WriteLogError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -17,8 +17,8 @@ pub enum JournalError {
     OrphanTemp,
     #[error("an apply was cut short and LOCKED could not be recorded: {0}")]
     LockNotRecorded(#[source] crate::locked::LockedError),
-    #[error("an apply was cut short and the write log could not record it: {0}")]
-    CutShortNotLogged(#[source] WriteLogError),
+    #[error("the write log could not be read, or an apply left open in it closed: {0}")]
+    WriteLogNotReconciled(#[source] WriteLogError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,30 +150,41 @@ impl Journal {
     ///
     /// An apply that was started and never finished leaves the unit in a state nobody
     /// has checked. The daemon is then locked in `locked`, which has to be the store its
-    /// write gates read, the apply's end is recorded in `write_log` as cut short, and
-    /// only after that is the journal closed and emptied. A lock that is already in force
-    /// keeps what it says, and is made durable again before the journal goes. A lock
-    /// file that cannot be read is written anew. A backup that was never finished loses
-    /// its temporary file and is closed as a backup, never as an apply.
+    /// write gates read. Then every apply the write log holds open (an intent with no
+    /// end) is given its end, whatever the journal says, since a backup commit empties
+    /// the journal: one that logged a write intent is cut short and locks the daemon
+    /// first, one that did not is unterminated and locks nothing. Only after that is the
+    /// journal closed and emptied. A lock that is already in force keeps what it says,
+    /// and is made durable again before the journal goes. A lock file that cannot be read
+    /// is written anew. A backup that was never finished loses its temporary file and is
+    /// closed as a backup, never as an apply.
     ///
     /// # Errors
     ///
-    /// [`JournalError::LockNotRecorded`] when an apply was cut short and the lock cannot
-    /// be written or cannot be made durable, and [`JournalError::CutShortNotLogged`] when
-    /// the write log cannot record it. Nothing is appended to the journal and nothing is
-    /// removed then, so the journal still holds the unfinished apply and the next start
-    /// meets it again. A daemon that cannot record LOCKED does not go on to serve
-    /// unlocked.
+    /// [`JournalError::LockNotRecorded`] when the lock cannot be written or cannot be
+    /// made durable, and [`JournalError::WriteLogNotReconciled`] when the write log
+    /// cannot be read or an open apply cannot be closed in it. Nothing is appended to the
+    /// journal and nothing is removed then, so the next start meets it all again. A
+    /// daemon that cannot record LOCKED does not go on to serve unlocked.
     pub fn replay(&self, locked: &LockedStore, write_log: &WriteLog) -> Result<(), JournalError> {
         let unfinished = Unfinished::of(&self.load()?);
         if let Some(job_id) = &unfinished.apply {
             locked
                 .lock_for_cut_short_apply(job_id, crate::time::now_ms())
                 .map_err(JournalError::LockNotRecorded)?;
+        }
+        let open = write_log
+            .open_applies()
+            .map_err(JournalError::WriteLogNotReconciled)?;
+        for apply in &open {
+            if apply.locks() {
+                locked
+                    .lock_for_cut_short_apply(&apply.owner.job_id, crate::time::now_ms())
+                    .map_err(JournalError::LockNotRecorded)?;
+            }
             write_log
-                .for_job(job_id)
-                .ended(ApplyEnd::CutShort, None)
-                .map_err(JournalError::CutShortNotLogged)?;
+                .close(apply)
+                .map_err(JournalError::WriteLogNotReconciled)?;
         }
         if let Some((_, temp)) = &unfinished.backup {
             let p = PathBuf::from(temp);
@@ -193,7 +204,8 @@ impl Journal {
 mod tests {
     use super::{Journal, JournalEntry, JournalError, Unfinished};
     use crate::locked::LockedStore;
-    use crate::write_log::{ApplyEnd, WriteEvent, WriteLog};
+    use crate::write_log::{ApplyEnd, WriteEvent, WriteLog, WriteTarget};
+    use kxprov_api::{BackupLine, Profile};
     use std::path::Path;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -437,51 +449,83 @@ mod tests {
         assert!(closed.closing_entries().is_empty());
     }
 
-    #[test]
-    fn a_cut_short_apply_is_logged_as_such_and_the_log_outlives_the_journal() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let journal = Journal::new(dir.path());
-        let write_log = WriteLog::new(dir.path());
-        write_log.for_job("job-0").ended(ApplyEnd::Applied, None)?;
-        journal.append(&apply_started("job-7"))?;
-        let locked = LockedStore::new(dir.path());
+    fn an_open_apply(
+        dir: &Path,
+        job_id: &str,
+        wrote: bool,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let log = WriteLog::new(dir);
+        let apply = log.start_apply(job_id, Profile::Prod, BackupLine::Serial)?;
+        apply.record(WriteEvent::ApplyIntent {
+            plan_id: "plan".into(),
+            diff_hash: "hash".into(),
+            b0: None,
+        })?;
+        if wrote {
+            apply.record(WriteEvent::WriteIntent {
+                target: WriteTarget {
+                    table: 0x25,
+                    record: 1,
+                    word: 0,
+                    words: 1,
+                },
+            })?;
+        }
+        Ok(apply.apply_id().to_string())
+    }
 
-        journal.replay(&locked, &write_log)?;
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
-
-        assert_eq!(journal_text(dir.path())?, "");
-        let after_a_restart: Vec<(String, WriteEvent)> = WriteLog::new(dir.path())
+    fn ends_of(dir: &Path, apply_id: &str) -> Result<Vec<ApplyEnd>, Box<dyn std::error::Error>> {
+        Ok(WriteLog::new(dir)
             .load()?
             .into_iter()
-            .map(|entry| (entry.job_id, entry.event))
-            .collect();
-        assert_eq!(
-            after_a_restart,
-            [
-                (
-                    "job-0".to_string(),
-                    WriteEvent::ApplyOutcome {
-                        end: ApplyEnd::Applied,
-                        code: None
-                    }
-                ),
-                (
-                    "job-7".to_string(),
-                    WriteEvent::ApplyOutcome {
-                        end: ApplyEnd::CutShort,
-                        code: None
-                    }
-                ),
-            ],
-            "the earlier entry survives the journal's truncation, and the cut-short apply \
-             is logged once"
-        );
+            .filter(|entry| entry.owner.apply_id == apply_id)
+            .filter_map(|entry| match entry.event {
+                WriteEvent::ApplyOutcome { end, .. } => Some(end),
+                WriteEvent::ApplyIntent { .. }
+                | WriteEvent::WriteIntent { .. }
+                | WriteEvent::WriteVerified { .. } => None,
+            })
+            .collect())
+    }
+
+    #[test]
+    fn an_open_apply_that_wrote_is_cut_short_and_locks_though_the_journal_was_emptied() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let apply_id = an_open_apply(dir.path(), "j1", true)?;
+        let journal = Journal::new(dir.path());
+        let locked = LockedStore::new(dir.path());
+        assert!(journal.load()?.is_empty(), "as after a backup commit");
+
+        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+
+        assert_eq!(ends_of(dir.path(), &apply_id)?, [ApplyEnd::CutShort]);
+        let state = locked.load()?;
+        assert!(state.locked);
+        assert_eq!(state.job_id.as_deref(), Some("j1"));
         Ok(())
     }
 
     #[test]
-    fn when_the_write_log_cannot_record_a_cut_short_apply_the_journal_stays() -> TestResult {
+    fn an_open_intent_that_wrote_nothing_is_unterminated_and_locks_nothing() -> TestResult {
         let dir = tempfile::tempdir()?;
+        let apply_id = an_open_apply(dir.path(), "j1", false)?;
+        let journal = Journal::new(dir.path());
+        let locked = LockedStore::new(dir.path());
+
+        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+
+        assert_eq!(ends_of(dir.path(), &apply_id)?, [ApplyEnd::Unterminated]);
+        assert!(!locked.load()?.locked);
+        Ok(())
+    }
+
+    #[test]
+    fn when_the_write_log_cannot_close_an_open_apply_the_journal_stays() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let apply_id = an_open_apply(dir.path(), "job-7", true)?;
         let journal = Journal::new(dir.path());
         journal.append(&apply_started("job-7"))?;
         let before = journal_text(dir.path())?;
@@ -493,7 +537,7 @@ mod tests {
         drop(refused_appends);
 
         assert!(
-            matches!(refused, Err(JournalError::CutShortNotLogged(_))),
+            matches!(refused, Err(JournalError::WriteLogNotReconciled(_))),
             "{refused:?}"
         );
         assert!(locked.load()?.locked, "the lock goes first");
@@ -501,7 +545,29 @@ mod tests {
 
         journal.replay(&locked, &write_log)?;
         assert_eq!(journal_text(dir.path())?, "");
-        assert_eq!(write_log.load()?.len(), 1);
+        assert_eq!(ends_of(dir.path(), &apply_id)?, [ApplyEnd::CutShort]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_apply_that_wrote_stays_open_until_its_lock_is_recorded() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let apply_id = an_open_apply(dir.path(), "j1", true)?;
+        let journal = Journal::new(dir.path());
+        std::fs::create_dir(dir.path().join("locked.json"))?;
+        let locked = LockedStore::new(dir.path());
+
+        let refused = journal.replay(&locked, &WriteLog::new(dir.path()));
+
+        assert!(
+            matches!(refused, Err(JournalError::LockNotRecorded(_))),
+            "{refused:?}"
+        );
+        assert!(ends_of(dir.path(), &apply_id)?.is_empty());
+        std::fs::remove_dir(dir.path().join("locked.json"))?;
+        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        assert_eq!(ends_of(dir.path(), &apply_id)?, [ApplyEnd::CutShort]);
+        assert!(locked.load()?.locked);
         Ok(())
     }
 }

@@ -113,6 +113,7 @@ fn apply_is_refused_on_the_serial_transport_before_any_io() -> Result<(), Box<dy
     let write_log = kxprovd::write_log::WriteLog::new(d.path());
     for profile in [Profile::Test, Profile::Sim] {
         let no_backup_asked_for = backups.require_backup_for_write(profile, cfg.transport)?;
+        let log = write_log.start_apply("job-test", profile, cfg.transport.into())?;
         let refused = run_apply(
             &cfg,
             &kxprovd::transport::device_arbiter(&cfg),
@@ -124,7 +125,7 @@ fn apply_is_refused_on_the_serial_transport_before_any_io() -> Result<(), Box<dy
                 diff_hash: &DiffHash("0".repeat(64)),
                 token: &TokenId("t".into()),
                 backup: &no_backup_asked_for,
-                log: write_log.for_job("job-test"),
+                log: &log,
             },
         );
         assert!(

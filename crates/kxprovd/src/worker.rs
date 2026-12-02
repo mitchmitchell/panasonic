@@ -360,7 +360,9 @@ struct BackupCommit<'a> {
 }
 
 /// Turns a full read into a saved backup. On any failure nothing is committed and the
-/// temporary file is gone; the error is the job's code and message.
+/// temporary file is gone; the error is the job's code and message. Everything that can
+/// fail without the disk (the image and the caller-ID digest) is done before the
+/// temporary file is created, and every failure after that removes it.
 fn commit_backup(
     ctx: &WorkerCtx,
     commit: BackupCommit<'_>,
@@ -373,11 +375,11 @@ fn commit_backup(
         profile,
     } = commit;
     let image = image_from_wire(wire, header_tail).map_err(|e| ("backup", e.to_string()))?;
-    crate::atomic_write::create_private(temp, &image.bytes)
-        .map_err(|e| ("io", format!("temp backup write failed: {:?}", e.kind())))?;
     let digest = crate::transition::caller_id_wire_digest(wire)
         .map(Some)
         .map_err(|e| ("backup", e.to_string()))?;
+    crate::atomic_write::create_private(temp, &image.bytes)
+        .map_err(|e| ("io", format!("temp backup write failed: {:?}", e.kind())))?;
     let saved = ctx.backups.save_verified(
         &image,
         &ctx.goliath,
@@ -533,12 +535,14 @@ fn apply_job(
     let b0 = backup
         .backup()
         .map(|accepted| RestorePoint::of(accepted, ctx.backups.taken_under(accepted)));
-    let log = ctx.write_log.for_job(job_id);
+    close_open_applies(ctx, job_id)?;
+    let log = ctx
+        .write_log
+        .start_apply(job_id, profile, ctx.config.transport.into())
+        .map_err(|e| NothingSent::because("write_log", format!("apply intent not logged: {e}")))?;
     log.record(WriteEvent::ApplyIntent {
         plan_id: request.plan_id.as_str().to_string(),
         diff_hash: request.diff_hash.0.clone(),
-        profile,
-        line: ctx.config.transport.into(),
         b0: b0.clone(),
     })
     .map_err(|e| NothingSent::because("write_log", format!("apply intent not logged: {e}")))?;
@@ -551,7 +555,7 @@ fn apply_job(
         })
         .map_err(|e| {
             logged_nothing_sent(
-                log,
+                &log,
                 Refusal::because("journal", format!("ApplyStart not persisted: {e}")),
             )
         })?;
@@ -566,20 +570,20 @@ fn apply_job(
             diff_hash: &request.diff_hash,
             token: &request.token_id,
             backup: &backup,
-            log,
+            log: &log,
         },
     );
     match applied {
-        Ok(_blocks) => Ok(close_applied(ctx, job_id, request, log)),
+        Ok(_blocks) => Ok(close_applied(ctx, job_id, request, &log)),
         Err(ApplyFailure::NothingSent(refused)) => Err(logged_nothing_sent(
-            log,
+            &log,
             journal_apply_abort(ctx, job_id)
                 .unwrap_or_else(|| Refusal::because("apply", refused.to_string())),
         )),
         Err(ApplyFailure::MayHaveSent(failed)) => {
             if lock_on_apply_failure(&ctx.locked, &failed.to_string(), job_id).is_err() {
                 return Ok(logged_end(
-                    log,
+                    &log,
                     ApplyEnd::MayHaveSent,
                     Refusal::because("locked", "apply failed and LOCKED could not be persisted"),
                 )
@@ -587,14 +591,49 @@ fn apply_job(
             }
             let may_have_sent = journal_apply_abort(ctx, job_id)
                 .unwrap_or_else(|| Refusal::because("apply", failed.to_string()));
-            Ok(logged_end(log, ApplyEnd::MayHaveSent, may_have_sent).into())
+            Ok(logged_end(&log, ApplyEnd::MayHaveSent, may_have_sent).into())
         }
     }
 }
 
+/// Gives every apply the write log holds open its end before a new one starts, so that
+/// a daemon that runs on does not carry an intent with no end. One that logged a write
+/// intent locks the daemon first and refuses this apply; one that did not is closed as
+/// unterminated and this apply goes on.
+fn close_open_applies(ctx: &WorkerCtx, job_id: &str) -> Result<(), NothingSent> {
+    let unreconciled =
+        |e| NothingSent::because("write_log", format!("open applies not closed: {e}"));
+    let open = ctx.write_log.open_applies().map_err(unreconciled)?;
+    let mut locks = false;
+    for apply in &open {
+        if apply.locks() {
+            ctx.locked
+                .set_locked(
+                    "an earlier apply logged a write and no end",
+                    Some(&apply.owner.job_id),
+                    now_ms(),
+                )
+                .map_err(|e| {
+                    NothingSent::because("locked", format!("LOCKED not persisted: {e}"))
+                })?;
+            locks = true;
+        }
+        ctx.write_log.close(apply).map_err(unreconciled)?;
+    }
+    if locks {
+        return Err(NothingSent::because(
+            "locked",
+            format!(
+                "daemon is LOCKED: an earlier apply logged a write and no end, before {job_id}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Records in the write log that an apply ended as `end`, and gives what the job then
 /// reports: `refusal`, saying so if its end could not be recorded.
-fn logged_end(log: JobWriteLog<'_>, end: ApplyEnd, refusal: Refusal) -> Refusal {
+fn logged_end(log: &JobWriteLog<'_>, end: ApplyEnd, refusal: Refusal) -> Refusal {
     match log.ended(end, Some(refusal.code)) {
         Ok(()) => refusal,
         Err(e) => {
@@ -611,7 +650,7 @@ fn logged_end(log: JobWriteLog<'_>, end: ApplyEnd, refusal: Refusal) -> Refusal 
 }
 
 /// As [`logged_end`] for an apply that ended before its first write frame.
-fn logged_nothing_sent(log: JobWriteLog<'_>, refusal: Refusal) -> NothingSent {
+fn logged_nothing_sent(log: &JobWriteLog<'_>, refusal: Refusal) -> NothingSent {
     NothingSent(logged_end(log, ApplyEnd::NothingSent, refusal))
 }
 
@@ -631,7 +670,7 @@ fn close_applied(
     ctx: &WorkerCtx,
     job_id: &str,
     request: &ApplyRequest,
-    log: JobWriteLog<'_>,
+    log: &JobWriteLog<'_>,
 ) -> JobOutcome {
     if let Err(e) = log.ended(ApplyEnd::Applied, None) {
         let msg = format!("the applied end was not written to the write log: {e}");
@@ -1544,7 +1583,7 @@ mod apply_outcome_tests {
             .write_log
             .load()?
             .into_iter()
-            .filter(|entry| entry.job_id == APPLY_JOB)
+            .filter(|entry| entry.owner.job_id == APPLY_JOB)
             .map(|entry| entry.event)
             .collect())
     }
@@ -1567,12 +1606,10 @@ mod apply_outcome_tests {
             .collect::<Result<_, std::num::TryFromIntError>>()?)
     }
 
-    fn intent_of(plan: &Plan, profile: Profile, b0: Option<RestorePoint>) -> WriteEvent {
+    fn intent_of(plan: &Plan, b0: Option<RestorePoint>) -> WriteEvent {
         WriteEvent::ApplyIntent {
             plan_id: plan.0.as_str().to_string(),
             diff_hash: plan.1 .0.clone(),
-            profile,
-            line: BackupLine::Simulator,
             b0,
         }
     }
@@ -1619,7 +1656,7 @@ mod apply_outcome_tests {
                 profile,
                 line: BackupLine::Simulator,
             };
-            let mut expected = vec![intent_of(&plan, profile, Some(b0))];
+            let mut expected = vec![intent_of(&plan, Some(b0))];
             for target in &targets {
                 expected.push(WriteEvent::WriteIntent { target: *target });
                 expected.push(WriteEvent::WriteVerified { target: *target });
@@ -1745,7 +1782,6 @@ mod apply_outcome_tests {
             );
             assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
             assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
-            assert!(left_unlocked(&ctx)?, "{profile:?}");
             assert_eq!(
                 approval_is_back(&ctx, &plan),
                 profile == Profile::Prod,
@@ -1760,6 +1796,13 @@ mod apply_outcome_tests {
                 logged.len(),
                 1,
                 "{profile:?}: the end could not be logged either"
+            );
+
+            assert!(left_unlocked(&ctx)?, "{profile:?}: a restart locks nothing");
+            assert_eq!(
+                logged_for_the_apply(&ctx)?.get(1..),
+                Some(&[ended(ApplyEnd::Unterminated, None)][..]),
+                "{profile:?}: the restart gives the intent its end"
             );
         }
         Ok(())
@@ -1843,7 +1886,7 @@ mod apply_outcome_tests {
             assert_eq!(
                 logged_for_the_apply(&ctx)?,
                 [
-                    intent_of(&no_such_plan, profile, b0),
+                    intent_of(&no_such_plan, b0),
                     ended(ApplyEnd::NothingSent, Some("apply")),
                 ],
                 "{profile:?}"
@@ -1883,12 +1926,167 @@ mod apply_outcome_tests {
             backup_named_in_the_journal(&ctx)?.is_some(),
             "the apply stays open"
         );
-        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
-        assert_eq!(
-            logged_for_the_apply(&ctx)?.last(),
-            Some(&ended(ApplyEnd::CutShort, None))
+        backup_from_an_earlier_job(&ctx).await?;
+        assert!(
+            ctx.journal.load()?.is_empty(),
+            "the backup's commit emptied the journal"
         );
-        assert!(ctx.journal.load()?.is_empty());
+        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+        let ends: Vec<WriteEvent> = logged_for_the_apply(&ctx)?
+            .into_iter()
+            .filter(|event| matches!(event, WriteEvent::ApplyOutcome { .. }))
+            .collect();
+        assert_eq!(
+            ends,
+            [ended(ApplyEnd::CutShort, None)],
+            "the write log, not the journal, gives the apply its one end"
+        );
+        assert!(ctx.locked.in_force().locked);
+        Ok(())
+    }
+
+    async fn apply_as(
+        ctx: &WorkerCtx,
+        job_id: &str,
+        plan: &Plan,
+        approval: Option<ConsumedApproval>,
+    ) -> JobOutcome {
+        let request = ApplyRequest {
+            plan_id: plan.0.clone(),
+            diff_hash: plan.1.clone(),
+            token_id: writer(),
+            approval,
+        };
+        run_apply_job(ctx, job_id, request).await
+    }
+
+    #[tokio::test]
+    async fn two_starts_that_both_reach_j1_log_two_applies_each_with_its_own_end() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        for start in 0..2 {
+            let ctx = test_worker_ctx(&tmp, false);
+            ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+            std::fs::create_dir_all(ctx.config.profile_data_dir())?;
+            if start == 0 {
+                backup_from_an_earlier_job(&ctx).await?;
+            }
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            let outcome = apply_as(&ctx, "j1", &plan, approval).await;
+            assert!(
+                matches!(outcome, JobOutcome::ApplyPlan { .. }),
+                "start {start}: {outcome:?}"
+            );
+        }
+        let ctx = test_worker_ctx(&tmp, false);
+        let entries = ctx.write_log.load()?;
+        let mut intents = Vec::new();
+        let mut ends: Vec<(String, ApplyEnd)> = Vec::new();
+        for entry in &entries {
+            assert_eq!(entry.owner.job_id, "j1");
+            match &entry.event {
+                WriteEvent::ApplyIntent { .. } => intents.push(entry.owner.apply_id.clone()),
+                WriteEvent::ApplyOutcome { end, .. } => {
+                    ends.push((entry.owner.apply_id.clone(), *end));
+                }
+                WriteEvent::WriteIntent { .. } | WriteEvent::WriteVerified { .. } => {}
+            }
+        }
+        assert_eq!(intents.len(), 2);
+        assert_ne!(intents[0], intents[1], "each apply has its own id");
+        assert_eq!(
+            ends,
+            intents
+                .iter()
+                .map(|id| (id.clone(), ApplyEnd::Applied))
+                .collect::<Vec<_>>()
+        );
+        assert!(ctx.write_log.open_applies()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_open_intent_that_wrote_nothing_is_closed_before_the_next_apply() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let earlier =
+            ctx.write_log
+                .start_apply("j-earlier", Profile::Prod, BackupLine::Simulator)?;
+        earlier.record(WriteEvent::ApplyIntent {
+            plan_id: "earlier".into(),
+            diff_hash: "earlier".into(),
+            b0: None,
+        })?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+
+        let outcome = apply(&ctx, &plan, approval).await;
+
+        assert!(
+            matches!(outcome, JobOutcome::ApplyPlan { .. }),
+            "{outcome:?}"
+        );
+        let entries = ctx.write_log.load()?;
+        let closed_at = entries
+            .iter()
+            .position(|e| {
+                e.owner.apply_id == earlier.apply_id()
+                    && e.event == ended(ApplyEnd::Unterminated, None)
+            })
+            .ok_or("the earlier intent was not closed")?;
+        let next_intent = entries
+            .iter()
+            .position(|e| {
+                e.owner.job_id == APPLY_JOB && matches!(e.event, WriteEvent::ApplyIntent { .. })
+            })
+            .ok_or("no intent for the apply")?;
+        assert!(closed_at < next_intent);
+        assert!(!ctx.locked.in_force().locked);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_open_apply_that_wrote_locks_and_refuses_the_next_apply_on_every_profile(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let earlier = ctx
+                .write_log
+                .start_apply("j-earlier", profile, BackupLine::Simulator)?;
+            earlier.record(WriteEvent::ApplyIntent {
+                plan_id: "earlier".into(),
+                diff_hash: "earlier".into(),
+                b0: None,
+            })?;
+            earlier.record(WriteEvent::WriteIntent {
+                target: WriteTarget {
+                    table: 0x25,
+                    record: 1,
+                    word: 0,
+                    words: 1,
+                },
+            })?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                failed_as(&outcome, "locked", "an earlier apply logged a write"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(ctx.locked.in_force().locked, "{profile:?}");
+            assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
+            assert!(logged_for_the_apply(&ctx)?.is_empty(), "{profile:?}");
+            assert_eq!(
+                approval_is_back(&ctx, &plan),
+                profile == Profile::Prod,
+                "{profile:?}"
+            );
+            assert!(ctx.write_log.open_applies()?.is_empty(), "{profile:?}");
+        }
         Ok(())
     }
 }
