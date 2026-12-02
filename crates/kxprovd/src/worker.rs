@@ -1322,6 +1322,29 @@ mod apply_outcome_tests {
         Ok(())
     }
 
+    /// An apply whose start cannot be journaled sends nothing and gives its approval back.
+    #[tokio::test]
+    async fn an_apply_whose_start_cannot_be_journaled_sends_nothing_and_keeps_its_approval(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let journal = tmp.path().join("journal.jsonl");
+        std::fs::remove_file(&journal)?;
+        std::fs::create_dir(&journal)?;
+
+        let outcome = apply(&ctx, &plan, approval).await;
+
+        assert!(
+            failed_as(&outcome, "journal", "ApplyStart not persisted"),
+            "{outcome:?}"
+        );
+        assert_eq!(write_frames_received(&ctx)?, 0);
+        assert!(approval_is_back(&ctx, &plan));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_refusal_says_so_when_its_approval_cannot_be_given_back() -> TestResult {
         let tmp = tempfile::tempdir()?;
