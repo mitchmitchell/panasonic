@@ -1,13 +1,15 @@
-use crate::apply::{lock_on_apply_failure, run_apply, ApplyFailure};
-use crate::approval::ApprovalBook;
-use crate::backup::{image_from_wire, BackupMeta, BackupStore, HeaderTail, Taken};
+use crate::apply::{
+    lock_on_apply_failure, refuse_off_the_simulator, run_apply, ApplyError, ApplyFailure,
+};
+use crate::approval::{ApprovalBook, ConsumedApproval};
+use crate::backup::{image_from_wire, BackupForWrite, BackupMeta, BackupStore, HeaderTail, Taken};
 use crate::config::Config;
 use crate::gates::{prod_write_gate, GateState, ProdWriteGate};
 use crate::journal::{Journal, JournalEntry};
 use crate::locked::LockedStore;
 use crate::mode::write_approval_required;
 use crate::plan_store::{PlanSnapshot, PlanStore};
-use crate::queue::{field_kind_wire, JobKind, JobOutcome, JobRequest, JobState};
+use crate::queue::{field_kind_wire, ApplyRequest, JobKind, JobOutcome, JobRequest, JobState};
 use crate::time::now_ms;
 use crate::tokens::TokenStore;
 use crate::transition::TransitionBlockStore;
@@ -131,11 +133,7 @@ async fn execute_job_inner(ctx: &WorkerCtx, job_id: &str, kind: JobKind) -> JobO
         JobKind::ReadFields { params } => run_read(ctx, job_id, params).await,
         JobKind::PlanChange { params, token_id } => run_plan(ctx, job_id, params, token_id).await,
         JobKind::BackupNow { operational_mode } => run_backup(ctx, job_id, operational_mode).await,
-        JobKind::ApplyPlan {
-            plan_id,
-            diff_hash,
-            token_id,
-        } => run_apply_job(ctx, job_id, plan_id, diff_hash, token_id).await,
+        JobKind::ApplyPlan(request) => run_apply_job(ctx, job_id, request).await,
     }
 }
 
@@ -311,6 +309,7 @@ async fn run_backup(
         wire: &wire,
         header_tail: header_tail.as_ref(),
         operational_mode,
+        profile: *ctx.profile.read().await,
     };
     let meta = match commit_backup(ctx, commit) {
         Ok(meta) => meta,
@@ -334,6 +333,8 @@ struct BackupCommit<'a> {
     wire: &'a std::collections::HashMap<u8, Vec<u8>>,
     header_tail: Option<&'a HeaderTail>,
     operational_mode: OperationalMode,
+    /// The profile the daemon is on as the backup is saved.
+    profile: Profile,
 }
 
 /// Turns a full read into a saved backup. On any failure nothing is committed and the
@@ -347,6 +348,7 @@ fn commit_backup(
         wire,
         header_tail,
         operational_mode,
+        profile,
     } = commit;
     let image = image_from_wire(wire, header_tail).map_err(|e| ("backup", e.to_string()))?;
     crate::atomic_write::create_private(temp, &image.bytes)
@@ -361,6 +363,7 @@ fn commit_backup(
             line: ctx.config.transport.into(),
             operational_mode,
             caller_id_digest: digest,
+            profile,
         },
     );
     crate::discard::remove_leftover_best_effort(temp);
@@ -372,7 +375,7 @@ fn apply_job_approval_gate(
     profile: Profile,
     plan_id: &kxprov_api::PlanId,
     diff_hash: &kxprov_api::DiffHash,
-) -> Option<JobOutcome> {
+) -> Option<Refusal> {
     if !write_approval_required(profile, OperationalMode::Production) {
         return None;
     }
@@ -382,13 +385,13 @@ fn apply_job_approval_gate(
     {
         return None;
     }
-    Some(JobOutcome::Err {
-        code: "approval".into(),
-        message: "apply approval was not consumed before job ran".into(),
-    })
+    Some(Refusal::because(
+        "approval",
+        "apply approval was not consumed before job ran",
+    ))
 }
 
-fn apply_job_prod_gate(ctx: &WorkerCtx, profile: Profile) -> Option<JobOutcome> {
+fn apply_job_prod_gate(ctx: &WorkerCtx, profile: Profile) -> Option<Refusal> {
     let locked = ctx.locked.in_force().locked;
     let live_writes = ctx
         .gates
@@ -410,116 +413,188 @@ fn apply_job_prod_gate(ctx: &WorkerCtx, profile: Profile) -> Option<JobOutcome> 
             "writes blocked after testing→production mismatch",
         ),
     };
-    Some(JobOutcome::Err {
-        code: code.into(),
-        message: message.into(),
-    })
+    Some(Refusal::because(code, message))
 }
 
-async fn run_apply_job(
+/// Why an apply job failed: the code and the message it reports.
+#[derive(Debug, PartialEq, Eq)]
+struct Refusal {
+    code: &'static str,
+    message: String,
+}
+
+impl Refusal {
+    fn because(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<Refusal> for JobOutcome {
+    fn from(refusal: Refusal) -> Self {
+        Self::Err {
+            code: refusal.code.into(),
+            message: refusal.message,
+        }
+    }
+}
+
+/// An apply job that ended before its first write frame, with what it reports. The
+/// approval it ran on goes back, because nothing it approved was sent.
+#[derive(Debug, PartialEq, Eq)]
+struct NothingSent(Refusal);
+
+impl NothingSent {
+    fn because(code: &'static str, message: impl Into<String>) -> Self {
+        Self(Refusal::because(code, message))
+    }
+}
+
+async fn run_apply_job(ctx: &WorkerCtx, job_id: &str, request: ApplyRequest) -> JobOutcome {
+    let profile = *ctx.profile.read().await;
+    match apply_job(ctx, job_id, profile, &request) {
+        Ok(outcome) => outcome,
+        Err(NothingSent(refusal)) => give_approval_back(&ctx.approvals, request.approval, refusal),
+    }
+}
+
+/// Gives back the approval of an apply that sent nothing, so that the same plan does not
+/// have to be approved again. If it cannot be given back, the job's message says so.
+fn give_approval_back(
+    approvals: &ApprovalBook,
+    approval: Option<ConsumedApproval>,
+    refusal: Refusal,
+) -> JobOutcome {
+    let Some(approval) = approval else {
+        return refusal.into();
+    };
+    let Err(e) = approvals.release_consumed(approval) else {
+        return refusal.into();
+    };
+    tracing::error!(error = %e, "the approval of an apply that sent nothing was not given back");
+    Refusal {
+        code: refusal.code,
+        message: format!(
+            "{}; its approval could not be given back: {e}",
+            refusal.message
+        ),
+    }
+    .into()
+}
+
+/// Runs an apply.
+///
+/// # Errors
+///
+/// [`NothingSent`] when the job ended before its first write frame: at a gate, at the
+/// journal, or at any step of the apply before that frame. Every other end, the apply that succeeded and the one that failed once a write
+/// frame was sent, is `Ok`.
+fn apply_job(
     ctx: &WorkerCtx,
     job_id: &str,
-    plan_id: kxprov_api::PlanId,
-    diff_hash: kxprov_api::DiffHash,
-    token_id: kxprov_api::TokenId,
-) -> JobOutcome {
-    let profile = *ctx.profile.read().await;
-    if let Some(outcome) = apply_job_prod_gate(ctx, profile) {
-        return outcome;
+    profile: Profile,
+    request: &ApplyRequest,
+) -> Result<JobOutcome, NothingSent> {
+    if let Some(refused) = apply_job_prod_gate(ctx, profile) {
+        return Err(NothingSent(refused));
     }
-    if let Some(outcome) = apply_job_approval_gate(ctx, profile, &plan_id, &diff_hash) {
-        return outcome;
+    if let Some(refused) =
+        apply_job_approval_gate(ctx, profile, &request.plan_id, &request.diff_hash)
+    {
+        return Err(NothingSent(refused));
     }
-    let backup_id = match ctx.backups.list() {
-        Ok(list) => list.first().map(|b| b.id.clone()).unwrap_or_default(),
-        Err(e) => {
-            return JobOutcome::Err {
-                code: "backup".into(),
-                message: e.to_string(),
-            };
-        }
-    };
-    if let Err(e) = ctx.journal.append(&JournalEntry::ApplyStart {
-        job_id: job_id.to_string(),
-        plan_id: plan_id.as_str().to_string(),
-        diff_hash: diff_hash.0.clone(),
-        backup_id,
-    }) {
-        return JobOutcome::Err {
-            code: "journal".into(),
-            message: format!("ApplyStart not persisted: {e}"),
-        };
-    }
-    match run_apply(
+    refuse_off_the_simulator(&ctx.config)
+        .map_err(|e| NothingSent::because("apply", e.to_string()))?;
+    let backup = backup_gate(ctx, profile)?;
+    ctx.journal
+        .append(&JournalEntry::ApplyStart {
+            job_id: job_id.to_string(),
+            plan_id: request.plan_id.as_str().to_string(),
+            diff_hash: request.diff_hash.0.clone(),
+            backup_id: backup
+                .backup()
+                .map(|accepted| accepted.id.clone())
+                .unwrap_or_default(),
+        })
+        .map_err(|e| NothingSent::because("journal", format!("ApplyStart not persisted: {e}")))?;
+    let applied = run_apply(
         &ctx.config,
         &ctx.port,
         profile,
         &ctx.plans,
-        &ctx.backups,
         crate::apply::ApplyJob {
             job_id,
-            plan_id: &plan_id,
-            diff_hash: &diff_hash,
-            token: &token_id,
+            plan_id: &request.plan_id,
+            diff_hash: &request.diff_hash,
+            token: &request.token_id,
+            backup: &backup,
         },
-    ) {
-        Ok(_blocks) => {
-            if let Err(e) = ctx.plans.mark_applied(&plan_id, now_ms()) {
-                let msg = format!("mark_applied failed: {e}");
-                crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &msg, job_id);
-                return JobOutcome::Err {
-                    code: "apply".into(),
-                    message: msg,
-                };
-            }
-            if let Err(e) = ctx.journal.truncate() {
-                let msg = format!("journal truncate failed: {e}");
-                crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &msg, job_id);
-                return JobOutcome::Err {
-                    code: "apply".into(),
-                    message: msg,
-                };
-            }
-            JobOutcome::ApplyPlan { plan_id, diff_hash }
-        }
-        Err(ApplyFailure::NothingSent(refused)) => {
-            if let Some(not_journaled) = journal_apply_abort(ctx, job_id) {
-                return not_journaled;
-            }
-            JobOutcome::Err {
-                code: "apply".into(),
-                message: refused.to_string(),
-            }
-        }
+    );
+    match applied {
+        Ok(_blocks) => Ok(close_applied(ctx, job_id, request)),
+        Err(ApplyFailure::NothingSent(refused)) => Err(NothingSent(
+            journal_apply_abort(ctx, job_id)
+                .unwrap_or_else(|| Refusal::because("apply", refused.to_string())),
+        )),
         Err(ApplyFailure::MayHaveSent(failed)) => {
             if lock_on_apply_failure(&ctx.locked, &failed.to_string(), job_id).is_err() {
-                return JobOutcome::Err {
+                return Ok(JobOutcome::Err {
                     code: "locked".into(),
                     message: "apply failed and LOCKED could not be persisted".into(),
-                };
+                });
             }
-            if let Some(not_journaled) = journal_apply_abort(ctx, job_id) {
-                return not_journaled;
-            }
-            JobOutcome::Err {
-                code: "apply".into(),
-                message: failed.to_string(),
-            }
+            let may_have_sent = journal_apply_abort(ctx, job_id)
+                .unwrap_or_else(|| Refusal::because("apply", failed.to_string()));
+            Ok(may_have_sent.into())
         }
+    }
+}
+
+/// Asks the backup gate which backup stands behind this write. The apply takes no backup
+/// of its own.
+fn backup_gate(ctx: &WorkerCtx, profile: Profile) -> Result<BackupForWrite, NothingSent> {
+    ctx.backups
+        .require_backup_for_write(profile, ctx.config.transport)
+        .map_err(|e| NothingSent::because("apply", ApplyError::Backup(e).to_string()))
+}
+
+/// Records an apply whose every write was sent and read back: the plan is marked
+/// applied and the journal is emptied. If either cannot be recorded, the daemon locks.
+fn close_applied(ctx: &WorkerCtx, job_id: &str, request: &ApplyRequest) -> JobOutcome {
+    if let Err(e) = ctx.plans.mark_applied(&request.plan_id, now_ms()) {
+        let msg = format!("mark_applied failed: {e}");
+        crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &msg, job_id);
+        return JobOutcome::Err {
+            code: "apply".into(),
+            message: msg,
+        };
+    }
+    if let Err(e) = ctx.journal.truncate() {
+        let msg = format!("journal truncate failed: {e}");
+        crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &msg, job_id);
+        return JobOutcome::Err {
+            code: "apply".into(),
+            message: msg,
+        };
+    }
+    JobOutcome::ApplyPlan {
+        plan_id: request.plan_id.clone(),
+        diff_hash: request.diff_hash.clone(),
     }
 }
 
 /// Closes an apply in the journal, so that the next start does not take it for one that
 /// was cut short. Gives the job's outcome when the journal cannot be written; the apply
 /// then stays open there, and the next start locks.
-fn journal_apply_abort(ctx: &WorkerCtx, job_id: &str) -> Option<JobOutcome> {
+fn journal_apply_abort(ctx: &WorkerCtx, job_id: &str) -> Option<Refusal> {
     let aborted = ctx.journal.append(&JournalEntry::ApplyAbort {
         job_id: job_id.to_string(),
     });
-    aborted.err().map(|e| JobOutcome::Err {
-        code: "journal".into(),
-        message: format!("ApplyAbort not persisted: {e}"),
-    })
+    aborted
+        .err()
+        .map(|e| Refusal::because("journal", format!("ApplyAbort not persisted: {e}")))
 }
 
 pub fn backup_info(
@@ -533,6 +608,7 @@ pub fn backup_info(
         sha256: meta.sha256.clone(),
         goliath: crate::backup::goliath_status(meta, goliath),
         has_header: meta.header.is_present(),
+        line: Some(meta.taken_on()),
     }
 }
 
@@ -559,12 +635,13 @@ mod prod_gate_tests {
                 .expect("set locked");
         }
         let cfg = Config::sim_test(data.clone(), data.join("kxprovd.sock"), 1000);
+        let home = cfg.profile;
         WorkerCtx {
             port: crate::transport::device_arbiter(&cfg),
             config: cfg,
             profile: Arc::new(RwLock::new(Profile::Prod)),
             plans: PlanStore::new(data.join("plans")).expect("plans"),
-            backups: BackupStore::new(data.join("backups")).expect("backups"),
+            backups: BackupStore::new(data.join("backups"), home).expect("backups"),
             journal: Journal::new(&data),
             goliath: GoliathQueue::new(data.join("goliath")).expect("goliath"),
             locked: locked_store,
@@ -628,10 +705,7 @@ mod prod_gate_tests {
         let diff = kxprov_api::DiffHash("d".into());
         let outcome =
             apply_job_approval_gate(&ctx, Profile::Prod, &plan_id, &diff).expect("blocked");
-        assert!(
-            matches!(outcome, JobOutcome::Err { ref code, .. } if code == "approval"),
-            "{outcome:?}"
-        );
+        assert!(outcome.code == "approval", "{outcome:?}");
     }
 
     #[tokio::test]
@@ -639,10 +713,7 @@ mod prod_gate_tests {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = test_worker_ctx(&tmp, true);
         let outcome = apply_job_prod_gate(&ctx, Profile::Prod).expect("blocked");
-        assert!(
-            matches!(outcome, JobOutcome::Err { ref code, .. } if code == "locked"),
-            "{outcome:?}"
-        );
+        assert!(outcome.code == "locked", "{outcome:?}");
     }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -653,10 +724,7 @@ mod prod_gate_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = test_worker_ctx(&tmp, true);
             let outcome = apply_job_prod_gate(&ctx, profile).ok_or("the apply was not gated")?;
-            assert!(
-                matches!(outcome, JobOutcome::Err { ref code, .. } if code == "locked"),
-                "{profile:?}: {outcome:?}"
-            );
+            assert!(outcome.code == "locked", "{profile:?}: {outcome:?}");
         }
         Ok(())
     }
@@ -678,10 +746,7 @@ mod prod_gate_tests {
             let ctx = test_worker_ctx(&tmp, false);
             std::fs::write(tmp.path().join("locked.json"), b"not json")?;
             let outcome = apply_job_prod_gate(&ctx, profile).ok_or("the apply was not gated")?;
-            assert!(
-                matches!(outcome, JobOutcome::Err { ref code, .. } if code == "locked"),
-                "{profile:?}: {outcome:?}"
-            );
+            assert!(outcome.code == "locked", "{profile:?}: {outcome:?}");
         }
         Ok(())
     }
@@ -693,10 +758,7 @@ mod prod_gate_tests {
         ctx.config.transport = crate::config::TransportKind::Serial;
         ctx.gates.write().await.config.live_writes_approved = false;
         let outcome = apply_job_prod_gate(&ctx, Profile::Test).expect("blocked");
-        assert!(
-            matches!(outcome, JobOutcome::Err { ref code, .. } if code == "gate"),
-            "{outcome:?}"
-        );
+        assert!(outcome.code == "gate", "{outcome:?}");
     }
 }
 
@@ -777,25 +839,40 @@ mod log_redaction_tests {
 #[cfg(all(test, feature = "test-util"))]
 mod apply_outcome_tests {
     use super::prod_gate_tests::test_worker_ctx;
-    use super::{run_apply_job, run_backup, run_plan, JobOutcome, WorkerCtx};
+    use super::{
+        give_approval_back, run_apply_job, run_backup, run_plan, JobOutcome, Refusal, WorkerCtx,
+    };
+    use crate::approval::ConsumedApproval;
+    use crate::backup::{
+        image_from_wire, BackupImage, BackupLine, BackupMeta, HeaderSource, HeaderTail, Taken,
+    };
+    use crate::config::TransportKind;
+    use crate::dbh::HEADER_TAIL_LEN;
     use crate::journal::JournalEntry;
+    use crate::queue::ApplyRequest;
     use kxprov_api::{
         DiffHash, FieldKindWire, OperationalMode, PlanChangeParams, PlanId, Profile, TokenId,
     };
-    use kxtd1232_sim::Fault;
+    use kxtd1232::frame::Cmd;
+    use kxtd1232_sim::{synthetic_db, Fault};
 
     type TestError = Box<dyn std::error::Error>;
     type TestResult = Result<(), TestError>;
+    type Plan = (PlanId, DiffHash);
 
     const EVERY_PROFILE: [Profile; 3] = [Profile::Sim, Profile::Test, Profile::Prod];
     const APPLY_JOB: &str = "job-apply";
+    const NOT_THE_SIMULATORS_OWN: HeaderTail = HeaderTail {
+        bytes: [0x3C; HEADER_TAIL_LEN],
+        source: HeaderSource::Simulator,
+    };
 
     fn writer() -> TokenId {
         TokenId("writer".into())
     }
 
-    /// An unlocked worker on `profile` with the simulator behind it. On the prod profile
-    /// it has taken the backup the write gate asks for, unless `with_backup` is false.
+    /// An unlocked worker on `profile` with the simulator behind it. With `with_backup`,
+    /// a job before the apply's has taken a backup on that profile.
     async fn worker_on(
         tmp: &tempfile::TempDir,
         profile: Profile,
@@ -804,16 +881,51 @@ mod apply_outcome_tests {
         let ctx = test_worker_ctx(tmp, false);
         std::fs::create_dir_all(ctx.config.profile_data_dir())?;
         *ctx.profile.write().await = profile;
-        if with_backup && profile == Profile::Prod {
-            let backup = run_backup(&ctx, "job-backup", OperationalMode::Production).await;
-            if !matches!(backup, JobOutcome::BackupNow(_)) {
-                return Err(format!("no backup: {backup:?}").into());
-            }
+        if with_backup {
+            backup_from_an_earlier_job(&ctx).await?;
         }
         Ok(ctx)
     }
 
-    async fn planned(ctx: &WorkerCtx) -> Result<(PlanId, DiffHash), TestError> {
+    /// A backup from a job before the apply's, taken on the profile the worker is on.
+    async fn backup_from_an_earlier_job(ctx: &WorkerCtx) -> Result<String, TestError> {
+        match run_backup(ctx, "job-earlier", OperationalMode::Production).await {
+            JobOutcome::BackupNow(done) => Ok(done.backup.id),
+            other => Err(format!("no backup: {other:?}").into()),
+        }
+    }
+
+    /// A backup put in the store as a job would have saved it on `line` and under
+    /// `profile`, recorded as newer than every backup already there.
+    fn a_newer_backup(
+        ctx: &WorkerCtx,
+        image: &BackupImage,
+        line: BackupLine,
+        profile: Profile,
+    ) -> Result<BackupMeta, TestError> {
+        let newest_so_far = ctx.backups.list()?.first().map(|meta| meta.created_at_ms);
+        let saved = ctx.backups.save_verified(
+            image,
+            &ctx.goliath,
+            Taken {
+                line,
+                operational_mode: OperationalMode::Production,
+                caller_id_digest: None,
+                profile,
+            },
+        )?;
+        let newer = BackupMeta {
+            created_at_ms: newest_so_far.unwrap_or(saved.created_at_ms) + 1,
+            ..saved
+        };
+        std::fs::write(
+            ctx.backups.dir().join(format!("{}.meta", newer.id)),
+            serde_json::to_vec_pretty(&newer)?,
+        )?;
+        Ok(newer)
+    }
+
+    async fn planned(ctx: &WorkerCtx) -> Result<Plan, TestError> {
         let params = PlanChangeParams {
             kind: FieldKindWire::CidName,
             index: 2,
@@ -825,11 +937,12 @@ mod apply_outcome_tests {
         }
     }
 
-    /// Lets an apply of `plan` past the approval that the prod profile asks for.
-    async fn approved(ctx: &WorkerCtx, plan: &(PlanId, DiffHash)) -> TestResult {
+    /// Lets an apply of `plan` past the approval that the prod profile asks for, and
+    /// gives what the request then carries: the approval it was let through on.
+    async fn approved(ctx: &WorkerCtx, plan: &Plan) -> Result<Option<ConsumedApproval>, TestError> {
         let profile = *ctx.profile.read().await;
         if profile != Profile::Prod {
-            return Ok(());
+            return Ok(None);
         }
         let now = crate::time::now_ms();
         let approver = TokenId("approver".into());
@@ -841,19 +954,28 @@ mod apply_outcome_tests {
             approver,
             now,
         )?;
-        ctx.approvals.consume(&plan.0, &plan.1, profile, now)?;
-        Ok(())
+        Ok(Some(ctx.approvals.consume(&plan.0, &plan.1, profile, now)?))
     }
 
-    async fn apply(ctx: &WorkerCtx, plan: &(PlanId, DiffHash)) -> JobOutcome {
-        run_apply_job(ctx, APPLY_JOB, plan.0.clone(), plan.1.clone(), writer()).await
+    async fn apply(ctx: &WorkerCtx, plan: &Plan, approval: Option<ConsumedApproval>) -> JobOutcome {
+        let request = ApplyRequest {
+            plan_id: plan.0.clone(),
+            diff_hash: plan.1.clone(),
+            token_id: writer(),
+            approval,
+        };
+        run_apply_job(ctx, APPLY_JOB, request).await
+    }
+
+    fn failed_as(outcome: &JobOutcome, as_code: &str, saying: &str) -> bool {
+        matches!(
+            outcome,
+            JobOutcome::Err { code, message } if code == as_code && message.contains(saying)
+        )
     }
 
     fn failed_as_an_apply(outcome: &JobOutcome, saying: &str) -> bool {
-        matches!(
-            outcome,
-            JobOutcome::Err { code, message } if code == "apply" && message.contains(saying)
-        )
+        failed_as(outcome, "apply", saying)
     }
 
     fn inject(ctx: &WorkerCtx, fault: Fault) -> TestResult {
@@ -865,6 +987,23 @@ mod apply_outcome_tests {
         Ok(())
     }
 
+    /// The command byte of every binary frame the simulator has received, in order.
+    fn commands_received(ctx: &WorkerCtx) -> Result<Vec<u8>, TestError> {
+        let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+        let simulator = simulator
+            .lock()
+            .map_err(|_| "the simulator's lock is poisoned")?;
+        Ok(simulator.commands.clone())
+    }
+
+    fn write_frames_received(ctx: &WorkerCtx) -> Result<usize, TestError> {
+        let write = Cmd::Write.byte();
+        Ok(commands_received(ctx)?
+            .iter()
+            .filter(|command| **command == write)
+            .count())
+    }
+
     /// The apply job's last word in the journal is that it was aborted.
     fn closed_in_the_journal(ctx: &WorkerCtx) -> Result<bool, TestError> {
         Ok(matches!(
@@ -873,13 +1012,32 @@ mod apply_outcome_tests {
         ))
     }
 
-    /// The daemon is unlocked, and would still be after a restart: the apply is closed
-    /// in the journal, so a replay does not take it for one cut short.
+    /// The id of the backup that the journal says stands behind the apply. `None` when
+    /// the journal does not say the apply was started.
+    fn backup_named_in_the_journal(ctx: &WorkerCtx) -> Result<Option<String>, TestError> {
+        Ok(ctx
+            .journal
+            .load()?
+            .into_iter()
+            .find_map(|entry| match entry {
+                JournalEntry::ApplyStart {
+                    job_id, backup_id, ..
+                } if job_id == APPLY_JOB => Some(backup_id),
+                _ => None,
+            }))
+    }
+
+    /// The daemon is unlocked, and would still be after a restart.
     fn left_unlocked(ctx: &WorkerCtx) -> Result<bool, TestError> {
         let unlocked_now = !ctx.locked.in_force().locked;
-        let closed = closed_in_the_journal(ctx)?;
         ctx.journal.replay(&ctx.locked)?;
-        Ok(unlocked_now && closed && !ctx.locked.in_force().locked)
+        Ok(unlocked_now && !ctx.locked.in_force().locked)
+    }
+
+    /// Whether the approval `plan` was applied on can let an apply through again.
+    fn approval_is_back(ctx: &WorkerCtx, plan: &Plan) -> bool {
+        ctx.approvals
+            .has_active(&plan.0, &plan.1, Profile::Prod, crate::time::now_ms())
     }
 
     #[tokio::test]
@@ -888,15 +1046,22 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let no_such_plan = (PlanId("0".repeat(32)), DiffHash("0".repeat(64)));
-            approved(&ctx, &no_such_plan).await?;
+            let approval = approved(&ctx, &no_such_plan).await?;
 
-            let outcome = apply(&ctx, &no_such_plan).await;
+            let outcome = apply(&ctx, &no_such_plan, approval).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "plan"),
                 "{profile:?}: {outcome:?}"
             );
+            assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
             assert!(left_unlocked(&ctx)?, "{profile:?}");
+            assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
+            assert_eq!(
+                approval_is_back(&ctx, &no_such_plan),
+                profile == Profile::Prod,
+                "{profile:?}: only the prod profile has an approval to give back"
+            );
         }
         Ok(())
     }
@@ -913,32 +1078,150 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let mut ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            approved(&ctx, &plan).await?;
+            let approval = approved(&ctx, &plan).await?;
             ctx.config.password = "not-the-password".into();
 
-            let outcome = apply(&ctx, &plan).await;
+            let outcome = apply(&ctx, &plan, approval).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "plan"),
                 "{profile:?}: the sign-on that fails is the one for the check of the unit \
                  against the plan, which reports every failure as the plan's: {outcome:?}"
             );
+            assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
             assert!(left_unlocked(&ctx)?, "{profile:?}");
+            assert_eq!(
+                approval_is_back(&ctx, &plan),
+                profile == Profile::Prod,
+                "{profile:?}"
+            );
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn an_apply_refused_at_the_backup_gate_does_not_lock() -> TestResult {
+    async fn an_apply_refused_at_the_backup_gate_sends_nothing_and_keeps_its_approval() -> TestResult
+    {
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, Profile::Prod, false).await?;
         let plan = planned(&ctx).await?;
-        approved(&ctx, &plan).await?;
+        let approval = approved(&ctx, &plan).await?;
+        assert!(
+            !approval_is_back(&ctx, &plan),
+            "it is spent while the job runs"
+        );
 
-        let outcome = apply(&ctx, &plan).await;
+        let outcome = apply(&ctx, &plan, approval).await;
 
-        assert!(failed_as_an_apply(&outcome, "backup"), "{outcome:?}");
+        assert!(
+            failed_as_an_apply(&outcome, "backup: no verified backup"),
+            "{outcome:?}"
+        );
+        assert_eq!(write_frames_received(&ctx)?, 0);
+        assert_eq!(
+            backup_named_in_the_journal(&ctx)?,
+            None,
+            "the apply was never opened in the journal"
+        );
         assert!(left_unlocked(&ctx)?);
+        assert!(approval_is_back(&ctx, &plan));
+
+        backup_from_an_earlier_job(&ctx).await?;
+        let approved_once =
+            ctx.approvals
+                .consume(&plan.0, &plan.1, Profile::Prod, crate::time::now_ms())?;
+        let again = apply(&ctx, &plan, Some(approved_once)).await;
+        assert!(
+            matches!(again, JobOutcome::ApplyPlan { .. }),
+            "the same approval lets the apply through once there is a backup: {again:?}"
+        );
+        assert!(
+            !approval_is_back(&ctx, &plan),
+            "an apply that wrote spent it"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_backup_from_before_a_switch_to_prod_does_not_let_a_prod_apply_through() -> TestResult
+    {
+        for before_the_switch in [Profile::Sim, Profile::Test] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, before_the_switch, true).await?;
+            *ctx.profile.write().await = Profile::Prod;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "was taken on the prod profile"),
+                "{before_the_switch:?}: {outcome:?}"
+            );
+            assert_eq!(write_frames_received(&ctx)?, 0, "{before_the_switch:?}");
+            assert_eq!(
+                backup_named_in_the_journal(&ctx)?,
+                None,
+                "{before_the_switch:?}"
+            );
+            assert!(left_unlocked(&ctx)?, "{before_the_switch:?}");
+            assert!(approval_is_back(&ctx, &plan), "{before_the_switch:?}");
+            assert_eq!(
+                ctx.backups.list()?.len(),
+                1,
+                "{before_the_switch:?}: the apply took no backup to get itself through"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refusal_says_so_when_its_approval_cannot_be_given_back() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, false).await?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?.ok_or("no approval")?;
+        let why = || Refusal::because("backup", "why");
+        let says_only_why = |outcome: &JobOutcome| matches!(outcome, JobOutcome::Err { code, message } if code == "backup" && message == "why");
+
+        let with_none = give_approval_back(&ctx.approvals, None, why());
+        assert!(says_only_why(&with_none), "{with_none:?}");
+        assert!(!approval_is_back(&ctx, &plan));
+
+        let given_back = give_approval_back(&ctx.approvals, Some(approval), why());
+        assert!(says_only_why(&given_back), "{given_back:?}");
+        assert!(approval_is_back(&ctx, &plan));
+
+        let a_second_time = give_approval_back(&ctx.approvals, Some(approval), why());
+        assert!(
+            failed_as(
+                &a_second_time,
+                "backup",
+                "why; its approval could not be given back"
+            ),
+            "it is not spent any more, so there is nothing to give back: {a_second_time:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn off_the_simulator_an_apply_is_refused_before_anything_is_journaled() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let mut ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let before = commands_received(&ctx)?.len();
+        ctx.config.transport = TransportKind::Serial;
+
+        let outcome = apply(&ctx, &plan, approval).await;
+
+        assert!(
+            failed_as_an_apply(&outcome, "simulator-only"),
+            "{outcome:?}"
+        );
+        assert!(ctx.journal.load()?.is_empty());
+        assert_eq!(commands_received(&ctx)?.len(), before);
+        assert!(approval_is_back(&ctx, &plan));
         Ok(())
     }
 
@@ -953,10 +1236,10 @@ mod apply_outcome_tests {
                 let tmp = tempfile::tempdir()?;
                 let ctx = worker_on(&tmp, profile, true).await?;
                 let plan = planned(&ctx).await?;
-                approved(&ctx, &plan).await?;
+                let approval = approved(&ctx, &plan).await?;
                 inject(&ctx, fault.clone())?;
 
-                let outcome = apply(&ctx, &plan).await;
+                let outcome = apply(&ctx, &plan, approval).await;
 
                 assert!(
                     failed_as_an_apply(&outcome, saying),
@@ -974,6 +1257,11 @@ mod apply_outcome_tests {
                     "{profile:?} {fault:?}: {lock:?}"
                 );
                 assert!(closed_in_the_journal(&ctx)?, "{profile:?} {fault:?}");
+                assert!(
+                    !approval_is_back(&ctx, &plan),
+                    "{profile:?} {fault:?}: an apply that may have written keeps its approval \
+                     spent"
+                );
                 ctx.journal.replay(&ctx.locked)?;
                 assert_eq!(
                     ctx.locked.in_force(),
@@ -987,14 +1275,100 @@ mod apply_outcome_tests {
     }
 
     #[tokio::test]
+    async fn the_journal_names_the_backup_the_gate_accepted_and_not_a_newer_one() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let [accepted] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
+            .map_err(|listed| format!("not one backup: {listed:?}"))?;
+        let of_the_other_line = a_newer_backup(
+            &ctx,
+            &image_from_wire(&synthetic_db(), None)?,
+            BackupLine::Serial,
+            Profile::Prod,
+        )?;
+        let of_another_profile = a_newer_backup(
+            &ctx,
+            &image_from_wire(&synthetic_db(), Some(&NOT_THE_SIMULATORS_OWN))?,
+            BackupLine::Simulator,
+            Profile::Test,
+        )?;
+        let newest_first: Vec<String> = ctx
+            .backups
+            .list()?
+            .into_iter()
+            .map(|meta| meta.id)
+            .collect();
+        assert_eq!(
+            newest_first,
+            [
+                of_another_profile.id,
+                of_the_other_line.id,
+                accepted.id.clone()
+            ],
+            "two backups are newer than the one that stands behind the write"
+        );
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        inject(&ctx, Fault::SilentWrite)?;
+
+        let outcome = apply(&ctx, &plan, approval).await;
+
+        assert!(
+            failed_as_an_apply(&outcome, "read-back mismatch"),
+            "the write is made to fail so that the journal is kept: {outcome:?}"
+        );
+        assert_eq!(backup_named_in_the_journal(&ctx)?, Some(accepted.id));
+        assert_eq!(
+            ctx.backups.list()?.len(),
+            3,
+            "the apply took no backup of its own"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn off_the_prod_profile_an_apply_needs_no_backup_and_names_the_one_it_has() -> TestResult
+    {
+        for profile in [Profile::Sim, Profile::Test] {
+            for with_a_backup in [false, true] {
+                let tmp = tempfile::tempdir()?;
+                let ctx = worker_on(&tmp, profile, with_a_backup).await?;
+                let behind_the_write = ctx.backups.list()?.first().map(|meta| meta.id.clone());
+                a_newer_backup(
+                    &ctx,
+                    &image_from_wire(&synthetic_db(), Some(&NOT_THE_SIMULATORS_OWN))?,
+                    BackupLine::Simulator,
+                    Profile::Prod,
+                )?;
+                let plan = planned(&ctx).await?;
+                inject(&ctx, Fault::SilentWrite)?;
+
+                let outcome = apply(&ctx, &plan, None).await;
+
+                assert!(
+                    failed_as_an_apply(&outcome, "read-back mismatch"),
+                    "{profile:?}: the write goes ahead with or without a backup: {outcome:?}"
+                );
+                assert_eq!(
+                    backup_named_in_the_journal(&ctx)?,
+                    Some(behind_the_write.unwrap_or_default()),
+                    "{profile:?}, with a backup {with_a_backup}: the journal names the backup \
+                     taken on this profile, and never the newer one taken on prod"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn an_apply_that_succeeds_leaves_the_daemon_unlocked_on_every_profile() -> TestResult {
         for profile in EVERY_PROFILE {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            approved(&ctx, &plan).await?;
+            let approval = approved(&ctx, &plan).await?;
 
-            let outcome = apply(&ctx, &plan).await;
+            let outcome = apply(&ctx, &plan, approval).await;
 
             assert!(
                 matches!(outcome, JobOutcome::ApplyPlan { .. }),
@@ -1004,6 +1378,13 @@ mod apply_outcome_tests {
             assert!(ctx.journal.load()?.is_empty(), "{profile:?}");
             ctx.journal.replay(&ctx.locked)?;
             assert!(!ctx.locked.in_force().locked, "{profile:?}");
+            assert!(write_frames_received(&ctx)? > 0, "{profile:?}");
+            assert_eq!(
+                ctx.backups.list()?.len(),
+                1,
+                "{profile:?}: an apply takes no backup"
+            );
+            assert!(!approval_is_back(&ctx, &plan), "{profile:?}");
         }
         Ok(())
     }
@@ -1019,12 +1400,12 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            approved(&ctx, &plan).await?;
+            let approval = approved(&ctx, &plan).await?;
             ctx.locked
                 .set_locked("set after accept", None, crate::time::now_ms())?;
             let journal_before = ctx.journal.load()?.len();
 
-            let outcome = apply(&ctx, &plan).await;
+            let outcome = apply(&ctx, &plan, approval).await;
 
             assert!(
                 matches!(&outcome, JobOutcome::Err { code, .. } if code == "locked"),
@@ -1035,6 +1416,11 @@ mod apply_outcome_tests {
             assert!(
                 lock.locked && lock.reason == "set after accept",
                 "{profile:?}: {lock:?}"
+            );
+            assert_eq!(
+                approval_is_back(&ctx, &plan),
+                profile == Profile::Prod,
+                "{profile:?}: the job sent nothing, so its approval is not spent"
             );
         }
         Ok(())
@@ -1048,7 +1434,7 @@ mod backup_job_tests {
     use crate::atomic_write::{observed, PRIVATE_MODE};
     use crate::backup::{table_manifest, BackupHeader, BackupMeta, DBH_EXTENSION, WIRE_EXTENSION};
     use crate::transition::caller_id_wire_digest;
-    use kxprov_api::OperationalMode;
+    use kxprov_api::{OperationalMode, Profile};
     use kxtd1232::attempts::MAX_ATTEMPTS;
     use kxtd1232::tables::TABLES;
     use kxtd1232_sim::{synthetic_db, Fault, SimPbx};
@@ -1141,6 +1527,26 @@ mod backup_job_tests {
     }
 
     #[tokio::test]
+    async fn a_backup_records_the_profile_the_daemon_is_on_when_it_is_taken() -> TestResult {
+        for profile in [Profile::Sim, Profile::Test, Profile::Prod] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = ctx(&tmp)?;
+            *ctx.profile.write().await = profile;
+
+            let outcome = run_backup(&ctx, "job-backup", OperationalMode::Production).await;
+
+            assert!(
+                matches!(outcome, JobOutcome::BackupNow(_)),
+                "{profile:?}: {outcome:?}"
+            );
+            let saved = only_backup(&ctx)?;
+            assert_eq!(saved.profile, Some(profile));
+            assert_eq!(ctx.backups.taken_under(&saved), profile);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_backup_taken_on_the_simulator_is_the_simulators_whatever_header_is_in_the_store(
     ) -> TestResult {
         use crate::backup::{image_from_wire, HeaderSource, HeaderTail, Taken};
@@ -1160,6 +1566,7 @@ mod backup_job_tests {
                 line: crate::backup::BackupLine::Serial,
                 operational_mode: OperationalMode::Testing,
                 caller_id_digest: None,
+                profile: Profile::Test,
             },
         )?;
         assert_eq!(from_the_unit.header, BackupHeader::Unit);
@@ -1348,6 +1755,7 @@ mod backup_job_tests {
                     wire,
                     header_tail,
                     operational_mode: OperationalMode::Testing,
+                    profile: Profile::Test,
                 };
                 let Err((code, message)) = commit_backup(&ctx, commit) else {
                     return Err("a backup with a wrong-length table was saved".into());
@@ -1386,7 +1794,7 @@ mod backup_job_tests {
         use crate::backup::{table_manifest, BackupHeader, BackupLine, BackupMeta, WIRE_EXTENSION};
         use crate::config::TransportKind;
         use crate::worker::{run_backup, JobOutcome, WorkerCtx};
-        use kxprov_api::OperationalMode;
+        use kxprov_api::{OperationalMode, Profile};
         use kxtd1232_sim::{synthetic_db, SimPbx};
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
@@ -1479,10 +1887,12 @@ mod backup_job_tests {
                 return Err(format!("backup failed: {on_the_simulator:?}").into());
             };
             assert!(first.backup.has_header);
+            assert_eq!(first.backup.line, Some(BackupLine::Simulator));
             assert_eq!(only_backup(&ctx)?.header, BackupHeader::Simulator);
 
             let second = backup_over_a_serial_line(&mut ctx, "job-serial").await?;
             assert!(!second.backup.has_header);
+            assert_eq!(second.backup.line, Some(BackupLine::Serial));
             let listed = ctx.backups.list()?;
             let headers: Vec<BackupHeader> = listed.iter().map(|meta| meta.header).collect();
             assert_eq!(headers, [BackupHeader::None, BackupHeader::Simulator]);
@@ -1495,9 +1905,12 @@ mod backup_job_tests {
             let lines: Vec<BackupLine> = listed.iter().map(BackupMeta::taken_on).collect();
             assert_eq!(lines, [BackupLine::Serial, BackupLine::Simulator]);
             assert!(listed.iter().all(|meta| meta.line.is_some()));
-            for line in [TransportKind::Serial, TransportKind::Sim] {
-                ctx.backups
-                    .require_backup_for_write(kxprov_api::Profile::Prod, line)?;
+            for (taken, line) in listed
+                .iter()
+                .zip([TransportKind::Serial, TransportKind::Sim])
+            {
+                let gate = ctx.backups.require_backup_for_write(Profile::Prod, line)?;
+                assert_eq!(gate.backup(), Some(taken), "{line:?}");
             }
             assert!(matches!(
                 ctx.backups.header_tail_from_backup(TransportKind::Serial),
@@ -1541,11 +1954,13 @@ mod backup_job_tests {
                 Some(crate::transition::caller_id_wire_digest(&synthetic_db())?)
             );
             assert_eq!(meta.line, Some(BackupLine::Serial));
-            ctx.backups
-                .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Serial)?;
+            let for_the_unit = ctx
+                .backups
+                .require_backup_for_write(Profile::Prod, TransportKind::Serial)?;
+            assert_eq!(for_the_unit.backup(), Some(&meta));
             let for_the_simulator = ctx
                 .backups
-                .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Sim);
+                .require_backup_for_write(Profile::Prod, TransportKind::Sim);
             assert!(
                 matches!(
                     for_the_simulator,

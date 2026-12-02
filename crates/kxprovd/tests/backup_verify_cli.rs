@@ -63,7 +63,7 @@ fn saved_meta(backups: &Path, id: &str) -> Result<BackupMeta, TestError> {
 fn headerless_backup_of_the_serial_line(
     dir: &Path,
 ) -> Result<(BackupMeta, GoliathQueue), TestError> {
-    let store = BackupStore::new(dir.join("headerless"))?;
+    let store = BackupStore::new(dir.join("headerless"), kxprov_api::Profile::Test)?;
     let copies = GoliathQueue::new(dir.join("headerless-copies"))?;
     let image = image_from_wire(&synthetic_db(), None)?;
     let meta = store.save_verified(
@@ -73,6 +73,7 @@ fn headerless_backup_of_the_serial_line(
             line: kxprovd::backup::BackupLine::Serial,
             operational_mode: kxprov_api::OperationalMode::Testing,
             caller_id_digest: None,
+            profile: kxprov_api::Profile::Test,
         },
     )?;
     Ok((meta, copies))

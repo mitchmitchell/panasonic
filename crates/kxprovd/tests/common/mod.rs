@@ -119,6 +119,10 @@ fn write_stand_in_backup(
         header: image.header,
         tables: image.tables,
         line: Some(BackupLine::Simulator),
+        profile: Some(match operational_mode {
+            OperationalMode::Production => kxprov_api::Profile::Prod,
+            OperationalMode::Testing => kxprov_api::Profile::Test,
+        }),
     };
     std::fs::write(
         backups_dir.join(format!("{id}.meta")),

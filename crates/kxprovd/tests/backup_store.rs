@@ -5,10 +5,11 @@ use kxprov_api::{
 };
 use kxprovd::apply::{run_apply, ApplyError, ApplyFailure, ApplyJob};
 use kxprovd::backup::{
-    image_from_wire, table_manifest, BackupError, BackupHeader, BackupImage, BackupLine,
-    BackupMeta, BackupStore, HeaderSource, HeaderTail, Taken, DBH_EXTENSION, WIRE_EXTENSION,
+    image_from_wire, table_manifest, BackupError, BackupForWrite, BackupHeader, BackupImage,
+    BackupLine, BackupMeta, BackupStore, HeaderSource, HeaderTail, Taken, DBH_EXTENSION,
+    WIRE_EXTENSION,
 };
-use kxprovd::config::{Config, TransportKind};
+use kxprovd::config::{profile_data_dir, Config, TransportKind};
 use kxprovd::goliath::GoliathQueue;
 use kxprovd::plan_store::PlanStore;
 use kxprovd::transition::{caller_id_wire_digest, verify_enter_production, TransitionError};
@@ -44,7 +45,7 @@ fn fixture() -> Result<Fixture, TestError> {
     let config = Config::sim_test(root.clone(), root.join("kxprovd.sock"), 1000);
     std::fs::create_dir_all(&config.data_dir)?;
     Ok(Fixture {
-        store: BackupStore::new(root.join("backups"))?,
+        store: BackupStore::new(root.join("backups"), Profile::Prod)?,
         plans: PlanStore::new(root.join("plans"))?,
         goliath: GoliathQueue::new(root.join("goliath"))?,
         config,
@@ -64,7 +65,7 @@ fn simulator_header_tail() -> Result<HeaderTail, TestError> {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
     let simulator = open(&fx.config, &port, "job-header")?;
-    let nothing_saved = BackupStore::new(fx.tmp.path().join("empty"))?;
+    let nothing_saved = BackupStore::new(fx.tmp.path().join("empty"), Profile::Prod)?;
     Ok(nothing_saved.pre_write_header_tail(&simulator)?)
 }
 
@@ -82,7 +83,46 @@ fn taken(image: &BackupImage, mode: OperationalMode, digest: Option<String>) -> 
         line: line_of(image),
         operational_mode: mode,
         caller_id_digest: digest,
+        profile: Profile::Prod,
     }
+}
+
+/// Saves a backup of `wire` in `store` as a daemon on `profile` would, and waits long
+/// enough for the next one saved to be newer.
+fn save_under(
+    store: &BackupStore,
+    fx: &Fixture,
+    wire: &Wire,
+    header_tail: Option<&HeaderTail>,
+    profile: Profile,
+) -> Result<BackupMeta, TestError> {
+    let image = image_from_wire(wire, header_tail)?;
+    let meta = store.save_verified(
+        &image,
+        &fx.goliath,
+        Taken {
+            profile,
+            ..taken(&image, OperationalMode::Production, None)
+        },
+    )?;
+    std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
+    Ok(meta)
+}
+
+/// Rewrites the metadata of `saved` as a daemon from before the profile was recorded
+/// wrote it: with no `profile` at all. Gives the metadata as it now reads.
+fn as_saved_before_the_profile_was_recorded(saved: &BackupMeta) -> Result<BackupMeta, TestError> {
+    let meta_path = saved.path.with_extension("meta");
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&meta_path)?)?;
+    let fields = json.as_object_mut().ok_or("metadata is not an object")?;
+    fields
+        .remove("profile")
+        .ok_or("the metadata recorded no profile")?;
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&json)?)?;
+    Ok(BackupMeta {
+        profile: None,
+        ..saved.clone()
+    })
 }
 
 fn save(
@@ -121,21 +161,25 @@ fn mode_of(path: &Path) -> std::io::Result<u32> {
     Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
 }
 
-/// An apply of a plan that does not exist. It can only be refused before any write, and
-/// the refusal is what comes back. A failure that may have sent a write comes back as a
-/// transport error that says so, which no test here expects.
-fn apply_with_no_plan(fx: &Fixture, profile: Profile) -> Result<usize, ApplyError> {
+/// An apply of a plan that does not exist, behind `gate`. It can only be refused before
+/// any write, and the refusal is what comes back. A failure that may have sent a write
+/// comes back as a transport error that says so, which no test here expects.
+fn apply_with_no_plan_behind(
+    fx: &Fixture,
+    profile: Profile,
+    gate: &BackupForWrite,
+) -> Result<usize, ApplyError> {
     run_apply(
         &fx.config,
         &device_arbiter(&fx.config),
         profile,
         &fx.plans,
-        &fx.store,
         ApplyJob {
             job_id: "job-test",
             plan_id: &PlanId("0".repeat(32)),
             diff_hash: &DiffHash("0".repeat(64)),
             token: &TokenId("t".into()),
+            backup: gate,
         },
     )
     .map_err(|failure| match failure {
@@ -144,6 +188,15 @@ fn apply_with_no_plan(fx: &Fixture, profile: Profile) -> Result<usize, ApplyErro
             ApplyError::Transport(format!("an apply with no plan sent a write: {failed}"))
         }
     })
+}
+
+/// An apply of a plan that does not exist, as a job runs it: the gate is asked, and the
+/// apply runs behind its answer.
+fn apply_with_no_plan(fx: &Fixture, profile: Profile) -> Result<usize, ApplyError> {
+    let gate = fx
+        .store
+        .require_backup_for_write(profile, fx.config.transport)?;
+    apply_with_no_plan_behind(fx, profile, &gate)
 }
 
 #[test]
@@ -883,6 +936,216 @@ fn a_prod_apply_on_the_simulator_is_gated_on_backups_taken_on_the_simulator() ->
         matches!(with_one_of_its_own, Err(ApplyError::Plan(_))),
         "past the backup gate, and stopped only by there being no plan: {with_one_of_its_own:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn an_apply_runs_only_behind_the_gate_passed_for_its_own_profile_and_line() -> TestResult {
+    let fx = fixture()?;
+    let tail = simulator_header_tail()?;
+    assert_eq!(fx.config.transport, TransportKind::Sim);
+
+    for off_prod in [Profile::Test, Profile::Sim] {
+        let asked_for_nothing = fx
+            .store
+            .require_backup_for_write(off_prod, fx.config.transport)?;
+        assert_eq!(asked_for_nothing.backup(), None, "{off_prod:?}");
+        let on_prod = apply_with_no_plan_behind(&fx, Profile::Prod, &asked_for_nothing);
+        assert!(
+            matches!(on_prod, Err(ApplyError::GateForAnotherWrite)),
+            "{off_prod:?}: a gate that asked for no backup lets no prod write through: \
+             {on_prod:?}"
+        );
+    }
+
+    save_headerless(&fx, 1)?;
+    let for_the_serial_line = fx
+        .store
+        .require_backup_for_write(Profile::Prod, TransportKind::Serial)?;
+    let on_the_simulator = apply_with_no_plan_behind(&fx, Profile::Prod, &for_the_serial_line);
+    assert!(
+        matches!(on_the_simulator, Err(ApplyError::GateForAnotherWrite)),
+        "{on_the_simulator:?}"
+    );
+
+    save(
+        &fx,
+        &db_marked(2)?,
+        Some(&tail),
+        OperationalMode::Production,
+    )?;
+    let for_this_write = fx
+        .store
+        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+    let behind_its_own = apply_with_no_plan_behind(&fx, Profile::Prod, &for_this_write);
+    assert!(
+        matches!(behind_its_own, Err(ApplyError::Plan(_))),
+        "{behind_its_own:?}"
+    );
+    let on_the_test_profile = apply_with_no_plan_behind(&fx, Profile::Test, &for_this_write);
+    assert!(
+        matches!(on_the_test_profile, Err(ApplyError::GateForAnotherWrite)),
+        "{on_the_test_profile:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_gate_gives_the_newest_backup_of_the_writes_own_line_and_profile() -> TestResult {
+    let fx = fixture()?;
+    let tail = simulator_header_tail()?;
+    let accepted = save_under(&fx.store, &fx, &db_marked(1)?, Some(&tail), Profile::Prod)?;
+    let of_the_other_line = save_under(&fx.store, &fx, &db_marked(2)?, None, Profile::Prod)?;
+    let of_another_profile =
+        save_under(&fx.store, &fx, &db_marked(3)?, Some(&tail), Profile::Test)?;
+    let newest_first: Vec<String> = fx.store.list()?.into_iter().map(|meta| meta.id).collect();
+    assert_eq!(
+        newest_first,
+        [
+            of_another_profile.id.clone(),
+            of_the_other_line.id.clone(),
+            accepted.id.clone()
+        ],
+        "two backups are newer than the one a prod write on the simulator stands on"
+    );
+
+    let on_the_simulator = fx
+        .store
+        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+    assert_eq!(on_the_simulator.backup(), Some(&accepted));
+    assert!(on_the_simulator.is_for(Profile::Prod, TransportKind::Sim));
+    assert!(!on_the_simulator.is_for(Profile::Prod, TransportKind::Serial));
+    assert!(!on_the_simulator.is_for(Profile::Test, TransportKind::Sim));
+
+    let on_the_serial_line = fx
+        .store
+        .require_backup_for_write(Profile::Prod, TransportKind::Serial)?;
+    assert_eq!(on_the_serial_line.backup(), Some(&of_the_other_line));
+
+    let a_newer_one = save_under(&fx.store, &fx, &db_marked(4)?, Some(&tail), Profile::Prod)?;
+    let once_there_is_a_newer_one = fx
+        .store
+        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+    assert_eq!(once_there_is_a_newer_one.backup(), Some(&a_newer_one));
+
+    let on_the_test_profile = fx
+        .store
+        .require_backup_for_write(Profile::Test, TransportKind::Sim)?;
+    assert_eq!(on_the_test_profile.backup(), Some(&of_another_profile));
+    let where_none_is_asked_for_and_none_is_there = fx
+        .store
+        .require_backup_for_write(Profile::Sim, TransportKind::Sim)?;
+    assert_eq!(where_none_is_asked_for_and_none_is_there.backup(), None);
+    Ok(())
+}
+
+#[test]
+fn a_backup_taken_under_another_profile_is_refused_for_a_prod_write_after_a_switch() -> TestResult {
+    for before_the_switch in [Profile::Test, Profile::Sim] {
+        let fx = fixture()?;
+        let tail = simulator_header_tail()?;
+        save_under(
+            &fx.store,
+            &fx,
+            &db_marked(1)?,
+            Some(&tail),
+            before_the_switch,
+        )?;
+        assert_eq!(fx.store.list()?.len(), 1, "it counts as a backup");
+
+        let after_the_switch = fx
+            .store
+            .require_backup_for_write(Profile::Prod, TransportKind::Sim);
+        assert!(
+            matches!(after_the_switch, Err(BackupError::NoProdProfileBackup)),
+            "{before_the_switch:?}: {after_the_switch:?}"
+        );
+        let applied = apply_with_no_plan(&fx, Profile::Prod);
+        assert!(
+            matches!(
+                applied,
+                Err(ApplyError::Backup(BackupError::NoProdProfileBackup))
+            ),
+            "{before_the_switch:?}: {applied:?}"
+        );
+        let on_the_other_line = fx
+            .store
+            .require_backup_for_write(Profile::Prod, TransportKind::Serial);
+        assert!(
+            matches!(on_the_other_line, Err(BackupError::NoSerialBackup)),
+            "{before_the_switch:?}: the line is what is missing there: {on_the_other_line:?}"
+        );
+
+        let on_prod = save_under(&fx.store, &fx, &db_marked(2)?, Some(&tail), Profile::Prod)?;
+        let with_one_taken_on_prod = fx
+            .store
+            .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+        assert_eq!(with_one_taken_on_prod.backup(), Some(&on_prod));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_same_image_taken_again_under_another_profile_is_that_profiles_backup() -> TestResult {
+    let fx = fixture()?;
+    let tail = simulator_header_tail()?;
+    let unchanged = db_marked(1)?;
+    let on_prod = save_under(&fx.store, &fx, &unchanged, Some(&tail), Profile::Prod)?;
+    fx.store
+        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+
+    let on_test = save_under(&fx.store, &fx, &unchanged, Some(&tail), Profile::Test)?;
+    assert_eq!(on_test.id, on_prod.id, "the unit has not changed");
+    assert_eq!(fx.store.list()?, vec![on_test]);
+    let for_prod = fx
+        .store
+        .require_backup_for_write(Profile::Prod, TransportKind::Sim);
+    assert!(
+        matches!(for_prod, Err(BackupError::NoProdProfileBackup)),
+        "the metadata is that of the later backup, so prod asks for one of its own again: \
+         {for_prod:?}"
+    );
+
+    let on_prod_again = save_under(&fx.store, &fx, &unchanged, Some(&tail), Profile::Prod)?;
+    let once_taken_on_prod_again = fx
+        .store
+        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+    assert_eq!(once_taken_on_prod_again.backup(), Some(&on_prod_again));
+    Ok(())
+}
+
+#[test]
+fn a_backup_that_records_no_profile_is_of_the_profile_whose_data_directory_it_is_in() -> TestResult
+{
+    let fx = fixture()?;
+    let tail = simulator_header_tail()?;
+    for (home, counts_for_prod) in [
+        (Profile::Prod, true),
+        (Profile::Test, false),
+        (Profile::Sim, false),
+    ] {
+        let mut on_its_profile = fx.config.clone();
+        on_its_profile.profile = home;
+        on_its_profile.data_dir = profile_data_dir(&on_its_profile.provision_root, home);
+        let store = BackupStore::for_daemon(&on_its_profile)?;
+        assert_eq!(store.dir(), on_its_profile.data_dir.join("backups"));
+        let saved = save_under(&store, &fx, &db_marked(1)?, Some(&tail), Profile::Test)?;
+        let older = as_saved_before_the_profile_was_recorded(&saved)?;
+        assert_eq!(store.list()?, vec![older.clone()], "{home:?}");
+        assert_eq!(store.taken_under(&older), home);
+
+        let for_prod = store.require_backup_for_write(Profile::Prod, TransportKind::Sim);
+        if counts_for_prod {
+            assert_eq!(for_prod?.backup(), Some(&older), "{home:?}");
+        } else {
+            assert!(
+                matches!(for_prod, Err(BackupError::NoProdProfileBackup)),
+                "{home:?}: {for_prod:?}"
+            );
+        }
+        let for_its_home = store.require_backup_for_write(home, TransportKind::Sim)?;
+        assert_eq!(for_its_home.backup(), Some(&older), "{home:?}");
+    }
     Ok(())
 }
 

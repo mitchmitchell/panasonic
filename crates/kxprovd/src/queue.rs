@@ -32,11 +32,18 @@ pub enum JobKind {
     BackupNow {
         operational_mode: kxprov_api::OperationalMode,
     },
-    ApplyPlan {
-        plan_id: PlanId,
-        diff_hash: DiffHash,
-        token_id: TokenId,
-    },
+    ApplyPlan(ApplyRequest),
+}
+
+/// One apply, as it was accepted.
+#[derive(Debug)]
+pub struct ApplyRequest {
+    pub plan_id: PlanId,
+    pub diff_hash: DiffHash,
+    pub token_id: TokenId,
+    /// The approval the request was let through on, where the profile asks for one. It
+    /// goes back if the job ends with nothing sent.
+    pub approval: Option<crate::approval::ConsumedApproval>,
 }
 
 impl JobKind {
@@ -45,7 +52,7 @@ impl JobKind {
             Self::ReadFields { .. } => "read_fields",
             Self::PlanChange { .. } => "plan_change",
             Self::BackupNow { .. } => "backup_now",
-            Self::ApplyPlan { .. } => "apply_plan",
+            Self::ApplyPlan(_) => "apply_plan",
         }
     }
 }

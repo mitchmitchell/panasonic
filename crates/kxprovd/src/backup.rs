@@ -1,5 +1,5 @@
 use crate::atomic_write::Removal;
-use crate::config::TransportKind;
+use crate::config::{Config, TransportKind};
 use crate::dbh::{self, parse_size, HEADER_TAIL_LEN};
 use crate::goliath::GoliathQueue;
 use crate::time::now_ms;
@@ -75,15 +75,15 @@ pub enum BackupError {
          a backup on the simulator"
     )]
     NoSimulatorBackup,
+    #[error(
+        "no backup here that was taken on this line was taken on the prod profile, and a \
+         backup taken on another profile never stands for a write on prod; take a backup \
+         on the prod profile"
+    )]
+    NoProdProfileBackup,
 }
 
-/// The line a backup's tables were read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BackupLine {
-    Simulator,
-    Serial,
-}
+pub use kxprov_api::BackupLine;
 
 impl From<TransportKind> for BackupLine {
     fn from(line: TransportKind) -> Self {
@@ -179,6 +179,36 @@ pub struct BackupMeta {
     /// existed; [`BackupMeta::taken_on`] says what it was then.
     #[serde(default)]
     pub line: Option<BackupLine>,
+    /// The profile the daemon was on when the backup was taken. Absent in metadata
+    /// written before this field existed; [`BackupStore::taken_under`] says what it was
+    /// then.
+    #[serde(default)]
+    pub profile: Option<Profile>,
+}
+
+/// What the write gate found for one write: the backup that stands behind it, if there
+/// is one. On the prod profile there always is. Only
+/// [`BackupStore::require_backup_for_write`] makes one, so to hold one is to have passed
+/// the gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupForWrite {
+    profile: Profile,
+    line: BackupLine,
+    backup: Option<BackupMeta>,
+}
+
+impl BackupForWrite {
+    /// The backup the gate accepted: the newest that counts and was taken on the write's
+    /// line and under its profile. `None` only off the prod profile, where none is asked
+    /// for and none of that description is there.
+    pub fn backup(&self) -> Option<&BackupMeta> {
+        self.backup.as_ref()
+    }
+
+    /// Whether the gate was passed for a write on `profile` and `line`.
+    pub fn is_for(&self, profile: Profile, line: TransportKind) -> bool {
+        self.profile == profile && self.line == BackupLine::from(line)
+    }
 }
 
 /// Why metadata in the backup directory does not stand for a backup. A backup counts
@@ -339,6 +369,8 @@ pub struct Taken {
     pub operational_mode: OperationalMode,
     /// SHA-256 of the wire bytes of 0x24 and 0x25 when the backup was taken.
     pub caller_id_digest: Option<String>,
+    /// The profile the daemon was on.
+    pub profile: Profile,
 }
 
 /// The bytes of a backup about to be saved, with what describes them.
@@ -493,12 +525,30 @@ fn newest_first(meta: &BackupMeta) -> std::cmp::Reverse<u64> {
 
 pub struct BackupStore {
     dir: PathBuf,
+    home: Profile,
 }
 
 impl BackupStore {
-    pub fn new(dir: PathBuf) -> std::io::Result<Self> {
+    /// A store in `dir`, which is in the data directory of the profile `home`. No two
+    /// profiles have the same data directory: [`Config::validate`] refuses a setup where
+    /// they do.
+    pub fn new(dir: PathBuf, home: Profile) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self { dir, home })
+    }
+
+    /// The store of a daemon that runs on `config`: `backups` in its data directory,
+    /// which is the data directory of the profile the config names. The profile the
+    /// daemon is switched to while it runs plays no part in where its backups are.
+    pub fn for_daemon(config: &Config) -> std::io::Result<Self> {
+        Self::new(config.data_dir.join("backups"), config.profile)
+    }
+
+    /// The profile `meta` was taken under. Metadata written before the profile was
+    /// recorded is taken to be of the profile whose data directory it is in: a daemon
+    /// saves backups nowhere else.
+    pub fn taken_under(&self, meta: &BackupMeta) -> Profile {
+        meta.profile.unwrap_or(self.home)
     }
 
     /// The backups that count, newest first: metadata that can be read and whose image
@@ -717,28 +767,49 @@ impl BackupStore {
         }
     }
 
-    /// Pre-write backup gate for a write on `line`. Only the prod profile needs a backup
-    /// (v2.9): one that counts and was taken on that line. A backup taken on the
-    /// simulator never stands for the unit, and a backup of a unit never stands for the
-    /// simulator. Whether a backup has a header plays no part, because no write sends
-    /// one.
+    /// Pre-write backup gate for a write on `profile` and `line`. The backup that stands
+    /// behind such a write is the newest that counts, was taken on that line and was taken
+    /// under that profile. Only the prod profile needs one (v2.9); on the others the write
+    /// goes ahead without, and the backup is still named when there is one.
+    ///
+    /// A backup taken on the simulator never stands for the unit, and a backup of a unit
+    /// never stands for the simulator. A backup taken under another profile never stands
+    /// for a write on prod, so a backup from before a switch to prod is not enough.
+    /// Whether a backup has a header plays no part, because no write sends one. The gate
+    /// takes no backup itself.
+    ///
+    /// # Errors
+    ///
+    /// On the prod profile only: [`BackupError::NoBackupForWrite`] when no backup counts;
+    /// [`BackupError::NoSerialBackup`] or [`BackupError::NoSimulatorBackup`] when none
+    /// that counts was taken on `line`; [`BackupError::NoProdProfileBackup`] when some
+    /// were, and none of them under the prod profile.
     pub fn require_backup_for_write(
         &self,
         profile: Profile,
         line: TransportKind,
-    ) -> Result<(), BackupError> {
-        if profile != Profile::Prod {
-            return Ok(());
-        }
-        let counted = self.list()?;
+    ) -> Result<BackupForWrite, BackupError> {
         let wanted = BackupLine::from(line);
-        if counted.iter().any(|meta| meta.taken_on() == wanted) {
-            return Ok(());
+        let counted = self.list()?;
+        let none_at_all = counted.is_empty();
+        let mut on_the_line = counted
+            .into_iter()
+            .filter(|meta| meta.taken_on() == wanted)
+            .peekable();
+        let none_on_the_line = on_the_line.peek().is_none();
+        let backup = on_the_line.find(|meta| self.taken_under(meta) == profile);
+        if backup.is_some() || profile != Profile::Prod {
+            return Ok(BackupForWrite {
+                profile,
+                line: wanted,
+                backup,
+            });
         }
-        Err(match (counted.is_empty(), wanted) {
-            (true, _) => BackupError::NoBackupForWrite,
-            (false, BackupLine::Serial) => BackupError::NoSerialBackup,
-            (false, BackupLine::Simulator) => BackupError::NoSimulatorBackup,
+        Err(match (none_at_all, none_on_the_line, wanted) {
+            (true, _, _) => BackupError::NoBackupForWrite,
+            (false, true, BackupLine::Serial) => BackupError::NoSerialBackup,
+            (false, true, BackupLine::Simulator) => BackupError::NoSimulatorBackup,
+            (false, false, _) => BackupError::NoProdProfileBackup,
         })
     }
 
@@ -876,6 +947,7 @@ impl BackupStore {
             header: image.header,
             tables: image.tables.clone(),
             line: Some(taken.line),
+            profile: Some(taken.profile),
         };
         let saved = serde_json::to_vec_pretty(&meta)
             .map_err(BackupError::from)
@@ -923,7 +995,7 @@ mod save_tests {
     use crate::config::TransportKind;
     use crate::dbh::HEADER_TAIL_LEN;
     use crate::goliath::GoliathQueue;
-    use kxprov_api::OperationalMode;
+    use kxprov_api::{OperationalMode, Profile};
     use kxtd1232::{dbh_image, wire_image};
     use kxtd1232_sim::synthetic_db;
     use sha2::{Digest, Sha256};
@@ -947,7 +1019,7 @@ mod save_tests {
     fn fixture() -> Result<Fixture, TestError> {
         let dir = tempfile::tempdir()?;
         Ok(Fixture {
-            store: BackupStore::new(dir.path().join("backups"))?,
+            store: BackupStore::new(dir.path().join("backups"), Profile::Prod)?,
             goliath: GoliathQueue::new(dir.path().join("goliath"))?,
             _dir: dir,
         })
@@ -1019,6 +1091,7 @@ mod save_tests {
             line: line_of(image),
             operational_mode: mode,
             caller_id_digest: digest.map(str::to_string),
+            profile: Profile::Prod,
         }
     }
 
@@ -1065,9 +1138,7 @@ mod save_tests {
         assert!(fx.store.list()?.is_empty());
         assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
         for line in [TransportKind::Sim, TransportKind::Serial] {
-            let gate = fx
-                .store
-                .require_backup_for_write(kxprov_api::Profile::Prod, line);
+            let gate = fx.store.require_backup_for_write(Profile::Prod, line);
             assert!(
                 matches!(gate, Err(BackupError::NoBackupForWrite)),
                 "{line:?}: {gate:?}"
@@ -1290,6 +1361,7 @@ mod save_tests {
         let saved = save_for_production(&fx, &image)?;
         let not_a_directory = BackupStore {
             dir: saved.path.clone(),
+            home: Profile::Prod,
         };
         let kept_under_a_file = BackupMeta {
             path: not_a_directory.image_path(&saved.id, saved.header),
@@ -1354,6 +1426,7 @@ mod save_tests {
             header,
             tables: tables.to_vec(),
             line: None,
+            profile: None,
         };
         std::fs::write(&meta.path, bytes)?;
         rewritten(fx, &meta)?;
@@ -1633,6 +1706,7 @@ mod save_tests {
                         line,
                         operational_mode: OperationalMode::Testing,
                         caller_id_digest: None,
+                        profile: Profile::Prod,
                     },
                 )?;
                 assert_eq!(saved.line, Some(line));
@@ -1870,7 +1944,7 @@ mod save_tests {
             "through the listing too, the simulator's own counts"
         );
         fx.store
-            .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Sim)?;
+            .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
         Ok(())
     }
 
@@ -1903,7 +1977,7 @@ mod save_tests {
         assert_eq!(fx.store.list()?, vec![older]);
         assert_eq!(fx.store.header_tail_from_backup(TransportKind::Sim)?, TAIL);
         fx.store
-            .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Sim)?;
+            .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
         Ok(())
     }
 
@@ -1923,7 +1997,7 @@ mod save_tests {
     ) -> Result<Vec<BackupMeta>, TestError> {
         use std::os::unix::fs::OpenOptionsExt;
         let (done, listed) = std::sync::mpsc::channel();
-        let store = BackupStore::new(dir.to_path_buf())?;
+        let store = BackupStore::new(dir.to_path_buf(), Profile::Prod)?;
         let listing = std::thread::spawn(move || done.send(store.list()));
         let outcome = listed.recv_timeout(LISTING_DEADLINE);
         if outcome.is_err() {
@@ -2230,7 +2304,7 @@ mod save_tests {
         assert!(save_with_no_room_for_the_metadata(&fx, &with_header).is_err());
         assert_eq!(fx.store.header_tail_from_backup(TransportKind::Sim)?, TAIL);
         fx.store
-            .require_backup_for_write(kxprov_api::Profile::Prod, TransportKind::Sim)?;
+            .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
         Ok(())
     }
 

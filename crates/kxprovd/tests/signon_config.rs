@@ -102,31 +102,35 @@ fn empty_or_unknown_signon_fields_are_refused() {
 }
 
 #[test]
-fn apply_is_refused_on_the_serial_transport_before_any_io() {
-    let d = tempfile::tempdir().unwrap();
+fn apply_is_refused_on_the_serial_transport_before_any_io() -> Result<(), Box<dyn std::error::Error>>
+{
+    let d = tempfile::tempdir()?;
     let s = d.path().join("signon.json");
     write_mode(&s, FIXTURE_SIGNON, 0o600);
-    let cfg = Config::load_from_etc(etc(d.path(), "serial", Some(&s))).unwrap();
-    let plans = PlanStore::new(d.path().join("plans")).unwrap();
-    let backups = BackupStore::new(d.path().join("backups")).unwrap();
-    let err = run_apply(
-        &cfg,
-        &kxprovd::transport::device_arbiter(&cfg),
-        Profile::Prod,
-        &plans,
-        &backups,
-        ApplyJob {
-            job_id: "job-test",
-            plan_id: &PlanId("0".repeat(32)),
-            diff_hash: &DiffHash("0".repeat(64)),
-            token: &TokenId("t".into()),
-        },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err, ApplyFailure::NothingSent(ApplyError::NotSim)),
-        "{err:?}"
-    );
+    let cfg = Config::load_from_etc(etc(d.path(), "serial", Some(&s)))?;
+    let plans = PlanStore::new(d.path().join("plans"))?;
+    let backups = BackupStore::new(d.path().join("backups"), cfg.profile)?;
+    for profile in [Profile::Test, Profile::Sim] {
+        let no_backup_asked_for = backups.require_backup_for_write(profile, cfg.transport)?;
+        let refused = run_apply(
+            &cfg,
+            &kxprovd::transport::device_arbiter(&cfg),
+            profile,
+            &plans,
+            ApplyJob {
+                job_id: "job-test",
+                plan_id: &PlanId("0".repeat(32)),
+                diff_hash: &DiffHash("0".repeat(64)),
+                token: &TokenId("t".into()),
+                backup: &no_backup_asked_for,
+            },
+        );
+        assert!(
+            matches!(refused, Err(ApplyFailure::NothingSent(ApplyError::NotSim))),
+            "{profile:?}: {refused:?}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

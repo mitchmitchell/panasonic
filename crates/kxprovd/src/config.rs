@@ -3,8 +3,8 @@ use crate::peer::PeerPolicy;
 use kxprov_api::bounded_read::{read_regular_file, ReadRefused};
 use kxprov_api::Profile;
 use kxprov_api::{
-    goliath_dir, resolve_profile_data_dir, sim_passed_path, DAEMON_ETC_CONFIG, DAEMON_SOCKET,
-    DATA_DIR, TOKENS_JSON,
+    goliath_dir, profile_dir_name, resolve_profile_data_dir, sim_passed_path, DAEMON_ETC_CONFIG,
+    DAEMON_SOCKET, DATA_DIR, TOKENS_JSON,
 };
 use kxtd1232::error::LoginFailure;
 use kxtd1232::{SignOn, Timing, TimingConfigError};
@@ -361,6 +361,81 @@ pub enum ConfigError {
     /// The config file is longer than `limit` bytes, which is the most that is read.
     #[error("config file {}: it is longer than {limit} bytes", .path.display())]
     ConfigTooLong { path: PathBuf, limit: usize },
+    /// Two profiles' data directories are one directory once every link is followed. A
+    /// backup that records no profile is taken to be of the profile whose data directory
+    /// it is in, so each profile has to have its own.
+    #[error(
+        "profiles {} and {} have the same data directory, {}; each profile needs its own",
+        profile_dir_name(*.first),
+        profile_dir_name(*.second),
+        .dir.display()
+    )]
+    SharedDataDir {
+        first: Profile,
+        second: Profile,
+        dir: PathBuf,
+    },
+    /// Where a profile's data directory leads cannot be found out: it is a link to
+    /// nothing, a link that leads back to itself, or it cannot be looked at.
+    #[error(
+        "data directory {} of profile {}: where it leads cannot be found out: {source}",
+        .dir.display(),
+        profile_dir_name(*.profile)
+    )]
+    DataDirUnresolved {
+        profile: Profile,
+        dir: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Refuses a provision root under which two profiles' data directories are one directory
+/// once every link is followed. It looks at all three profiles, whichever one the daemon
+/// starts on, because the profile can be switched while the daemon runs and because the
+/// other profiles' daemons save their backups under the same root.
+///
+/// It reads names and links and nothing else: no directory is made.
+fn each_profile_has_its_own_data_dir(provision_root: &Path) -> Result<(), ConfigError> {
+    let mut found: Vec<(Profile, PathBuf)> = Vec::new();
+    for profile in [Profile::Sim, Profile::Test, Profile::Prod] {
+        let dir = profile_data_dir(provision_root, profile);
+        let leads_to = match where_it_leads(&dir) {
+            Ok(Some(leads_to)) => leads_to,
+            Ok(None) => continue,
+            Err(source) => {
+                return Err(ConfigError::DataDirUnresolved {
+                    profile,
+                    dir,
+                    source,
+                })
+            }
+        };
+        if let Some((first, _)) = found.iter().find(|(_, other)| *other == leads_to) {
+            return Err(ConfigError::SharedDataDir {
+                first: *first,
+                second: profile,
+                dir: leads_to,
+            });
+        }
+        found.push((profile, leads_to));
+    }
+    Ok(())
+}
+
+/// The directory at `path` once every link in it is followed, or `None` when nothing is
+/// at `path`, not even a link. A directory that is yet to be made is shared with no
+/// other profile, because each profile's has its own name under the one root.
+fn where_it_leads(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let not_there = match std::fs::canonicalize(path) {
+        Ok(real) => return Ok(Some(real)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => e,
+        Err(e) => return Err(e),
+    };
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(not_there),
+    }
 }
 
 /// The most of a config file that is read. A config is a few hundred bytes of JSON.
@@ -469,12 +544,21 @@ impl std::fmt::Debug for Config {
 }
 
 impl Config {
+    /// Checks what a config has to hold before a daemon may start on it. Loading a
+    /// config file runs it, and so does every start.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Timing`] and [`ConfigError::UidsMustDiffer`] as before.
+    /// [`ConfigError::SharedDataDir`] when two profiles' data directories under the
+    /// provision root are one directory once links are followed, and
+    /// [`ConfigError::DataDirUnresolved`] when it cannot be found out where one leads.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.timing.validate()?;
         if self.gateway_uid == self.admin_uid {
             return Err(ConfigError::UidsMustDiffer);
         }
-        Ok(())
+        each_profile_has_its_own_data_dir(&self.provision_root)
     }
 
     pub fn load_from_etc(path: impl AsRef<Path>) -> Result<Self, ConfigError> {

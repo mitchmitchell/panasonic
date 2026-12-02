@@ -127,3 +127,23 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
   reported and leaves the daemon unlocked. A failure from the first write on locks.
 - **A file `backups/locked.json` can be deleted.** Earlier versions wrote the lock for
   a cut-short apply there by mistake. Nothing reads it.
+
+## Backups and profiles, from the version with the profile rule on
+
+- **A write on prod needs a backup taken on prod.** Each new backup records the profile
+  the daemon was on. A backup taken on `test` or `sim` does not count for a write on
+  `prod`, and there is no option that makes it count. After a switch to prod, take a
+  backup before the first apply.
+- **Backups from earlier versions go by their directory.** They record no profile, so
+  one counts for prod only if it is in the prod profile's data directory. Nothing has
+  to be done to them.
+- **Each profile needs a data directory of its own.** The daemon does not start, and
+  `kxprovd --check-config` fails, if two of `sim`, `test` and `prod` under the
+  provision root are the same directory once links are followed, or if one of them is
+  a link that leads nowhere. The message names the two profiles and the directory. Give
+  each profile its own directory and start again.
+- **An apply that sent nothing keeps its approval.** If an approved apply is refused
+  before its first write, the same approval lets it through once the cause is put
+  right. An apply that fails after a write was sent has to be approved again.
+- **`list_backups` gives each backup's line.** `line` is `simulator` or `serial`. An
+  older client ignores it.

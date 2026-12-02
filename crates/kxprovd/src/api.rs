@@ -866,11 +866,12 @@ async fn apply_plan(
     let enqueue_result = state
         .queue
         .enqueue(
-            JobKind::ApplyPlan {
+            JobKind::ApplyPlan(crate::queue::ApplyRequest {
                 plan_id: params.plan_id.clone(),
                 diff_hash: params.diff_hash.clone(),
                 token_id: token.clone(),
-            },
+                approval: approval_lease,
+            }),
             Some(JobPrincipal::Token(token)),
             now,
         )
@@ -1007,7 +1008,7 @@ mod apply_plan_tests {
             peer_policy: PeerPolicy::new(1001, 1000),
             tokens: TokenStore::load_insecure(cfg.tokens_path.clone()).unwrap(),
             queue,
-            backups: BackupStore::new(data.join("backups")).unwrap(),
+            backups: BackupStore::new(data.join("backups"), cfg.profile).unwrap(),
             plans: PlanStore::new(data.join("plans")).unwrap(),
             approvals: ApprovalBook::new(&data),
             locked: LockedStore::new(&data),
@@ -1315,7 +1316,7 @@ mod unbuilt_sim_trigger_tests {
             peer_policy: cfg.peer_policy.clone(),
             tokens: TokenStore::load_insecure(cfg.tokens_path.clone()).unwrap(),
             queue: Arc::new(JobQueue::new(tx)),
-            backups: BackupStore::new(data.join("backups")).unwrap(),
+            backups: BackupStore::new(data.join("backups"), cfg.profile).unwrap(),
             plans: PlanStore::new(data.join("plans")).unwrap(),
             approvals: ApprovalBook::new(&data),
             locked: LockedStore::new(&data),
@@ -1446,7 +1447,7 @@ mod smdr_dispatch_tests {
             peer_policy: cfg.peer_policy.clone(),
             tokens: TokenStore::load_insecure(cfg.tokens_path.clone()).unwrap(),
             queue: Arc::new(JobQueue::new(tx)),
-            backups: BackupStore::new(data.join("backups")).unwrap(),
+            backups: BackupStore::new(data.join("backups"), cfg.profile).unwrap(),
             plans: PlanStore::new(data.join("plans")).unwrap(),
             approvals: ApprovalBook::new(&data),
             locked: LockedStore::new(&data),
