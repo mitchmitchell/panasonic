@@ -551,7 +551,11 @@ fn apply_job(
             job_id: job_id.to_string(),
             plan_id: request.plan_id.as_str().to_string(),
             diff_hash: request.diff_hash.0.clone(),
-            backup_id: b0.map(|b0| b0.backup_id).unwrap_or_default(),
+            backup_id: b0
+                .as_ref()
+                .map(|b0| b0.backup_id.clone())
+                .unwrap_or_default(),
+            backup_sha256: b0.map(|b0| b0.sha256).unwrap_or_default(),
         })
         .map_err(|e| {
             logged_nothing_sent(
@@ -599,7 +603,7 @@ fn apply_job(
 /// Gives every apply the write log holds open its end before a new one starts, so that
 /// a daemon that runs on does not carry an intent with no end. One that logged a write
 /// intent locks the daemon first and refuses this apply; one that did not is closed as
-/// unterminated and this apply goes on.
+/// unterminated and this apply goes on. Relies on the single worker task.
 fn close_open_applies(ctx: &WorkerCtx, job_id: &str) -> Result<(), NothingSent> {
     let unreconciled =
         |e| NothingSent::because("write_log", format!("open applies not closed: {e}"));
@@ -995,8 +999,12 @@ mod apply_outcome_tests {
     use crate::config::TransportKind;
     use crate::dbh::HEADER_TAIL_LEN;
     use crate::journal::JournalEntry;
+    use crate::plan_store::{PlanSnapshot, StoredWrite};
     use crate::queue::ApplyRequest;
-    use crate::write_log::{refused, ApplyEnd, RestorePoint, WriteEvent, WriteTarget};
+    use crate::time::now_ms;
+    use crate::write_log::{
+        refused, ApplyEnd, RestorePoint, WriteEvent, WriteTarget, MAX_WRITE_WORDS,
+    };
     use kxprov_api::{
         DiffHash, FieldKindWire, OperationalMode, PlanChangeParams, PlanId, Profile, TokenId,
     };
@@ -1162,14 +1170,23 @@ mod apply_outcome_tests {
     /// The id of the backup that the journal says stands behind the apply. `None` when
     /// the journal does not say the apply was started.
     fn backup_named_in_the_journal(ctx: &WorkerCtx) -> Result<Option<String>, TestError> {
+        Ok(b0_named_in_the_journal(ctx)?.map(|(id, _sha)| id))
+    }
+
+    /// The id and the full sha256 of the backup the journal names as B0. `None` when
+    /// the journal does not say the apply was started.
+    fn b0_named_in_the_journal(ctx: &WorkerCtx) -> Result<Option<(String, String)>, TestError> {
         Ok(ctx
             .journal
             .load()?
             .into_iter()
             .find_map(|entry| match entry {
                 JournalEntry::ApplyStart {
-                    job_id, backup_id, ..
-                } if job_id == APPLY_JOB => Some(backup_id),
+                    job_id,
+                    backup_id,
+                    backup_sha256,
+                    ..
+                } if job_id == APPLY_JOB => Some((backup_id, backup_sha256)),
                 _ => None,
             }))
     }
@@ -1491,11 +1508,51 @@ mod apply_outcome_tests {
             failed_as_an_apply(&outcome, "read-back mismatch"),
             "the write is made to fail so that the journal is kept: {outcome:?}"
         );
-        assert_eq!(backup_named_in_the_journal(&ctx)?, Some(accepted.id));
+        assert_eq!(
+            b0_named_in_the_journal(&ctx)?,
+            Some((accepted.id.clone(), accepted.sha256.clone()))
+        );
+        assert_eq!(
+            backup_named_in_the_journal(&ctx)?,
+            Some(accepted.id.clone())
+        );
+        assert_eq!(accepted.sha256.len(), 64);
+        assert_ne!(accepted.sha256, accepted.id);
         assert_eq!(
             ctx.backups.list()?.len(),
             3,
             "the apply took no backup of its own"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_write_log_names_b0_by_its_id_and_its_full_sha256() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let [accepted] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
+            .map_err(|listed| format!("not one backup: {listed:?}"))?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        inject(&ctx, Fault::SilentWrite)?;
+
+        let outcome = apply(&ctx, &plan, approval).await;
+
+        assert!(
+            failed_as_an_apply(&outcome, "read-back mismatch"),
+            "{outcome:?}"
+        );
+        let logged = logged_for_the_apply(&ctx)?;
+        let Some(WriteEvent::ApplyIntent { b0: Some(b0), .. }) = logged.first() else {
+            return Err("no apply intent".into());
+        };
+        assert_eq!(b0.backup_id, accepted.id);
+        assert_eq!(b0.sha256, accepted.sha256);
+        assert_eq!(b0.sha256.len(), 64);
+        assert_ne!(b0.sha256, b0.backup_id);
+        assert_eq!(
+            b0_named_in_the_journal(&ctx)?,
+            Some((accepted.id, accepted.sha256))
         );
         Ok(())
     }
@@ -1676,6 +1733,7 @@ mod apply_outcome_tests {
             );
             let b0 = RestorePoint {
                 backup_id: accepted.id.clone(),
+                sha256: accepted.sha256.clone(),
                 profile,
                 line: BackupLine::Simulator,
             };
@@ -1896,6 +1954,7 @@ mod apply_outcome_tests {
             let approval = approved(&ctx, &no_such_plan).await?;
             let b0 = ctx.backups.list()?.first().map(|meta| RestorePoint {
                 backup_id: meta.id.clone(),
+                sha256: meta.sha256.clone(),
                 profile,
                 line: BackupLine::Simulator,
             });
@@ -2109,6 +2168,69 @@ mod apply_outcome_tests {
                 "{profile:?}"
             );
             assert!(ctx.write_log.open_applies()?.is_empty(), "{profile:?}");
+        }
+        Ok(())
+    }
+    /// A plan whose one write is `bytes` long, stored directly so it can be unframeable.
+    async fn a_plan_of_one_write(ctx: &WorkerCtx, bytes: usize) -> Result<Plan, TestError> {
+        let profile = *ctx.profile.read().await;
+        let rec = ctx.plans.put(
+            profile,
+            &writer(),
+            &PlanSnapshot {
+                table: 0x25,
+                record_size: 16,
+                writes: vec![StoredWrite {
+                    table: 0x25,
+                    record: 2,
+                    word: 0,
+                    base: vec![0; bytes],
+                    new: vec![0x11; bytes],
+                }],
+                diff: vec!["unframeable".into()],
+            },
+            now_ms(),
+        )?;
+        Ok((rec.id, rec.diff_hash))
+    }
+
+    #[tokio::test]
+    async fn an_unframeable_write_is_refused_before_any_command_reaches_the_unit() -> TestResult {
+        let oversize = (usize::from(MAX_WRITE_WORDS) + 1) * 2;
+        let cases: &[(usize, &str)] = &[(0, "0 words"), (3, "odd length"), (oversize, "oversize")];
+        for profile in EVERY_PROFILE {
+            for &(bytes, label) in cases {
+                let tmp = tempfile::tempdir()?;
+                let ctx = worker_on(&tmp, profile, true).await?;
+                let plan = a_plan_of_one_write(&ctx, bytes).await?;
+                let approval = approved(&ctx, &plan).await?;
+                let before = commands_received(&ctx)?;
+
+                let outcome = apply(&ctx, &plan, approval).await;
+
+                assert!(
+                    failed_as_an_apply(&outcome, "write"),
+                    "{profile:?} {label}: {outcome:?}"
+                );
+                assert_eq!(
+                    commands_received(&ctx)?,
+                    before,
+                    "{profile:?} {label}: the apply opened no session"
+                );
+                assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?} {label}");
+                assert!(
+                    logged_for_the_apply(&ctx)?
+                        .iter()
+                        .all(|e| !matches!(e, WriteEvent::WriteIntent { .. })),
+                    "{profile:?} {label}: no write intent of an unframeable write"
+                );
+                assert_eq!(
+                    approval_is_back(&ctx, &plan),
+                    profile == Profile::Prod,
+                    "{profile:?} {label}"
+                );
+                assert!(left_unlocked(&ctx)?, "{profile:?} {label}");
+            }
         }
         Ok(())
     }

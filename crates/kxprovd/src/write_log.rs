@@ -17,6 +17,7 @@
 
 use crate::backup::BackupMeta;
 use kxprov_api::{BackupLine, Profile};
+use kxtd1232::frame::MAX_WRITE_PAYLOAD;
 use kxtd1232::plan::ChunkWrite;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -27,6 +28,15 @@ use thiserror::Error;
 
 /// The file name of the write log in a daemon's data directory.
 pub const WRITE_LOG_FILE: &str = "write-log.jsonl";
+
+/// The largest word count a write frame can carry: payload bytes are at most
+/// [`MAX_WRITE_PAYLOAD`], two per word. The frame has no word-count field; the count is
+/// implied by the one-byte length.
+pub const MAX_WRITE_WORDS: u16 = {
+    let words = MAX_WRITE_PAYLOAD / 2;
+    assert!(MAX_WRITE_PAYLOAD % 2 == 0 && words <= u16::MAX as usize);
+    words as u16
+};
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -43,7 +53,9 @@ pub enum WriteLogError {
     NotOwned(u32),
     #[error("a write of {0} bytes is not a whole number of words")]
     OddLength(usize),
-    #[error("a write of {0} bytes covers more words than a write target can name")]
+    #[error("a write of 0 words cannot be framed")]
+    Empty,
+    #[error("a write of {0} bytes covers more words than a write frame holds")]
     TooLong(usize),
     #[error("no apply id could be drawn: {0}")]
     ApplyId(String),
@@ -53,6 +65,9 @@ pub enum WriteLogError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorePoint {
     pub backup_id: String,
+    /// The full 64-character sha256 of the backup image, so a later B1 can be compared
+    /// to this B0 by the hash, not only by the 16-hex id they can share.
+    pub sha256: String,
     /// The profile the backup was taken under.
     pub profile: Profile,
     /// The line its tables were read from.
@@ -64,6 +79,7 @@ impl RestorePoint {
     pub fn of(meta: &BackupMeta, profile: Profile) -> Self {
         Self {
             backup_id: meta.id.clone(),
+            sha256: meta.sha256.clone(),
             profile,
             line: meta.taken_on(),
         }
@@ -83,20 +99,29 @@ pub struct WriteTarget {
 impl TryFrom<&ChunkWrite> for WriteTarget {
     type Error = WriteLogError;
 
-    /// The target of `write`. A write of an odd number of bytes, or of more words than
-    /// a `u16` counts, has no true target and is refused.
+    /// The target of `write`. A write that cannot be framed has no true target and is
+    /// refused: an odd number of bytes, no words, or more than [`MAX_WRITE_WORDS`].
     fn try_from(write: &ChunkWrite) -> Result<Self, Self::Error> {
         let bytes = write.new.len();
         if bytes % 2 != 0 {
             return Err(WriteLogError::OddLength(bytes));
         }
-        let words = u16::try_from(bytes / 2).map_err(|_| WriteLogError::TooLong(bytes))?;
-        Ok(Self {
-            table: write.table,
-            record: write.record,
-            word: write.word,
-            words,
-        })
+        let words = bytes / 2;
+        let Ok(words) = u16::try_from(words) else {
+            return Err(WriteLogError::TooLong(bytes));
+        };
+        if (1..=MAX_WRITE_WORDS).contains(&words) {
+            Ok(Self {
+                table: write.table,
+                record: write.record,
+                word: write.word,
+                words,
+            })
+        } else if words == 0 {
+            Err(WriteLogError::Empty)
+        } else {
+            Err(WriteLogError::TooLong(bytes))
+        }
     }
 }
 
@@ -298,7 +323,7 @@ impl WriteLog {
             sync_directory_of(&self.path)?;
         } else if !ends_in_newline(&file, len)? {
             tracing::warn!(
-                line = self.line_count()?,
+                offset = len,
                 "write log: the last line was cut short and is kept as a line of its own"
             );
             line.insert(0, '\n');
@@ -306,11 +331,6 @@ impl WriteLog {
         file.write_all(line.as_bytes())?;
         sync_entry(&file, &self.path)?;
         Ok(())
-    }
-
-    fn line_count(&self) -> std::io::Result<usize> {
-        let data = std::fs::read(&self.path)?;
-        Ok(data.iter().filter(|b| **b == b'\n').count() + 1)
     }
 
     /// Every entry so far, oldest first. A line cut short by a crash mid-append is
@@ -834,27 +854,57 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_write_that_is_not_whole_words_has_no_target() {
-        let write = |len: usize| ChunkWrite {
+    fn a_write_of_words(words: usize) -> ChunkWrite {
+        let len = words * 2;
+        ChunkWrite {
             table: 0x25,
             record: 1,
             word: 0,
             base: vec![0; len],
             new: vec![0; len],
-        };
+        }
+    }
+
+    #[test]
+    fn a_write_target_is_one_to_max_write_words() {
+        let max = usize::from(super::MAX_WRITE_WORDS);
+        assert_eq!(max, kxtd1232::frame::MAX_WRITE_PAYLOAD / 2);
         assert!(matches!(
-            WriteTarget::try_from(&write(3)),
+            WriteTarget::try_from(&a_write_of_words(0)),
+            Err(WriteLogError::Empty)
+        ));
+        assert!(matches!(
+            WriteTarget::try_from(&a_write_of_words(1)),
+            Ok(WriteTarget { words: 1, .. })
+        ));
+        assert!(matches!(
+            WriteTarget::try_from(&a_write_of_words(max)),
+            Ok(WriteTarget { words, .. }) if usize::from(words) == max
+        ));
+        assert!(matches!(
+            WriteTarget::try_from(&a_write_of_words(max + 1)),
+            Err(WriteLogError::TooLong(n)) if n == (max + 1) * 2
+        ));
+        assert!(matches!(
+            WriteTarget::try_from(&ChunkWrite {
+                table: 0x25,
+                record: 1,
+                word: 0,
+                base: vec![0; 3],
+                new: vec![0; 3],
+            }),
             Err(WriteLogError::OddLength(3))
         ));
-        let too_long = 2 * (usize::from(u16::MAX) + 1);
+        let still_too_long_for_u16 = 2 * (usize::from(u16::MAX) + 1);
         assert!(matches!(
-            WriteTarget::try_from(&write(too_long)),
-            Err(WriteLogError::TooLong(n)) if n == too_long
-        ));
-        assert!(matches!(
-            WriteTarget::try_from(&write(8)),
-            Ok(WriteTarget { words: 4, .. })
+            WriteTarget::try_from(&ChunkWrite {
+                table: 0x25,
+                record: 1,
+                word: 0,
+                base: vec![0; still_too_long_for_u16],
+                new: vec![0; still_too_long_for_u16],
+            }),
+            Err(WriteLogError::TooLong(n)) if n == still_too_long_for_u16
         ));
     }
 }

@@ -37,6 +37,10 @@ pub enum JournalEntry {
         plan_id: String,
         diff_hash: String,
         backup_id: String,
+        /// The full sha256 of the backup named by `backup_id`. Empty when there was no
+        /// backup. Defaults when reading a journal written before this field existed.
+        #[serde(default)]
+        backup_sha256: String,
     },
     ApplyAbort {
         job_id: String,
@@ -216,6 +220,7 @@ mod tests {
             plan_id: "plan".into(),
             diff_hash: "hash".into(),
             backup_id: "backup".into(),
+            backup_sha256: "sha".into(),
         }
     }
 
