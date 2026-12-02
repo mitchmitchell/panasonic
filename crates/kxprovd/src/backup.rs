@@ -76,9 +76,9 @@ pub enum BackupError {
     )]
     NoSimulatorBackup,
     #[error(
-        "no backup here that was taken on this line was taken on the prod profile, and a \
-         backup taken on another profile never stands for a write on prod; take a backup \
-         on the prod profile"
+        "none of the backups on this line was taken on the prod profile (one taken, or taken \
+         again, on another profile does not stand for a write on prod); take a backup on \
+         the prod profile"
     )]
     NoProdProfileBackup,
 }

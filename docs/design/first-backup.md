@@ -193,7 +193,10 @@ gate before it opens the apply in the journal. It takes no backup itself.
 - **The same image taken again is the later backup's.** A second backup of an unchanged
   unit has the same id, and its metadata is rewritten. Taken again under another
   profile, it is that profile's backup from then on, and prod asks for one of its own
-  again.
+  again. That fails closed: the refusal comes before any frame, and a backup taken on
+  prod puts it right. Keeping every profile a backup was taken under is tracked as
+  #170. Until then, take no backup under test or sim between the prod backup and the
+  write.
 - **Off the prod profile no backup is needed** (v2.9), whatever the directory holds. A
   directory of headerless backups, or of another line's backups, refuses no more than
   an empty one. The gate still names the newest backup of the write's line and profile
@@ -221,6 +224,10 @@ frame: the plan, the check of the unit against the plan, opening the line, signi
 
 From the first write frame on, the approval stays spent, whether or not the frame
 reached the unit. If an approval cannot be given back, the job's message says so.
+
+If a refusal before the first write frame cannot itself be closed in the journal, the
+approval still goes back, because nothing was sent. The apply stays open in the
+journal, so the next start locks, and the job's message is the journal's.
 
 The header lookups are a separate matter. `backup_header_tail` and
 `header_tail_from_backup` decide only whether a backup is saved as a `.dbh` or as a
