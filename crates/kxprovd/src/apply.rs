@@ -7,6 +7,7 @@ use crate::plan_live::verify_live_diff_hash;
 use crate::plan_store::PlanStore;
 use crate::time::now_ms;
 use crate::transport::{open, AnyTransport};
+use crate::write_log::{JobWriteLog, WriteEvent, WriteLogError, WriteTarget};
 use kxprov_api::Profile;
 use kxtd1232::frame::Access;
 use kxtd1232::plan::ChunkWrite;
@@ -31,6 +32,8 @@ pub enum ApplyError {
     GateForAnotherWrite,
     #[error("transport: {0}")]
     Transport(String),
+    #[error("write log: {0}")]
+    WriteLog(#[from] WriteLogError),
 }
 
 /// How an apply failed, by whether anything that could change the unit was sent. LOCKED
@@ -77,6 +80,8 @@ pub struct ApplyJob<'a> {
     /// The backup gate's answer for this write. The gate is asked once, before the apply
     /// is journaled, so that the journal names the backup the gate accepted.
     pub backup: &'a BackupForWrite,
+    /// Where each write is recorded before it is sent and again once it is read back.
+    pub log: JobWriteLog<'a>,
 }
 
 /// Refuses an apply on any transport but the simulator.
@@ -100,6 +105,12 @@ pub fn refuse_off_the_simulator(config: &Config) -> Result<(), ApplyError> {
 /// transport, a backup gate passed for another write, the plan, the check of the unit
 /// against the plan, opening the line or signing on. [`ApplyFailure::MayHaveSent`] for
 /// any failure from the first write frame on, whether or not that frame reached the unit.
+///
+/// Each write is recorded in the job's write log before its frame is sent, and again
+/// once it is read back. No frame is sent whose intent could not be recorded: when that
+/// is the first write it is [`ApplyFailure::NothingSent`], and when a write was already
+/// sent it is [`ApplyFailure::MayHaveSent`]. A write that was read back and could not be
+/// recorded so is [`ApplyFailure::MayHaveSent`].
 pub fn run_apply(
     config: &Config,
     port: &crate::port::DeviceArbiter,
@@ -107,9 +118,19 @@ pub fn run_apply(
     plans: &PlanStore,
     job: ApplyJob<'_>,
 ) -> Result<usize, ApplyFailure> {
+    let log = job.log;
     let ReadyToWrite { mut client, writes } = ready_to_write(config, port, profile, plans, job)?;
-    for w in &writes {
+    for (sent_before, w) in writes.iter().enumerate() {
+        let target = WriteTarget::from(w);
+        let intent = log.record(WriteEvent::WriteIntent { target });
+        match intent.map_err(ApplyError::WriteLog) {
+            Ok(()) => {}
+            Err(e) if sent_before == 0 => return Err(ApplyFailure::NothingSent(e)),
+            Err(e) => return Err(ApplyFailure::MayHaveSent(e)),
+        }
         apply_one_write(&mut client, w).map_err(ApplyFailure::MayHaveSent)?;
+        log.record(WriteEvent::WriteVerified { target })
+            .map_err(|e| ApplyFailure::MayHaveSent(e.into()))?;
     }
     crate::discard::end_kxtd_session_binary(&mut client);
     Ok(writes.len())
@@ -130,6 +151,7 @@ fn ready_to_write(
         diff_hash,
         token,
         backup,
+        log: _,
     } = job;
     refuse_off_the_simulator(config)?;
     if !backup.is_for(profile, config.transport) {

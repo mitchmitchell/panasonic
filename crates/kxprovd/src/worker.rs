@@ -14,6 +14,7 @@ use crate::time::now_ms;
 use crate::tokens::TokenStore;
 use crate::transition::TransitionBlockStore;
 use crate::transport::{open, AnyTransport};
+use crate::write_log::{ApplyEnd, JobWriteLog, RestorePoint, WriteEvent, WriteLog};
 use kxprov_api::{BackupInfo, FieldRow, OperationalMode, PlanChangeResult, Profile, TokenId};
 use kxtd1232::frame::Access;
 use kxtd1232::{build_plan, field_patch, Client, Granularity};
@@ -27,6 +28,9 @@ pub struct WorkerCtx {
     pub plans: PlanStore,
     pub backups: BackupStore,
     pub journal: Journal,
+    /// The append-only record of every write an apply means to send and what became of
+    /// it. Nothing truncates it.
+    pub write_log: WriteLog,
     pub goliath: crate::goliath::GoliathQueue,
     pub locked: LockedStore,
     pub gates: Arc<RwLock<GateState>>,
@@ -268,8 +272,26 @@ async fn run_plan(
 /// Runs a full backup as worker job `job_id`.
 ///
 /// The same id names the port lease, the journal entries and the temp file, so a backup
-/// record can be matched to its lease record (#75).
+/// record can be matched to its lease record (#75). A backup that ends without being
+/// saved is closed in the journal with [`JournalEntry::BackupAbort`], on every path.
 async fn run_backup(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    operational_mode: OperationalMode,
+) -> JobOutcome {
+    let outcome = backup_job(ctx, job_id, operational_mode).await;
+    if matches!(outcome, JobOutcome::Err { .. }) {
+        crate::discard::journal_append_best_effort(
+            &ctx.journal,
+            JournalEntry::BackupAbort {
+                job_id: job_id.to_string(),
+            },
+        );
+    }
+    outcome
+}
+
+async fn backup_job(
     ctx: &WorkerCtx,
     job_id: &str,
     operational_mode: OperationalMode,
@@ -508,17 +530,31 @@ fn apply_job(
     refuse_off_the_simulator(&ctx.config)
         .map_err(|e| NothingSent::because("apply", e.to_string()))?;
     let backup = backup_gate(ctx, profile)?;
+    let b0 = backup
+        .backup()
+        .map(|accepted| RestorePoint::of(accepted, ctx.backups.taken_under(accepted)));
+    let log = ctx.write_log.for_job(job_id);
+    log.record(WriteEvent::ApplyIntent {
+        plan_id: request.plan_id.as_str().to_string(),
+        diff_hash: request.diff_hash.0.clone(),
+        profile,
+        line: ctx.config.transport.into(),
+        b0: b0.clone(),
+    })
+    .map_err(|e| NothingSent::because("write_log", format!("apply intent not logged: {e}")))?;
     ctx.journal
         .append(&JournalEntry::ApplyStart {
             job_id: job_id.to_string(),
             plan_id: request.plan_id.as_str().to_string(),
             diff_hash: request.diff_hash.0.clone(),
-            backup_id: backup
-                .backup()
-                .map(|accepted| accepted.id.clone())
-                .unwrap_or_default(),
+            backup_id: b0.map(|b0| b0.backup_id).unwrap_or_default(),
         })
-        .map_err(|e| NothingSent::because("journal", format!("ApplyStart not persisted: {e}")))?;
+        .map_err(|e| {
+            logged_nothing_sent(
+                log,
+                Refusal::because("journal", format!("ApplyStart not persisted: {e}")),
+            )
+        })?;
     let applied = run_apply(
         &ctx.config,
         &ctx.port,
@@ -530,26 +566,53 @@ fn apply_job(
             diff_hash: &request.diff_hash,
             token: &request.token_id,
             backup: &backup,
+            log,
         },
     );
     match applied {
-        Ok(_blocks) => Ok(close_applied(ctx, job_id, request)),
-        Err(ApplyFailure::NothingSent(refused)) => Err(NothingSent(
+        Ok(_blocks) => Ok(close_applied(ctx, job_id, request, log)),
+        Err(ApplyFailure::NothingSent(refused)) => Err(logged_nothing_sent(
+            log,
             journal_apply_abort(ctx, job_id)
                 .unwrap_or_else(|| Refusal::because("apply", refused.to_string())),
         )),
         Err(ApplyFailure::MayHaveSent(failed)) => {
             if lock_on_apply_failure(&ctx.locked, &failed.to_string(), job_id).is_err() {
-                return Ok(JobOutcome::Err {
-                    code: "locked".into(),
-                    message: "apply failed and LOCKED could not be persisted".into(),
-                });
+                return Ok(logged_end(
+                    log,
+                    ApplyEnd::MayHaveSent,
+                    Refusal::because("locked", "apply failed and LOCKED could not be persisted"),
+                )
+                .into());
             }
             let may_have_sent = journal_apply_abort(ctx, job_id)
                 .unwrap_or_else(|| Refusal::because("apply", failed.to_string()));
-            Ok(may_have_sent.into())
+            Ok(logged_end(log, ApplyEnd::MayHaveSent, may_have_sent).into())
         }
     }
+}
+
+/// Records in the write log that an apply ended as `end`, and gives what the job then
+/// reports: `refusal`, saying so if its end could not be recorded.
+fn logged_end(log: JobWriteLog<'_>, end: ApplyEnd, refusal: Refusal) -> Refusal {
+    match log.ended(end, Some(refusal.code)) {
+        Ok(()) => refusal,
+        Err(e) => {
+            tracing::error!(error = %e, ?end, "the end of an apply was not written to the write log");
+            Refusal {
+                code: refusal.code,
+                message: format!(
+                    "{}; its end could not be written to the write log: {e}",
+                    refusal.message
+                ),
+            }
+        }
+    }
+}
+
+/// As [`logged_end`] for an apply that ended before its first write frame.
+fn logged_nothing_sent(log: JobWriteLog<'_>, refusal: Refusal) -> NothingSent {
+    NothingSent(logged_end(log, ApplyEnd::NothingSent, refusal))
 }
 
 /// Asks the backup gate which backup stands behind this write. The apply takes no backup
@@ -560,9 +623,24 @@ fn backup_gate(ctx: &WorkerCtx, profile: Profile) -> Result<BackupForWrite, Noth
         .map_err(|e| NothingSent::because("apply", ApplyError::Backup(e).to_string()))
 }
 
-/// Records an apply whose every write was sent and read back: the plan is marked
-/// applied and the journal is emptied. If either cannot be recorded, the daemon locks.
-fn close_applied(ctx: &WorkerCtx, job_id: &str, request: &ApplyRequest) -> JobOutcome {
+/// Records an apply whose every write was sent and read back: its end goes to the write
+/// log, the plan is marked applied and the journal is emptied. If any of these cannot be
+/// recorded, the daemon locks. When the end cannot be logged the journal keeps the apply
+/// open as well, so a restart records it as cut short.
+fn close_applied(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    request: &ApplyRequest,
+    log: JobWriteLog<'_>,
+) -> JobOutcome {
+    if let Err(e) = log.ended(ApplyEnd::Applied, None) {
+        let msg = format!("the applied end was not written to the write log: {e}");
+        crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &msg, job_id);
+        return JobOutcome::Err {
+            code: "write_log".into(),
+            message: msg,
+        };
+    }
     if let Err(e) = ctx.plans.mark_applied(&request.plan_id, now_ms()) {
         let msg = format!("mark_applied failed: {e}");
         crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &msg, job_id);
@@ -643,6 +721,7 @@ mod prod_gate_tests {
             plans: PlanStore::new(data.join("plans")).expect("plans"),
             backups: BackupStore::new(data.join("backups"), home).expect("backups"),
             journal: Journal::new(&data),
+            write_log: WriteLog::new(&data),
             goliath: GoliathQueue::new(data.join("goliath")).expect("goliath"),
             locked: locked_store,
             gates: Arc::new(RwLock::new(GateState {
@@ -695,6 +774,34 @@ mod prod_gate_tests {
             })
             .collect();
         assert_eq!(started, vec!["job-worker-75".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_backup_that_failed_is_closed_as_a_backup_and_logs_no_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_worker_ctx(&tmp, false);
+        ctx.config.password = "not-the-sim-password".into();
+        let outcome = run_backup(&ctx, "job-worker-130", OperationalMode::Testing).await;
+        assert!(
+            matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"),
+            "{outcome:?}"
+        );
+        let journaled = ctx.journal.load().unwrap();
+        assert_eq!(
+            journaled.last(),
+            Some(&JournalEntry::BackupAbort {
+                job_id: "job-worker-130".into()
+            })
+        );
+        assert!(
+            !journaled
+                .iter()
+                .any(|e| matches!(e, JournalEntry::ApplyAbort { .. })),
+            "{journaled:?}"
+        );
+        ctx.journal.replay(&ctx.locked, &ctx.write_log).unwrap();
+        assert!(!ctx.locked.in_force().locked);
+        assert!(ctx.write_log.load().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -850,6 +957,7 @@ mod apply_outcome_tests {
     use crate::dbh::HEADER_TAIL_LEN;
     use crate::journal::JournalEntry;
     use crate::queue::ApplyRequest;
+    use crate::write_log::{refused, ApplyEnd, RestorePoint, WriteEvent, WriteTarget};
     use kxprov_api::{
         DiffHash, FieldKindWire, OperationalMode, PlanChangeParams, PlanId, Profile, TokenId,
     };
@@ -1030,7 +1138,7 @@ mod apply_outcome_tests {
     /// The daemon is unlocked, and would still be after a restart.
     fn left_unlocked(ctx: &WorkerCtx) -> Result<bool, TestError> {
         let unlocked_now = !ctx.locked.in_force().locked;
-        ctx.journal.replay(&ctx.locked)?;
+        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
         Ok(unlocked_now && !ctx.locked.in_force().locked)
     }
 
@@ -1266,7 +1374,7 @@ mod apply_outcome_tests {
                     "{profile:?} {fault:?}: an apply that may have written keeps its approval \
                      spent"
                 );
-                ctx.journal.replay(&ctx.locked)?;
+                ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
                 assert_eq!(
                     ctx.locked.in_force(),
                     lock,
@@ -1380,7 +1488,7 @@ mod apply_outcome_tests {
             );
             assert!(!ctx.locked.in_force().locked, "{profile:?}");
             assert!(ctx.journal.load()?.is_empty(), "{profile:?}");
-            ctx.journal.replay(&ctx.locked)?;
+            ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
             assert!(!ctx.locked.in_force().locked, "{profile:?}");
             assert!(write_frames_received(&ctx)? > 0, "{profile:?}");
             assert_eq!(
@@ -1427,6 +1535,360 @@ mod apply_outcome_tests {
                 "{profile:?}: the job sent nothing, so its approval is not spent"
             );
         }
+        Ok(())
+    }
+
+    /// What the write log holds for the apply job, oldest first.
+    fn logged_for_the_apply(ctx: &WorkerCtx) -> Result<Vec<WriteEvent>, TestError> {
+        Ok(ctx
+            .write_log
+            .load()?
+            .into_iter()
+            .filter(|entry| entry.job_id == APPLY_JOB)
+            .map(|entry| entry.event)
+            .collect())
+    }
+
+    /// Where each write of `plan` lands, as the write log names it.
+    fn targets_of(ctx: &WorkerCtx, plan: &Plan) -> Result<Vec<WriteTarget>, TestError> {
+        Ok(ctx
+            .plans
+            .get(&plan.0)?
+            .writes
+            .iter()
+            .map(|w| {
+                Ok(WriteTarget {
+                    table: w.table,
+                    record: w.record,
+                    word: w.word,
+                    words: u16::try_from(w.new.len() / 2)?,
+                })
+            })
+            .collect::<Result<_, std::num::TryFromIntError>>()?)
+    }
+
+    fn intent_of(plan: &Plan, profile: Profile, b0: Option<RestorePoint>) -> WriteEvent {
+        WriteEvent::ApplyIntent {
+            plan_id: plan.0.as_str().to_string(),
+            diff_hash: plan.1 .0.clone(),
+            profile,
+            line: BackupLine::Simulator,
+            b0,
+        }
+    }
+
+    fn ended(end: ApplyEnd, code: Option<&str>) -> WriteEvent {
+        WriteEvent::ApplyOutcome {
+            end,
+            code: code.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_write_is_logged_before_it_is_sent_and_once_it_is_read_back_with_its_b0(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let [accepted] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
+                .map_err(|listed| format!("not one backup: {listed:?}"))?;
+            let of_another_profile = if profile == Profile::Prod {
+                Profile::Test
+            } else {
+                Profile::Prod
+            };
+            a_newer_backup(
+                &ctx,
+                &image_from_wire(&synthetic_db(), Some(&NOT_THE_SIMULATORS_OWN))?,
+                BackupLine::Simulator,
+                of_another_profile,
+            )?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            let targets = targets_of(&ctx, &plan)?;
+            assert!(!targets.is_empty());
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                matches!(outcome, JobOutcome::ApplyPlan { .. }),
+                "{profile:?}: {outcome:?}"
+            );
+            let b0 = RestorePoint {
+                backup_id: accepted.id.clone(),
+                profile,
+                line: BackupLine::Simulator,
+            };
+            let mut expected = vec![intent_of(&plan, profile, Some(b0))];
+            for target in &targets {
+                expected.push(WriteEvent::WriteIntent { target: *target });
+                expected.push(WriteEvent::WriteVerified { target: *target });
+            }
+            expected.push(ended(ApplyEnd::Applied, None));
+            assert_eq!(logged_for_the_apply(&ctx)?, expected, "{profile:?}");
+            assert_eq!(write_frames_received(&ctx)?, targets.len(), "{profile:?}");
+            assert_eq!(
+                backup_named_in_the_journal(&ctx)?,
+                None,
+                "{profile:?}: the journal was emptied, the write log was not"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_write_log_survives_a_backup_commit_a_replay_and_a_restart() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let applied = apply(&ctx, &plan, approval).await;
+        assert!(
+            matches!(applied, JobOutcome::ApplyPlan { .. }),
+            "{applied:?}"
+        );
+        let logged = std::fs::read(ctx.write_log.path())?;
+
+        backup_from_an_earlier_job(&ctx).await?;
+        assert!(
+            ctx.journal.load()?.is_empty(),
+            "the backup emptied the journal"
+        );
+        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+        let restarted = test_worker_ctx(&tmp, false);
+
+        assert_eq!(std::fs::read(restarted.write_log.path())?, logged);
+        assert_eq!(
+            logged_for_the_apply(&restarted)?.last(),
+            Some(&ended(ApplyEnd::Applied, None))
+        );
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(restarted.write_log.path())?.permissions(),
+        ) & 0o777;
+        assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_write_log_holds_no_bytes_written_or_read() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let applied = apply(&ctx, &plan, approval).await;
+        assert!(
+            matches!(applied, JobOutcome::ApplyPlan { .. }),
+            "{applied:?}"
+        );
+
+        let text = std::fs::read_to_string(ctx.write_log.path())?;
+        assert!(!text.contains("CHANGED"), "{text}");
+        for w in ctx.plans.get(&plan.0)?.writes {
+            for bytes in [&w.base, &w.new] {
+                assert!(!text.contains(&hex::encode(bytes)), "{text}");
+                let as_numbers = serde_json::to_string(bytes)?;
+                assert!(
+                    !text.contains(as_numbers.trim_matches(['[', ']'])),
+                    "{text}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_whose_intent_cannot_be_logged_sends_nothing_and_journals_nothing(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            let journal_before = ctx.journal.load()?;
+
+            let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), 0);
+            let outcome = apply(&ctx, &plan, approval).await;
+            drop(refused_appends);
+
+            assert!(
+                failed_as(&outcome, "write_log", "apply intent not logged"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
+            assert_eq!(ctx.journal.load()?, journal_before, "{profile:?}");
+            assert!(logged_for_the_apply(&ctx)?.is_empty(), "{profile:?}");
+            assert!(left_unlocked(&ctx)?, "{profile:?}");
+            assert_eq!(
+                approval_is_back(&ctx, &plan),
+                profile == Profile::Prod,
+                "{profile:?}: nothing was sent, so the approval is not spent"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_write_frame_is_sent_whose_intent_cannot_be_logged() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+
+            let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), 1);
+            let outcome = apply(&ctx, &plan, approval).await;
+            drop(refused_appends);
+
+            assert!(
+                failed_as_an_apply(&outcome, "write log"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
+            assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
+            assert!(left_unlocked(&ctx)?, "{profile:?}");
+            assert_eq!(
+                approval_is_back(&ctx, &plan),
+                profile == Profile::Prod,
+                "{profile:?}"
+            );
+            let logged = logged_for_the_apply(&ctx)?;
+            assert!(
+                matches!(logged.first(), Some(WriteEvent::ApplyIntent { .. })),
+                "{profile:?}: {logged:?}"
+            );
+            assert_eq!(
+                logged.len(),
+                1,
+                "{profile:?}: the end could not be logged either"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_write_read_back_and_not_logged_as_such_locks() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+
+            let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), 2);
+            let outcome = apply(&ctx, &plan, approval).await;
+            drop(refused_appends);
+
+            assert!(
+                failed_as_an_apply(&outcome, "write log"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(write_frames_received(&ctx)?, 1, "{profile:?}");
+            assert!(ctx.locked.in_force().locked, "{profile:?}");
+            assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
+            assert!(!approval_is_back(&ctx, &plan), "{profile:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_failed_after_a_frame_is_logged_as_such_and_locks() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            let first = *targets_of(&ctx, &plan)?.first().ok_or("no write")?;
+            inject(&ctx, Fault::SilentWrite)?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "read-back mismatch"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(ctx.locked.in_force().locked, "{profile:?}");
+            let logged = logged_for_the_apply(&ctx)?;
+            assert_eq!(
+                logged.get(1..),
+                Some(
+                    &[
+                        WriteEvent::WriteIntent { target: first },
+                        ended(ApplyEnd::MayHaveSent, Some("apply")),
+                    ][..]
+                ),
+                "{profile:?}: {logged:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_refused_before_any_write_is_logged_as_having_sent_nothing() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let no_such_plan = (PlanId("0".repeat(32)), DiffHash("0".repeat(64)));
+            let approval = approved(&ctx, &no_such_plan).await?;
+            let b0 = ctx.backups.list()?.first().map(|meta| RestorePoint {
+                backup_id: meta.id.clone(),
+                profile,
+                line: BackupLine::Simulator,
+            });
+
+            let outcome = apply(&ctx, &no_such_plan, approval).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "plan"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(
+                logged_for_the_apply(&ctx)?,
+                [
+                    intent_of(&no_such_plan, profile, b0),
+                    ended(ApplyEnd::NothingSent, Some("apply")),
+                ],
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_whose_end_cannot_be_logged_locks_and_a_restart_logs_it_cut_short(
+    ) -> TestResult {
+        let counted = tempfile::tempdir()?;
+        let ctx = worker_on(&counted, Profile::Prod, true).await?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let applied = apply(&ctx, &plan, approval).await;
+        assert!(
+            matches!(applied, JobOutcome::ApplyPlan { .. }),
+            "{applied:?}"
+        );
+        let before_the_end = logged_for_the_apply(&ctx)?.len() - 1;
+
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), before_the_end);
+        let outcome = apply(&ctx, &plan, approval).await;
+        drop(refused_appends);
+
+        assert!(
+            failed_as(&outcome, "write_log", "applied end was not written"),
+            "{outcome:?}"
+        );
+        assert!(ctx.locked.in_force().locked);
+        assert!(
+            backup_named_in_the_journal(&ctx)?.is_some(),
+            "the apply stays open"
+        );
+        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+        assert_eq!(
+            logged_for_the_apply(&ctx)?.last(),
+            Some(&ended(ApplyEnd::CutShort, None))
+        );
+        assert!(ctx.journal.load()?.is_empty());
         Ok(())
     }
 }

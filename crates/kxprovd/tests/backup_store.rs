@@ -169,6 +169,7 @@ fn apply_with_no_plan_behind(
     profile: Profile,
     gate: &BackupForWrite,
 ) -> Result<usize, ApplyError> {
+    let write_log = kxprovd::write_log::WriteLog::new(&fx.config.data_dir);
     run_apply(
         &fx.config,
         &device_arbiter(&fx.config),
@@ -180,6 +181,7 @@ fn apply_with_no_plan_behind(
             diff_hash: &DiffHash("0".repeat(64)),
             token: &TokenId("t".into()),
             backup: gate,
+            log: write_log.for_job("job-test"),
         },
     )
     .map_err(|failure| match failure {
