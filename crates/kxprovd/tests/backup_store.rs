@@ -101,7 +101,7 @@ fn save_under(
         &fx.goliath,
         Taken {
             profile,
-            ..taken(&image, OperationalMode::Production, None)
+            ..taken(&image, OperationalMode::Production)
         },
     )?;
     std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
@@ -367,6 +367,7 @@ fn save_production(
         Taken {
             line: fx.config.transport.into(),
             operational_mode: OperationalMode::Production,
+            profile: Profile::Prod,
         },
     )?;
     std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);

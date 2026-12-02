@@ -906,7 +906,6 @@ mod apply_outcome_tests {
             Taken {
                 line,
                 operational_mode: OperationalMode::Production,
-                caller_id_digest: None,
                 profile,
             },
         )?;
