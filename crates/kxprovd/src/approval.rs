@@ -173,7 +173,10 @@ impl ApprovalBook {
         Ok(ConsumedApproval { item_index: idx })
     }
 
-    /// Undo [`Self::consume`] when an apply job never entered the queue (enqueue failure).
+    /// Undoes [`Self::consume`] for an apply that sent nothing: one whose job never
+    /// entered the queue, or whose job ended before its first write frame. The lease
+    /// names the row by its place in the book, and rows are only ever added, so that
+    /// place is the row's for as long as the book exists.
     pub fn release_consumed(&self, lease: ConsumedApproval) -> Result<(), ApprovalError> {
         let _guard = self.lock.lock().expect("approval book lock");
         let mut store = self.load()?;

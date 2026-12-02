@@ -780,10 +780,11 @@ impl BackupStore {
     ///
     /// # Errors
     ///
-    /// On the prod profile only: [`BackupError::NoBackupForWrite`] when no backup counts;
-    /// [`BackupError::NoSerialBackup`] or [`BackupError::NoSimulatorBackup`] when none
-    /// that counts was taken on `line`; [`BackupError::NoProdProfileBackup`] when some
-    /// were, and none of them under the prod profile.
+    /// On every profile: whatever [`BackupStore::list`] returns when the directory cannot
+    /// be listed. On the prod profile only: [`BackupError::NoBackupForWrite`] when no
+    /// backup counts; [`BackupError::NoSerialBackup`] or [`BackupError::NoSimulatorBackup`]
+    /// when none that counts was taken on `line`; [`BackupError::NoProdProfileBackup`]
+    /// when some were, and none of them under the prod profile.
     pub fn require_backup_for_write(
         &self,
         profile: Profile,

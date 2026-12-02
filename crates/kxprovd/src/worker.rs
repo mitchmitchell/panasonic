@@ -489,8 +489,8 @@ fn give_approval_back(
 /// # Errors
 ///
 /// [`NothingSent`] when the job ended before its first write frame: at a gate, at the
-/// journal, or at any step of the apply before that frame. Every other end, the apply that succeeded and the one that failed once a write
-/// frame was sent, is `Ok`.
+/// journal, or at any step of the apply before that frame. Every other end (the apply
+/// that succeeded, and the one that failed once a write frame was sent) is `Ok`.
 fn apply_job(
     ctx: &WorkerCtx,
     job_id: &str,
