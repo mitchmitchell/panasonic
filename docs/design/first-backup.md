@@ -174,10 +174,12 @@ gate before it opens the apply in the journal. It takes no backup itself.
   count for a write to the simulator (`NoSimulatorBackup`). With no backup at all the
   refusal is `NoBackupForWrite`.
 - **The profile is recorded.** A backup's metadata says which profile the daemon was on
-  when the backup was taken: `profile` is `sim`, `test` or `prod`. A backup taken under
-  another profile never counts for a write on prod (`NoProdProfileBackup`), so a backup
-  from before a switch to prod is not enough, and one has to be taken on prod. There is
-  no flag that lets one through.
+  when the backup was taken: `profile` is `sim`, `test` or `prod`. A backup taken only
+  under other profiles never counts for a write on prod (`NoProdProfileBackup`), so a
+  backup from before a switch to prod is not enough, and one has to be taken on prod.
+  There is no flag that lets one through. The profile is the one the daemon is on when
+  the backup job starts, before the line is opened: a switch of profile while the unit
+  is being read does not make it a backup of the profile switched to.
 - **Older metadata goes by its directory.** Metadata written before `profile` existed
   is taken to be of the profile whose data directory it is in. An older backup in the
   prod data directory counts for prod, and one in the test or sim data directory does
@@ -190,13 +192,40 @@ gate before it opens the apply in the journal. It takes no backup itself.
   nowhere or back to itself (`DataDirUnresolved`). A `data_dir` in the config takes the
   provision root's place and each profile keeps its own name under it, so only a link
   can make two profiles' directories one.
-- **The same image taken again is the later backup's.** A second backup of an unchanged
-  unit has the same id, and its metadata is rewritten. Taken again under another
-  profile, it is that profile's backup from then on, and prod asks for one of its own
-  again. That fails closed: the refusal comes before any frame, and a backup taken on
-  prod puts it right. Keeping every profile a backup was taken under is tracked as
-  #170. Until then, take no backup under test or sim between the prod backup and the
-  write.
+- **Each profile has its own backups directory.** The same check looks at `backups` in
+  each profile's data directory. It may be a link, to a larger disk for one. Two
+  profiles whose `backups` lead to one directory are refused (`SharedBackupsDir`): a
+  backup of an unchanged unit has the same file names whichever profile takes it, so
+  two daemons that save into one directory write over each other's metadata. A
+  `backups` link that leads nowhere or back to itself is refused too
+  (`BackupsDirUnresolved`).
+- **Every save of an image is on record.** A second backup of an unchanged unit has the
+  same id, because the id is the start of the image's hash, and its save writes the
+  metadata again. The line, the mode, the profile and the time are facts about a save,
+  not about the image, and one field of each cannot say what the image was saved as
+  before its latest save. So the metadata keeps `saves`: each way the image was saved
+  (line, mode and profile), once, with the time it last happened, the latest save
+  last. `created_at_ms`, `operational_mode`, `line` and `profile` stay, and are those
+  of the latest save: the list, pruning and what is shown go by them, and so does an
+  earlier daemon. The write gate and the switch to Production go by `saves`.
+- **A backup taken on prod stands for prod after it is taken again elsewhere** (#170).
+  A backup counts for a write on a profile and a line when one of its saves was under
+  that profile on that line, and it was last taken on that line. So a backup taken on
+  prod and then again on test or sim still stands for a write on prod. That is safe
+  because one id is one image: every save of it was of the same bytes. One taken only
+  under test or sim still does not count.
+- **Nothing is taken from a backup that does not count.** A save of an image that is
+  already there keeps the saves of the backup it writes over only if that backup
+  counts. Metadata that does not parse, records another path or another digest, or
+  whose image is not the one that was saved, was not a backup, and what it says of
+  earlier saves is not believed: the record begins again with this save.
+- **Metadata from before `saves` stands for one save**, the one its own fields
+  describe: on the line its header says, in the mode it records if it records one, and
+  under the profile it records or, failing that, the profile of its directory. When
+  its image is saved again, that one save is written down with the new one.
+- **`list_backups` gives each backup's profiles.** `profiles` holds every profile the
+  backup was taken under, the latest first, so the list says why prod accepts a backup
+  or refuses it.
 - **Off the prod profile no backup is needed** (v2.9), whatever the directory holds. A
   directory of headerless backups, or of another line's backups, refuses no more than
   an empty one. The gate still names the newest backup of the write's line and profile
@@ -249,9 +278,20 @@ it has just checked, and a backup whose metadata records another digest does not
 (`DigestNotItsImage`), like one whose image no longer hashes to its id. The switch to
 Production asks for the digest of the latest Production backup taken on the daemon's own
 line and gets the one worked out from that backup's image, never the recorded one. A
-backup taken on the other line is passed over, however new it is: its tables are not
-the tables of what this daemon talks to. Metadata that records no digest,
-from before the field existed, is not refused for that.
+save on the other line is passed over, however new it is: its tables were not read
+from what this daemon talks to. Metadata that records no digest, from before the field
+existed, is not refused for that.
+
+The latest Production backup is the one that was last saved in Production mode on the
+line, by the time of that save (#177). It is not the backup that was last saved in any
+mode. A backup of an unchanged unit taken in Testing mode is the same image as the
+Production backup before it, and writes its metadata again. That save does not take the
+Production backup away: its Production save is still on record, so the switch back to
+Production still has what to compare the unit with. Nor does it make the backup a newer
+Production backup than it was. Take a Production backup A, then a Production backup B of
+a changed unit, then in Testing mode put the unit back to A's content and back it up.
+The last Production state of the unit is B, and B is what the switch compares with,
+though A was saved later. A later save of A in Production mode does make A the latest.
 
 The lookup gives no digest only when there is no Production backup of the line, and the
 switch is then refused with `NoDigest`. If the backup directory cannot be read, or the
@@ -262,9 +302,9 @@ has no digest to give. A backup that does not count is another matter: it is dro
 like any backup that fails a check, and an older Production backup of the line may then
 answer.
 
-The lookup goes by the mode a backup was taken in, not by the profile it was taken
-under. The profile is the write gate's question. The mode a backup was taken in and its
-time are not in the image, and are believed as the metadata records them.
+The lookup goes by the mode a backup was saved in, not by the profile it was saved
+under. The profile is the write gate's question. The mode and the time of a save are
+not in the image, and are believed as the metadata records them.
 
 ## Checking a backup: `kxprov backup verify`
 
