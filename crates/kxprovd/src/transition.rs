@@ -3,17 +3,16 @@
 use crate::alert::transition_alert_may_fire_utc;
 use crate::audit::{AuditEntry, AuditKind, AuditLog};
 use crate::backup::{BackupError, BackupStore};
+pub use crate::caller_id::caller_id_wire_digest;
+use crate::caller_id::CALLER_ID_TABLES;
 use crate::config::Config;
 use crate::time::now_ms;
 use crate::transport::open;
-use kxtd1232::tables::{spec, TABLES};
-use kxtd1232::wire_image::{full_table, TableImageError};
+use kxtd1232::tables::spec;
+use kxtd1232::wire_image::TableImageError;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-
-const CALLER_ID_TABLES: [u8; 2] = [0x24, 0x25];
 
 #[derive(Debug, Error)]
 pub enum TransitionError {
@@ -121,21 +120,6 @@ impl TransitionBlockStore {
     }
 }
 
-/// The digest of the caller-ID tables, from their wire bytes only. A table that is
-/// absent or not its full wire length is an error, never left out of the digest.
-pub fn caller_id_wire_digest(
-    wire: &std::collections::HashMap<u8, Vec<u8>>,
-) -> Result<String, TableImageError> {
-    let mut h = Sha256::new();
-    for table in TABLES
-        .iter()
-        .filter(|table| CALLER_ID_TABLES.contains(&table.id))
-    {
-        h.update(full_table(table, wire.get(&table.id).map(Vec::as_slice))?);
-    }
-    Ok(hex::encode(h.finalize()))
-}
-
 pub fn live_caller_id_digest(
     config: &Config,
     port: &crate::port::DeviceArbiter,
@@ -169,7 +153,7 @@ pub fn verify_enter_production(
     backups: &BackupStore,
 ) -> Result<(), TransitionError> {
     let expected = backups
-        .latest_prod_caller_id_digest()
+        .latest_prod_caller_id_digest(config.transport)?
         .ok_or(TransitionError::NoDigest)?;
     let live = live_caller_id_digest(config, port, &set_mode_holder())?;
     if live != expected {

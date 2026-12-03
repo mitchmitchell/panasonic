@@ -144,9 +144,10 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
   each profile its own directory and start again.
 - **An apply that sent nothing keeps its approval.** If an approved apply is refused
   before its first write, the same approval lets it through once the cause is put
-  right. An apply that fails after a write was sent has to be approved again. If such a
-  refusal cannot be recorded in the journal, the approval still comes back, and the
-  daemon is LOCKED at its next start.
+  right. An apply that fails after a write was sent has to be approved again. If a
+  refused apply was opened in the journal and cannot then be closed there, the approval
+  still comes back, and the daemon is LOCKED at its next start. If the apply could not
+  be opened in the journal at all, the approval comes back and nothing is left open.
 - **The same backup taken again on another profile is that profile's.** A backup of an
   unchanged unit has the same id. Taken on prod and then again on test or sim, it no
   longer counts for prod, and the refusal says so. Take a backup on prod and apply
