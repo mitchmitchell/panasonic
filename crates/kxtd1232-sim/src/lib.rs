@@ -185,6 +185,8 @@ pub struct SimPbx {
     pub writes: Vec<WriteRecord>,
     /// Command bytes of every binary frame received, in order.
     pub commands: Vec<u8>,
+    /// Times a correct password was accepted.
+    pub sign_ons: usize,
     /// Response latency for every reply.
     pub latency_ms: u64,
     /// When set, BYE gets no answer (logout not confirmed).
@@ -239,6 +241,7 @@ impl SimPbx {
             delayed: Vec::new(),
             writes: Vec::new(),
             commands: Vec::new(),
+            sign_ons: 0,
             latency_ms: 30,
             silent_bye: false,
             lockup_busy_left: 0,
@@ -392,6 +395,7 @@ impl SimPbx {
                         _ => text_line(&SignOn::default().mode_start),
                     };
                 }
+                self.sign_ons += 1;
                 self.mode = Mode::AwaitEcs;
                 text_line(&SignOn::default().mode_start)
             }
@@ -978,5 +982,29 @@ impl Transport for SimTransport {
 
     fn now_ms(&mut self) -> u64 {
         self.now
+    }
+}
+
+#[cfg(test)]
+mod sign_on_count {
+    use super::{SimPbx, PLACEHOLDER_PASSWORD};
+
+    #[test]
+    fn a_correct_password_is_a_sign_on_and_a_wrong_one_is_not() {
+        let mut pbx = SimPbx::default();
+        assert_eq!(pbx.sign_ons, 0);
+        pbx.dtr_up();
+        pbx.feed(b"\r\n", 0);
+        pbx.feed(b"wrong\r\n", 0);
+        assert_eq!(pbx.sign_ons, 0);
+        let mut line = PLACEHOLDER_PASSWORD.as_bytes().to_vec();
+        line.extend(b"\r\n");
+        pbx.feed(&line, 0);
+        assert_eq!(pbx.sign_ons, 1);
+        pbx.dtr_down();
+        pbx.dtr_up();
+        pbx.feed(b"\r\n", 0);
+        pbx.feed(&line, 0);
+        assert_eq!(pbx.sign_ons, 2);
     }
 }

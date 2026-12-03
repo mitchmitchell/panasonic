@@ -1257,6 +1257,14 @@ mod apply_outcome_tests {
         Ok(simulator.commands.clone())
     }
 
+    fn sign_ons(ctx: &WorkerCtx) -> Result<usize, TestError> {
+        let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+        let simulator = simulator
+            .lock()
+            .map_err(|_| "the simulator's lock is poisoned")?;
+        Ok(simulator.sign_ons)
+    }
+
     fn write_frames_received(ctx: &WorkerCtx) -> Result<usize, TestError> {
         let write = Cmd::Write.byte();
         Ok(commands_received(ctx)?
@@ -2353,6 +2361,11 @@ mod apply_outcome_tests {
         record_size: usize,
     ) -> Result<Plan, TestError> {
         let bytes = usize::from(words) * 2;
+        let start = usize::from(record) * record_size + 2 * usize::from(word);
+        let base = unit_table(ctx, table)?
+            .get(start..start + bytes)
+            .ok_or("the unit does not hold that span")?
+            .to_vec();
         let profile = *ctx.profile.read().await;
         let rec = ctx.plans.put(
             profile,
@@ -2364,7 +2377,7 @@ mod apply_outcome_tests {
                     table,
                     record,
                     word,
-                    base: vec![0; bytes],
+                    base,
                     new: vec![0x11; bytes],
                 }],
                 diff: vec!["stored".into()],
@@ -2412,12 +2425,18 @@ mod apply_outcome_tests {
                 let plan = a_plan_of_one_write(&ctx, bytes).await?;
                 let approval = approved(&ctx, &plan).await?;
                 let before = commands_received(&ctx)?;
+                let signed_on = sign_ons(&ctx)?;
 
                 let outcome = apply(&ctx, &plan, approval).await;
 
                 assert!(
                     failed_as_an_apply(&outcome, saying),
                     "{profile:?} {saying}: {outcome:?}"
+                );
+                assert_eq!(
+                    sign_ons(&ctx)?,
+                    signed_on,
+                    "{profile:?} {saying}: the apply opened no session"
                 );
                 assert_eq!(
                     commands_received(&ctx)?,
@@ -2445,12 +2464,18 @@ mod apply_outcome_tests {
     async fn refused_before_any_session(ctx: &WorkerCtx, plan: &Plan, saying: &str) -> TestResult {
         let approval = approved(ctx, plan).await?;
         let before = commands_received(ctx)?;
+        let signed_on = sign_ons(ctx)?;
 
         let outcome = apply(ctx, plan, approval).await;
 
         assert!(
             failed_as_an_apply(&outcome, saying),
             "{saying}: {outcome:?}"
+        );
+        assert_eq!(
+            sign_ons(ctx)?,
+            signed_on,
+            "{saying}: the apply opened no session"
         );
         assert_eq!(
             commands_received(ctx)?,
@@ -3085,6 +3110,7 @@ mod apply_outcome_tests {
         ];
         for (label, request, saying) in cases {
             let commands = commands_received(&ctx)?.len();
+            let signed_on = sign_ons(&ctx)?;
             let logged = ctx.write_log.load()?.len();
             let unit = unit_table(&ctx, 0x25)?;
 
@@ -3094,6 +3120,11 @@ mod apply_outcome_tests {
                 matches!(&outcome, JobOutcome::Err { code, message }
                     if code == "restore" && message.contains(saying)),
                 "{label}: {outcome:?}"
+            );
+            assert_eq!(
+                sign_ons(&ctx)?,
+                signed_on,
+                "{label}: the restore opened no session"
             );
             assert_eq!(commands_received(&ctx)?.len(), commands, "{label}");
             assert_eq!(ctx.write_log.load()?.len(), logged, "{label}");

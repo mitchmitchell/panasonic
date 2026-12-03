@@ -237,22 +237,14 @@ pub fn check_writable_frame(
     word: u16,
     words: u16,
 ) -> Result<(), NotAllowed> {
-    let len = usize::from(words)
-        .checked_mul(2)
-        .ok_or(NotAllowed::NotATableFrame {
-            table,
-            record,
-            word,
-            words,
-        })?;
-    check_writable(table, record, word, len)?;
-    let s = spec(table).ok_or(NotAllowed::UnknownTable(table))?;
+    let s = check_writable_table(table)?;
     let nwords = u8::try_from(words).map_err(|_| NotAllowed::NotATableFrame {
         table,
         record,
         word,
         words,
     })?;
+    check_span(s, record, word, 2 * usize::from(nwords))?;
     if !s.frames().contains(&(record, word, nwords)) {
         return Err(NotAllowed::NotATableFrame {
             table,
