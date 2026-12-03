@@ -609,6 +609,142 @@ fn the_switch_to_production_says_so_when_the_backup_directory_cannot_be_read() -
 }
 
 #[test]
+fn the_switch_to_production_says_so_when_the_latest_image_does_not_decode() -> TestResult {
+    let fx = fixture()?;
+    let port = device_arbiter(&fx.config);
+    let tail = simulator_header_tail()?;
+    let older = save_production(&fx, &synthetic_db(), Some(&tail))?;
+    verify_enter_production(&fx.config, &port, &fx.store)?;
+
+    let written_on = last_byte_written_over(&std::fs::read(&older.path)?)?;
+    assert!(dbh_image::tables(&written_on).is_err());
+    let sha256 = hex::encode(Sha256::digest(&written_on));
+    let id = sha256
+        .get(..BACKUP_ID_HEX_DIGITS)
+        .ok_or("a short hash")?
+        .to_string();
+    let path = fx.store.dir().join(format!("{id}.dbh"));
+    std::fs::write(&path, &written_on)?;
+    let latest = BackupMeta {
+        id: id.clone(),
+        created_at_ms: older.created_at_ms + 1,
+        bytes: u64::try_from(written_on.len())?,
+        sha256,
+        path: path.clone(),
+        caller_id_digest: None,
+        operational_mode: Some(OperationalMode::Production),
+        header: BackupHeader::Simulator,
+        tables: Vec::new(),
+        line: None,
+        profile: None,
+    };
+    std::fs::write(
+        fx.store.dir().join(format!("{id}.meta")),
+        serde_json::to_vec_pretty(&latest)?,
+    )?;
+
+    let listed: Vec<String> = fx.store.list()?.into_iter().map(|meta| meta.id).collect();
+    assert_eq!(
+        listed,
+        [latest.id, older.id],
+        "both count, the placed one first"
+    );
+    let looked_up = fx.store.latest_prod_caller_id_digest(fx.config.transport);
+    assert!(
+        matches!(looked_up, Err(BackupError::DbhImage(_))),
+        "the latest one does not decode, and the lookup says so: {looked_up:?}"
+    );
+    let refused = verify_enter_production(&fx.config, &port, &fx.store);
+    assert!(
+        matches!(
+            refused,
+            Err(TransitionError::Backup(BackupError::DbhImage(_)))
+        ),
+        "an image that does not decode is not a missing Production backup: {refused:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_digest_lookup_goes_by_the_recorded_mode_and_not_by_the_recorded_profile() -> TestResult {
+    let fx = fixture()?;
+    let tail = simulator_header_tail()?;
+    let taken = |mode: OperationalMode, profile: Profile| Taken {
+        line: fx.config.transport.into(),
+        operational_mode: mode,
+        profile,
+    };
+    for (nth, not_prod) in [Profile::Test, Profile::Sim].into_iter().enumerate() {
+        let dir = fx
+            .tmp
+            .path()
+            .join(format!("production-mode-on-{not_prod:?}"));
+        let store = BackupStore::new(dir, Profile::Prod)?;
+        let wire = db_marked(u8::try_from(nth)? + 1)?;
+        let image = image_from_wire(&wire, Some(&tail))?;
+        let in_production_mode = store.save_verified(
+            &image,
+            &fx.goliath,
+            taken(OperationalMode::Production, not_prod),
+        )?;
+        assert_eq!(in_production_mode.profile, Some(not_prod));
+        assert_eq!(
+            store.latest_prod_caller_id_digest(fx.config.transport)?,
+            Some(caller_id_wire_digest(&wire)?),
+            "{not_prod:?}: a backup taken in Production mode supplies the digest whatever \
+             profile it records"
+        );
+        assert!(
+            matches!(
+                store.require_backup_for_write(Profile::Prod, fx.config.transport),
+                Err(BackupError::NoProdProfileBackup)
+            ),
+            "{not_prod:?}: the write gate asks the other question, and its answer is no"
+        );
+
+        std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
+        let mut other_names = wire.clone();
+        let names = other_names.get_mut(&0x25).ok_or("no table 0x25")?;
+        *names.first_mut().ok_or("table 0x25 is empty")? ^= 0xFF;
+        assert_ne!(
+            caller_id_wire_digest(&other_names)?,
+            caller_id_wire_digest(&wire)?
+        );
+        let in_testing_mode = store.save_verified(
+            &image_from_wire(&other_names, Some(&tail))?,
+            &fx.goliath,
+            taken(OperationalMode::Testing, Profile::Prod),
+        )?;
+        assert_eq!(
+            store.list()?.first().map(|meta| meta.id.clone()),
+            Some(in_testing_mode.id),
+            "{not_prod:?}: the Testing backup is the newest"
+        );
+        assert_eq!(
+            store.latest_prod_caller_id_digest(fx.config.transport)?,
+            Some(caller_id_wire_digest(&wire)?),
+            "{not_prod:?}: a newer backup taken in Testing mode is passed over, though it \
+             records the prod profile"
+        );
+    }
+
+    let only_testing_mode =
+        BackupStore::new(fx.tmp.path().join("testing-mode-on-prod"), Profile::Prod)?;
+    only_testing_mode.save_verified(
+        &image_from_wire(&synthetic_db(), Some(&tail))?,
+        &fx.goliath,
+        taken(OperationalMode::Testing, Profile::Prod),
+    )?;
+    assert_eq!(
+        only_testing_mode.latest_prod_caller_id_digest(fx.config.transport)?,
+        None,
+        "a backup taken in Testing mode supplies no digest, though it records the prod profile"
+    );
+    only_testing_mode.require_backup_for_write(Profile::Prod, fx.config.transport)?;
+    Ok(())
+}
+
+#[test]
 fn the_switch_to_production_takes_no_digest_from_a_backup_whose_image_is_gone() -> TestResult {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);

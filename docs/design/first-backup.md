@@ -251,10 +251,20 @@ Production asks for the digest of the latest Production backup taken on the daem
 line and gets the one worked out from that backup's image, never the recorded one. A
 backup taken on the other line is passed over, however new it is: its tables are not
 the tables of what this daemon talks to. Metadata that records no digest,
-from before the field existed, is not refused for that. If the latest Production backup
-has no digest to give, because its image does not decode, there is none: an older
-backup does not answer for it. The mode a backup was taken in and its time are not in
-the image, and are believed as the metadata records them.
+from before the field existed, is not refused for that.
+
+The lookup gives no digest only when there is no Production backup of the line, and the
+switch is then refused with `NoDigest`. If the backup directory cannot be read, or the
+latest Production backup's image does not decode, the lookup gives that error and the
+switch is refused with it, as a backup error (block reason "backup read failed during
+transition verify"). An older backup does not answer for a latest one that counts and
+has no digest to give. A backup that does not count is another matter: it is dropped
+like any backup that fails a check, and an older Production backup of the line may then
+answer.
+
+The lookup goes by the mode a backup was taken in, not by the profile it was taken
+under. The profile is the write gate's question. The mode a backup was taken in and its
+time are not in the image, and are believed as the metadata records them.
 
 ## Checking a backup: `kxprov backup verify`
 
