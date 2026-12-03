@@ -2468,6 +2468,11 @@ mod apply_outcome_tests {
     /// How many binary frames an apply of a plan of two frames sends before its second
     /// write, counted from once the plan is approved.
     async fn frames_before_the_second_write(profile: Profile) -> Result<usize, TestError> {
+        frames_before_write(profile, 1).await
+    }
+
+    /// As above for the write that is `nth` (from 0).
+    async fn frames_before_write(profile: Profile, nth: usize) -> Result<usize, TestError> {
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, profile, true).await?;
         let plan = a_plan_of_two_frames(&ctx).await?;
@@ -2483,9 +2488,9 @@ mod apply_outcome_tests {
             .iter()
             .enumerate()
             .filter(|(_, command)| **command == write)
-            .nth(1)
+            .nth(nth)
             .map(|(at, _)| at)
-            .ok_or("no second write")?;
+            .ok_or("no such write")?;
         Ok(at - before)
     }
 
@@ -3405,6 +3410,103 @@ mod apply_outcome_tests {
         let missing = report_b1(&ctx.backups, &b1_job, &b0_point, "0123456789abcdef");
         assert!(matches!(missing, Err(B1Refused::Backup(_))), "{missing:?}");
         assert_eq!(ctx.write_log.load()?.len(), logged);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failure_on_the_first_frame_rolls_back_only_that_frame() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let offset = frames_before_write(profile, 0).await?;
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = a_plan_of_two_frames(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            let base = unit_table(&ctx, 0x25)?;
+            let [first, _] = <[WriteTarget; 2]>::try_from(targets_of(&ctx, &plan)?)
+                .map_err(|_| "not two targets")?;
+            let b0_id = ctx.backups.list()?.first().map(|meta| meta.id.clone());
+            inject_at(&ctx, offset, Fault::SilentWrite)?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                matches!(&outcome, JobOutcome::Err { code, .. } if code == "apply"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
+            assert_eq!(
+                write_frames_received(&ctx)?,
+                2,
+                "{profile:?}: the write and its rollback"
+            );
+            assert_eq!(
+                logged_after_the_intent(&ctx)?,
+                [
+                    WriteEvent::WriteIntent { target: first },
+                    WriteEvent::RollbackIntent {
+                        target: first,
+                        b0_id: b0_id.clone()
+                    },
+                    WriteEvent::RollbackVerified {
+                        target: first,
+                        b0_id
+                    },
+                    ended(ApplyEnd::RolledBack, Some("apply")),
+                ],
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rollback_write_that_is_not_acked_and_not_held_locks() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let offset = frames_before_the_second_write(profile).await?;
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = a_plan_of_two_frames(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            let base = unit_table(&ctx, 0x25)?;
+            inject_at(&ctx, offset, Fault::SilentWrite)?;
+            inject_at(&ctx, offset, Fault::SilentWrite)?;
+            inject_at(&ctx, offset, Fault::NoAckDropped)?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "was not acked and the unit does not hold it"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(ctx.locked.in_force().locked, "{profile:?}");
+            assert_ne!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_frame_named_twice_is_restored_once() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let [target] =
+            <[WriteTarget; 1]>::try_from(targets_of(&ctx, &plan)?).map_err(|_| "not one target")?;
+        let writes = write_frames_received(&ctx)?;
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(vec![target, target]),
+            },
+        )
+        .await;
+
+        let JobOutcome::Restore(done) = outcome else {
+            return Err(format!("not restored: {outcome:?}").into());
+        };
+        assert_eq!(done.frames, 1);
+        assert_eq!(write_frames_received(&ctx)?, writes + 1);
+        assert_eq!(unit_table(&ctx, 0x25)?, base);
         Ok(())
     }
 }
