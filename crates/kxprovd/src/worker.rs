@@ -2197,9 +2197,13 @@ mod apply_outcome_tests {
     #[tokio::test]
     async fn an_unframeable_write_is_refused_before_any_command_reaches_the_unit() -> TestResult {
         let oversize = (usize::from(MAX_WRITE_WORDS) + 1) * 2;
-        let cases: &[(usize, &str)] = &[(0, "0 words"), (3, "odd length"), (oversize, "oversize")];
+        let cases: &[(usize, &str)] = &[
+            (0, "0 words cannot be framed"),
+            (3, "not a whole number of words"),
+            (oversize, "more words than a write frame holds"),
+        ];
         for profile in EVERY_PROFILE {
-            for &(bytes, label) in cases {
+            for &(bytes, saying) in cases {
                 let tmp = tempfile::tempdir()?;
                 let ctx = worker_on(&tmp, profile, true).await?;
                 let plan = a_plan_of_one_write(&ctx, bytes).await?;
@@ -2209,27 +2213,27 @@ mod apply_outcome_tests {
                 let outcome = apply(&ctx, &plan, approval).await;
 
                 assert!(
-                    failed_as_an_apply(&outcome, "write"),
-                    "{profile:?} {label}: {outcome:?}"
+                    failed_as_an_apply(&outcome, saying),
+                    "{profile:?} {saying}: {outcome:?}"
                 );
                 assert_eq!(
                     commands_received(&ctx)?,
                     before,
-                    "{profile:?} {label}: the apply opened no session"
+                    "{profile:?} {saying}: the apply opened no session"
                 );
-                assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?} {label}");
+                assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?} {saying}");
                 assert!(
                     logged_for_the_apply(&ctx)?
                         .iter()
                         .all(|e| !matches!(e, WriteEvent::WriteIntent { .. })),
-                    "{profile:?} {label}: no write intent of an unframeable write"
+                    "{profile:?} {saying}: no write intent of an unframeable write"
                 );
                 assert_eq!(
                     approval_is_back(&ctx, &plan),
                     profile == Profile::Prod,
-                    "{profile:?} {label}"
+                    "{profile:?} {saying}"
                 );
-                assert!(left_unlocked(&ctx)?, "{profile:?} {label}");
+                assert!(left_unlocked(&ctx)?, "{profile:?} {saying}");
             }
         }
         Ok(())
