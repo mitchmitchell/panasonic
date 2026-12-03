@@ -1172,6 +1172,12 @@ fn the_same_image_taken_again_under_another_profile_is_that_profiles_backup() ->
         "the metadata is that of the later backup, so prod asks for one of its own again: \
          {for_prod:?}"
     );
+    let said = BackupError::NoProdProfileBackup.to_string();
+    assert!(
+        said.contains("one taken, or taken again, on another profile")
+            && said.contains("take a backup on the prod profile"),
+        "the refusal covers a backup taken again, and says what puts it right: {said}"
+    );
 
     let on_prod_again = save_under(&fx.store, &fx, &unchanged, Some(&tail), Profile::Prod)?;
     let once_taken_on_prod_again = fx
