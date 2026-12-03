@@ -12,7 +12,7 @@ use crate::backup::{BackupStore, VerifiedBackup};
 use crate::write_back::Frame;
 use crate::write_log::{
     compare_with_b0, Comparison, JobWriteLog, NotComparable, RestorePoint, WriteEvent, WriteLog,
-    WriteTarget,
+    WriteLogError, WriteTarget, MAX_WRITE_WORDS,
 };
 use kxprov_api::{BackupLine, Profile};
 use kxtd1232::tables;
@@ -67,6 +67,8 @@ pub enum RestoreRefused {
         word: u16,
         why: String,
     },
+    #[error("{0}")]
+    NotAllowed(#[from] kxtd1232::error::NotAllowed),
     #[error("the backup is refused: {0}")]
     Backup(String),
     #[error("a frame of table {table:#x} is refused: the table is not in the table spec")]
@@ -130,18 +132,23 @@ pub fn plan_restore(
         return Err(RestoreRefused::NoFrames);
     }
     for target in &distinct {
-        tables::check_writable(
-            target.table,
-            target.record,
-            target.word,
-            usize::from(target.words) * 2,
-        )
-        .map_err(|e| RestoreRefused::NotWritable {
-            table: target.table,
-            record: target.record,
-            word: target.word,
-            why: e.to_string(),
-        })?;
+        if target.words == 0 {
+            return Err(RestoreRefused::Unframeable {
+                table: target.table,
+                record: target.record,
+                word: target.word,
+                why: WriteLogError::Empty.to_string(),
+            });
+        }
+        if target.words > MAX_WRITE_WORDS {
+            return Err(RestoreRefused::Unframeable {
+                table: target.table,
+                record: target.record,
+                word: target.word,
+                why: WriteLogError::TooLong(usize::from(target.words) * 2).to_string(),
+            });
+        }
+        tables::check_writable_frame(target.table, target.record, target.word, target.words)?;
     }
     if verified.meta.taken_on() != line || backups.taken_under(&verified.meta) != profile {
         return Err(RestoreRefused::BackupOfAnotherWrite);

@@ -2343,6 +2343,37 @@ mod apply_outcome_tests {
         }
         Ok(())
     }
+    /// A plan of one write, stored directly so a test can choose its table and span.
+    async fn a_stored_write(
+        ctx: &WorkerCtx,
+        table: u8,
+        record: u16,
+        word: u16,
+        words: u16,
+        record_size: usize,
+    ) -> Result<Plan, TestError> {
+        let bytes = usize::from(words) * 2;
+        let profile = *ctx.profile.read().await;
+        let rec = ctx.plans.put(
+            profile,
+            &writer(),
+            &PlanSnapshot {
+                table,
+                record_size,
+                writes: vec![StoredWrite {
+                    table,
+                    record,
+                    word,
+                    base: vec![0; bytes],
+                    new: vec![0x11; bytes],
+                }],
+                diff: vec!["stored".into()],
+            },
+            now_ms(),
+        )?;
+        Ok((rec.id, rec.diff_hash))
+    }
+
     /// A plan whose one write is `bytes` long, stored directly so it can be unframeable.
     async fn a_plan_of_one_write(ctx: &WorkerCtx, bytes: usize) -> Result<Plan, TestError> {
         let profile = *ctx.profile.read().await;
@@ -2407,6 +2438,65 @@ mod apply_outcome_tests {
                 );
                 assert!(left_unlocked(&ctx)?, "{profile:?} {saying}");
             }
+        }
+        Ok(())
+    }
+
+    async fn refused_before_any_session(ctx: &WorkerCtx, plan: &Plan, saying: &str) -> TestResult {
+        let approval = approved(ctx, plan).await?;
+        let before = commands_received(ctx)?;
+
+        let outcome = apply(ctx, plan, approval).await;
+
+        assert!(
+            failed_as_an_apply(&outcome, saying),
+            "{saying}: {outcome:?}"
+        );
+        assert_eq!(
+            commands_received(ctx)?,
+            before,
+            "{saying}: the apply opened no session"
+        );
+        assert_eq!(write_frames_received(ctx)?, 0, "{saying}");
+        assert!(
+            logged_for_the_apply(ctx)?
+                .iter()
+                .all(|e| !matches!(e, WriteEvent::WriteIntent { .. })),
+            "{saying}: no write intent"
+        );
+        assert!(left_unlocked(ctx)?, "{saying}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_plan_for_a_table_that_is_not_editable_is_refused_before_any_session_opens(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = a_stored_write(&ctx, 0x01, 0, 0, 70, 14).await?;
+            refused_before_any_session(&ctx, &plan, "not on the editable list").await?;
+            assert_eq!(
+                approval_is_back(&ctx, &plan),
+                profile == Profile::Prod,
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_write_that_crosses_a_record_is_refused_before_any_session_opens() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = a_stored_write(&ctx, 0x25, 0, 6, 4, 16).await?;
+            refused_before_any_session(&ctx, &plan, "not a frame of that table").await?;
+            assert_eq!(
+                approval_is_back(&ctx, &plan),
+                profile == Profile::Prod,
+                "{profile:?}"
+            );
         }
         Ok(())
     }
@@ -2930,6 +3020,19 @@ mod apply_outcome_tests {
                     scope: frames(vec![at(0x25, 500, 1)]),
                 },
                 "record",
+            ),
+            (
+                "a write that crosses a record boundary",
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: frames(vec![WriteTarget {
+                        table: 0x25,
+                        record: 0,
+                        word: 6,
+                        words: 4,
+                    }]),
+                },
+                "not a frame of that table",
             ),
             (
                 "no frame at all",

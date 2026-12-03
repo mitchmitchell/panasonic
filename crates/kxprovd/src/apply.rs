@@ -12,6 +12,7 @@ use crate::write_log::{JobWriteLog, WriteEvent, WriteLogError, WriteTarget};
 use kxprov_api::Profile;
 use kxtd1232::frame::Access;
 use kxtd1232::plan::ChunkWrite;
+use kxtd1232::tables;
 use kxtd1232::Client;
 use thiserror::Error;
 
@@ -35,6 +36,8 @@ pub enum ApplyError {
     Transport(String),
     #[error("write log")]
     WriteLog(#[from] WriteLogError),
+    #[error("not allowed")]
+    NotAllowed(#[from] kxtd1232::error::NotAllowed),
     #[error("{}; the frames it wrote were not all put back", failure.report())]
     NotRolledBack {
         failure: Box<ApplyError>,
@@ -77,6 +80,7 @@ impl ApplyError {
             Self::Plan(e) => format!("{self}: {e}"),
             Self::Backup(e) => format!("{self}: {e}"),
             Self::WriteLog(e) => format!("{self}: {e}"),
+            Self::NotAllowed(e) => format!("{self}: {e}"),
             Self::NoBackup
             | Self::ReadBackMismatch(..)
             | Self::NotSim
@@ -315,6 +319,7 @@ fn ready_to_write(
                 new: w.new.clone(),
             };
             let target = WriteTarget::try_from(&write)?;
+            tables::check_writable_frame(target.table, target.record, target.word, target.words)?;
             Ok::<_, ApplyError>((write, target))
         })
         .collect::<Result<Vec<_>, ApplyError>>()?;
