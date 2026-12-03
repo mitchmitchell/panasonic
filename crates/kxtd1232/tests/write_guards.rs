@@ -89,3 +89,31 @@ fn test_read_path_never_encodes_the_full_upload_end_frames() {
     assert!(Cmd::from_byte(0x0A).is_none());
     assert!(Cmd::from_byte(0x10).is_none());
 }
+
+#[test]
+fn a_write_must_be_one_of_the_tables_own_frames() {
+    use kxtd1232::tables::{check_writable, check_writable_frame, spec};
+    let names = spec(0x25).expect("0x25");
+    let (record, word, words) = *names.frames().last().expect("frames");
+    assert_eq!((record, word, words), (490, 0, 80));
+    assert!(check_writable_frame(0x25, record, word, u16::from(words)).is_ok());
+    assert!(
+        check_writable(0x25, 0, 6, 8).is_ok(),
+        "the span check alone lets a mid-record write through"
+    );
+    assert_eq!(
+        check_writable_frame(0x25, 0, 6, 4),
+        Err(NotAllowed::NotATableFrame {
+            table: 0x25,
+            record: 0,
+            word: 6,
+            words: 4,
+        })
+    );
+    let (ext_record, ext_word, ext_words) =
+        *spec(0x01).expect("0x01").frames().first().expect("frame");
+    assert_eq!(
+        check_writable_frame(0x01, ext_record, ext_word, u16::from(ext_words)),
+        Err(NotAllowed::NotEditable(0x01))
+    );
+}

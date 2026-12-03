@@ -222,3 +222,44 @@ pub fn check_writable(table: u8, record: u16, word: u16, len: usize) -> Result<(
     let s = check_writable_table(table)?;
     check_span(s, record, word, len)
 }
+
+/// A write that may go to the unit: the table is writable, and `(record, word, words)`
+/// is one of [`TableSpec::frames`] for that table, so the write starts on a frame
+/// boundary and does not cross a record it does not own.
+///
+/// # Errors
+///
+/// As [`check_writable`], or [`NotAllowed::NotATableFrame`] when the start and length
+/// are not one of the table's frames.
+pub fn check_writable_frame(
+    table: u8,
+    record: u16,
+    word: u16,
+    words: u16,
+) -> Result<(), NotAllowed> {
+    let len = usize::from(words)
+        .checked_mul(2)
+        .ok_or(NotAllowed::NotATableFrame {
+            table,
+            record,
+            word,
+            words,
+        })?;
+    check_writable(table, record, word, len)?;
+    let s = spec(table).ok_or(NotAllowed::UnknownTable(table))?;
+    let nwords = u8::try_from(words).map_err(|_| NotAllowed::NotATableFrame {
+        table,
+        record,
+        word,
+        words,
+    })?;
+    if !s.frames().contains(&(record, word, nwords)) {
+        return Err(NotAllowed::NotATableFrame {
+            table,
+            record,
+            word,
+            words,
+        });
+    }
+    Ok(())
+}

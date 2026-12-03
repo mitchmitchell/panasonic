@@ -63,6 +63,13 @@ pub enum NotAllowed {
     },
     /// Byte span runs past the end of the table image.
     SpanOutOfRange { table: u8, end: usize, size: usize },
+    /// The start and length are not one of the table's own write frames.
+    NotATableFrame {
+        table: u8,
+        record: u16,
+        word: u16,
+        words: u16,
+    },
 }
 
 impl fmt::Display for NotAllowed {
@@ -89,6 +96,15 @@ impl fmt::Display for NotAllowed {
             Self::SpanOutOfRange { table, end, size } => write!(
                 f,
                 "span ends at byte {end}, past table {table:#04x} size {size}"
+            ),
+            Self::NotATableFrame {
+                table,
+                record,
+                word,
+                words,
+            } => write!(
+                f,
+                "the write at table {table:#04x}, record {record}, word {word}, {words} words is not a frame of that table"
             ),
         }
     }
