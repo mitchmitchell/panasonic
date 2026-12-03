@@ -229,6 +229,28 @@ mod tests {
     }
 
     #[test]
+    fn an_old_apply_start_without_backup_sha256_still_loads() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("journal.jsonl"),
+            r#"{"kind":"apply_start","job_id":"job-7","plan_id":"plan","diff_hash":"hash","backup_id":"backup"}
+"#,
+        )?;
+        let loaded = Journal::new(dir.path()).load()?;
+        assert_eq!(
+            loaded,
+            [JournalEntry::ApplyStart {
+                job_id: "job-7".into(),
+                plan_id: "plan".into(),
+                diff_hash: "hash".into(),
+                backup_id: "backup".into(),
+                backup_sha256: String::new(),
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn an_apply_that_was_cut_short_locks_the_store_it_is_given() -> TestResult {
         let dir = tempfile::tempdir()?;
         let journal = Journal::new(dir.path());
