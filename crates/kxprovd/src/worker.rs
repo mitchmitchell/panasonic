@@ -682,11 +682,11 @@ fn apply_job(
         )),
         Err(ApplyFailure::RolledBack(failed)) => {
             let rolled_back = journal_apply_abort(ctx, job_id)
-                .unwrap_or_else(|| Refusal::because("apply", failed.to_string()));
+                .unwrap_or_else(|| Refusal::because("apply", failed.report()));
             Ok(logged_end(&log, ApplyEnd::RolledBack, rolled_back).into())
         }
         Err(ApplyFailure::MayHaveSent(failed)) => {
-            if lock_on_apply_failure(&ctx.locked, &failed.to_string(), job_id).is_err() {
+            if lock_on_apply_failure(&ctx.locked, &failed.report(), job_id).is_err() {
                 return Ok(logged_end(
                     &log,
                     ApplyEnd::MayHaveSent,
@@ -695,7 +695,7 @@ fn apply_job(
                 .into());
             }
             let may_have_sent = journal_apply_abort(ctx, job_id)
-                .unwrap_or_else(|| Refusal::because("apply", failed.to_string()));
+                .unwrap_or_else(|| Refusal::because("apply", failed.report()));
             Ok(logged_end(&log, ApplyEnd::MayHaveSent, may_have_sent).into())
         }
     }

@@ -61,6 +61,32 @@ pub enum RollbackError {
     WriteBack(WriteBackError),
 }
 
+impl ApplyError {
+    /// What an operator is shown: this failure, and, when the frames were not put back,
+    /// the rollback cause after it, once.
+    pub fn report(&self) -> String {
+        match self {
+            Self::NotRolledBack { failure, rollback } => {
+                format!(
+                    "{failure}; the frames it wrote were not all put back: {}",
+                    rollback.report()
+                )
+            }
+            other => other.to_string(),
+        }
+    }
+}
+
+impl RollbackError {
+    fn report(&self) -> String {
+        match self {
+            Self::Frame(e) => format!("a frame to put back could not be built: {e}"),
+            Self::SignOn(e) => format!("sign-on failed: {e}"),
+            other => other.to_string(),
+        }
+    }
+}
+
 /// How an apply failed, by whether anything that could change the unit was sent. LOCKED
 /// means the unit's state is not known, so only [`ApplyFailure::MayHaveSent`] locks.
 #[derive(Debug, Error)]
@@ -353,6 +379,18 @@ mod tests {
         );
         let walked = format!("{failed}: {}", failed.source().expect("source"));
         assert_eq!(walked.matches("transport: no line").count(), 1, "{walked}");
+        assert!(
+            !failed.to_string().contains("transport: no line"),
+            "{}",
+            failed.to_string()
+        );
+        let reported = failed.report();
+        assert_eq!(
+            reported.matches("transport: no line").count(),
+            1,
+            "{reported}"
+        );
+        assert!(reported.contains("read-back mismatch"), "{reported}");
     }
 
     #[test]
