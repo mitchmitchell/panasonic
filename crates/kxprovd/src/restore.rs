@@ -8,7 +8,7 @@
 //! is the writes of named applies, be the B0 each of them recorded, compared by the full
 //! sha256.
 
-use crate::backup::{BackupError, BackupStore};
+use crate::backup::{BackupStore, VerifiedBackup};
 use crate::write_back::Frame;
 use crate::write_log::{
     compare_with_b0, Comparison, JobWriteLog, NotComparable, RestorePoint, WriteEvent, WriteLog,
@@ -47,6 +47,7 @@ pub struct RestoreDone {
 
 /// Why a restore was refused. None of them is raised after a line was opened.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum RestoreRefused {
     #[error("nothing to restore: no frame is named")]
     NoFrames,
@@ -68,6 +69,24 @@ pub enum RestoreRefused {
     },
     #[error("the backup is refused: {0}")]
     Backup(String),
+    #[error("a frame of table {table:#x} is refused: the table is not in the table spec")]
+    UnknownTable { table: u8 },
+    #[error("the backup's image holds no table {table:#x}")]
+    ImageLacksTable { table: u8 },
+    #[error(
+        "the frame at table {table:#x}, record {record}, word {word} lies past the end of the \
+         backup's table"
+    )]
+    FramePastTable { table: u8, record: u16, word: u16 },
+    #[error("the frame at table {table:#x}, record {record}, word {word} cannot be framed: {why}")]
+    Unframeable {
+        table: u8,
+        record: u16,
+        word: u16,
+        why: String,
+    },
+    #[error("the named backup's sha256 is not a full hash")]
+    BackupHashNotFull,
     #[error("the backup was taken under another profile or on another line than this one")]
     BackupOfAnotherWrite,
     #[error("write log: {0}")]
@@ -94,9 +113,12 @@ pub fn plan_restore(
     profile: Profile,
     line: BackupLine,
 ) -> Result<Planned, RestoreRefused> {
+    let verified = backups
+        .verified(&request.backup_id)
+        .map_err(|e| RestoreRefused::Backup(e.to_string()))?;
     let targets = match &request.scope {
         RestoreScope::Frames(targets) => targets.clone(),
-        RestoreScope::Applies(ids) => frames_of_applies(request, log, ids, backups)?,
+        RestoreScope::Applies(ids) => frames_of_applies(request, log, ids, &verified)?,
     };
     let mut distinct: Vec<WriteTarget> = Vec::new();
     for target in targets {
@@ -121,28 +143,36 @@ pub fn plan_restore(
             why: e.to_string(),
         })?;
     }
-    let verified = backups
-        .verified(&request.backup_id)
-        .map_err(|e: BackupError| RestoreRefused::Backup(e.to_string()))?;
     if verified.meta.taken_on() != line || backups.taken_under(&verified.meta) != profile {
         return Err(RestoreRefused::BackupOfAnotherWrite);
     }
     let frames = distinct
         .iter()
         .map(|target| {
-            let refused = |why: &str| RestoreRefused::Backup(why.to_string());
-            let spec = tables::spec(target.table).ok_or_else(|| refused("an unknown table"))?;
+            let (table_no, record, word) = (target.table, target.record, target.word);
+            let spec =
+                tables::spec(table_no).ok_or(RestoreRefused::UnknownTable { table: table_no })?;
             let table = verified
                 .tables
-                .get(&target.table)
-                .ok_or_else(|| refused("its image lacks a table"))?;
+                .get(&table_no)
+                .ok_or(RestoreRefused::ImageLacksTable { table: table_no })?;
             let start = usize::from(target.record) * usize::from(spec.record_bytes)
                 + 2 * usize::from(target.word);
             let bytes = table
                 .get(start..start + usize::from(target.words) * 2)
-                .ok_or_else(|| refused("a frame lies past the end of its table"))?;
-            Frame::new(target.table, target.record, target.word, bytes.to_vec())
-                .map_err(|e| RestoreRefused::WriteLog(e.to_string()))
+                .ok_or(RestoreRefused::FramePastTable {
+                    table: table_no,
+                    record,
+                    word,
+                })?;
+            Frame::new(table_no, record, word, bytes.to_vec()).map_err(|e| {
+                RestoreRefused::Unframeable {
+                    table: table_no,
+                    record,
+                    word,
+                    why: e.to_string(),
+                }
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Planned {
@@ -157,14 +187,11 @@ fn frames_of_applies(
     request: &RestoreRequest,
     log: &WriteLog,
     ids: &[String],
-    backups: &BackupStore,
+    named: &VerifiedBackup,
 ) -> Result<Vec<WriteTarget>, RestoreRefused> {
     let logged = log
         .logged_applies()
         .map_err(|e| RestoreRefused::WriteLog(e.to_string()))?;
-    let named = backups
-        .verified(&request.backup_id)
-        .map_err(|e| RestoreRefused::Backup(e.to_string()))?;
     let mut targets = Vec::new();
     for id in ids {
         let apply = logged
@@ -184,11 +211,7 @@ fn frames_of_applies(
                 })
             }
             Err(NotComparable::NoB0) => return Err(RestoreRefused::NoB0(id.clone())),
-            Err(NotComparable::NoB1) => {
-                return Err(RestoreRefused::Backup(
-                    "its sha256 is not a full hash".to_string(),
-                ))
-            }
+            Err(NotComparable::NoB1) => return Err(RestoreRefused::BackupHashNotFull),
         }
         targets.extend(apply.frames.iter().copied());
     }
@@ -197,6 +220,7 @@ fn frames_of_applies(
 
 /// Why B1 could not be reported against B0.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum B1Refused {
     #[error("{0}")]
     NotComparable(NotComparable),

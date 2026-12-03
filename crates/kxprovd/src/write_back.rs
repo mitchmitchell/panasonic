@@ -84,6 +84,7 @@ impl WriteBackKind {
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum WriteBackError {
     #[error("protocol: {0}")]
     Protocol(#[from] kxtd1232::Error),
@@ -104,7 +105,7 @@ pub struct WriteBackFailed {
     #[source]
     pub error: WriteBackError,
     /// How many frames had their intent logged: the frames that may have been sent, the
-    /// last of them included. None means no frame was sent.
+    /// last of them included. Zero means no frame was sent.
     pub intended: usize,
 }
 

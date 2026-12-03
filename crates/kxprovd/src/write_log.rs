@@ -607,6 +607,7 @@ impl JobWriteLog<'_> {
 
 /// Why two backup hashes cannot be compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum NotComparable {
     #[error("there is no B0: its sha256 is empty or is not 64 lowercase hex digits")]
     NoB0,
