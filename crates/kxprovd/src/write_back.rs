@@ -103,14 +103,9 @@ impl WriteBackError {
     /// `source()`.
     pub fn report(&self) -> String {
         match self {
-            Self::Protocol(e) => format!("protocol: {e}"),
-            Self::WriteLog(e) => format!("write log: {e}"),
-            Self::ReadBackMismatch(table, record, word) => {
-                format!("read-back mismatch at table {table:#x} record {record} word {word}")
-            }
-            Self::NotWrittenBack(table, record, word) => format!(
-                "the write at table {table:#x} record {record} word {word} was not acked and the unit does not hold it"
-            ),
+            Self::Protocol(e) => format!("{self}: {e}"),
+            Self::WriteLog(e) => format!("{self}: {e}"),
+            Self::ReadBackMismatch(..) | Self::NotWrittenBack(..) => self.to_string(),
         }
     }
 }

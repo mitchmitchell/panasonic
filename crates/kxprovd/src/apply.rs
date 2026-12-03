@@ -66,19 +66,6 @@ impl ApplyError {
     /// the rollback cause after it, once.
     pub fn report(&self) -> String {
         match self {
-            Self::Protocol(e) => format!("protocol: {e}"),
-            Self::Plan(e) => format!("plan: {e}"),
-            Self::Backup(e) => format!("backup: {e}"),
-            Self::NoBackup => "no verified backup; header tail unavailable".into(),
-            Self::ReadBackMismatch(table, record, word) => {
-                format!("read-back mismatch at table {table:#x} record {record} word {word}")
-            }
-            Self::NotSim => "simulator-only".into(),
-            Self::GateForAnotherWrite => {
-                "the backup gate was passed for another profile or line than this write's".into()
-            }
-            Self::Transport(e) => format!("transport: {e}"),
-            Self::WriteLog(e) => format!("write log: {e}"),
             Self::NotRolledBack { failure, rollback } => {
                 format!(
                     "{}; the frames it wrote were not all put back: {}",
@@ -86,6 +73,15 @@ impl ApplyError {
                     rollback.report()
                 )
             }
+            Self::Protocol(_)
+            | Self::Plan(_)
+            | Self::Backup(_)
+            | Self::NoBackup
+            | Self::ReadBackMismatch(..)
+            | Self::NotSim
+            | Self::GateForAnotherWrite
+            | Self::Transport(_)
+            | Self::WriteLog(_) => self.to_string(),
         }
     }
 }
