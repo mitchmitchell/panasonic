@@ -4,16 +4,18 @@ use crate::apply::{
 use crate::approval::{ApprovalBook, ConsumedApproval};
 use crate::backup::{image_from_wire, BackupForWrite, BackupMeta, BackupStore, HeaderTail, Taken};
 use crate::config::Config;
-use crate::gates::{prod_write_gate, GateState, ProdWriteGate};
+use crate::gates::{prod_write_gate, restore_write_gate, GateState, ProdWriteGate};
 use crate::journal::{Journal, JournalEntry};
 use crate::locked::LockedStore;
 use crate::mode::write_approval_required;
 use crate::plan_store::{PlanSnapshot, PlanStore};
 use crate::queue::{field_kind_wire, ApplyRequest, JobKind, JobOutcome, JobRequest, JobState};
+use crate::restore::{plan_restore, RestoreDone, RestoreRequest};
 use crate::time::now_ms;
 use crate::tokens::TokenStore;
 use crate::transition::TransitionBlockStore;
 use crate::transport::{open, AnyTransport};
+use crate::write_back::{write_back, WriteBackKind};
 use crate::write_log::{ApplyEnd, JobWriteLog, RestorePoint, WriteEvent, WriteLog};
 use kxprov_api::{BackupInfo, FieldRow, OperationalMode, PlanChangeResult, Profile, TokenId};
 use kxtd1232::frame::Access;
@@ -138,6 +140,7 @@ async fn execute_job_inner(ctx: &WorkerCtx, job_id: &str, kind: JobKind) -> JobO
         JobKind::PlanChange { params, token_id } => run_plan(ctx, job_id, params, token_id).await,
         JobKind::BackupNow { operational_mode } => run_backup(ctx, job_id, operational_mode).await,
         JobKind::ApplyPlan(request) => run_apply_job(ctx, job_id, request).await,
+        JobKind::Restore(request) => run_restore_job(ctx, job_id, &request).await,
     }
 }
 
@@ -361,8 +364,9 @@ struct BackupCommit<'a> {
 
 /// Turns a full read into a saved backup. On any failure nothing is committed and the
 /// temporary file is gone; the error is the job's code and message. Everything that can
-/// fail without the disk (the image and the caller-ID digest) is done before the
-/// temporary file is created, and every failure after that removes it.
+/// fail without the disk (the image, the caller-ID digest and the backups the write log
+/// says are in use, which pruning leaves) is done before the temporary file is created,
+/// and every failure after that removes it.
 fn commit_backup(
     ctx: &WorkerCtx,
     commit: BackupCommit<'_>,
@@ -378,9 +382,13 @@ fn commit_backup(
     let digest = crate::transition::caller_id_wire_digest(wire)
         .map(Some)
         .map_err(|e| ("backup", e.to_string()))?;
+    let in_use = ctx
+        .write_log
+        .backups_in_use(ctx.locked.in_force().locked)
+        .map_err(|e| ("write_log", format!("backups in use not read: {e}")))?;
     crate::atomic_write::create_private(temp, &image.bytes)
         .map_err(|e| ("io", format!("temp backup write failed: {:?}", e.kind())))?;
-    let saved = ctx.backups.save_verified(
+    let saved = ctx.backups.save_verified_keeping(
         &image,
         &ctx.goliath,
         Taken {
@@ -389,6 +397,7 @@ fn commit_backup(
             caller_id_digest: digest,
             profile,
         },
+        &in_use,
     );
     crate::discard::remove_leftover_best_effort(temp);
     saved.map_err(|e| ("backup", e.to_string()))
@@ -482,6 +491,93 @@ async fn run_apply_job(ctx: &WorkerCtx, job_id: &str, request: ApplyRequest) -> 
         Ok(outcome) => outcome,
         Err(NothingSent(refusal)) => give_approval_back(&ctx.approvals, request.approval, refusal),
     }
+}
+
+async fn run_restore_job(ctx: &WorkerCtx, job_id: &str, request: &RestoreRequest) -> JobOutcome {
+    let profile = *ctx.profile.read().await;
+    match restore_job(ctx, job_id, profile, request) {
+        Ok(done) => JobOutcome::Restore(done),
+        Err(refusal) => refusal.into(),
+    }
+}
+
+/// Runs a restore: the frames of `request` are written back from its backup, B0, and read
+/// back. It is the one write that is allowed while the daemon is LOCKED: it has a gate of
+/// its own, which has no `Locked` arm, and it takes only frames of an editable table,
+/// from a backup that counts. Every refusal comes before a line is opened. A restore that
+/// fails once a frame may have been sent locks the daemon, because what the unit holds is
+/// not known. A restore that succeeds does not clear LOCKED: only `kxprov unlock` does,
+/// once a backup B1 taken afterwards has been compared with B0.
+fn restore_job(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    profile: Profile,
+    request: &RestoreRequest,
+) -> Result<RestoreDone, Refusal> {
+    refuse_off_the_simulator(&ctx.config)
+        .map_err(|e| Refusal::because("restore", e.to_string()))?;
+    let live_writes = ctx
+        .gates
+        .try_read()
+        .map(|g| g.config.live_writes_approved)
+        .unwrap_or(false);
+    if let Some(gate) = restore_write_gate(
+        profile,
+        ctx.config.transport == crate::config::TransportKind::Serial,
+        live_writes,
+        ctx.transition.writes_blocked(),
+    ) {
+        let message = match gate {
+            ProdWriteGate::LiveWrites => "live_writes_approved is false",
+            ProdWriteGate::Locked => "daemon is LOCKED",
+            ProdWriteGate::TransitionMismatch => "writes blocked after testing→production mismatch",
+        };
+        return Err(Refusal::because("gate", message));
+    }
+    let line = ctx.config.transport.into();
+    let planned = plan_restore(request, &ctx.write_log, &ctx.backups, profile, line)
+        .map_err(|e| Refusal::because("restore", e.to_string()))?;
+    reconcile_open_applies(ctx).map_err(|NothingSent(refusal)| refusal)?;
+    let log = ctx
+        .write_log
+        .start_apply(job_id, profile, line)
+        .map_err(|e| Refusal::because("write_log", format!("restore not logged: {e}")))?;
+    let pwd = ctx.config.password.clone();
+    let transport =
+        open(&ctx.config, &ctx.port, job_id).map_err(|e| Refusal::because("transport", e))?;
+    let mut client = crate::transport::client(&ctx.config, transport, Access::ReadWrite);
+    crate::transport::login(&mut client, &pwd)
+        .map_err(|e| Refusal::because("restore", e.to_string()))?;
+    let kind = WriteBackKind::Restore {
+        b0_id: planned.b0.backup_id.clone(),
+    };
+    if let Err(failed) = write_back(&mut client, &log, &kind, &planned.frames) {
+        if failed.intended == 0 {
+            return Err(Refusal::because("write_log", failed.to_string()));
+        }
+        let message = failed.to_string();
+        let locked = lock_on_apply_failure(&ctx.locked, &message, job_id);
+        let refusal = Refusal::because(
+            if locked.is_ok() { "restore" } else { "locked" },
+            if locked.is_ok() {
+                message
+            } else {
+                format!("{message}; LOCKED could not be persisted")
+            },
+        );
+        return Err(logged_end(&log, ApplyEnd::MayHaveSent, refusal));
+    }
+    crate::discard::end_kxtd_session_binary(&mut client);
+    if let Err(e) = log.ended(ApplyEnd::Applied, None) {
+        let message = format!("the restore's end was not written to the write log: {e}");
+        crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &message, job_id);
+        return Err(Refusal::because("write_log", message));
+    }
+    Ok(RestoreDone {
+        backup_id: planned.b0.backup_id,
+        apply_id: log.apply_id().to_string(),
+        frames: planned.frames.len(),
+    })
 }
 
 /// Gives back the approval of an apply that sent nothing, so that the same plan does not
@@ -584,6 +680,11 @@ fn apply_job(
             journal_apply_abort(ctx, job_id)
                 .unwrap_or_else(|| Refusal::because("apply", refused.to_string())),
         )),
+        Err(ApplyFailure::RolledBack(failed)) => {
+            let rolled_back = journal_apply_abort(ctx, job_id)
+                .unwrap_or_else(|| Refusal::because("apply", failed.to_string()));
+            Ok(logged_end(&log, ApplyEnd::RolledBack, rolled_back).into())
+        }
         Err(ApplyFailure::MayHaveSent(failed)) => {
             if lock_on_apply_failure(&ctx.locked, &failed.to_string(), job_id).is_err() {
                 return Ok(logged_end(
@@ -605,6 +706,20 @@ fn apply_job(
 /// intent locks the daemon first and refuses this apply; one that did not is closed as
 /// unterminated and this apply goes on. Relies on the single worker task.
 fn close_open_applies(ctx: &WorkerCtx, job_id: &str) -> Result<(), NothingSent> {
+    if reconcile_open_applies(ctx)? {
+        return Err(NothingSent::because(
+            "locked",
+            format!(
+                "daemon is LOCKED: an earlier apply logged a write and no end, before {job_id}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Gives every apply and every restore the write log holds open its end, locking the
+/// daemon first for each that logged a write intent. Says whether it locked.
+fn reconcile_open_applies(ctx: &WorkerCtx) -> Result<bool, NothingSent> {
     let unreconciled =
         |e| NothingSent::because("write_log", format!("open applies not closed: {e}"));
     let open = ctx.write_log.open_applies().map_err(unreconciled)?;
@@ -624,15 +739,7 @@ fn close_open_applies(ctx: &WorkerCtx, job_id: &str) -> Result<(), NothingSent> 
         }
         ctx.write_log.close(apply).map_err(unreconciled)?;
     }
-    if locks {
-        return Err(NothingSent::because(
-            "locked",
-            format!(
-                "daemon is LOCKED: an earlier apply logged a write and no end, before {job_id}"
-            ),
-        ));
-    }
-    Ok(())
+    Ok(locks)
 }
 
 /// Records in the write log that an apply ended as `end`, and gives what the job then
@@ -990,7 +1097,8 @@ mod log_redaction_tests {
 mod apply_outcome_tests {
     use super::prod_gate_tests::test_worker_ctx;
     use super::{
-        give_approval_back, run_apply_job, run_backup, run_plan, JobOutcome, Refusal, WorkerCtx,
+        build_plan, field_kind_wire, field_patch, give_approval_back, run_apply_job, run_backup,
+        run_plan, run_restore_job, Granularity, JobOutcome, Refusal, WorkerCtx,
     };
     use crate::approval::ConsumedApproval;
     use crate::backup::{
@@ -1001,12 +1109,15 @@ mod apply_outcome_tests {
     use crate::journal::JournalEntry;
     use crate::plan_store::{PlanSnapshot, StoredWrite};
     use crate::queue::ApplyRequest;
+    use crate::restore::{report_b1, B1Refused, RestoreRequest, RestoreScope};
     use crate::time::now_ms;
     use crate::write_log::{
-        refused, ApplyEnd, RestorePoint, WriteEvent, WriteTarget, MAX_WRITE_WORDS,
+        refused, ApplyEnd, Comparison, NotComparable, RestorePoint, WriteEvent, WriteTarget,
+        MAX_WRITE_WORDS,
     };
     use kxprov_api::{
         DiffHash, FieldKindWire, OperationalMode, PlanChangeParams, PlanId, Profile, TokenId,
+        DEFAULT_BACKUP_KEEP,
     };
     use kxtd1232::frame::Cmd;
     use kxtd1232_sim::{synthetic_db, Fault};
@@ -1417,48 +1528,61 @@ mod apply_outcome_tests {
     }
 
     #[tokio::test]
-    async fn an_apply_that_fails_once_a_write_was_sent_locks_on_every_profile() -> TestResult {
-        let faults = [
-            (Fault::SilentWrite, "read-back mismatch"),
-            (Fault::LinkDropMidSend { after_bytes: 1 }, "protocol"),
+    async fn an_apply_whose_rollback_fails_locks_on_every_profile() -> TestResult {
+        let faults: [(&[Fault], &[&str]); 2] = [
+            (
+                &[Fault::NoAckApplied, Fault::SilentWrite],
+                &["read-back mismatch"],
+            ),
+            (
+                &[
+                    Fault::LinkDropMidChunk { partial_len: 1 },
+                    Fault::SilentWrite,
+                ],
+                &["protocol", "read-back mismatch"],
+            ),
         ];
         for profile in EVERY_PROFILE {
-            for (fault, saying) in &faults {
+            for (sequence, sayings) in &faults {
                 let tmp = tempfile::tempdir()?;
                 let ctx = worker_on(&tmp, profile, true).await?;
                 let plan = planned(&ctx).await?;
                 let approval = approved(&ctx, &plan).await?;
-                inject(&ctx, fault.clone())?;
+                for fault in *sequence {
+                    inject(&ctx, fault.clone())?;
+                }
 
                 let outcome = apply(&ctx, &plan, approval).await;
 
-                assert!(
-                    failed_as_an_apply(&outcome, saying),
-                    "{profile:?} {fault:?}: {outcome:?}"
-                );
                 let lock = ctx.locked.in_force();
-                assert!(lock.locked, "{profile:?} {fault:?}");
+                for saying in *sayings {
+                    assert!(
+                        failed_as_an_apply(&outcome, saying),
+                        "{profile:?} {sequence:?}: {outcome:?}"
+                    );
+                    assert!(
+                        lock.reason.contains(saying),
+                        "{profile:?} {sequence:?}: {lock:?}"
+                    );
+                }
+                assert!(lock.locked, "{profile:?} {sequence:?}");
                 assert_eq!(
                     lock.job_id.as_deref(),
                     Some(APPLY_JOB),
-                    "{profile:?} {fault:?}"
+                    "{profile:?} {sequence:?}"
                 );
-                assert!(
-                    lock.reason.contains(saying),
-                    "{profile:?} {fault:?}: {lock:?}"
-                );
-                assert!(closed_in_the_journal(&ctx)?, "{profile:?} {fault:?}");
+                assert!(closed_in_the_journal(&ctx)?, "{profile:?} {sequence:?}");
                 assert!(
                     !approval_is_back(&ctx, &plan),
-                    "{profile:?} {fault:?}: an apply that may have written keeps its approval \
-                     spent"
+                    "{profile:?} {sequence:?}: an apply that may have written keeps its \
+                     approval spent"
                 );
                 ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
                 assert_eq!(
                     ctx.locked.in_force(),
                     lock,
-                    "{profile:?} {fault:?}: the apply is closed in the journal, and a restart \
-                     keeps the lock as the failure set it"
+                    "{profile:?} {sequence:?}: the apply is closed in the journal, and a \
+                     restart keeps the lock as the failure set it"
                 );
             }
         }
@@ -1914,13 +2038,56 @@ mod apply_outcome_tests {
     }
 
     #[tokio::test]
-    async fn an_apply_that_failed_after_a_frame_is_logged_as_such_and_locks() -> TestResult {
+    async fn an_apply_that_failed_after_a_frame_is_rolled_back_and_logged_as_such() -> TestResult {
         for profile in EVERY_PROFILE {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
             let approval = approved(&ctx, &plan).await?;
             let first = *targets_of(&ctx, &plan)?.first().ok_or("no write")?;
+            let b0_id = ctx.backups.list()?.first().map(|meta| meta.id.clone());
+            inject(&ctx, Fault::SilentWrite)?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "read-back mismatch"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(!ctx.locked.in_force().locked, "{profile:?}");
+            let logged = logged_for_the_apply(&ctx)?;
+            assert_eq!(
+                logged.get(1..),
+                Some(
+                    &[
+                        WriteEvent::WriteIntent { target: first },
+                        WriteEvent::RollbackIntent {
+                            target: first,
+                            b0_id: b0_id.clone()
+                        },
+                        WriteEvent::RollbackVerified {
+                            target: first,
+                            b0_id
+                        },
+                        ended(ApplyEnd::RolledBack, Some("apply")),
+                    ][..]
+                ),
+                "{profile:?}: {logged:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_whose_rollback_fails_is_logged_as_having_sent_and_locks() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            let first = *targets_of(&ctx, &plan)?.first().ok_or("no write")?;
+            let b0_id = ctx.backups.list()?.first().map(|meta| meta.id.clone());
+            inject(&ctx, Fault::NoAckApplied)?;
             inject(&ctx, Fault::SilentWrite)?;
 
             let outcome = apply(&ctx, &plan, approval).await;
@@ -1936,6 +2103,10 @@ mod apply_outcome_tests {
                 Some(
                     &[
                         WriteEvent::WriteIntent { target: first },
+                        WriteEvent::RollbackIntent {
+                            target: first,
+                            b0_id
+                        },
                         ended(ApplyEnd::MayHaveSent, Some("apply")),
                     ][..]
                 ),
@@ -2072,7 +2243,13 @@ mod apply_outcome_tests {
                 WriteEvent::ApplyOutcome { end, .. } => {
                     ends.push((entry.owner.apply_id.clone(), *end));
                 }
-                WriteEvent::WriteIntent { .. } | WriteEvent::WriteVerified { .. } => {}
+                WriteEvent::WriteIntent { .. }
+                | WriteEvent::WriteVerified { .. }
+                | WriteEvent::RestoreIntent { .. }
+                | WriteEvent::RestoreVerified { .. }
+                | WriteEvent::RollbackIntent { .. }
+                | WriteEvent::RollbackVerified { .. }
+                | WriteEvent::B1Digest { .. } => {}
             }
         }
         assert_eq!(intents.len(), 2);
@@ -2236,6 +2413,998 @@ mod apply_outcome_tests {
                 assert!(left_unlocked(&ctx)?, "{profile:?} {saying}");
             }
         }
+        Ok(())
+    }
+
+    fn unit_table(ctx: &WorkerCtx, table: u8) -> Result<Vec<u8>, TestError> {
+        let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+        let simulator = simulator
+            .lock()
+            .map_err(|_| "the simulator's lock is poisoned")?;
+        Ok(simulator.db.get(&table).cloned().ok_or("no such table")?)
+    }
+
+    /// How many write frames reached `record` of table 0x25.
+    fn writes_to_record(ctx: &WorkerCtx, record: u16) -> Result<usize, TestError> {
+        let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+        let simulator = simulator
+            .lock()
+            .map_err(|_| "the simulator's lock is poisoned")?;
+        Ok(simulator
+            .writes
+            .iter()
+            .filter(|(table, first, _, _)| *table == 0x25 && *first == record)
+            .count())
+    }
+
+    /// A stored plan of two writes, in two frames of table 0x25, made from the unit as it
+    /// is.
+    async fn a_plan_of_two_frames(ctx: &WorkerCtx) -> Result<Plan, TestError> {
+        let kind = field_kind_wire(FieldKindWire::CidName);
+        let base = unit_table(ctx, kind.table())?;
+        let patches = [
+            field_patch(kind, 2, "FIRST")?,
+            field_patch(kind, 40, "SECOND")?,
+        ];
+        let plan = build_plan(kind.table(), &base, &patches, Granularity::Chunk)?;
+        assert_eq!(plan.writes.len(), 2, "the two changes are in two frames");
+        let profile = *ctx.profile.read().await;
+        let rec = ctx
+            .plans
+            .put(profile, &writer(), &PlanSnapshot::from(&plan), now_ms())?;
+        Ok((rec.id, rec.diff_hash))
+    }
+
+    /// Queues `fault` for the frame that arrives `frames` binary frames from now.
+    fn inject_at(ctx: &WorkerCtx, frames: usize, fault: Fault) -> TestResult {
+        let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+        simulator
+            .lock()
+            .map_err(|_| "the simulator's lock is poisoned")?
+            .inject_after(frames, fault);
+        Ok(())
+    }
+
+    /// How many binary frames an apply of a plan of two frames sends before its second
+    /// write, counted from once the plan is approved.
+    async fn frames_before_the_second_write(profile: Profile) -> Result<usize, TestError> {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, profile, true).await?;
+        let plan = a_plan_of_two_frames(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let before = commands_received(&ctx)?.len();
+        let outcome = apply(&ctx, &plan, approval).await;
+        assert!(
+            matches!(outcome, JobOutcome::ApplyPlan { .. }),
+            "{profile:?}: {outcome:?}"
+        );
+        let write = Cmd::Write.byte();
+        let at = commands_received(&ctx)?
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| **command == write)
+            .nth(1)
+            .map(|(at, _)| at)
+            .ok_or("no second write")?;
+        Ok(at - before)
+    }
+
+    /// What the write log holds for the apply job after its intent.
+    fn logged_after_the_intent(ctx: &WorkerCtx) -> Result<Vec<WriteEvent>, TestError> {
+        Ok(logged_for_the_apply(ctx)?.into_iter().skip(1).collect())
+    }
+
+    #[tokio::test]
+    async fn a_failure_on_the_second_frame_puts_both_frames_back_and_does_not_lock() -> TestResult {
+        let faults = [Fault::Nak, Fault::NoAckDropped, Fault::SilentWrite];
+        for profile in EVERY_PROFILE {
+            let offset = frames_before_the_second_write(profile).await?;
+            for fault in &faults {
+                let tmp = tempfile::tempdir()?;
+                let ctx = worker_on(&tmp, profile, true).await?;
+                let plan = a_plan_of_two_frames(&ctx).await?;
+                let approval = approved(&ctx, &plan).await?;
+                let base = unit_table(&ctx, 0x25)?;
+                let [first, second] = <[WriteTarget; 2]>::try_from(targets_of(&ctx, &plan)?)
+                    .map_err(|_| "not two targets")?;
+                let b0_id = ctx.backups.list()?.first().map(|meta| meta.id.clone());
+                inject_at(&ctx, offset, fault.clone())?;
+
+                let outcome = apply(&ctx, &plan, approval).await;
+
+                assert!(
+                    matches!(&outcome, JobOutcome::Err { code, .. } if code == "apply"),
+                    "{profile:?} {fault:?}: {outcome:?}"
+                );
+                assert_eq!(
+                    unit_table(&ctx, 0x25)?,
+                    base,
+                    "{profile:?} {fault:?}: the unit is as the plan's base had it"
+                );
+                assert!(!ctx.locked.in_force().locked, "{profile:?} {fault:?}");
+                let back = |target| (target, b0_id.clone());
+                let (rb2, rb1) = (back(second), back(first));
+                assert_eq!(
+                    logged_after_the_intent(&ctx)?,
+                    [
+                        WriteEvent::WriteIntent { target: first },
+                        WriteEvent::WriteVerified { target: first },
+                        WriteEvent::WriteIntent { target: second },
+                        WriteEvent::RollbackIntent {
+                            target: rb2.0,
+                            b0_id: rb2.1.clone()
+                        },
+                        WriteEvent::RollbackVerified {
+                            target: rb2.0,
+                            b0_id: rb2.1
+                        },
+                        WriteEvent::RollbackIntent {
+                            target: rb1.0,
+                            b0_id: rb1.1.clone()
+                        },
+                        WriteEvent::RollbackVerified {
+                            target: rb1.0,
+                            b0_id: rb1.1
+                        },
+                        ended(ApplyEnd::RolledBack, Some("apply")),
+                    ],
+                    "{profile:?} {fault:?}"
+                );
+                assert!(closed_in_the_journal(&ctx)?, "{profile:?} {fault:?}");
+                assert!(
+                    !approval_is_back(&ctx, &plan),
+                    "{profile:?} {fault:?}: frames were sent, so the approval stays spent"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failure_inside_the_rollback_locks_and_leaves_the_first_frame_written() -> TestResult
+    {
+        for profile in EVERY_PROFILE {
+            let offset = frames_before_the_second_write(profile).await?;
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = a_plan_of_two_frames(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            let base = unit_table(&ctx, 0x25)?;
+            let [first, second] = <[WriteTarget; 2]>::try_from(targets_of(&ctx, &plan)?)
+                .map_err(|_| "not two targets")?;
+            let b0_id = ctx.backups.list()?.first().map(|meta| meta.id.clone());
+            for _ in 0..3 {
+                inject_at(&ctx, offset, Fault::SilentWrite)?;
+            }
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "read-back mismatch"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(ctx.locked.in_force().locked, "{profile:?}");
+            assert_ne!(
+                unit_table(&ctx, 0x25)?,
+                base,
+                "{profile:?}: the first frame is still written"
+            );
+            let tail = logged_after_the_intent(&ctx)?;
+            assert_eq!(
+                tail.get(tail.len() - 4..),
+                Some(
+                    &[
+                        WriteEvent::RollbackIntent {
+                            target: second,
+                            b0_id: b0_id.clone()
+                        },
+                        WriteEvent::RollbackVerified {
+                            target: second,
+                            b0_id: b0_id.clone()
+                        },
+                        WriteEvent::RollbackIntent {
+                            target: first,
+                            b0_id
+                        },
+                        ended(ApplyEnd::MayHaveSent, Some("apply")),
+                    ][..]
+                ),
+                "{profile:?}: {tail:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rollback_that_cannot_be_logged_sends_no_frame_and_locks() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let offset = frames_before_the_second_write(profile).await?;
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = a_plan_of_two_frames(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            let base = unit_table(&ctx, 0x25)?;
+            inject_at(&ctx, offset, Fault::SilentWrite)?;
+            let apply_intent_first_write_second_write_intent = 4;
+            let refused_appends = refused::refuse_appends_after(
+                ctx.write_log.path(),
+                apply_intent_first_write_second_write_intent,
+            );
+
+            let outcome = apply(&ctx, &plan, approval).await;
+            drop(refused_appends);
+
+            assert!(
+                failed_as_an_apply(&outcome, "write log"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(ctx.locked.in_force().locked, "{profile:?}");
+            assert_eq!(
+                write_frames_received(&ctx)?,
+                2,
+                "{profile:?}: no rollback frame"
+            );
+            assert_ne!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
+            assert!(
+                logged_after_the_intent(&ctx)?
+                    .iter()
+                    .all(|e| !matches!(e, WriteEvent::RollbackIntent { .. })),
+                "{profile:?}: no rollback intent was logged"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rollback_write_that_goes_unacked_is_read_and_compared_and_not_sent_again(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let offset = frames_before_the_second_write(profile).await?;
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = a_plan_of_two_frames(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            let base = unit_table(&ctx, 0x25)?;
+            let [_, second] = <[WriteTarget; 2]>::try_from(targets_of(&ctx, &plan)?)
+                .map_err(|_| "not two targets")?;
+            inject_at(&ctx, offset, Fault::SilentWrite)?;
+            inject_at(&ctx, offset, Fault::NoAckApplied)?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                matches!(&outcome, JobOutcome::Err { code, .. } if code == "apply"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(!ctx.locked.in_force().locked, "{profile:?}");
+            assert_eq!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
+            assert_eq!(
+                writes_to_record(&ctx, second.record)?,
+                2,
+                "{profile:?}: the apply's write and one rollback write, never a third"
+            );
+            assert_eq!(write_frames_received(&ctx)?, 4, "{profile:?}");
+        }
+        Ok(())
+    }
+
+    const RESTORE_JOB: &str = "job-restore";
+
+    /// A worker on `profile` whose unit a test has written to: B0 was taken, then a plan
+    /// was applied. Gives the worker, B0's id, the unit as B0 had it and the plan.
+    async fn written_by_a_test(
+        tmp: &tempfile::TempDir,
+        profile: Profile,
+    ) -> Result<(WorkerCtx, String, Vec<u8>, Plan), TestError> {
+        let ctx = worker_on(tmp, profile, true).await?;
+        let b0 = ctx.backups.list()?.first().map(|meta| meta.id.clone());
+        let b0 = b0.ok_or("no B0")?;
+        let base = unit_table(&ctx, 0x25)?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let outcome = apply(&ctx, &plan, approval).await;
+        assert!(
+            matches!(outcome, JobOutcome::ApplyPlan { .. }),
+            "{profile:?}: {outcome:?}"
+        );
+        assert_ne!(unit_table(&ctx, 0x25)?, base, "{profile:?}: the test wrote");
+        Ok((ctx, b0, base, plan))
+    }
+
+    async fn restore(ctx: &WorkerCtx, request: RestoreRequest) -> JobOutcome {
+        run_restore_job(ctx, RESTORE_JOB, &request).await
+    }
+
+    fn logged_for_the_restore(ctx: &WorkerCtx) -> Result<Vec<WriteEvent>, TestError> {
+        Ok(ctx
+            .write_log
+            .load()?
+            .into_iter()
+            .filter(|entry| entry.owner.job_id == RESTORE_JOB)
+            .map(|entry| entry.event)
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn a_frame_a_test_wrote_is_restored_from_b0_and_b1_then_equals_b0() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let (ctx, b0_id, base, plan) = written_by_a_test(&tmp, profile).await?;
+            let b0 = ctx.backups.verified(&b0_id)?.meta;
+            let b0_point = RestorePoint::of(&b0, profile);
+            let targets = targets_of(&ctx, &plan)?;
+            let [target] =
+                <[WriteTarget; 1]>::try_from(targets.clone()).map_err(|_| "not one target")?;
+            let b1_job = ctx
+                .write_log
+                .start_apply("job-b1", profile, BackupLine::Simulator)?;
+            let b1_before =
+                match run_backup(&ctx, "job-b1-before", OperationalMode::Production).await {
+                    JobOutcome::BackupNow(done) => done.backup.id,
+                    other => return Err(format!("no backup: {other:?}").into()),
+                };
+            assert_eq!(
+                report_b1(&ctx.backups, &b1_job, &b0_point, &b1_before)?,
+                Comparison::Different,
+                "{profile:?}: the unit is not yet as B0 had it"
+            );
+
+            let outcome = restore(
+                &ctx,
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: RestoreScope::Frames(targets),
+                },
+            )
+            .await;
+
+            let JobOutcome::Restore(done) = outcome else {
+                return Err(format!("{profile:?}: not restored: {outcome:?}").into());
+            };
+            assert_eq!((done.backup_id.as_str(), done.frames), (b0_id.as_str(), 1));
+            assert_eq!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
+            let b1 = match run_backup(&ctx, "job-b1-after", OperationalMode::Production).await {
+                JobOutcome::BackupNow(done) => done.backup.id,
+                other => return Err(format!("no backup: {other:?}").into()),
+            };
+            assert_eq!(
+                report_b1(&ctx.backups, &b1_job, &b0_point, &b1)?,
+                Comparison::Equal,
+                "{profile:?}: B1 equals B0 once the unit is back"
+            );
+            assert_eq!(
+                logged_for_the_restore(&ctx)?,
+                [
+                    WriteEvent::RestoreIntent {
+                        target,
+                        b0_id: b0_id.clone()
+                    },
+                    WriteEvent::RestoreVerified {
+                        target,
+                        b0_id: b0_id.clone()
+                    },
+                    ended(ApplyEnd::Applied, None),
+                ],
+                "{profile:?}"
+            );
+            let digests: Vec<bool> = ctx
+                .write_log
+                .load()?
+                .into_iter()
+                .filter_map(|entry| match entry.event {
+                    WriteEvent::B1Digest { equal, .. } => Some(equal),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(digests, [false, true], "{profile:?}");
+            assert!(ctx.write_log.open_applies()?.is_empty(), "{profile:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_writes_of_a_named_apply_are_restored_from_the_b0_it_recorded() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, base, _plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let apply_id = ctx
+            .write_log
+            .logged_applies()?
+            .last()
+            .map(|apply| apply.owner.apply_id.clone())
+            .ok_or("no apply")?;
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Applies(vec![apply_id]),
+            },
+        )
+        .await;
+
+        assert!(matches!(outcome, JobOutcome::Restore(_)), "{outcome:?}");
+        assert_eq!(unit_table(&ctx, 0x25)?, base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_is_the_one_write_a_locked_daemon_makes_and_it_leaves_the_lock() -> TestResult
+    {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let (ctx, b0_id, base, plan) = written_by_a_test(&tmp, profile).await?;
+            ctx.locked
+                .set_locked("a test failed", Some("job-x"), now_ms())?;
+            let next = planned(&ctx).await?;
+            let approval = approved(&ctx, &next).await?;
+            let refused = apply(&ctx, &next, approval).await;
+            assert!(
+                matches!(&refused, JobOutcome::Err { code, .. } if code == "locked"),
+                "{profile:?}: an ordinary apply is refused while LOCKED: {refused:?}"
+            );
+
+            let outcome = restore(
+                &ctx,
+                RestoreRequest {
+                    backup_id: b0_id,
+                    scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(outcome, JobOutcome::Restore(_)),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
+            let lock = ctx.locked.in_force();
+            assert!(
+                lock.locked && lock.reason == "a test failed",
+                "{profile:?}: a restore does not clear LOCKED: {lock:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_still_meets_every_other_write_gate_while_locked() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        ctx.locked
+            .set_locked("a test failed", Some("job-x"), now_ms())?;
+        ctx.gates.write().await.config.live_writes_approved = false;
+        let before = commands_received(&ctx)?.len();
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, .. } if code == "gate"),
+            "{outcome:?}"
+        );
+        assert_eq!(commands_received(&ctx)?.len(), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_refuses_what_it_may_not_write_before_any_command_reaches_the_unit(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let [target] =
+            <[WriteTarget; 1]>::try_from(targets_of(&ctx, &plan)?).map_err(|_| "not one target")?;
+        let at = |table, record, words| WriteTarget {
+            table,
+            record,
+            word: 0,
+            words,
+        };
+        let frames = |targets: Vec<WriteTarget>| RestoreScope::Frames(targets);
+        let cases: Vec<(&str, RestoreRequest, &str)> = vec![
+            (
+                "a table that is not editable",
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: frames(vec![at(0x05, 0, 1)]),
+                },
+                "table 0x05",
+            ),
+            (
+                "a frame in a table that is editable among others that are not",
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: frames(vec![target, at(0x10, 0, 1)]),
+                },
+                "table 0x10",
+            ),
+            (
+                "a record out of range",
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: frames(vec![at(0x25, 500, 1)]),
+                },
+                "record",
+            ),
+            (
+                "no frame at all",
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: frames(vec![]),
+                },
+                "nothing to restore",
+            ),
+            (
+                "a frame of no words",
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: frames(vec![at(0x25, 2, 0)]),
+                },
+                "0 words cannot be framed",
+            ),
+            (
+                "a frame of more words than a write holds",
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: frames(vec![at(0x25, 2, MAX_WRITE_WORDS + 1)]),
+                },
+                "more words than a write frame holds",
+            ),
+            (
+                "a backup that is not here",
+                RestoreRequest {
+                    backup_id: "0123456789abcdef".into(),
+                    scope: frames(vec![target]),
+                },
+                "no backup that counts",
+            ),
+            (
+                "a backup that is not an id",
+                RestoreRequest {
+                    backup_id: "../../etc/passwd".into(),
+                    scope: frames(vec![target]),
+                },
+                "no backup that counts",
+            ),
+            (
+                "an apply that is not in the log",
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: RestoreScope::Applies(vec!["0".repeat(32)]),
+                },
+                "no apply in the write log",
+            ),
+        ];
+        for (label, request, saying) in cases {
+            let commands = commands_received(&ctx)?.len();
+            let logged = ctx.write_log.load()?.len();
+            let unit = unit_table(&ctx, 0x25)?;
+
+            let outcome = restore(&ctx, request).await;
+
+            assert!(
+                matches!(&outcome, JobOutcome::Err { code, message }
+                    if code == "restore" && message.contains(saying)),
+                "{label}: {outcome:?}"
+            );
+            assert_eq!(commands_received(&ctx)?.len(), commands, "{label}");
+            assert_eq!(ctx.write_log.load()?.len(), logged, "{label}");
+            assert_eq!(unit_table(&ctx, 0x25)?, unit, "{label}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_backup_whose_image_is_not_the_one_that_was_saved_is_not_restored_from() -> TestResult
+    {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let image = ctx.backups.verified(&b0_id)?.meta.path;
+        let mut bytes = std::fs::read(&image)?;
+        let at = bytes.len() / 2;
+        bytes[at] ^= 0xFF;
+        std::fs::write(&image, bytes)?;
+        let before = commands_received(&ctx)?.len();
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, message }
+                if code == "restore" && message.contains("no backup that counts")),
+            "{outcome:?}"
+        );
+        assert_eq!(commands_received(&ctx)?.len(), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_backup_of_another_profile_is_not_restored_from() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, _b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let other = a_newer_backup(
+            &ctx,
+            &image_from_wire(&synthetic_db(), Some(&NOT_THE_SIMULATORS_OWN))?,
+            BackupLine::Simulator,
+            Profile::Test,
+        )?;
+        let before = commands_received(&ctx)?.len();
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: other.id,
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, message }
+                if code == "restore" && message.contains("another profile")),
+            "{outcome:?}"
+        );
+        assert_eq!(commands_received(&ctx)?.len(), before);
+        Ok(())
+    }
+
+    /// An apply the write log holds whose B0 is `b0`, with one write intent for `target`.
+    fn an_apply_logged_with(
+        ctx: &WorkerCtx,
+        b0: Option<RestorePoint>,
+        target: WriteTarget,
+    ) -> Result<String, TestError> {
+        let apply =
+            ctx.write_log
+                .start_apply("job-logged", Profile::Prod, BackupLine::Simulator)?;
+        apply.record(WriteEvent::ApplyIntent {
+            plan_id: "p".into(),
+            diff_hash: "d".into(),
+            b0,
+        })?;
+        apply.record(WriteEvent::WriteIntent { target })?;
+        apply.ended(ApplyEnd::Applied, None)?;
+        Ok(apply.apply_id().to_string())
+    }
+
+    #[tokio::test]
+    async fn an_apply_with_no_b0_or_no_full_hash_for_it_is_not_taken_to_name_a_backup() -> TestResult
+    {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let [target] =
+            <[WriteTarget; 1]>::try_from(targets_of(&ctx, &plan)?).map_err(|_| "not one target")?;
+        let b0 = ctx.backups.verified(&b0_id)?.meta;
+        let recorded = |sha256: String| RestorePoint {
+            backup_id: b0_id.clone(),
+            sha256,
+            profile: Profile::Prod,
+            line: BackupLine::Simulator,
+        };
+        let lowercase_full = b0.sha256.clone();
+        let cases: Vec<(&str, Option<RestorePoint>)> = vec![
+            ("no B0 at all", None),
+            ("an empty hash", Some(recorded(String::new()))),
+            ("the id for the hash", Some(recorded(b0_id.clone()))),
+            (
+                "a hash one digit short",
+                Some(recorded(lowercase_full[..63].to_string())),
+            ),
+            (
+                "a hash in capitals",
+                Some(recorded(lowercase_full.to_uppercase())),
+            ),
+            (
+                "a hash with a digit that is not hex",
+                Some(recorded(format!("{}g", &lowercase_full[..63]))),
+            ),
+        ];
+        for (label, b0) in cases {
+            let apply_id = an_apply_logged_with(&ctx, b0, target)?;
+            let commands = commands_received(&ctx)?.len();
+
+            let outcome = restore(
+                &ctx,
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: RestoreScope::Applies(vec![apply_id]),
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(&outcome, JobOutcome::Err { code, message }
+                    if code == "restore" && message.contains("recorded no B0")),
+                "{label}: {outcome:?}"
+            );
+            assert_eq!(commands_received(&ctx)?.len(), commands, "{label}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_recorded_another_backup_as_b0_is_not_restored_from_the_one_named(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let [target] =
+            <[WriteTarget; 1]>::try_from(targets_of(&ctx, &plan)?).map_err(|_| "not one target")?;
+        let apply_id = ctx
+            .write_log
+            .logged_applies()?
+            .last()
+            .map(|apply| apply.owner.apply_id.clone())
+            .ok_or("no apply")?;
+        let after_the_write = match run_backup(&ctx, "job-after", OperationalMode::Production).await
+        {
+            JobOutcome::BackupNow(done) => done.backup.id,
+            other => return Err(format!("no backup: {other:?}").into()),
+        };
+        assert_ne!(after_the_write, b0_id);
+        let commands = commands_received(&ctx)?.len();
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: after_the_write,
+                scope: RestoreScope::Applies(vec![apply_id]),
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, message }
+                if code == "restore" && message.contains("another backup as B0")),
+            "{outcome:?}"
+        );
+        assert_eq!(commands_received(&ctx)?.len(), commands);
+        let _ = target;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_write_that_goes_unacked_is_read_and_compared_and_not_sent_again(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let (ctx, b0_id, base, plan) = written_by_a_test(&tmp, profile).await?;
+            let [target] = <[WriteTarget; 1]>::try_from(targets_of(&ctx, &plan)?)
+                .map_err(|_| "not one target")?;
+            let before = writes_to_record(&ctx, target.record)?;
+            inject(&ctx, Fault::NoAckApplied)?;
+
+            let outcome = restore(
+                &ctx,
+                RestoreRequest {
+                    backup_id: b0_id,
+                    scope: RestoreScope::Frames(vec![target]),
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(outcome, JobOutcome::Restore(_)),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
+            assert_eq!(
+                writes_to_record(&ctx, target.record)?,
+                before + 1,
+                "{profile:?}: one write frame, read and compared, never resent"
+            );
+            assert!(!ctx.locked.in_force().locked, "{profile:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_fails_once_a_frame_may_have_been_sent_locks() -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let (ctx, b0_id, base, plan) = written_by_a_test(&tmp, profile).await?;
+            let [target] = <[WriteTarget; 1]>::try_from(targets_of(&ctx, &plan)?)
+                .map_err(|_| "not one target")?;
+            inject(&ctx, Fault::SilentWrite)?;
+
+            let outcome = restore(
+                &ctx,
+                RestoreRequest {
+                    backup_id: b0_id.clone(),
+                    scope: RestoreScope::Frames(vec![target]),
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(&outcome, JobOutcome::Err { code, message }
+                    if code == "restore" && message.contains("read-back mismatch")),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_ne!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
+            assert!(ctx.locked.in_force().locked, "{profile:?}");
+            assert_eq!(
+                logged_for_the_restore(&ctx)?,
+                [
+                    WriteEvent::RestoreIntent { target, b0_id },
+                    ended(ApplyEnd::MayHaveSent, Some("restore")),
+                ],
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_whose_first_intent_cannot_be_logged_sends_nothing_and_does_not_lock(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let writes = write_frames_received(&ctx)?;
+        let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), 0);
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+        drop(refused_appends);
+
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, .. } if code == "write_log"),
+            "{outcome:?}"
+        );
+        assert_eq!(write_frames_received(&ctx)?, writes);
+        assert!(!ctx.locked.in_force().locked);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn off_the_simulator_a_restore_is_refused_before_anything_is_logged() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (mut ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let commands = commands_received(&ctx)?.len();
+        let logged = ctx.write_log.load()?.len();
+        ctx.config.transport = TransportKind::Serial;
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, message }
+                if code == "restore" && message.contains("simulator-only")),
+            "{outcome:?}"
+        );
+        assert_eq!(commands_received(&ctx)?.len(), commands);
+        assert_eq!(ctx.write_log.load()?.len(), logged);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_was_cut_short_is_closed_at_the_next_start_and_locks() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let [target] =
+            <[WriteTarget; 1]>::try_from(targets_of(&ctx, &plan)?).map_err(|_| "not one target")?;
+        let cut = ctx
+            .write_log
+            .start_apply("job-cut", Profile::Prod, BackupLine::Simulator)?;
+        cut.record(WriteEvent::RestoreIntent { target, b0_id })?;
+        assert!(!ctx.locked.in_force().locked);
+
+        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+
+        assert!(ctx.locked.in_force().locked);
+        assert!(ctx.write_log.open_applies()?.is_empty());
+        let ends: Vec<ApplyEnd> = ctx
+            .write_log
+            .load()?
+            .into_iter()
+            .filter(|entry| entry.owner.job_id == "job-cut")
+            .filter_map(|entry| match entry.event {
+                WriteEvent::ApplyOutcome { end, .. } => Some(end),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [ApplyEnd::CutShort]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_backup_the_write_log_says_is_in_use_is_not_pruned() -> TestResult {
+        let kept = DEFAULT_BACKUP_KEEP + 2;
+        for open in [true, false] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+            let b0 = ctx.backups.list()?.first().map(|meta| meta.clone());
+            let b0 = b0.ok_or("no B0")?;
+            let apply =
+                ctx.write_log
+                    .start_apply("job-open", Profile::Prod, BackupLine::Simulator)?;
+            apply.record(WriteEvent::ApplyIntent {
+                plan_id: "p".into(),
+                diff_hash: "d".into(),
+                b0: Some(RestorePoint::of(&b0, Profile::Prod)),
+            })?;
+            if !open {
+                apply.ended(ApplyEnd::Applied, None)?;
+            }
+            for i in 0..kept {
+                let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+                simulator
+                    .lock()
+                    .map_err(|_| "the simulator's lock is poisoned")?
+                    .db
+                    .get_mut(&0x25)
+                    .ok_or("no table")?[0] = u8::try_from(i + 1)?;
+                match run_backup(&ctx, &format!("job-{i}"), OperationalMode::Production).await {
+                    JobOutcome::BackupNow(_) => {}
+                    other => return Err(format!("no backup: {other:?}").into()),
+                }
+            }
+
+            let still_there = ctx.backups.list()?.iter().any(|meta| meta.id == b0.id);
+
+            assert_eq!(
+                still_there, open,
+                "open={open}: B0 is kept while its apply is open and pruned once it is over"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn b1_is_not_compared_against_a_b0_without_a_full_hash_and_nothing_is_logged(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, _plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let b0 = ctx.backups.verified(&b0_id)?.meta;
+        let b1_job = ctx
+            .write_log
+            .start_apply("job-b1", Profile::Prod, BackupLine::Simulator)?;
+        let logged = ctx.write_log.load()?.len();
+        for sha256 in [
+            String::new(),
+            b0.sha256[..16].to_string(),
+            b0.sha256.to_uppercase(),
+        ] {
+            let b0_point = RestorePoint {
+                backup_id: b0_id.clone(),
+                sha256,
+                profile: Profile::Prod,
+                line: BackupLine::Simulator,
+            };
+
+            let verdict = report_b1(&ctx.backups, &b1_job, &b0_point, &b0_id);
+
+            assert!(
+                matches!(verdict, Err(B1Refused::NotComparable(NotComparable::NoB0))),
+                "{verdict:?}"
+            );
+        }
+        let b0_point = RestorePoint::of(&b0, Profile::Prod);
+        let missing = report_b1(&ctx.backups, &b1_job, &b0_point, "0123456789abcdef");
+        assert!(matches!(missing, Err(B1Refused::Backup(_))), "{missing:?}");
+        assert_eq!(ctx.write_log.load()?.len(), logged);
         Ok(())
     }
 }

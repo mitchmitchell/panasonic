@@ -11,6 +11,12 @@
 //! back. The one value derived from them is the plan's diff hash, a SHA-256 over the
 //! plan that the journal and the plan store already hold.
 //!
+//! Writing data back (#157) has its own typed entries, never a `write_*` entry with a
+//! marker: `restore_intent` and `restore_verified` for a restore from a verified backup,
+//! `rollback_intent` and `rollback_verified` for an apply that puts its own frames back
+//! from the plan's base bytes, and `b1_digest` for the comparison of a backup taken
+//! afterwards with B0. Every match on [`WriteEvent`] names every kind.
+//!
 //! Every `apply_intent` gets exactly one `apply_outcome`. An apply that could not record
 //! its own end is given one by [`WriteLog::open_applies`] and [`WriteLog::close`], at the
 //! next start and before the next apply.
@@ -20,6 +26,7 @@ use kxprov_api::{BackupLine, Profile};
 use kxtd1232::frame::MAX_WRITE_PAYLOAD;
 use kxtd1232::plan::ChunkWrite;
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -135,6 +142,10 @@ pub enum ApplyEnd {
     NothingSent,
     /// It stopped at a write frame or after one. What the unit holds is not known.
     MayHaveSent,
+    /// It stopped at a write frame or after one, and every frame it had logged an intent
+    /// for was written back and read back as the plan's base bytes. The unit is as it
+    /// was.
+    RolledBack,
     /// Its intent and at least one write intent were found with no end, at a start or
     /// before a later apply. What the unit holds is not known.
     CutShort,
@@ -159,6 +170,31 @@ pub enum WriteEvent {
     WriteVerified { target: WriteTarget },
     /// How the apply ended, with the code it reported when it did not apply.
     ApplyOutcome { end: ApplyEnd, code: Option<String> },
+    /// The frame's bytes from backup B0 are about to be written back to the unit by a
+    /// restore job.
+    RestoreIntent { target: WriteTarget, b0_id: String },
+    /// The frame was written back by a restore job and read back as B0 holds it.
+    RestoreVerified { target: WriteTarget, b0_id: String },
+    /// The frame's base bytes from the plan are about to be written back, because the
+    /// apply that wrote it failed. `b0_id` is the backup recorded as B0 for that apply.
+    RollbackIntent {
+        target: WriteTarget,
+        b0_id: Option<String>,
+    },
+    /// The frame was written back from the plan's base bytes and read back as they are.
+    RollbackVerified {
+        target: WriteTarget,
+        b0_id: Option<String>,
+    },
+    /// A backup B1 taken after a restore, compared with B0 by their full sha256. Only
+    /// the two ids, the two digests and whether they are equal are here.
+    B1Digest {
+        b0_id: String,
+        b1_id: String,
+        b0_sha256: String,
+        b1_sha256: String,
+        equal: bool,
+    },
 }
 
 /// Whose an entry is: the apply, its job, and the profile and line it ran on.
@@ -193,6 +229,18 @@ impl OpenApply {
     pub fn locks(&self) -> bool {
         self.end == ApplyEnd::CutShort
     }
+}
+
+/// An apply as the log holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedApply {
+    pub owner: ApplyOwner,
+    /// The backup recorded as B0 for it, if it had one.
+    pub b0: Option<RestorePoint>,
+    /// Every frame it logged a write intent for, once each, in the order first logged.
+    pub frames: Vec<WriteTarget>,
+    /// Its end, if it has one.
+    pub end: Option<ApplyEnd>,
 }
 
 pub struct WriteLog {
@@ -243,8 +291,9 @@ impl WriteLog {
         }
     }
 
-    /// Every apply with an `apply_intent` and no `apply_outcome`, oldest first, each
-    /// with the end it is to be given: [`ApplyEnd::CutShort`] when a write intent of it
+    /// Every apply with an `apply_intent` and no `apply_outcome`, oldest first, and every
+    /// restore job that logged a `restore_intent` and no `apply_outcome`, each with the
+    /// end it is to be given: [`ApplyEnd::CutShort`] when a write intent of it
     /// was logged, else [`ApplyEnd::Unterminated`]. An apply that has an end is never
     /// here, so closing these twice adds nothing.
     ///
@@ -268,7 +317,17 @@ impl WriteLog {
                         open.1 = true;
                     }
                 }
-                WriteEvent::WriteVerified { .. } => {}
+                WriteEvent::RestoreIntent { .. } => {
+                    if let Entry::Vacant(slot) = found.entry(id.clone()) {
+                        order.push(id);
+                        slot.insert((entry.owner, true, false));
+                    }
+                }
+                WriteEvent::WriteVerified { .. }
+                | WriteEvent::RestoreVerified { .. }
+                | WriteEvent::RollbackIntent { .. }
+                | WriteEvent::RollbackVerified { .. }
+                | WriteEvent::B1Digest { .. } => {}
                 WriteEvent::ApplyOutcome { .. } => {
                     if let Some(open) = found.get_mut(&id) {
                         open.2 = true;
@@ -289,6 +348,88 @@ impl WriteLog {
                 },
             })
             .collect())
+    }
+
+    /// Every apply in the log, oldest first, with the B0 it recorded, the frames it
+    /// logged a write intent for and its end, if it has one. An apply with more than
+    /// one end has the last.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteLog::load`].
+    pub fn logged_applies(&self) -> Result<Vec<LoggedApply>, WriteLogError> {
+        let mut order: Vec<String> = Vec::new();
+        let mut found: HashMap<String, LoggedApply> = HashMap::new();
+        for entry in self.load()? {
+            let id = entry.owner.apply_id.clone();
+            match entry.event {
+                WriteEvent::ApplyIntent { b0, .. } => {
+                    if !found.contains_key(&id) {
+                        order.push(id.clone());
+                    }
+                    found.insert(
+                        id,
+                        LoggedApply {
+                            owner: entry.owner,
+                            b0,
+                            frames: Vec::new(),
+                            end: None,
+                        },
+                    );
+                }
+                WriteEvent::WriteIntent { target } => {
+                    if let Some(apply) = found.get_mut(&id) {
+                        if !apply.frames.contains(&target) {
+                            apply.frames.push(target);
+                        }
+                    }
+                }
+                WriteEvent::ApplyOutcome { end, .. } => {
+                    if let Some(apply) = found.get_mut(&id) {
+                        apply.end = Some(end);
+                    }
+                }
+                WriteEvent::WriteVerified { .. }
+                | WriteEvent::RestoreIntent { .. }
+                | WriteEvent::RestoreVerified { .. }
+                | WriteEvent::RollbackIntent { .. }
+                | WriteEvent::RollbackVerified { .. }
+                | WriteEvent::B1Digest { .. } => {}
+            }
+        }
+        Ok(order
+            .into_iter()
+            .filter_map(|id| found.remove(&id))
+            .collect())
+    }
+
+    /// The ids of the backups that must not be pruned: the B0 of every apply that has no
+    /// end, and, when `locked`, of every apply that ended with the unit's state not
+    /// known (`may_have_sent` or `cut_short`), because a restore goes by the recorded id.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteLog::load`].
+    pub fn backups_in_use(&self, locked: bool) -> Result<Vec<String>, WriteLogError> {
+        let mut ids: Vec<String> = Vec::new();
+        for apply in self.logged_applies()? {
+            let in_use = match apply.end {
+                None => true,
+                Some(ApplyEnd::MayHaveSent | ApplyEnd::CutShort) => locked,
+                Some(
+                    ApplyEnd::Applied
+                    | ApplyEnd::NothingSent
+                    | ApplyEnd::RolledBack
+                    | ApplyEnd::Unterminated,
+                ) => false,
+            };
+            if let (true, Some(b0)) = (in_use, apply.b0) {
+                if !ids.contains(&b0.backup_id) {
+                    ids.push(b0.backup_id);
+                }
+            }
+        }
+        Ok(ids)
     }
 
     /// Gives `open` its end. The caller locks first when [`OpenApply::locks`].
@@ -398,6 +539,58 @@ impl JobWriteLog<'_> {
             code: code.map(str::to_string),
         })
     }
+}
+
+/// Why two backup hashes cannot be compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum NotComparable {
+    #[error("there is no B0: its sha256 is empty or is not 64 lowercase hex digits")]
+    NoB0,
+    #[error("there is no B1: its sha256 is empty or is not 64 lowercase hex digits")]
+    NoB1,
+}
+
+/// How two backups' images compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comparison {
+    /// The two full sha256 hashes are equal: the unit is as B0 had it.
+    Equal,
+    /// They are not.
+    Different,
+}
+
+/// Whether `sha256` is a full sha256 as this daemon writes one: 64 lowercase hex digits.
+fn is_full_sha256(sha256: &str) -> bool {
+    sha256.len() == SHA256_HEX_DIGITS
+        && sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+const SHA256_HEX_DIGITS: usize = 64;
+
+/// Compares the sha256 of B0 with that of another backup, B1 or the image a restore was
+/// asked to use. Each must be a full hash: an empty or other value is no backup at all
+/// (an apply from before the hash was recorded has none), and nothing is compared then.
+/// The two strings are compared whole, with `==`, never by a prefix, because an empty
+/// string is a prefix of every other and a backup id is a prefix of its own hash.
+///
+/// # Errors
+///
+/// [`NotComparable::NoB0`] when B0's value is not a full sha256, checked first;
+/// [`NotComparable::NoB1`] when the other is not.
+pub fn compare_with_b0(b0_sha256: &str, other_sha256: &str) -> Result<Comparison, NotComparable> {
+    if !is_full_sha256(b0_sha256) {
+        return Err(NotComparable::NoB0);
+    }
+    if !is_full_sha256(other_sha256) {
+        return Err(NotComparable::NoB1);
+    }
+    Ok(if b0_sha256 == other_sha256 {
+        Comparison::Equal
+    } else {
+        Comparison::Different
+    })
 }
 
 fn open_for_append(path: &Path) -> std::io::Result<File> {
@@ -613,8 +806,8 @@ pub mod refused {
 #[cfg(test)]
 mod tests {
     use super::{
-        refused, ApplyEnd, OpenApply, WriteEvent, WriteLog, WriteLogError, WriteTarget,
-        WRITE_LOG_FILE,
+        compare_with_b0, refused, ApplyEnd, Comparison, NotComparable, OpenApply, RestorePoint,
+        WriteEvent, WriteLog, WriteLogError, WriteTarget, WRITE_LOG_FILE,
     };
     use kxprov_api::{BackupLine, Profile};
     use kxtd1232::plan::ChunkWrite;
@@ -906,5 +1099,195 @@ mod tests {
             }),
             Err(WriteLogError::TooLong(n)) if n == still_too_long_for_u16
         ));
+    }
+
+    const B0_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const B1_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee";
+
+    #[test]
+    fn full_hashes_compare_by_equality_of_every_digit() {
+        assert_eq!(compare_with_b0(B0_SHA, B0_SHA), Ok(Comparison::Equal));
+        assert_eq!(compare_with_b0(B0_SHA, B1_SHA), Ok(Comparison::Different));
+        assert_eq!(compare_with_b0(B1_SHA, B0_SHA), Ok(Comparison::Different));
+    }
+
+    #[test]
+    fn a_b1_that_only_begins_like_b0_is_not_equal_to_it() {
+        let longer = format!("{B0_SHA}0");
+        assert_eq!(
+            compare_with_b0(B0_SHA, &longer),
+            Err(NotComparable::NoB1),
+            "a 65-digit string is no hash"
+        );
+        assert_eq!(
+            compare_with_b0(B0_SHA, &B0_SHA[..63]),
+            Err(NotComparable::NoB1),
+            "a prefix of B0 is no hash"
+        );
+        assert_eq!(compare_with_b0(B0_SHA, B1_SHA), Ok(Comparison::Different));
+    }
+
+    #[test]
+    fn a_b0_that_is_empty_or_not_64_lowercase_hex_is_no_b0() {
+        let capitals = B0_SHA.to_uppercase();
+        let not_hex = format!("{}g", &B0_SHA[..63]);
+        let padded = format!(" {B0_SHA}");
+        let cases = [
+            "",
+            "0",
+            &B0_SHA[..16],
+            &B0_SHA[..63],
+            &capitals,
+            &not_hex,
+            &padded,
+        ];
+        for b0 in cases {
+            assert_eq!(compare_with_b0(b0, b0), Err(NotComparable::NoB0), "{b0:?}");
+            assert_eq!(
+                compare_with_b0(b0, B0_SHA),
+                Err(NotComparable::NoB0),
+                "{b0:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_b0_is_no_b0_even_when_b1_is_empty_too() {
+        assert_eq!(compare_with_b0("", ""), Err(NotComparable::NoB0));
+    }
+
+    #[test]
+    fn a_b1_that_is_empty_or_not_64_lowercase_hex_is_no_b1() {
+        for b1 in ["", &B0_SHA.to_uppercase(), &B0_SHA[..63]] {
+            assert_eq!(
+                compare_with_b0(B0_SHA, b1),
+                Err(NotComparable::NoB1),
+                "{b1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_restore_rollback_and_b1_entries_are_typed_and_round_trip() -> TestResult {
+        let events = [
+            WriteEvent::RestoreIntent {
+                target: target(),
+                b0_id: "a".into(),
+            },
+            WriteEvent::RestoreVerified {
+                target: target(),
+                b0_id: "a".into(),
+            },
+            WriteEvent::RollbackIntent {
+                target: target(),
+                b0_id: None,
+            },
+            WriteEvent::RollbackVerified {
+                target: target(),
+                b0_id: Some("a".into()),
+            },
+            WriteEvent::B1Digest {
+                b0_id: "a".into(),
+                b1_id: "b".into(),
+                b0_sha256: B0_SHA.into(),
+                b1_sha256: B1_SHA.into(),
+                equal: false,
+            },
+        ];
+        let kinds = [
+            "restore_intent",
+            "restore_verified",
+            "rollback_intent",
+            "rollback_verified",
+            "b1_digest",
+        ];
+        for (event, kind) in events.into_iter().zip(kinds) {
+            let json = serde_json::to_value(&event)?;
+            assert_eq!(json["kind"], kind);
+            assert_eq!(serde_json::from_value::<WriteEvent>(json)?, event);
+        }
+        let rolled_back = serde_json::to_value(ApplyEnd::RolledBack)?;
+        assert_eq!(rolled_back, "rolled_back");
+        Ok(())
+    }
+
+    fn point(id: &str) -> RestorePoint {
+        RestorePoint {
+            backup_id: id.into(),
+            sha256: B0_SHA.into(),
+            profile: Profile::Prod,
+            line: BackupLine::Serial,
+        }
+    }
+
+    fn an_apply_with_b0(
+        log: &WriteLog,
+        job: &str,
+        b0: &str,
+        end: Option<ApplyEnd>,
+    ) -> Result<(), WriteLogError> {
+        let apply = log.start_apply(job, Profile::Prod, BackupLine::Serial)?;
+        apply.record(WriteEvent::ApplyIntent {
+            plan_id: "p".into(),
+            diff_hash: "d".into(),
+            b0: Some(point(b0)),
+        })?;
+        apply.record(WriteEvent::WriteIntent { target: target() })?;
+        if let Some(end) = end {
+            apply.ended(end, None)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_is_in_use_while_its_apply_is_open_or_while_locked_after_an_unknown_end(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        an_apply_with_b0(&log, "open", "open-b0", None)?;
+        an_apply_with_b0(&log, "sent", "sent-b0", Some(ApplyEnd::MayHaveSent))?;
+        an_apply_with_b0(&log, "cut", "cut-b0", Some(ApplyEnd::CutShort))?;
+        for over in [
+            ApplyEnd::Applied,
+            ApplyEnd::NothingSent,
+            ApplyEnd::RolledBack,
+            ApplyEnd::Unterminated,
+        ] {
+            an_apply_with_b0(&log, "over", &format!("{over:?}-b0"), Some(over))?;
+        }
+
+        assert_eq!(log.backups_in_use(false)?, ["open-b0"]);
+        assert_eq!(log.backups_in_use(true)?, ["open-b0", "sent-b0", "cut-b0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restore_with_no_outcome_is_an_open_apply_that_was_cut_short() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        let restore = log.start_apply("restore", Profile::Test, BackupLine::Simulator)?;
+        restore.record(WriteEvent::RestoreIntent {
+            target: target(),
+            b0_id: "b".into(),
+        })?;
+        let verified = log.start_apply("verified", Profile::Test, BackupLine::Simulator)?;
+        verified.record(WriteEvent::RestoreIntent {
+            target: target(),
+            b0_id: "b".into(),
+        })?;
+        verified.record(WriteEvent::RestoreVerified {
+            target: target(),
+            b0_id: "b".into(),
+        })?;
+
+        let open = log.open_applies()?;
+
+        assert_eq!(
+            open.iter()
+                .map(|o| o.owner.job_id.as_str())
+                .collect::<Vec<_>>(),
+            ["restore", "verified"]
+        );
+        Ok(())
     }
 }

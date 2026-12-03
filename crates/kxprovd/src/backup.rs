@@ -45,6 +45,8 @@ pub enum BackupError {
     DbhImage(#[from] dbh_image::DbhImageError),
     #[error("an image that lists no tables is not saved")]
     NoTablesListed,
+    #[error("no backup that counts has the id {id:?}: it is not an id, is not here, or its image is not the one that was saved")]
+    NotAVerifiedBackup { id: String },
     #[error("read gave up after {attempts} attempts; the last one ended with {}", last.kind())]
     RetriesExhausted {
         attempts: usize,
@@ -341,7 +343,21 @@ fn check_manifest(
     header: BackupHeader,
     tables: &[TableDigest],
 ) -> Result<(), NotAsListed> {
-    let decoded: HashMap<u8, Vec<u8>> = match header {
+    let decoded = decoded_tables(bytes, header)?;
+    if table_manifest(&decoded).map_err(NotAsListed::undecodable)? == tables {
+        Ok(())
+    } else {
+        Err(NotAsListed::OtherTables)
+    }
+}
+
+/// The wire bytes of every table in an image of kind `header`.
+///
+/// # Errors
+///
+/// [`NotAsListed::Undecodable`] when the image does not decode as an image of its kind.
+fn decoded_tables(bytes: &[u8], header: BackupHeader) -> Result<HashMap<u8, Vec<u8>>, NotAsListed> {
+    Ok(match header {
         BackupHeader::Simulator | BackupHeader::Unit => {
             parse_size(bytes).map_err(NotAsListed::undecodable)?;
             dbh_image::tables(bytes)
@@ -353,12 +369,15 @@ fn check_manifest(
             .map_err(NotAsListed::undecodable)?
             .into_iter()
             .collect(),
-    };
-    if table_manifest(&decoded).map_err(NotAsListed::undecodable)? == tables {
-        Ok(())
-    } else {
-        Err(NotAsListed::OtherTables)
-    }
+    })
+}
+
+/// A backup that counted, as a restore reads it: its metadata and the wire bytes of every
+/// table in its image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBackup {
+    pub meta: BackupMeta,
+    pub tables: HashMap<u8, Vec<u8>>,
 }
 
 /// What a backup's metadata records about how it was taken.
@@ -612,6 +631,27 @@ impl BackupStore {
             Err(NotAsListed::OtherTables) => Err(NotCounted::NotItsTables),
             Err(NotAsListed::Undecodable(_)) => Err(NotCounted::ImageUndecodable),
         }
+    }
+
+    /// The backup `id`, if it counts, with the wire bytes of every table in its image. It
+    /// has to pass every check [`BackupStore::list`] makes: its image is there, hashes
+    /// to its id and its recorded hash, and holds the tables its metadata lists.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupError::NotAVerifiedBackup`] when `id` is not a backup id or no backup that
+    /// counts has it. [`BackupError::NotAVerifiedBackup`] again when its image does not
+    /// decode, which no backup that counts does.
+    pub fn verified(&self, id: &str) -> Result<VerifiedBackup, BackupError> {
+        let not_verified = || BackupError::NotAVerifiedBackup { id: id.to_string() };
+        if !kxprov_api::is_backup_id(id) {
+            return Err(not_verified());
+        }
+        let (meta, image) = self
+            .counted_at(&self.meta_path(id))
+            .ok_or_else(not_verified)?;
+        let tables = decoded_tables(&image, meta.header).map_err(|_| not_verified())?;
+        Ok(VerifiedBackup { meta, tables })
     }
 
     /// Every metadata file in the directory, whether or not it counts.
@@ -910,12 +950,36 @@ impl BackupStore {
         self.save_with(image, goliath, taken, &Files::committed())
     }
 
+    /// As [`BackupStore::save_verified`], and the backups named in `in_use` are not pruned
+    /// to make room, whatever their age. They are kept in addition to the newest
+    /// [`DEFAULT_BACKUP_KEEP`], so that a restore that goes by a recorded id finds it.
+    pub fn save_verified_keeping(
+        &self,
+        image: &BackupImage,
+        goliath: &GoliathQueue,
+        taken: Taken,
+        in_use: &[String],
+    ) -> Result<BackupMeta, BackupError> {
+        self.save_with_keeping(image, goliath, taken, &Files::committed(), in_use)
+    }
+
     fn save_with(
         &self,
         image: &BackupImage,
         goliath: &GoliathQueue,
         taken: Taken,
         files: &Files<'_>,
+    ) -> Result<BackupMeta, BackupError> {
+        self.save_with_keeping(image, goliath, taken, files, &[])
+    }
+
+    fn save_with_keeping(
+        &self,
+        image: &BackupImage,
+        goliath: &GoliathQueue,
+        taken: Taken,
+        files: &Files<'_>,
+        in_use: &[String],
     ) -> Result<BackupMeta, BackupError> {
         if image.tables.is_empty() {
             return Err(BackupError::NoTablesListed);
@@ -958,16 +1022,21 @@ impl BackupStore {
             return Err(e);
         }
         goliath.enqueue_copy(&meta, &path);
-        self.prune_to_keep(DEFAULT_BACKUP_KEEP)?;
+        self.prune_to_keep(DEFAULT_BACKUP_KEEP, in_use)?;
         Ok(meta)
     }
 
-    fn prune_to_keep(&self, keep: usize) -> Result<(), BackupError> {
-        let mut list = self.list()?;
-        while list.len() > keep {
-            let Some(old) = list.pop() else {
-                break;
-            };
+    fn prune_to_keep(&self, keep: usize, in_use: &[String]) -> Result<(), BackupError> {
+        let list = self.list()?;
+        let mut kept = 0;
+        for old in list {
+            if kept < keep {
+                kept += 1;
+                continue;
+            }
+            if in_use.contains(&old.id) {
+                continue;
+            }
             crate::discard::remove_pruned_backup_pair_best_effort(
                 &self.image_path(&old.id, old.header),
                 &self.meta_path(&old.id),

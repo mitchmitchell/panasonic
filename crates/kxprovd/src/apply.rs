@@ -7,6 +7,7 @@ use crate::plan_live::verify_live_diff_hash;
 use crate::plan_store::PlanStore;
 use crate::time::now_ms;
 use crate::transport::{open, AnyTransport};
+use crate::write_back::{write_back, Frame, WriteBackKind};
 use crate::write_log::{JobWriteLog, WriteEvent, WriteLogError, WriteTarget};
 use kxprov_api::Profile;
 use kxtd1232::frame::Access;
@@ -34,6 +35,8 @@ pub enum ApplyError {
     Transport(String),
     #[error("write log: {0}")]
     WriteLog(#[from] WriteLogError),
+    #[error("{failure}; the frames it wrote were not all put back: {rollback}")]
+    NotRolledBack { failure: String, rollback: String },
 }
 
 /// How an apply failed, by whether anything that could change the unit was sent. LOCKED
@@ -43,8 +46,13 @@ pub enum ApplyFailure {
     /// The apply stopped before its first write frame. The unit is as it was.
     #[error(transparent)]
     NothingSent(ApplyError),
-    /// The apply stopped at its first write frame or after it. What the unit holds is
-    /// not known.
+    /// The apply stopped at its first write frame or after it, and every frame it had
+    /// logged an intent for was written back from the plan's base bytes and read back.
+    /// The unit is as it was before the apply.
+    #[error(transparent)]
+    RolledBack(ApplyError),
+    /// The apply stopped at its first write frame or after it, and its frames were not
+    /// all put back. What the unit holds is not known.
     #[error(transparent)]
     MayHaveSent(ApplyError),
 }
@@ -104,16 +112,21 @@ pub fn refuse_off_the_simulator(config: &Config) -> Result<(), ApplyError> {
 ///
 /// [`ApplyFailure::NothingSent`] when a step before the first write frame failed: the
 /// transport, a backup gate passed for another write, the plan, the check of the unit
-/// against the plan, opening the line or signing on. [`ApplyFailure::MayHaveSent`] for
-/// any failure from the first write frame on, whether or not that frame reached the unit.
+/// against the plan, opening the line or signing on. Any failure from the first write
+/// frame on, whether or not that frame reached the unit, is followed by a rollback: every
+/// frame the apply logged an intent for is written back, last first, from the plan's base
+/// bytes, on a session of its own, through the one write-back path of
+/// [`crate::write_back`], and each is read back. [`ApplyFailure::RolledBack`] when that
+/// worked, so that the unit is as it was; [`ApplyFailure::MayHaveSent`] when any frame
+/// could not be put back or the rollback could not be logged.
 ///
 /// Each write is recorded in the job's write log before its frame is sent, and again
 /// once it is read back. No frame is sent whose intent could not be recorded: when that
 /// is the first write it is [`ApplyFailure::NothingSent`], and when a write was already
-/// sent it is [`ApplyFailure::MayHaveSent`]. A write that was read back and could not be
-/// recorded so is [`ApplyFailure::MayHaveSent`]. A write with no true target (an odd
-/// number of bytes, no words, or more than [`crate::write_log::MAX_WRITE_WORDS`]) refuses
-/// the apply before any session is opened and before any intent is logged.
+/// sent it ends in a rollback. A write that was read back and could not be recorded so
+/// ends in a rollback too. A write with no true target (an odd number of bytes, no
+/// words, or more than [`crate::write_log::MAX_WRITE_WORDS`]) refuses the apply before
+/// any session is opened and before any intent is logged.
 pub fn run_apply(
     config: &Config,
     port: &crate::port::DeviceArbiter,
@@ -122,20 +135,89 @@ pub fn run_apply(
     job: ApplyJob<'_>,
 ) -> Result<usize, ApplyFailure> {
     let log = job.log;
+    let job_id = job.job_id;
+    let b0_id = job.backup.backup().map(|b0| b0.id.clone());
     let ReadyToWrite { mut client, writes } = ready_to_write(config, port, profile, plans, job)?;
-    for (sent_before, (w, target)) in writes.iter().enumerate() {
-        let intent = log.record(WriteEvent::WriteIntent { target: *target });
-        match intent.map_err(ApplyError::WriteLog) {
-            Ok(()) => {}
-            Err(e) if sent_before == 0 => return Err(ApplyFailure::NothingSent(e)),
-            Err(e) => return Err(ApplyFailure::MayHaveSent(e)),
+    let mut intended = 0;
+    match send_writes(&mut client, &writes, log, &mut intended) {
+        Ok(()) => {
+            crate::discard::end_kxtd_session_binary(&mut client);
+            Ok(writes.len())
         }
-        apply_one_write(&mut client, w).map_err(ApplyFailure::MayHaveSent)?;
-        log.record(WriteEvent::WriteVerified { target: *target })
-            .map_err(|e| ApplyFailure::MayHaveSent(e.into()))?;
+        Err(Stopped::BeforeAnyFrame(e)) => Err(ApplyFailure::NothingSent(e)),
+        Err(Stopped::AfterAFrame(failure)) => {
+            drop(client);
+            let touched = &writes[..intended];
+            match roll_back(config, port, job_id, log, b0_id, touched) {
+                Ok(()) => Err(ApplyFailure::RolledBack(failure)),
+                Err(rollback) => Err(ApplyFailure::MayHaveSent(ApplyError::NotRolledBack {
+                    failure: failure.to_string(),
+                    rollback,
+                })),
+            }
+        }
     }
+}
+
+/// Where an apply stopped while sending its writes.
+enum Stopped {
+    /// At the first write's intent: no frame was sent.
+    BeforeAnyFrame(ApplyError),
+    /// At a frame that was sent or may have been, or after one.
+    AfterAFrame(ApplyError),
+}
+
+/// Sends every write in turn. `intended` counts the writes whose intent was logged, the
+/// one that failed included.
+fn send_writes(
+    client: &mut Client<AnyTransport>,
+    writes: &[(ChunkWrite, WriteTarget)],
+    log: &JobWriteLog<'_>,
+    intended: &mut usize,
+) -> Result<(), Stopped> {
+    for (w, target) in writes {
+        let logged = log.record(WriteEvent::WriteIntent { target: *target });
+        match logged.map_err(ApplyError::WriteLog) {
+            Ok(()) => *intended += 1,
+            Err(e) if *intended == 0 => return Err(Stopped::BeforeAnyFrame(e)),
+            Err(e) => return Err(Stopped::AfterAFrame(e)),
+        }
+        apply_one_write(client, w).map_err(Stopped::AfterAFrame)?;
+        log.record(WriteEvent::WriteVerified { target: *target })
+            .map_err(|e| Stopped::AfterAFrame(e.into()))?;
+    }
+    Ok(())
+}
+
+/// Puts back, last first, every write of `touched` from the plan's base bytes, on a
+/// session of its own. The reason it could not, as text.
+fn roll_back(
+    config: &Config,
+    port: &crate::port::DeviceArbiter,
+    job_id: &str,
+    log: &JobWriteLog<'_>,
+    b0_id: Option<String>,
+    touched: &[(ChunkWrite, WriteTarget)],
+) -> Result<(), String> {
+    let frames = touched
+        .iter()
+        .rev()
+        .map(|(w, _)| Frame::new(w.table, w.record, w.word, w.base.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let pwd = config.password.clone();
+    let transport = open(config, port, job_id).map_err(|e| format!("transport: {e}"))?;
+    let mut client = crate::transport::client(config, transport, Access::ReadWrite);
+    crate::transport::login(&mut client, &pwd).map_err(|e| e.to_string())?;
+    write_back(
+        &mut client,
+        log,
+        &WriteBackKind::Rollback { b0_id },
+        &frames,
+    )
+    .map_err(|e| e.to_string())?;
     crate::discard::end_kxtd_session_binary(&mut client);
-    Ok(writes.len())
+    Ok(())
 }
 
 /// Everything an apply does before its first write frame. The writes are checked for a

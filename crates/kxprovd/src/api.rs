@@ -973,6 +973,7 @@ fn map_outcome(outcome: JobOutcome) -> Result<ResponseResult, ApiErrorBody> {
         JobOutcome::PlanChange(r) => Ok(ResponseResult::PlanChange(r)),
         JobOutcome::BackupNow(r) => Ok(ResponseResult::BackupNow(r)),
         JobOutcome::ApplyPlan { .. } => Err(api_err("internal", "apply uses job_id response")),
+        JobOutcome::Restore(_) => Err(api_err("internal", "restore uses job_id response")),
         JobOutcome::Err { code, message } => Err(api_err(&code, &message)),
     }
 }

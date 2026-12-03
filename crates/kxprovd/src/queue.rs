@@ -33,6 +33,7 @@ pub enum JobKind {
         operational_mode: kxprov_api::OperationalMode,
     },
     ApplyPlan(ApplyRequest),
+    Restore(crate::restore::RestoreRequest),
 }
 
 /// One apply, as it was accepted.
@@ -53,6 +54,7 @@ impl JobKind {
             Self::PlanChange { .. } => "plan_change",
             Self::BackupNow { .. } => "backup_now",
             Self::ApplyPlan(_) => "apply_plan",
+            Self::Restore(_) => "restore",
         }
     }
 }
@@ -75,6 +77,7 @@ pub enum JobOutcome {
         plan_id: PlanId,
         diff_hash: DiffHash,
     },
+    Restore(crate::restore::RestoreDone),
     Err {
         code: String,
         message: String,

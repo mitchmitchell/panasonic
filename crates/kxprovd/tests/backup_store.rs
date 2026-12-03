@@ -189,7 +189,7 @@ fn apply_with_no_plan_behind(
     )
     .map_err(|failure| match failure {
         ApplyFailure::NothingSent(refused) => refused,
-        ApplyFailure::MayHaveSent(failed) => {
+        ApplyFailure::RolledBack(failed) | ApplyFailure::MayHaveSent(failed) => {
             ApplyError::Transport(format!("an apply with no plan sent a write: {failed}"))
         }
     })
