@@ -35,7 +35,7 @@ pub enum ApplyError {
     Transport(String),
     #[error("write log: {0}")]
     WriteLog(#[from] WriteLogError),
-    #[error("{failure}; the frames it wrote were not all put back: {rollback}")]
+    #[error("{failure}; the frames it wrote were not all put back")]
     NotRolledBack {
         failure: Box<ApplyError>,
         #[source]
@@ -48,13 +48,13 @@ pub enum ApplyError {
 #[non_exhaustive]
 pub enum RollbackError {
     /// A frame to put back could not be built from the plan's base bytes.
-    #[error("a frame to put back could not be built: {0}")]
+    #[error("a frame to put back could not be built")]
     Frame(#[source] WriteLogError),
     /// The line for the rollback's own session did not open.
     #[error("transport: {0}")]
     Transport(String),
     /// The rollback's own session did not sign on.
-    #[error("sign-on: {0}")]
+    #[error("sign-on failed")]
     SignOn(#[source] kxtd1232::Error),
     /// A frame was not put back and read back, or its intent was not logged.
     #[error(transparent)]
@@ -342,15 +342,17 @@ mod tests {
         assert_eq!(
             failed.to_string(),
             "read-back mismatch at table 0x25 record 3 word 0; the frames it wrote were not all \
-             put back: transport: no line"
+             put back"
         );
         let cause = failed
             .source()
             .and_then(|e| e.downcast_ref::<RollbackError>());
         assert!(
-            matches!(cause, Some(RollbackError::Transport(_))),
+            matches!(cause, Some(RollbackError::Transport(e)) if e == "no line"),
             "{cause:?}"
         );
+        let walked = format!("{failed}: {}", failed.source().expect("source"));
+        assert_eq!(walked.matches("transport: no line").count(), 1, "{walked}");
     }
 
     #[test]
