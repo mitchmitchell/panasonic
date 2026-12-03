@@ -3509,6 +3509,42 @@ mod apply_outcome_tests {
         assert_eq!(unit_table(&ctx, 0x25)?, base);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn the_source_backup_of_a_restore_that_failed_is_not_pruned_by_later_backups(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let [target] =
+            <[WriteTarget; 1]>::try_from(targets_of(&ctx, &plan)?).map_err(|_| "not one target")?;
+        inject(&ctx, Fault::SilentWrite)?;
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id.clone(),
+                scope: RestoreScope::Frames(vec![target]),
+            },
+        )
+        .await;
+        assert!(matches!(outcome, JobOutcome::Err { .. }), "{outcome:?}");
+        assert!(ctx.locked.in_force().locked);
+        for i in 0..=DEFAULT_BACKUP_KEEP {
+            let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+            simulator
+                .lock()
+                .map_err(|_| "the simulator's lock is poisoned")?
+                .db
+                .get_mut(&0x25)
+                .ok_or("no table")?[0] = u8::try_from(i + 100)?;
+            match run_backup(&ctx, &format!("job-{i}"), OperationalMode::Production).await {
+                JobOutcome::BackupNow(_) => {}
+                other => return Err(format!("no backup: {other:?}").into()),
+            }
+        }
+
+        assert!(ctx.backups.list()?.iter().any(|meta| meta.id == b0_id));
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "test-util"))]

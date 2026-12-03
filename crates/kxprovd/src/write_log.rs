@@ -403,17 +403,79 @@ impl WriteLog {
             .collect())
     }
 
-    /// The ids of the backups that must not be pruned: the B0 of every apply that has no
-    /// end, and, when `locked`, of every apply that ended with the unit's state not
-    /// known (`may_have_sent` or `cut_short`), because a restore goes by the recorded id.
+    /// The ids of the backups that must not be pruned: every backup an apply or a restore
+    /// names as B0 (in its apply intent, restore intent or rollback entries) while it has
+    /// no end, and, when `locked`, while it ended with the unit's state not known
+    /// (`may_have_sent` or `cut_short`), because a restore goes by the recorded id. A
+    /// `b1_digest` names two backups but records a comparison only, so it pins nothing.
     ///
     /// # Errors
     ///
     /// As [`WriteLog::load`].
     pub fn backups_in_use(&self, locked: bool) -> Result<Vec<String>, WriteLogError> {
+        struct Writer {
+            named: Vec<String>,
+            end: Option<ApplyEnd>,
+        }
+        let mut order: Vec<String> = Vec::new();
+        let mut found: HashMap<String, Writer> = HashMap::new();
+        for entry in self.load()? {
+            let id = entry.owner.apply_id;
+            let named_here = |b0_id: Option<&String>, found: &mut HashMap<String, Writer>| {
+                if let (Some(b0_id), Some(writer)) = (b0_id, found.get_mut(&id)) {
+                    if !writer.named.contains(b0_id) {
+                        writer.named.push(b0_id.clone());
+                    }
+                }
+            };
+            match &entry.event {
+                WriteEvent::ApplyIntent { b0, .. } => {
+                    if !found.contains_key(&id) {
+                        order.push(id.clone());
+                    }
+                    found.insert(
+                        id.clone(),
+                        Writer {
+                            named: Vec::new(),
+                            end: None,
+                        },
+                    );
+                    named_here(b0.as_ref().map(|b0| &b0.backup_id), &mut found);
+                }
+                WriteEvent::RestoreIntent { b0_id, .. } => {
+                    if !found.contains_key(&id) {
+                        order.push(id.clone());
+                        found.insert(
+                            id.clone(),
+                            Writer {
+                                named: Vec::new(),
+                                end: None,
+                            },
+                        );
+                    }
+                    named_here(Some(b0_id), &mut found);
+                }
+                WriteEvent::RestoreVerified { b0_id, .. } => named_here(Some(b0_id), &mut found),
+                WriteEvent::RollbackIntent { b0_id, .. }
+                | WriteEvent::RollbackVerified { b0_id, .. } => {
+                    named_here(b0_id.as_ref(), &mut found);
+                }
+                WriteEvent::ApplyOutcome { end, .. } => {
+                    if let Some(writer) = found.get_mut(&id) {
+                        writer.end = Some(*end);
+                    }
+                }
+                WriteEvent::WriteIntent { .. }
+                | WriteEvent::WriteVerified { .. }
+                | WriteEvent::B1Digest { .. } => {}
+            }
+        }
         let mut ids: Vec<String> = Vec::new();
-        for apply in self.logged_applies()? {
-            let in_use = match apply.end {
+        for id in order {
+            let Some(writer) = found.remove(&id) else {
+                continue;
+            };
+            let in_use = match writer.end {
                 None => true,
                 Some(ApplyEnd::MayHaveSent | ApplyEnd::CutShort) => locked,
                 Some(
@@ -423,9 +485,11 @@ impl WriteLog {
                     | ApplyEnd::Unterminated,
                 ) => false,
             };
-            if let (true, Some(b0)) = (in_use, apply.b0) {
-                if !ids.contains(&b0.backup_id) {
-                    ids.push(b0.backup_id);
+            if in_use {
+                for backup in writer.named {
+                    if !ids.contains(&backup) {
+                        ids.push(backup);
+                    }
                 }
             }
         }
@@ -1288,6 +1352,58 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["restore", "verified"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_a_restore_names_is_in_use_like_one_an_apply_names() -> TestResult {
+        for (end, unlocked, locked) in [
+            (None, vec!["src"], vec!["src"]),
+            (Some(ApplyEnd::MayHaveSent), vec![], vec!["src"]),
+            (Some(ApplyEnd::CutShort), vec![], vec!["src"]),
+            (Some(ApplyEnd::Applied), vec![], vec![]),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let log = WriteLog::new(dir.path());
+            let restore = log.start_apply("restore", Profile::Test, BackupLine::Simulator)?;
+            restore.record(WriteEvent::RestoreIntent {
+                target: target(),
+                b0_id: "src".into(),
+            })?;
+            if let Some(end) = end {
+                restore.ended(end, None)?;
+            }
+            let digest = log.start_apply("b1", Profile::Test, BackupLine::Simulator)?;
+            digest.record(WriteEvent::B1Digest {
+                b0_id: "digest-b0".into(),
+                b1_id: "digest-b1".into(),
+                b0_sha256: B0_SHA.into(),
+                b1_sha256: B1_SHA.into(),
+                equal: false,
+            })?;
+
+            assert_eq!(log.backups_in_use(false)?, unlocked, "{end:?}");
+            assert_eq!(log.backups_in_use(true)?, locked, "{end:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_named_only_by_a_rollback_entry_is_in_use_while_its_apply_is() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        let apply = log.start_apply("a", Profile::Test, BackupLine::Simulator)?;
+        apply.record(WriteEvent::ApplyIntent {
+            plan_id: "p".into(),
+            diff_hash: "d".into(),
+            b0: None,
+        })?;
+        apply.record(WriteEvent::RollbackIntent {
+            target: target(),
+            b0_id: Some("rolled".into()),
+        })?;
+
+        assert_eq!(log.backups_in_use(false)?, ["rolled"]);
         Ok(())
     }
 }
