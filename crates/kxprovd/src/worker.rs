@@ -1265,6 +1265,14 @@ mod apply_outcome_tests {
         Ok(simulator.sign_ons)
     }
 
+    fn dtr_cycles(ctx: &WorkerCtx) -> Result<usize, TestError> {
+        let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+        let simulator = simulator
+            .lock()
+            .map_err(|_| "the simulator's lock is poisoned")?;
+        Ok(simulator.dtr_cycles)
+    }
+
     fn write_frames_received(ctx: &WorkerCtx) -> Result<usize, TestError> {
         let write = Cmd::Write.byte();
         Ok(commands_received(ctx)?
@@ -2426,12 +2434,18 @@ mod apply_outcome_tests {
                 let approval = approved(&ctx, &plan).await?;
                 let before = commands_received(&ctx)?;
                 let signed_on = sign_ons(&ctx)?;
+                let cycles = dtr_cycles(&ctx)?;
 
                 let outcome = apply(&ctx, &plan, approval).await;
 
                 assert!(
                     failed_as_an_apply(&outcome, saying),
                     "{profile:?} {saying}: {outcome:?}"
+                );
+                assert_eq!(
+                    dtr_cycles(&ctx)?,
+                    cycles,
+                    "{profile:?} {saying}: the apply opened no session"
                 );
                 assert_eq!(
                     sign_ons(&ctx)?,
@@ -2465,12 +2479,18 @@ mod apply_outcome_tests {
         let approval = approved(ctx, plan).await?;
         let before = commands_received(ctx)?;
         let signed_on = sign_ons(ctx)?;
+        let cycles = dtr_cycles(ctx)?;
 
         let outcome = apply(ctx, plan, approval).await;
 
         assert!(
             failed_as_an_apply(&outcome, saying),
             "{saying}: {outcome:?}"
+        );
+        assert_eq!(
+            dtr_cycles(ctx)?,
+            cycles,
+            "{saying}: the apply opened no session"
         );
         assert_eq!(
             sign_ons(ctx)?,
@@ -3111,6 +3131,7 @@ mod apply_outcome_tests {
         for (label, request, saying) in cases {
             let commands = commands_received(&ctx)?.len();
             let signed_on = sign_ons(&ctx)?;
+            let cycles = dtr_cycles(&ctx)?;
             let logged = ctx.write_log.load()?.len();
             let unit = unit_table(&ctx, 0x25)?;
 
@@ -3120,6 +3141,11 @@ mod apply_outcome_tests {
                 matches!(&outcome, JobOutcome::Err { code, message }
                     if code == "restore" && message.contains(saying)),
                 "{label}: {outcome:?}"
+            );
+            assert_eq!(
+                dtr_cycles(&ctx)?,
+                cycles,
+                "{label}: the restore opened no session"
             );
             assert_eq!(
                 sign_ons(&ctx)?,
