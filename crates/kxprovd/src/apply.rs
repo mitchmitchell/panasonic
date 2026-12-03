@@ -35,7 +35,7 @@ pub enum ApplyError {
     Transport(String),
     #[error("write log")]
     WriteLog(#[from] WriteLogError),
-    #[error("{failure}; the frames it wrote were not all put back")]
+    #[error("{}; the frames it wrote were not all put back", failure.report())]
     NotRolledBack {
         failure: Box<ApplyError>,
         #[source]
@@ -571,5 +571,34 @@ mod tests {
                 failed.report()
             );
         }
+    }
+
+    #[test]
+    fn a_protocol_failure_of_an_apply_that_was_not_rolled_back_is_in_the_chain_once() {
+        let cause = kxtd1232::Error::Timeout;
+        let text = cause.to_string();
+        let failed = ApplyError::NotRolledBack {
+            failure: Box::new(ApplyError::Protocol(cause)),
+            rollback: RollbackError::Transport("no line".into()),
+        };
+
+        assert!(failed.to_string().contains(&text), "{}", failed.to_string());
+        assert_eq!(
+            chain_walk(&failed).matches(&text).count(),
+            1,
+            "{}",
+            chain_walk(&failed)
+        );
+        assert_eq!(
+            failed.report().matches(&text).count(),
+            1,
+            "{}",
+            failed.report()
+        );
+        assert!(
+            failed.report().starts_with("protocol: "),
+            "{}",
+            failed.report()
+        );
     }
 }
