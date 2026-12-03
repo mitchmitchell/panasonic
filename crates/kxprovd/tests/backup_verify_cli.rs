@@ -72,7 +72,6 @@ fn headerless_backup_of_the_serial_line(
         kxprovd::backup::Taken {
             line: kxprovd::backup::BackupLine::Serial,
             operational_mode: kxprov_api::OperationalMode::Testing,
-            caller_id_digest: None,
             profile: kxprov_api::Profile::Test,
         },
     )?;

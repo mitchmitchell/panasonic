@@ -240,6 +240,8 @@ enum NotCounted {
     ImageUndecodable,
     #[error("its image does not hold the tables its metadata lists")]
     NotItsTables,
+    #[error("its image does not hold the caller-ID tables whose digest its metadata records")]
+    DigestNotItsImage,
 }
 
 impl From<ReadRefused> for NotCounted {
@@ -343,33 +345,12 @@ fn check_manifest(
     header: BackupHeader,
     tables: &[TableDigest],
 ) -> Result<(), NotAsListed> {
-    let decoded = decoded_tables(bytes, header)?;
-    if table_manifest(&decoded).map_err(NotAsListed::undecodable)? == tables {
+    let held = tables_in(bytes, header).map_err(NotAsListed::Undecodable)?;
+    if table_manifest(&held).map_err(NotAsListed::undecodable)? == tables {
         Ok(())
     } else {
         Err(NotAsListed::OtherTables)
     }
-}
-
-/// The wire bytes of every table in an image of kind `header`.
-///
-/// # Errors
-///
-/// [`NotAsListed::Undecodable`] when the image does not decode as an image of its kind.
-fn decoded_tables(bytes: &[u8], header: BackupHeader) -> Result<HashMap<u8, Vec<u8>>, NotAsListed> {
-    Ok(match header {
-        BackupHeader::Simulator | BackupHeader::Unit => {
-            parse_size(bytes).map_err(NotAsListed::undecodable)?;
-            dbh_image::tables(bytes)
-                .map_err(NotAsListed::undecodable)?
-                .into_iter()
-                .collect()
-        }
-        BackupHeader::None => wire_image::decode(bytes)
-            .map_err(NotAsListed::undecodable)?
-            .into_iter()
-            .collect(),
-    })
 }
 
 /// A backup that counted, as a restore reads it: its metadata and the wire bytes of every
@@ -380,14 +361,42 @@ pub struct VerifiedBackup {
     pub tables: HashMap<u8, Vec<u8>>,
 }
 
-/// What a backup's metadata records about how it was taken.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The tables that an image of the kind `header` holds, by id.
+///
+/// # Errors
+///
+/// The image does not decode as an image of its kind.
+fn tables_in(bytes: &[u8], header: BackupHeader) -> Result<HashMap<u8, Vec<u8>>, BackupError> {
+    Ok(match header {
+        BackupHeader::Simulator | BackupHeader::Unit => {
+            parse_size(bytes)?;
+            dbh_image::tables(bytes)?.into_iter().collect()
+        }
+        BackupHeader::None => wire_image::decode(bytes)?.into_iter().collect(),
+    })
+}
+
+/// The caller-ID digest of an image of the kind `header`, worked out from the tables it
+/// holds. It is the one digest of a backup: what metadata records of it is only ever
+/// compared with this.
+///
+/// # Errors
+///
+/// The image does not decode as an image of its kind. An image that decodes holds every
+/// table at its full wire length, so the digest of its caller-ID tables cannot then fail.
+fn caller_id_digest_in(bytes: &[u8], header: BackupHeader) -> Result<String, BackupError> {
+    Ok(crate::caller_id::caller_id_wire_digest(&tables_in(
+        bytes, header,
+    )?)?)
+}
+
+/// What a backup's metadata records about how it was taken. The caller-ID digest is not
+/// among these: a save works it out from the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Taken {
     /// The line the tables were read from.
     pub line: BackupLine,
     pub operational_mode: OperationalMode,
-    /// SHA-256 of the wire bytes of 0x24 and 0x25 when the backup was taken.
-    pub caller_id_digest: Option<String>,
     /// The profile the daemon was on.
     pub profile: Profile,
 }
@@ -627,10 +636,18 @@ impl BackupStore {
             check_manifest(&bytes, meta.header, &meta.tables)
         };
         match as_described {
-            Ok(()) => Ok(bytes),
-            Err(NotAsListed::OtherTables) => Err(NotCounted::NotItsTables),
-            Err(NotAsListed::Undecodable(_)) => Err(NotCounted::ImageUndecodable),
+            Ok(()) => {}
+            Err(NotAsListed::OtherTables) => return Err(NotCounted::NotItsTables),
+            Err(NotAsListed::Undecodable(_)) => return Err(NotCounted::ImageUndecodable),
         }
+        if let Some(recorded) = &meta.caller_id_digest {
+            match caller_id_digest_in(&bytes, meta.header) {
+                Ok(of_the_image) if of_the_image == *recorded => {}
+                Ok(_) => return Err(NotCounted::DigestNotItsImage),
+                Err(_) => return Err(NotCounted::ImageUndecodable),
+            }
+        }
+        Ok(bytes)
     }
 
     /// The backup `id`, if it counts, with the wire bytes of every table in its image. It
@@ -650,7 +667,7 @@ impl BackupStore {
         let (meta, image) = self
             .counted_at(&self.meta_path(id))
             .ok_or_else(not_verified)?;
-        let tables = decoded_tables(&image, meta.header).map_err(|_| not_verified())?;
+        let tables = tables_in(&image, meta.header).map_err(|_| not_verified())?;
         Ok(VerifiedBackup { meta, tables })
     }
 
@@ -854,14 +871,28 @@ impl BackupStore {
         })
     }
 
-    /// The caller-ID digest of the latest Production backup. It is computed from table
-    /// bodies only, so a headerless backup can supply it.
-    pub fn latest_prod_caller_id_digest(&self) -> Option<String> {
-        self.list()
-            .ok()?
-            .into_iter()
-            .find(|m| m.operational_mode == Some(OperationalMode::Production))
-            .and_then(|m| m.caller_id_digest.clone())
+    /// The caller-ID digest of the latest Production backup taken on `line`, worked out
+    /// from that backup's image and never taken from its metadata. It is of table bodies
+    /// only, so a headerless backup can supply it. A backup taken on the other line is
+    /// passed over, however new it is: its tables are not this line's. `None` when
+    /// there is no Production backup of that line.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupError::Io`] when the directory cannot be read: that is not the same as
+    /// having no backup. When the latest such backup's image does not decode, the error
+    /// is why: an older backup never answers for it.
+    pub fn latest_prod_caller_id_digest(
+        &self,
+        line: TransportKind,
+    ) -> Result<Option<String>, BackupError> {
+        let wanted = BackupLine::from(line);
+        let latest = self.counted()?.into_iter().find(|(meta, _image)| {
+            meta.operational_mode == Some(OperationalMode::Production) && meta.taken_on() == wanted
+        });
+        latest
+            .map(|(meta, image)| caller_id_digest_in(&image, meta.header))
+            .transpose()
     }
 
     /// Reads every table, with whole-attempt retries on transient failures. `sleep` waits
@@ -985,6 +1016,7 @@ impl BackupStore {
             return Err(BackupError::NoTablesListed);
         }
         check_manifest(&image.bytes, image.header, &image.tables)?;
+        let caller_id_digest = caller_id_digest_in(&image.bytes, image.header)?;
         let hash = hex::encode(Sha256::digest(&image.bytes));
         let id: String = hash.chars().take(ID_HEX_DIGITS).collect();
         let path = self.image_path(&id, image.header);
@@ -1007,7 +1039,7 @@ impl BackupStore {
             bytes: image.bytes.len() as u64,
             sha256: hash,
             path: path.clone(),
-            caller_id_digest: taken.caller_id_digest,
+            caller_id_digest: Some(caller_id_digest),
             operational_mode: Some(taken.operational_mode),
             header: image.header,
             tables: image.tables.clone(),
@@ -1156,11 +1188,10 @@ mod save_tests {
         }
     }
 
-    fn taken(image: &BackupImage, mode: OperationalMode, digest: Option<&str>) -> Taken {
+    fn taken(image: &BackupImage, mode: OperationalMode) -> Taken {
         Taken {
             line: line_of(image),
             operational_mode: mode,
-            caller_id_digest: digest.map(str::to_string),
             profile: Profile::Prod,
         }
     }
@@ -1173,7 +1204,7 @@ mod save_tests {
         fx.store.save_with(
             image,
             &fx.goliath,
-            taken(image, OperationalMode::Production, Some("digest")),
+            taken(image, OperationalMode::Production),
             &Files {
                 write,
                 ..Files::committed()
@@ -1182,11 +1213,8 @@ mod save_tests {
     }
 
     fn save(fx: &Fixture, image: &BackupImage) -> Result<BackupMeta, BackupError> {
-        fx.store.save_verified(
-            image,
-            &fx.goliath,
-            taken(image, OperationalMode::Testing, None),
-        )
+        fx.store
+            .save_verified(image, &fx.goliath, taken(image, OperationalMode::Testing))
     }
 
     fn save_with_no_room_for_the_metadata(
@@ -1196,7 +1224,7 @@ mod save_tests {
         fx.store.save_with(
             image,
             &fx.goliath,
-            taken(image, OperationalMode::Production, None),
+            taken(image, OperationalMode::Production),
             &Files {
                 write: &no_room_for_the_metadata,
                 ..Files::committed()
@@ -1206,8 +1234,12 @@ mod save_tests {
 
     fn nothing_counts(fx: &Fixture) -> TestResult {
         assert!(fx.store.list()?.is_empty());
-        assert_eq!(fx.store.latest_prod_caller_id_digest(), None);
         for line in [TransportKind::Sim, TransportKind::Serial] {
+            assert_eq!(
+                fx.store.latest_prod_caller_id_digest(line)?,
+                None,
+                "{line:?}"
+            );
             let gate = fx.store.require_backup_for_write(Profile::Prod, line);
             assert!(
                 matches!(gate, Err(BackupError::NoBackupForWrite)),
@@ -1235,7 +1267,7 @@ mod save_tests {
         fx.store.save_verified(
             image,
             &fx.goliath,
-            taken(image, OperationalMode::Production, Some("digest")),
+            taken(image, OperationalMode::Production),
         )
     }
 
@@ -1326,11 +1358,17 @@ mod save_tests {
             let fx = fixture()?;
             let saved = save_for_production(&fx, &image)?;
             assert_eq!(fx.store.image_of(&saved), Ok(image.bytes.clone()));
+            let of_its_tables = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
+            assert_eq!(saved.caller_id_digest.as_ref(), Some(&of_its_tables));
             assert_eq!(fx.store.list()?, vec![saved]);
-            assert_eq!(
-                fx.store.latest_prod_caller_id_digest(),
-                Some("digest".to_string())
-            );
+            for line in [TransportKind::Sim, TransportKind::Serial] {
+                assert_eq!(
+                    fx.store.latest_prod_caller_id_digest(line)?,
+                    (BackupLine::from(line) == line_of(&image)).then(|| of_its_tables.clone()),
+                    "{:?} {line:?}: on the line it was taken on and on no other",
+                    image.header
+                );
+            }
         }
         Ok(())
     }
@@ -1491,7 +1529,7 @@ mod save_tests {
             created_at_ms: 1,
             bytes: u64::try_from(bytes.len())?,
             sha256,
-            caller_id_digest: Some("digest".into()),
+            caller_id_digest: None,
             operational_mode: Some(OperationalMode::Production),
             header,
             tables: tables.to_vec(),
@@ -1775,7 +1813,6 @@ mod save_tests {
                     Taken {
                         line,
                         operational_mode: OperationalMode::Testing,
-                        caller_id_digest: None,
                         profile: Profile::Prod,
                     },
                 )?;
@@ -1922,6 +1959,220 @@ mod save_tests {
             fx.store.image_of(&listed_wrongly),
             Err(NotCounted::NotItsTables),
             "an image that decodes and holds other tables is the other reason"
+        );
+        Ok(())
+    }
+
+    /// A digest that is no image's: the right length and alphabet, and all zeros.
+    fn a_digest_of_other_tables() -> String {
+        "0".repeat(64)
+    }
+
+    #[test]
+    fn a_backup_whose_recorded_digest_is_not_its_images_does_not_count() -> TestResult {
+        let of_its_tables = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
+        assert_ne!(of_its_tables, a_digest_of_other_tables());
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let saved = save_for_production(&fx, &image)?;
+            assert_eq!(saved.caller_id_digest.as_ref(), Some(&of_its_tables));
+            let records_another = BackupMeta {
+                caller_id_digest: Some(a_digest_of_other_tables()),
+                ..saved.clone()
+            };
+            rewritten(&fx, &records_another)?;
+
+            assert_eq!(
+                fx.store.image_of(&records_another),
+                Err(NotCounted::DigestNotItsImage),
+                "{:?}: the image is untouched, and still it is not the one described",
+                image.header
+            );
+            nothing_counts(&fx)?;
+
+            rewritten(&fx, &saved)?;
+            assert_eq!(fx.store.list()?, vec![saved], "{:?}", image.header);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_that_records_no_digest_counts_and_the_digest_is_worked_out() -> TestResult {
+        let of_its_tables = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
+        for image in every_kind_of_image()? {
+            let fx = fixture()?;
+            let saved = save_for_production(&fx, &image)?;
+            let records_none = BackupMeta {
+                caller_id_digest: None,
+                ..saved
+            };
+            rewritten(&fx, &records_none)?;
+
+            assert_eq!(
+                fx.store.image_of(&records_none),
+                Ok(image.bytes.clone()),
+                "{:?}: metadata from before the digest was recorded is not refused for that",
+                image.header
+            );
+            assert_eq!(fx.store.list()?, vec![records_none], "{:?}", image.header);
+            let its_line = match line_of(&image) {
+                BackupLine::Simulator => TransportKind::Sim,
+                BackupLine::Serial => TransportKind::Serial,
+            };
+            assert_eq!(
+                fx.store.latest_prod_caller_id_digest(its_line)?,
+                Some(of_its_tables.clone()),
+                "{:?}: from the image, since the metadata has none to give",
+                image.header
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_recorded_digest_is_checked_even_where_the_tables_are_not() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save_for_production(&fx, &image)?;
+        let lists_none_and_records_another = BackupMeta {
+            tables: Vec::new(),
+            line: None,
+            caller_id_digest: Some(a_digest_of_other_tables()),
+            ..saved
+        };
+        assert!(lists_none_and_records_another.is_from_before_tables_were_listed());
+        rewritten(&fx, &lists_none_and_records_another)?;
+        assert_eq!(
+            fx.store.image_of(&lists_none_and_records_another),
+            Err(NotCounted::DigestNotItsImage)
+        );
+        nothing_counts(&fx)?;
+
+        let fx = fixture()?;
+        let written_on = last_byte_changed(&image.bytes)?;
+        assert!(dbh_image::tables(&written_on).is_err());
+        let placed = placed_by_hand(&fx, &written_on, BackupHeader::Simulator, &[])?;
+        assert_eq!(placed.caller_id_digest, None);
+        assert_eq!(
+            fx.store.image_of(&placed),
+            Ok(written_on.clone()),
+            "it lists no tables and records no digest, so it counts on its length alone"
+        );
+        let no_digest_to_give = fx.store.latest_prod_caller_id_digest(TransportKind::Sim);
+        assert!(
+            matches!(no_digest_to_give, Err(BackupError::DbhImage(_))),
+            "and it has no digest to give, because it does not decode, which is what the \
+             lookup says: {no_digest_to_give:?}"
+        );
+        let records_one = BackupMeta {
+            caller_id_digest: Some(a_digest_of_other_tables()),
+            ..placed
+        };
+        rewritten(&fx, &records_one)?;
+        assert_eq!(
+            fx.store.image_of(&records_one),
+            Err(NotCounted::ImageUndecodable),
+            "a digest that is recorded has to be confirmed, and this image cannot confirm it"
+        );
+        nothing_counts(&fx)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_backup_never_answers_for_the_latest_one_that_has_no_digest() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let older = save_for_production(&fx, &image)?;
+        assert!(fx
+            .store
+            .latest_prod_caller_id_digest(TransportKind::Sim)?
+            .is_some());
+
+        let written_on = last_byte_changed(&image.bytes)?;
+        let placed = placed_by_hand(&fx, &written_on, BackupHeader::Simulator, &[])?;
+        let latest = BackupMeta {
+            created_at_ms: older.created_at_ms + 1,
+            ..placed
+        };
+        rewritten(&fx, &latest)?;
+        let listed: Vec<String> = fx.store.list()?.into_iter().map(|meta| meta.id).collect();
+        assert_eq!(
+            listed,
+            [latest.id, older.id],
+            "both count, the placed one first"
+        );
+
+        let of_the_latest = fx.store.latest_prod_caller_id_digest(TransportKind::Sim);
+        assert!(
+            matches!(of_the_latest, Err(BackupError::DbhImage(_))),
+            "the latest one does not decode, and the answer is that, not the older one's \
+             digest and not that there is no backup: {of_the_latest:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_listed_is_not_a_store_with_no_production_backup() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save_for_production(&fx, &image)?;
+        for line in [TransportKind::Sim, TransportKind::Serial] {
+            let with_nothing_of_that_line_or_with_one =
+                fx.store.latest_prod_caller_id_digest(line)?;
+            assert_eq!(
+                with_nothing_of_that_line_or_with_one.is_some(),
+                line == TransportKind::Sim,
+                "{line:?}: a store that can be listed answers with a digest or with none"
+            );
+        }
+        let not_a_directory = BackupStore {
+            dir: saved.path.clone(),
+            home: Profile::Prod,
+        };
+        for line in [TransportKind::Sim, TransportKind::Serial] {
+            let unlistable = not_a_directory.latest_prod_caller_id_digest(line);
+            assert!(
+                matches!(unlistable, Err(BackupError::Io(_))),
+                "{line:?}: {unlistable:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_backup_of_the_other_line_does_not_answer_for_this_one() -> TestResult {
+        let mut other_numbers = synthetic_db();
+        let table = other_numbers.get_mut(&0x24).ok_or("no table 0x24")?;
+        *table.first_mut().ok_or("table 0x24 is empty")? ^= 0x01;
+        let of_the_simulators = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
+        let of_the_units = crate::caller_id::caller_id_wire_digest(&other_numbers)?;
+        assert_ne!(of_the_simulators, of_the_units);
+
+        let fx = fixture()?;
+        let [on_the_simulator, _headerless] = images()?;
+        let older = save_for_production(&fx, &on_the_simulator)?;
+        let newer = save_for_production(&fx, &image_from_wire(&other_numbers, None)?)?;
+        let newer = BackupMeta {
+            created_at_ms: older.created_at_ms + 1,
+            ..newer
+        };
+        rewritten(&fx, &newer)?;
+        assert_eq!(
+            (older.taken_on(), newer.taken_on()),
+            (BackupLine::Simulator, BackupLine::Serial)
+        );
+        let listed: Vec<String> = fx.store.list()?.into_iter().map(|meta| meta.id).collect();
+        assert_eq!(listed, [newer.id, older.id]);
+
+        assert_eq!(
+            fx.store.latest_prod_caller_id_digest(TransportKind::Sim)?,
+            Some(of_the_simulators),
+            "the newer backup is of the serial line, and is passed over"
+        );
+        assert_eq!(
+            fx.store
+                .latest_prod_caller_id_digest(TransportKind::Serial)?,
+            Some(of_the_units)
         );
         Ok(())
     }
@@ -2183,6 +2434,18 @@ mod save_tests {
         std::fs::remove_file(&gone.path)?;
         let changed = save_for_production(&fx, &headerless)?;
         std::fs::write(&changed.path, last_byte_changed(&headerless.bytes)?)?;
+        let a_third_image = image_from_wire(
+            &synthetic_db(),
+            Some(&HeaderTail {
+                bytes: [0x3C; HEADER_TAIL_LEN],
+                source: HeaderSource::Unit,
+            }),
+        )?;
+        let records_another_digest = BackupMeta {
+            caller_id_digest: Some(a_digest_of_other_tables()),
+            ..save_for_production(&fx, &a_third_image)?
+        };
+        rewritten(&fx, &records_another_digest)?;
         let dir = fx.store.dir();
         std::fs::write(dir.join("not-json.meta"), b"not json")?;
         std::fs::create_dir(dir.join("a-directory.meta"))?;
@@ -2194,6 +2457,11 @@ mod save_tests {
             format!(
                 "backup_id={} reason=its image is not the one that was saved",
                 changed.id
+            ),
+            format!(
+                "backup_id={} reason=its image does not hold the caller-ID tables whose digest \
+                 its metadata records",
+                records_another_digest.id
             ),
             "backup metadata is skipped: it does not parse metadata=not-json".to_string(),
             "backup metadata is skipped: it could not be read metadata=a-directory \
@@ -2233,7 +2501,7 @@ mod save_tests {
             let failed = fx.store.save_with(
                 &image,
                 &fx.goliath,
-                taken(&image, OperationalMode::Production, Some("digest")),
+                taken(&image, OperationalMode::Production),
                 &Files {
                     write: &the_metadata_lands_but_is_not_durable,
                     remove_committed: &removed_but_not_for_good,
@@ -2262,7 +2530,7 @@ mod save_tests {
             fx.store.save_with(
                 &image,
                 &fx.goliath,
-                taken(&image, OperationalMode::Testing, None),
+                taken(&image, OperationalMode::Testing),
                 &Files {
                     write: &the_metadata_lands_but_is_not_durable,
                     remove_committed: &removed_but_not_for_good,
@@ -2310,7 +2578,7 @@ mod save_tests {
             let failed = fx.store.save_with(
                 &image,
                 &fx.goliath,
-                taken(&image, OperationalMode::Testing, None),
+                taken(&image, OperationalMode::Testing),
                 &Files {
                     write: &the_metadata_lands_but_is_not_durable,
                     remove_committed: &watched,
@@ -2398,7 +2666,7 @@ mod save_tests {
         let second = fx.store.save_verified(
             &image,
             &fx.goliath,
-            taken(&image, OperationalMode::Production, Some("digest")),
+            taken(&image, OperationalMode::Production),
         )?;
         assert_eq!(second.id, first.id);
         assert!(second.created_at_ms > first.created_at_ms);

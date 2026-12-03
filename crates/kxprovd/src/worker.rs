@@ -364,9 +364,9 @@ struct BackupCommit<'a> {
 
 /// Turns a full read into a saved backup. On any failure nothing is committed and the
 /// temporary file is gone; the error is the job's code and message. Everything that can
-/// fail without the disk (the image, the caller-ID digest and the backups the write log
-/// says are in use, which pruning leaves) is done before the temporary file is created,
-/// and every failure after that removes it.
+/// fail without the disk (the image, and the backups the write log says are in use, which
+/// pruning leaves) is done before the temporary file is created, and every failure after
+/// that removes it. The save works the caller-ID digest out from the image.
 fn commit_backup(
     ctx: &WorkerCtx,
     commit: BackupCommit<'_>,
@@ -379,9 +379,6 @@ fn commit_backup(
         profile,
     } = commit;
     let image = image_from_wire(wire, header_tail).map_err(|e| ("backup", e.to_string()))?;
-    let digest = crate::transition::caller_id_wire_digest(wire)
-        .map(Some)
-        .map_err(|e| ("backup", e.to_string()))?;
     let in_use = ctx
         .write_log
         .backups_in_use(ctx.locked.in_force().locked)
@@ -394,7 +391,6 @@ fn commit_backup(
         Taken {
             line: ctx.config.transport.into(),
             operational_mode,
-            caller_id_digest: digest,
             profile,
         },
         &in_use,
@@ -1176,7 +1172,6 @@ mod apply_outcome_tests {
             Taken {
                 line,
                 operational_mode: OperationalMode::Production,
-                caller_id_digest: None,
                 profile,
             },
         )?;
@@ -3685,7 +3680,6 @@ mod backup_job_tests {
             Taken {
                 line: crate::backup::BackupLine::Serial,
                 operational_mode: OperationalMode::Testing,
-                caller_id_digest: None,
                 profile: Profile::Test,
             },
         )?;
@@ -4070,7 +4064,8 @@ mod backup_job_tests {
             assert_eq!(saved, ["meta", "wire"]);
             assert!(partials(&ctx)?.is_empty());
             assert_eq!(
-                ctx.backups.latest_prod_caller_id_digest(),
+                ctx.backups
+                    .latest_prod_caller_id_digest(TransportKind::Serial)?,
                 Some(crate::transition::caller_id_wire_digest(&synthetic_db())?)
             );
             assert_eq!(meta.line, Some(BackupLine::Serial));

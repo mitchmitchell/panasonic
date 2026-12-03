@@ -238,10 +238,33 @@ source (`HeaderlessOnly`), the simulator's header is never used on the serial li
 simulator backups taken in a directory of real ones can in time push the real ones out
 (#137), so the simulator is better given a data directory of its own.
 
-The caller-ID digest is computed from the wire bytes of tables 0x24 and 0x25 only,
-never from the image, so it is the same for a `.dbh` and a `.wire` backup of the same
-tables, and the switch to Production may read it from a headerless Production backup.
-A caller-ID table that is missing or short is an error, not a digest of what is left.
+The caller-ID digest is of the wire bytes of tables 0x24 and 0x25 only, not of the
+whole file, so it is the same for a `.dbh` and a `.wire` backup of the same tables, and
+the switch to Production may take it from a headerless Production backup. A caller-ID
+table that is missing or short is an error, not a digest of what is left.
+
+The digest has one source: the tables in the image (#162). A save works it out from the
+image it is about to write and records it. A listing works it out again from the image
+it has just checked, and a backup whose metadata records another digest does not count
+(`DigestNotItsImage`), like one whose image no longer hashes to its id. The switch to
+Production asks for the digest of the latest Production backup taken on the daemon's own
+line and gets the one worked out from that backup's image, never the recorded one. A
+backup taken on the other line is passed over, however new it is: its tables are not
+the tables of what this daemon talks to. Metadata that records no digest,
+from before the field existed, is not refused for that.
+
+The lookup gives no digest only when there is no Production backup of the line, and the
+switch is then refused with `NoDigest`. If the backup directory cannot be read, or the
+latest Production backup's image does not decode, the lookup gives that error and the
+switch is refused with it, as a backup error (block reason "backup read failed during
+transition verify"). An older backup does not answer for a latest one that counts and
+has no digest to give. A backup that does not count is another matter: it is dropped
+like any backup that fails a check, and an older Production backup of the line may then
+answer.
+
+The lookup goes by the mode a backup was taken in, not by the profile it was taken
+under. The profile is the write gate's question. The mode a backup was taken in and its
+time are not in the image, and are believed as the metadata records them.
 
 ## Checking a backup: `kxprov backup verify`
 
