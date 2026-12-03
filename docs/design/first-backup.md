@@ -211,21 +211,27 @@ gate before it opens the apply in the journal. It takes no backup itself.
   of the latest save: the list, pruning and what is shown go by them, and so does an
   earlier daemon. The write gate and the switch to Production go by `saves`.
 - **A backup taken on prod stands for prod after it is taken again elsewhere** (#170).
-  A backup counts for a write on a profile and a line when one of its saves was under
-  that profile on that line, and it was last taken on that line. So a backup taken on
-  prod and then again on test or sim still stands for a write on prod. That is safe
-  because one id is one image: every save of it was of the same bytes. One taken only
-  under test or sim still does not count.
+  The write gate asks one thing of the saves: is there one under the write's profile
+  on the write's line. So a backup taken on prod and then again on test or sim still
+  stands for a write on prod. That is safe because one id is one image: every save of
+  it was of the same bytes. One taken only under test or sim still does not count,
+  and one taken under prod only on the other line does not count either. What the
+  latest save was plays no part: a later save on the other line takes nothing from a
+  save on this one, as a later save under test takes nothing from one under prod. Of
+  the backups that qualify, the one most lately saved on the write's line stands. The
+  restore point in the write log is named for the profile and the line the gate went
+  by.
 - **Nothing is taken from a backup that does not count.** A save of an image that is
   already there keeps the saves of the backup it writes over only if that backup
   counts. Metadata that does not parse, records another path or another digest, or
   whose image is not the one that was saved, was not a backup, and what it says of
   earlier saves is not believed: the record begins again with this save. So it does
   when there is no metadata at all.
-- **A backup that cannot be read is not written over.** If the metadata that is there,
-  or its image, cannot be read for a reason that says nothing of what it holds (an I/O
-  error, a permission), the save is refused with `SavedBackupUnread` and writes
-  nothing. The file may well be a backup that counts, and a save that went on would
+- **A backup that cannot be read is not written over.** If the metadata that is there
+  cannot be read for a reason that says nothing of what it holds (an I/O error, a
+  permission), or its image is not read a second time (it cannot be read, or is no
+  longer there or no longer a file of its length, though the save has just found it),
+  the save is refused with `SavedBackupUnread` and writes nothing. The file may well be a backup that counts, and a save that went on would
   write over the record of its saves, which is how a Production save is lost. Taking
   the backup again once the file can be read keeps every save.
 - **Metadata from before `saves` stands for one save**, the one its own fields

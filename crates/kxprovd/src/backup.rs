@@ -243,11 +243,23 @@ pub struct BackupForWrite {
 }
 
 impl BackupForWrite {
-    /// The backup the gate accepted: the newest that counts and was taken on the write's
-    /// line and under its profile. `None` only off the prod profile, where none is asked
-    /// for and none of that description is there.
+    /// The backup the gate accepted: of those that count and were saved under the
+    /// write's profile on its line, the one most lately saved on that line. `None` only
+    /// off the prod profile, where none is asked for and none of that description is
+    /// there.
     pub fn backup(&self) -> Option<&BackupMeta> {
         self.backup.as_ref()
+    }
+
+    /// The profile of the write the gate was passed for. The backup was saved under it.
+    pub fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    /// The line of the write the gate was passed for. The backup was saved on it, under
+    /// [`Self::profile`], whatever line it was last saved on.
+    pub fn line(&self) -> BackupLine {
+        self.line
     }
 
     /// Whether the gate was passed for a write on `profile` and `line`.
@@ -586,10 +598,12 @@ impl Files<'static> {
 enum NoBackupAt {
     /// There is no metadata file there.
     NoMetadata,
-    /// The metadata was read and is not a backup's, or its image is not the backup's.
+    /// The metadata was read and is not a backup's, or its image was read and is not
+    /// the backup's.
     DoesNotCount,
-    /// The metadata or its image could not be read. That says nothing of what they
-    /// hold: they may well be a backup that counts.
+    /// The metadata could not be read, or its image was not read: it was not there, was
+    /// not a file, was too long to be one or could not be read. That says nothing of
+    /// what they hold. They may well be a backup that counts.
     Unread,
 }
 
@@ -671,11 +685,27 @@ impl BackupStore {
 
     /// Whether `meta` was taken under `profile` on `line`, in one and the same save. A
     /// backup never stands for the other line, so a save under prod on the simulator
-    /// says nothing for a write on prod to the unit.
-    fn was_taken_under_on(&self, meta: &BackupMeta, profile: Profile, line: BackupLine) -> bool {
+    /// says nothing for a write on prod to the unit. Nor does a later save on the other
+    /// line take anything from a save on this one.
+    pub fn was_taken_under_on(
+        &self,
+        meta: &BackupMeta,
+        profile: Profile,
+        line: BackupLine,
+    ) -> bool {
         self.saves_of(meta)
             .iter()
             .any(|save| save.profile == profile && save.line == line)
+    }
+
+    /// When `meta` was last saved on `line`, under any profile and in any mode, if it
+    /// ever was.
+    fn last_saved_on(&self, meta: &BackupMeta, line: BackupLine) -> Option<u64> {
+        self.saves_of(meta)
+            .iter()
+            .filter(|save| save.line == line)
+            .map(|save| save.at_ms)
+            .max()
     }
 
     /// When `meta` was last saved in Production mode on `line`, if it ever was.
@@ -887,7 +917,10 @@ impl BackupStore {
                     "backup metadata does not count as a backup"
                 );
                 Err(match why {
-                    NotCounted::ImageUnreadable => NoBackupAt::Unread,
+                    NotCounted::ImageMissing
+                    | NotCounted::ImageNotAFile
+                    | NotCounted::ImageTooLong
+                    | NotCounted::ImageUnreadable => NoBackupAt::Unread,
                     _ => NoBackupAt::DoesNotCount,
                 })
             }
@@ -975,26 +1008,28 @@ impl BackupStore {
     }
 
     /// Pre-write backup gate for a write on `profile` and `line`. The backup that stands
-    /// behind such a write is the newest that counts, was taken on that line and was taken
-    /// under that profile. Only the prod profile needs one (v2.9); on the others the write
-    /// goes ahead without, and the backup is still named when there is one.
+    /// behind such a write counts and has a save under that profile on that line. Of
+    /// those, it is the one most lately saved on that line. Only the prod profile needs
+    /// one (v2.9); on the others the write goes ahead without, and the backup is still
+    /// named when there is one.
     ///
-    /// A backup taken on the simulator never stands for the unit, and a backup of a unit
-    /// never stands for the simulator. A backup taken only under other profiles never
-    /// stands for a write on prod, so a backup from before a switch to prod is not
-    /// enough. One taken under prod still stands after the same image is saved again
-    /// under another profile: the gate goes by every save of the image
-    /// ([`BackupMeta::saves`]), and asks for one under `profile` on `line`.
-    /// Whether a backup has a header plays no part, because no write sends one. The gate
-    /// takes no backup itself.
+    /// The gate asks one thing of the saves on record ([`BackupMeta::saves`]): is there
+    /// one under `profile` on `line`. A backup taken on the simulator never stands for
+    /// the unit, and a backup of a unit never stands for the simulator. A backup taken
+    /// only under other profiles never stands for a write on prod, so a backup from
+    /// before a switch to prod is not enough. What a backup was saved as later, under
+    /// another profile or on the other line, takes nothing from such a save: the bytes
+    /// are the same at every save. The fields of the latest save play no part.
+    /// Whether a backup has a header plays no part either, because no write sends one.
+    /// The gate takes no backup itself.
     ///
     /// # Errors
     ///
     /// On every profile: whatever [`BackupStore::list`] returns when the directory cannot
     /// be listed. On the prod profile only: [`BackupError::NoBackupForWrite`] when no
     /// backup counts; [`BackupError::NoSerialBackup`] or [`BackupError::NoSimulatorBackup`]
-    /// when none that counts was taken on `line`; [`BackupError::NoProdProfileBackup`]
-    /// when some were, and none of them under the prod profile.
+    /// when none that counts was ever saved on `line`; [`BackupError::NoProdProfileBackup`]
+    /// when some were, and none of them under the prod profile on that line.
     pub fn require_backup_for_write(
         &self,
         profile: Profile,
@@ -1003,12 +1038,16 @@ impl BackupStore {
         let wanted = BackupLine::from(line);
         let counted = self.list()?;
         let none_at_all = counted.is_empty();
-        let mut on_the_line = counted
+        let mut on_the_line: Vec<(u64, BackupMeta)> = counted
             .into_iter()
-            .filter(|meta| meta.taken_on() == wanted)
-            .peekable();
-        let none_on_the_line = on_the_line.peek().is_none();
-        let backup = on_the_line.find(|meta| self.was_taken_under_on(meta, profile, wanted));
+            .filter_map(|meta| Some((self.last_saved_on(&meta, wanted)?, meta)))
+            .collect();
+        on_the_line.sort_by_key(|(saved_at, _meta)| std::cmp::Reverse(*saved_at));
+        let none_on_the_line = on_the_line.is_empty();
+        let backup = on_the_line
+            .into_iter()
+            .map(|(_saved_at, meta)| meta)
+            .find(|meta| self.was_taken_under_on(meta, profile, wanted));
         if backup.is_some() || profile != Profile::Prod {
             return Ok(BackupForWrite {
                 profile,
@@ -3503,8 +3542,7 @@ mod save_tests {
     }
 
     #[test]
-    fn a_save_under_prod_on_one_line_does_not_stand_for_a_write_on_prod_on_the_other() -> TestResult
-    {
+    fn a_save_on_the_other_line_neither_gives_prod_a_backup_nor_takes_one_away() -> TestResult {
         let [_with_a_header, headerless] = images()?;
         let of_its_tables = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
         for first in [BackupLine::Simulator, BackupLine::Serial] {
@@ -3518,6 +3556,15 @@ mod save_tests {
                 Profile::Prod,
             )?;
             assert_eq!(for_a_write_on(&fx, Profile::Prod, first)?, Some(on_prod));
+            let never_saved_there = for_a_write_on(&fx, Profile::Prod, then);
+            assert!(
+                matches!(
+                    (then, &never_saved_there),
+                    (BackupLine::Serial, Err(BackupError::NoSerialBackup))
+                        | (BackupLine::Simulator, Err(BackupError::NoSimulatorBackup))
+                ),
+                "{first:?} only: {never_saved_there:?}"
+            );
 
             let on_the_other_line = save_as(
                 &fx,
@@ -3526,25 +3573,45 @@ mod save_tests {
                 OperationalMode::Testing,
                 Profile::Test,
             )?;
-            assert_eq!(on_the_other_line.taken_on(), then);
+            assert_eq!(
+                on_the_other_line.taken_on(),
+                then,
+                "its fields are those of the later save"
+            );
             assert_eq!(
                 fx.store.profiles_of(&on_the_other_line),
                 [Profile::Test, Profile::Prod],
                 "both saves are on record"
             );
+
+            let where_it_was = fx
+                .store
+                .require_backup_for_write(Profile::Prod, transport_of(first))?;
+            assert_eq!(
+                where_it_was.backup(),
+                Some(&on_the_other_line),
+                "{first:?} then {then:?}: a later save on the other line takes nothing from \
+                 the save under prod on this one"
+            );
+            assert_eq!(
+                (where_it_was.profile(), where_it_was.line()),
+                (Profile::Prod, first),
+                "and the gate says which save it went by, not which was the latest"
+            );
             let for_prod = for_a_write_on(&fx, Profile::Prod, then);
             assert!(
                 matches!(for_prod, Err(BackupError::NoProdProfileBackup)),
-                "{first:?} then {then:?}: under prod it was taken on the other line: \
+                "{first:?} then {then:?}: under prod it was saved on the other line only: \
                  {for_prod:?}"
             );
-            let where_it_was = for_a_write_on(&fx, Profile::Prod, first);
-            assert!(
-                matches!(
-                    where_it_was,
-                    Err(BackupError::NoSimulatorBackup | BackupError::NoSerialBackup)
-                ),
-                "{first:?} then {then:?}: it was last taken on the other line: {where_it_was:?}"
+            assert_eq!(
+                for_a_write_on(&fx, Profile::Test, then)?,
+                Some(on_the_other_line)
+            );
+            assert_eq!(
+                for_a_write_on(&fx, Profile::Test, first)?,
+                None,
+                "{first:?} then {then:?}: under test it was saved on the other line only"
             );
             assert_eq!(
                 production_digest_on(&fx, first)?,
@@ -3555,6 +3622,51 @@ mod save_tests {
                 production_digest_on(&fx, then)?,
                 None,
                 "{then:?}: and never on this one"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn of_the_backups_saved_under_prod_on_a_line_the_one_last_saved_on_that_line_stands(
+    ) -> TestResult {
+        let unchanged = image_from_wire(&synthetic_db(), None)?;
+        let mut other_names = synthetic_db();
+        let names = other_names.get_mut(&0x25).ok_or("no table 0x25")?;
+        *names.first_mut().ok_or("table 0x25 is empty")? ^= 0xFF;
+        let changed = image_from_wire(&other_names, None)?;
+        for line in [BackupLine::Serial, BackupLine::Simulator] {
+            let fx = fixture_at_home_on(Profile::Test)?;
+            let on_prod =
+                |image| save_as(&fx, image, line, OperationalMode::Production, Profile::Prod);
+            let on_test_on =
+                |image, on| save_as(&fx, image, on, OperationalMode::Testing, Profile::Test);
+            let older = as_if_saved_at(&fx, &on_prod(&unchanged)?, 1_000)?;
+            let newer = as_if_saved_at(&fx, &on_prod(&changed)?, 2_000)?;
+            assert_eq!(
+                for_a_write_on(&fx, Profile::Prod, line)?,
+                Some(newer.clone())
+            );
+
+            let older_on_the_other_line = on_test_on(&unchanged, the_other_line(line))?;
+            assert_eq!(older_on_the_other_line.id, older.id);
+            assert_eq!(
+                fx.store.list()?,
+                vec![older_on_the_other_line, newer.clone()],
+                "the older one was saved last, on the other line"
+            );
+            assert_eq!(
+                for_a_write_on(&fx, Profile::Prod, line)?,
+                Some(newer),
+                "{line:?}: a save on the other line makes a backup no newer on this one"
+            );
+
+            let older_on_this_line = on_test_on(&unchanged, line)?;
+            assert_eq!(
+                for_a_write_on(&fx, Profile::Prod, line)?,
+                Some(older_on_this_line),
+                "{line:?}: saved on this line again, it is what the unit last held, and it \
+                 was saved under prod on this line before"
             );
         }
         Ok(())
@@ -3658,84 +3770,105 @@ mod save_tests {
     #[test]
     fn a_save_that_cannot_read_the_backup_it_writes_over_writes_nothing_and_loses_no_save(
     ) -> TestResult {
+        use super::ReadRefused;
+        use std::io::ErrorKind;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum File {
+            Metadata,
+            Image,
+        }
+        type Refusal = fn(usize) -> ReadRefused;
+        let not_read_because: [(&str, File, Refusal); 6] = [
+            ("the metadata cannot be opened", File::Metadata, |_limit| {
+                ReadRefused::Unreadable(ErrorKind::PermissionDenied.into())
+            }),
+            ("the metadata cannot be read", File::Metadata, |_limit| {
+                ReadRefused::Unreadable(ErrorKind::Other.into())
+            }),
+            ("the image cannot be read", File::Image, |_limit| {
+                ReadRefused::Unreadable(ErrorKind::PermissionDenied.into())
+            }),
+            ("the image is not there", File::Image, |_limit| {
+                ReadRefused::Unreadable(ErrorKind::NotFound.into())
+            }),
+            ("the image is not a file", File::Image, |_limit| {
+                ReadRefused::NotAFile
+            }),
+            ("the image is too long", File::Image, |limit| {
+                ReadRefused::TooLong { limit }
+            }),
+        ];
         let of_its_tables = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
-        for which in ["metadata", "image"] {
-            for why in [
-                std::io::ErrorKind::PermissionDenied,
-                std::io::ErrorKind::Other,
-            ] {
-                for image in every_kind_of_image()? {
-                    let fx = fixture_at_home_on(Profile::Test)?;
-                    let line = line_of(&image);
-                    let on_prod = save_as(
-                        &fx,
-                        &image,
-                        line,
-                        OperationalMode::Production,
-                        Profile::Prod,
-                    )?;
-                    let meta_path = meta_path_of(&fx, &on_prod);
-                    let as_it_was = std::fs::read(&meta_path)?;
-                    let not_read = if which == "metadata" {
-                        meta_path.clone()
+        for (why, which, refusal) in not_read_because {
+            for image in every_kind_of_image()? {
+                let fx = fixture_at_home_on(Profile::Test)?;
+                let line = line_of(&image);
+                let on_prod = save_as(
+                    &fx,
+                    &image,
+                    line,
+                    OperationalMode::Production,
+                    Profile::Prod,
+                )?;
+                let meta_path = meta_path_of(&fx, &on_prod);
+                let as_it_was = std::fs::read(&meta_path)?;
+                let not_read = match which {
+                    File::Metadata => meta_path.clone(),
+                    File::Image => on_prod.path.clone(),
+                };
+                let all_but_that_one = |path: &Path, limit: usize| {
+                    if path == not_read {
+                        Err(refusal(limit))
                     } else {
-                        on_prod.path.clone()
-                    };
-                    let all_but_that_one = |path: &Path, limit: usize| {
-                        if path == not_read {
-                            Err(super::ReadRefused::Unreadable(std::io::Error::from(why)))
-                        } else {
-                            super::read_regular_file_not_a_link(path, limit)
-                        }
-                    };
+                        super::read_regular_file_not_a_link(path, limit)
+                    }
+                };
 
-                    let refused = fx.store.save_with(
-                        &image,
-                        &fx.goliath,
-                        Taken {
-                            line,
-                            operational_mode: OperationalMode::Testing,
-                            profile: Profile::Test,
-                        },
-                        &Files {
-                            read: &all_but_that_one,
-                            ..Files::committed()
-                        },
-                    );
+                let refused = fx.store.save_with(
+                    &image,
+                    &fx.goliath,
+                    Taken {
+                        line,
+                        operational_mode: OperationalMode::Testing,
+                        profile: Profile::Test,
+                    },
+                    &Files {
+                        read: &all_but_that_one,
+                        ..Files::committed()
+                    },
+                );
 
-                    assert!(
-                        matches!(
-                            &refused,
-                            Err(BackupError::SavedBackupUnread { id }) if *id == on_prod.id
-                        ),
-                        "the {which}, {why:?}: {refused:?}"
-                    );
-                    assert_eq!(
-                        std::fs::read(&meta_path)?,
-                        as_it_was,
-                        "the {which}, {why:?}: the metadata is as it was"
-                    );
-                    assert_eq!(fx.store.list()?, vec![on_prod.clone()]);
-                    assert_eq!(
-                        for_a_write_on(&fx, Profile::Prod, line)?,
-                        Some(on_prod.clone()),
-                        "the {which}, {why:?}: prod still has its backup"
-                    );
-                    assert_eq!(
-                        production_digest_on(&fx, line)?,
-                        Some(of_its_tables.clone()),
-                        "the {which}, {why:?}: and the switch to Production its digest"
-                    );
+                assert!(
+                    matches!(
+                        &refused,
+                        Err(BackupError::SavedBackupUnread { id }) if *id == on_prod.id
+                    ),
+                    "{why}: {refused:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&meta_path)?,
+                    as_it_was,
+                    "{why}: the metadata is as it was"
+                );
+                assert_eq!(fx.store.list()?, vec![on_prod.clone()]);
+                assert_eq!(
+                    for_a_write_on(&fx, Profile::Prod, line)?,
+                    Some(on_prod.clone()),
+                    "{why}: prod still has its backup"
+                );
+                assert_eq!(
+                    production_digest_on(&fx, line)?,
+                    Some(of_its_tables.clone()),
+                    "{why}: and the switch to Production its digest"
+                );
 
-                    let once_it_reads =
-                        save_as(&fx, &image, line, OperationalMode::Testing, Profile::Test)?;
-                    assert_eq!(
-                        fx.store.profiles_of(&once_it_reads),
-                        [Profile::Test, Profile::Prod],
-                        "the {which}, {why:?}: taken again when it can be read, both saves \
-                         are on record"
-                    );
-                }
+                let once_it_reads =
+                    save_as(&fx, &image, line, OperationalMode::Testing, Profile::Test)?;
+                assert_eq!(
+                    fx.store.profiles_of(&once_it_reads),
+                    [Profile::Test, Profile::Prod],
+                    "{why}: taken again when it can be read, both saves are on record"
+                );
             }
         }
         let said = BackupError::SavedBackupUnread {

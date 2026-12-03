@@ -535,7 +535,7 @@ fn apply_job(
     let backup = backup_gate(ctx, profile)?;
     let b0 = backup
         .backup()
-        .map(|accepted| RestorePoint::of(accepted, profile));
+        .map(|accepted| RestorePoint::of(accepted, backup.profile(), backup.line()));
     close_open_applies(ctx, job_id)?;
     let log = ctx
         .write_log
@@ -1611,6 +1611,57 @@ mod apply_outcome_tests {
         assert_eq!(
             b0_named_in_the_journal(&ctx)?,
             Some((accepted.id, accepted.sha256))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_restore_point_is_named_for_the_line_of_the_write_and_not_the_backups_latest_save(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let [on_prod] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
+            .map_err(|listed| format!("not one backup: {listed:?}"))?;
+        assert_eq!(on_prod.taken_on(), BackupLine::Simulator);
+        let its_image = BackupImage {
+            bytes: std::fs::read(&on_prod.path)?,
+            header: on_prod.header,
+            tables: on_prod.tables.clone(),
+        };
+        let on_the_other_line = ctx.backups.save_verified(
+            &its_image,
+            &ctx.goliath,
+            Taken {
+                line: BackupLine::Serial,
+                operational_mode: OperationalMode::Testing,
+                profile: Profile::Test,
+            },
+        )?;
+        assert_eq!(on_the_other_line.id, on_prod.id);
+        assert_eq!(
+            on_the_other_line.taken_on(),
+            BackupLine::Serial,
+            "its fields now say the other line"
+        );
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        inject(&ctx, Fault::SilentWrite)?;
+
+        let outcome = apply(&ctx, &plan, approval).await;
+
+        assert!(
+            failed_as_an_apply(&outcome, "read-back mismatch"),
+            "the write went out behind the save under prod on this line: {outcome:?}"
+        );
+        let logged = logged_for_the_apply(&ctx)?;
+        let Some(WriteEvent::ApplyIntent { b0: Some(b0), .. }) = logged.first() else {
+            return Err("no apply intent".into());
+        };
+        assert_eq!(b0.backup_id, on_prod.id);
+        assert_eq!(
+            (b0.profile, b0.line),
+            (Profile::Prod, BackupLine::Simulator),
+            "the restore point is the save the gate went by"
         );
         Ok(())
     }
