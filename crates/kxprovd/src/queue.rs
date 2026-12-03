@@ -352,6 +352,33 @@ mod tests {
             matches!(&with_no_worker, Err(back) if came_back_as(back, QueueError::Shutdown, 9)),
             "{with_no_worker:?}"
         );
+
+        const CAPACITY: u32 = 32;
+        let (tx, _rx) = mpsc::channel(CAPACITY as usize);
+        let q = JobQueue::new(tx);
+        let mut taken = 0;
+        for uid in 0..8 {
+            let local = JobPrincipal::SyntheticLocal { uid };
+            for _ in 0..QUEUE_DEPTH_MAX {
+                let queued = q
+                    .enqueue_or_hand_back(read_of(0), Some(local.clone()), now)
+                    .await;
+                taken += u32::from(queued.is_ok());
+            }
+        }
+        assert_eq!(
+            taken,
+            CAPACITY - ROOT_RESERVED_SLOTS,
+            "every slot that is not kept for root is taken"
+        );
+        let one_with_nothing_queued = JobPrincipal::SyntheticLocal { uid: 9 };
+        let with_no_slot_left = q
+            .enqueue_or_hand_back(read_of(11), Some(one_with_nothing_queued), now)
+            .await;
+        assert!(
+            matches!(&with_no_slot_left, Err(back) if came_back_as(back, QueueError::RateLimit, 11)),
+            "{with_no_slot_left:?}"
+        );
     }
 
     #[tokio::test]
