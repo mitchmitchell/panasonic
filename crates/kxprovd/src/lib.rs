@@ -231,7 +231,7 @@ impl Daemon {
         let process_lock = lock::ProcessLock::acquire(&config.data_dir)?;
         std::fs::create_dir_all(&config.data_dir)?;
         std::fs::create_dir_all(config.data_dir.join("plans"))?;
-        std::fs::create_dir_all(config.data_dir.join("backups"))?;
+        std::fs::create_dir_all(config.data_dir.join(config::BACKUPS_DIR_NAME))?;
 
         let journal = Journal::new(&config.data_dir);
         let locked = LockedStore::new(&config.data_dir);

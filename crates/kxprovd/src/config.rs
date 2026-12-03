@@ -388,16 +388,52 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
+    /// Two profiles' backups directories are one directory once every link is followed,
+    /// though their data directories are not. A backup of an unchanged unit has the same
+    /// file names whichever profile takes it, so two daemons that save into one
+    /// directory write over each other's metadata. Each profile has to have its own.
+    #[error(
+        "profiles {} and {} have the same backups directory, {}; each profile needs its own",
+        profile_dir_name(*.first),
+        profile_dir_name(*.second),
+        .dir.display()
+    )]
+    SharedBackupsDir {
+        first: Profile,
+        second: Profile,
+        dir: PathBuf,
+    },
+    /// Where a profile's backups directory leads cannot be found out: it is a link to
+    /// nothing, a link that leads back to itself, or it cannot be looked at.
+    #[error(
+        "backups directory {} of profile {}: where it leads cannot be found out: {source}",
+        .dir.display(),
+        profile_dir_name(*.profile)
+    )]
+    BackupsDirUnresolved {
+        profile: Profile,
+        dir: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
+/// The name of the directory, in a profile's data directory, that holds its backups.
+pub const BACKUPS_DIR_NAME: &str = "backups";
+
 /// Refuses a provision root under which two profiles' data directories are one directory
-/// once every link is followed. It looks at all three profiles, whichever one the daemon
-/// starts on, because the profile can be switched while the daemon runs and because the
-/// other profiles' daemons save their backups under the same root.
+/// once every link is followed, or under which two profiles' backups directories are. It
+/// looks at all three profiles, whichever one the daemon starts on, because the profile
+/// can be switched while the daemon runs and because the other profiles' daemons save
+/// their backups under the same root.
+///
+/// A backups directory may be a link, to a larger disk for one. What is refused is a
+/// link that leads where another profile's backups are.
 ///
 /// It reads names and links and nothing else: no directory is made.
 fn each_profile_has_its_own_data_dir(provision_root: &Path) -> Result<(), ConfigError> {
-    let mut found: Vec<(Profile, PathBuf)> = Vec::new();
+    let mut data_dirs: Vec<(Profile, PathBuf)> = Vec::new();
+    let mut backups_dirs: Vec<(Profile, PathBuf)> = Vec::new();
     for profile in [Profile::Sim, Profile::Test, Profile::Prod] {
         let dir = profile_data_dir(provision_root, profile);
         let leads_to = match where_it_leads(&dir) {
@@ -411,16 +447,45 @@ fn each_profile_has_its_own_data_dir(provision_root: &Path) -> Result<(), Config
                 })
             }
         };
-        if let Some((first, _)) = found.iter().find(|(_, other)| *other == leads_to) {
+        if let Some(first) = the_profile_already_at(&data_dirs, &leads_to) {
             return Err(ConfigError::SharedDataDir {
-                first: *first,
+                first,
                 second: profile,
                 dir: leads_to,
             });
         }
-        found.push((profile, leads_to));
+        data_dirs.push((profile, leads_to));
+
+        let backups = dir.join(BACKUPS_DIR_NAME);
+        let leads_to = match where_it_leads(&backups) {
+            Ok(Some(leads_to)) => leads_to,
+            Ok(None) => continue,
+            Err(source) => {
+                return Err(ConfigError::BackupsDirUnresolved {
+                    profile,
+                    dir: backups,
+                    source,
+                })
+            }
+        };
+        if let Some(first) = the_profile_already_at(&backups_dirs, &leads_to) {
+            return Err(ConfigError::SharedBackupsDir {
+                first,
+                second: profile,
+                dir: leads_to,
+            });
+        }
+        backups_dirs.push((profile, leads_to));
     }
     Ok(())
+}
+
+/// The profile, among those looked at so far, whose directory is `dir`.
+fn the_profile_already_at(so_far: &[(Profile, PathBuf)], dir: &Path) -> Option<Profile> {
+    so_far
+        .iter()
+        .find(|(_, its_dir)| its_dir == dir)
+        .map(|(profile, _)| *profile)
 }
 
 /// The directory at `path` once every link in it is followed, or `None` when nothing is
@@ -553,6 +618,8 @@ impl Config {
     /// [`ConfigError::SharedDataDir`] when two profiles' data directories under the
     /// provision root are one directory once links are followed, and
     /// [`ConfigError::DataDirUnresolved`] when it cannot be found out where one leads.
+    /// [`ConfigError::SharedBackupsDir`] and [`ConfigError::BackupsDirUnresolved`] say the
+    /// same of the backups directories inside them.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.timing.validate()?;
         if self.gateway_uid == self.admin_uid {

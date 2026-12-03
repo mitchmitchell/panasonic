@@ -266,7 +266,7 @@ impl SmdrStore {
 
 pub fn backup_sets(config: &crate::config::Config) -> [PathBuf; 2] {
     [
-        config.data_dir.join("backups"),
+        config.data_dir.join(crate::config::BACKUPS_DIR_NAME),
         config.goliath_target.clone(),
     ]
 }
