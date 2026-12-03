@@ -86,9 +86,9 @@ impl WriteBackKind {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum WriteBackError {
-    #[error("protocol: {0}")]
+    #[error("protocol")]
     Protocol(#[from] kxtd1232::Error),
-    #[error("write log: {0}")]
+    #[error("write log")]
     WriteLog(#[from] WriteLogError),
     #[error("read-back mismatch at table {0:#x} record {1} word {2}")]
     ReadBackMismatch(u8, u16, u16),
@@ -98,11 +98,27 @@ pub enum WriteBackError {
     NotWrittenBack(u8, u16, u16),
 }
 
+impl WriteBackError {
+    /// What an operator is shown: the prefix, and the cause when it lives only in
+    /// `source()`.
+    pub fn report(&self) -> String {
+        match self {
+            Self::Protocol(e) => format!("protocol: {e}"),
+            Self::WriteLog(e) => format!("write log: {e}"),
+            Self::ReadBackMismatch(table, record, word) => {
+                format!("read-back mismatch at table {table:#x} record {record} word {word}")
+            }
+            Self::NotWrittenBack(table, record, word) => format!(
+                "the write at table {table:#x} record {record} word {word} was not acked and the unit does not hold it"
+            ),
+        }
+    }
+}
+
 /// A write-back that stopped, and how far it had got.
 #[derive(Debug, Error)]
-#[error("{error}")]
+#[error("{}", error.report())]
 pub struct WriteBackFailed {
-    #[source]
     pub error: WriteBackError,
     /// How many frames had their intent logged: the frames that may have been sent, the
     /// last of them included. Zero means no frame was sent.
@@ -163,4 +179,46 @@ fn write_back_frame(
         return Err(WriteBackError::ReadBackMismatch(table, record, word));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WriteBackError, WriteBackFailed};
+    use crate::write_log::WriteLogError;
+    use std::error::Error;
+
+    fn chain_walk(err: &dyn Error) -> String {
+        let mut walked = err.to_string();
+        let mut cur = err.source();
+        while let Some(e) = cur {
+            walked.push_str(": ");
+            walked.push_str(&e.to_string());
+            cur = e.source();
+        }
+        walked
+    }
+
+    #[test]
+    fn a_protocol_error_is_in_the_chain_once() {
+        let cause = kxtd1232::Error::Timeout;
+        let text = cause.to_string();
+        let error = WriteBackError::Protocol(cause);
+        let failed = WriteBackFailed { error, intended: 1 };
+
+        assert_eq!(chain_walk(&failed).matches(&text).count(), 1);
+        assert!(failed.source().is_none(), "{:?}", failed.source());
+        assert_eq!(failed.to_string(), format!("protocol: {text}"));
+    }
+
+    #[test]
+    fn a_write_log_error_is_in_the_chain_once() {
+        let cause = WriteLogError::Empty;
+        let text = cause.to_string();
+        let error = WriteBackError::WriteLog(cause);
+        let failed = WriteBackFailed { error, intended: 0 };
+
+        assert_eq!(chain_walk(&failed).matches(&text).count(), 1);
+        assert!(failed.source().is_none(), "{:?}", failed.source());
+        assert_eq!(failed.to_string(), format!("write log: {text}"));
+    }
 }

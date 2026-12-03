@@ -66,13 +66,26 @@ impl ApplyError {
     /// the rollback cause after it, once.
     pub fn report(&self) -> String {
         match self {
+            Self::Protocol(e) => format!("protocol: {e}"),
+            Self::Plan(e) => format!("plan: {e}"),
+            Self::Backup(e) => format!("backup: {e}"),
+            Self::NoBackup => "no verified backup; header tail unavailable".into(),
+            Self::ReadBackMismatch(table, record, word) => {
+                format!("read-back mismatch at table {table:#x} record {record} word {word}")
+            }
+            Self::NotSim => "simulator-only".into(),
+            Self::GateForAnotherWrite => {
+                "the backup gate was passed for another profile or line than this write's".into()
+            }
+            Self::Transport(e) => format!("transport: {e}"),
+            Self::WriteLog(e) => format!("write log: {e}"),
             Self::NotRolledBack { failure, rollback } => {
                 format!(
-                    "{failure}; the frames it wrote were not all put back: {}",
+                    "{}; the frames it wrote were not all put back: {}",
+                    failure.report(),
                     rollback.report()
                 )
             }
-            other => other.to_string(),
         }
     }
 }
@@ -81,8 +94,9 @@ impl RollbackError {
     fn report(&self) -> String {
         match self {
             Self::Frame(e) => format!("a frame to put back could not be built: {e}"),
+            Self::Transport(e) => format!("transport: {e}"),
             Self::SignOn(e) => format!("sign-on failed: {e}"),
-            other => other.to_string(),
+            Self::WriteBack(e) => e.report(),
         }
     }
 }
@@ -401,5 +415,133 @@ mod tests {
 
         assert_eq!(failed.to_string(), text);
         assert!(failed.source().is_none(), "{:?}", failed.source());
+    }
+
+    fn chain_walk(err: &dyn Error) -> String {
+        let mut walked = err.to_string();
+        let mut cur = err.source();
+        while let Some(e) = cur {
+            walked.push_str(": ");
+            walked.push_str(&e.to_string());
+            cur = e.source();
+        }
+        walked
+    }
+
+    fn not_rolled_back(rollback: RollbackError) -> ApplyError {
+        ApplyError::NotRolledBack {
+            failure: Box::new(ApplyError::ReadBackMismatch(0x25, 3, 0)),
+            rollback,
+        }
+    }
+
+    #[test]
+    fn a_protocol_error_in_a_rollback_is_in_the_chain_once() {
+        let cause = kxtd1232::Error::Timeout;
+        let text = cause.to_string();
+        let failed = not_rolled_back(RollbackError::WriteBack(
+            crate::write_back::WriteBackError::Protocol(cause),
+        ));
+
+        assert_eq!(
+            chain_walk(&failed).matches(&text).count(),
+            1,
+            "{}",
+            chain_walk(&failed)
+        );
+        assert!(
+            !failed.to_string().contains(&text),
+            "{}",
+            failed.to_string()
+        );
+        assert_eq!(
+            failed.report().matches(&text).count(),
+            1,
+            "{}",
+            failed.report()
+        );
+        assert!(
+            failed.report().starts_with("read-back mismatch"),
+            "{}",
+            failed.report()
+        );
+        assert!(
+            failed.report().contains("protocol: "),
+            "{}",
+            failed.report()
+        );
+    }
+
+    #[test]
+    fn a_write_log_error_in_a_rollback_is_in_the_chain_once() {
+        let cause = crate::write_log::WriteLogError::Empty;
+        let text = cause.to_string();
+        let as_write_back = not_rolled_back(RollbackError::WriteBack(
+            crate::write_back::WriteBackError::WriteLog(cause),
+        ));
+        assert_eq!(
+            chain_walk(&as_write_back).matches(&text).count(),
+            1,
+            "{}",
+            chain_walk(&as_write_back)
+        );
+        assert_eq!(as_write_back.report().matches(&text).count(), 1);
+
+        let as_frame =
+            not_rolled_back(RollbackError::Frame(crate::write_log::WriteLogError::Empty));
+        assert_eq!(
+            chain_walk(&as_frame).matches(&text).count(),
+            1,
+            "{}",
+            chain_walk(&as_frame)
+        );
+        assert!(
+            !as_frame.to_string().contains(&text),
+            "{}",
+            as_frame.to_string()
+        );
+        assert_eq!(
+            as_frame.report().matches(&text).count(),
+            1,
+            "{}",
+            as_frame.report()
+        );
+        assert!(
+            as_frame
+                .report()
+                .contains("a frame to put back could not be built: "),
+            "{}",
+            as_frame.report()
+        );
+    }
+
+    #[test]
+    fn report_puts_a_source_only_cause_in_the_operator_text() {
+        let sign_on = not_rolled_back(RollbackError::SignOn(kxtd1232::Error::Timeout));
+        let text = kxtd1232::Error::Timeout.to_string();
+        assert!(
+            !sign_on.to_string().contains(&text),
+            "{}",
+            sign_on.to_string()
+        );
+        assert_eq!(
+            sign_on.report().matches(&text).count(),
+            1,
+            "{}",
+            sign_on.report()
+        );
+        assert!(
+            sign_on.report().contains("sign-on failed: "),
+            "{}",
+            sign_on.report()
+        );
+
+        let transport = not_rolled_back(RollbackError::Transport("no line".into()));
+        assert_eq!(
+            transport.report().matches("transport: no line").count(),
+            1,
+            "{}",
+            transport.report()
+        );
     }
 }
