@@ -2421,6 +2421,27 @@ mod backup_job_tests {
         Option<std::sync::Arc<tokio::sync::RwLock<Profile>>>,
     > = std::sync::Mutex::new(None);
 
+    /// Holds the daemon that [`switch_the_daemon_to_prod`] switches, and lets go of it
+    /// when the test that holds it ends, so no later test finds a daemon that is gone.
+    struct TheDaemonThatIsSwitched;
+
+    impl TheDaemonThatIsSwitched {
+        fn is(profile: std::sync::Arc<tokio::sync::RwLock<Profile>>) -> Self {
+            *THE_PROFILE_OF_THE_DAEMON_THAT_IS_SWITCHED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(profile);
+            Self
+        }
+    }
+
+    impl Drop for TheDaemonThatIsSwitched {
+        fn drop(&mut self) {
+            *THE_PROFILE_OF_THE_DAEMON_THAT_IS_SWITCHED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
     fn switch_the_daemon_to_prod(_waited_ms: u64) {
         let its_profile = THE_PROFILE_OF_THE_DAEMON_THAT_IS_SWITCHED
             .lock()
@@ -2441,9 +2462,7 @@ mod backup_job_tests {
         let mut ctx = ctx(&tmp)?;
         *ctx.profile.write().await = Profile::Test;
         ctx.read_backoff = switch_the_daemon_to_prod;
-        *THE_PROFILE_OF_THE_DAEMON_THAT_IS_SWITCHED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.profile.clone());
+        let _until_the_test_ends = TheDaemonThatIsSwitched::is(ctx.profile.clone());
         simulator(&ctx, |pbx| pbx.inject(Fault::Nak))?;
 
         let outcome = run_backup(&ctx, "job-switched", OperationalMode::Testing).await;

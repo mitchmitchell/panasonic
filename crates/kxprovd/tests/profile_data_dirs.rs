@@ -396,6 +396,35 @@ fn a_backups_directory_that_is_a_link_to_a_place_of_its_own_loads() -> TestResul
 }
 
 #[test]
+fn a_backups_directory_is_compared_with_the_other_backups_directories_and_not_with_the_data_ones(
+) -> TestResult {
+    for (a_link, to) in [
+        (Profile::Prod, Profile::Test),
+        (Profile::Test, Profile::Prod),
+        (Profile::Sim, Profile::Prod),
+        (Profile::Prod, Profile::Sim),
+    ] {
+        let etc = Etc::new()?;
+        for profile in EVERY_PROFILE {
+            std::fs::create_dir(etc.data_dir_of(profile))?;
+            if profile != a_link {
+                std::fs::create_dir(backups_dir_of(&etc, profile))?;
+            }
+        }
+        symlink(etc.data_dir_of(to), backups_dir_of(&etc, a_link))?;
+        for started_on in EVERY_PROFILE {
+            let outcome = loaded(&etc.config(started_on, None)?);
+            assert!(
+                outcome.is_ok(),
+                "{a_link:?}'s backups lead to {to:?}'s data directory, which is no profile's \
+                 backups directory; started on {started_on:?}: {outcome:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_backups_directory_that_is_a_link_to_nothing_is_refused_by_name() -> TestResult {
     for a_link in EVERY_PROFILE {
         let etc = Etc::new()?;
