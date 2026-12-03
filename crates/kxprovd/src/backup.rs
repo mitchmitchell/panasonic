@@ -14,6 +14,7 @@ use kxtd1232::wire_image::{self, full_table, TableImageError, WireImageError};
 use kxtd1232::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -81,6 +82,12 @@ pub enum BackupError {
          profile"
     )]
     NoProdProfileBackup,
+    #[error(
+        "the backup already saved under id {id} could not be read, so the record of its \
+         saves cannot be kept; nothing was written. Take the backup again, and if this \
+         comes back look at the files of that id in the backups directory"
+    )]
+    SavedBackupUnread { id: String },
 }
 
 pub use kxprov_api::BackupLine;
@@ -551,20 +558,39 @@ pub fn wait_between_attempts(ms: u64) {
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
-/// How a save writes its files and takes them back. The store passes
-/// [`Files::committed`]; a test passes one whose writes or directory syncs fail.
+/// How a save reads the backup it writes over, writes its files and takes them back.
+/// The store passes [`Files::committed`]; a test passes one whose reads, writes or
+/// directory syncs fail.
 struct Files<'a> {
+    read: &'a ReadAFile<'a>,
     write: &'a dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
     remove_committed: &'a dyn Fn(&Path) -> Removal,
 }
 
+/// Reads no more than so many bytes of the file at a path, as
+/// [`read_regular_file_not_a_link`] does.
+type ReadAFile<'a> = dyn Fn(&Path, usize) -> Result<Vec<u8>, ReadRefused> + 'a;
+
 impl Files<'static> {
     fn committed() -> Self {
         Self {
+            read: &read_regular_file_not_a_link,
             write: &crate::atomic_write::write_committed,
             remove_committed: &crate::atomic_write::remove_committed,
         }
     }
+}
+
+/// Why the metadata file at a path gives no backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoBackupAt {
+    /// There is no metadata file there.
+    NoMetadata,
+    /// The metadata was read and is not a backup's, or its image is not the backup's.
+    DoesNotCount,
+    /// The metadata or its image could not be read. That says nothing of what they
+    /// hold: they may well be a backup that counts.
+    Unread,
 }
 
 /// The backup a save is writing: its id, and where its image and its metadata go.
@@ -609,16 +635,16 @@ impl BackupStore {
     /// on the line its header says, in the mode it records if it records one, and under
     /// the profile it records or, failing that, the profile whose data directory it is
     /// in. A daemon saves backups nowhere else.
-    pub fn saves_of(&self, meta: &BackupMeta) -> Vec<Save> {
+    pub fn saves_of<'a>(&self, meta: &'a BackupMeta) -> Cow<'a, [Save]> {
         if meta.saves.is_empty() {
-            vec![Save {
+            Cow::Owned(vec![Save {
                 at_ms: meta.created_at_ms,
                 line: meta.taken_on(),
                 operational_mode: meta.operational_mode,
                 profile: meta.profile.unwrap_or(self.home),
-            }]
+            }])
         } else {
-            meta.saves.clone()
+            Cow::Borrowed(&meta.saves)
         }
     }
 
@@ -669,16 +695,28 @@ impl BackupStore {
     /// such way once, with the time it last happened, and never grows past the few ways
     /// there are. Nothing is taken from a backup that does not count: it was not a
     /// backup, and what it says of earlier saves is not believed.
-    fn saves_with(&self, meta_path: &Path, this: Save) -> Vec<Save> {
-        let mut saves: Vec<Save> = self
-            .counted_at(meta_path)
-            .map(|(earlier, _image)| self.saves_of(&earlier))
-            .unwrap_or_default()
+    ///
+    /// # Errors
+    ///
+    /// [`NoBackupAt::Unread`] when the backup that is there could not be read. Its saves
+    /// are then not known, and a save that went on would write over them.
+    fn saves_with(
+        &self,
+        meta_path: &Path,
+        this: Save,
+        read: &ReadAFile<'_>,
+    ) -> Result<Vec<Save>, NoBackupAt> {
+        let earlier = match self.looked_at(meta_path, read) {
+            Ok((earlier, _image)) => self.saves_of(&earlier).into_owned(),
+            Err(NoBackupAt::NoMetadata | NoBackupAt::DoesNotCount) => Vec::new(),
+            Err(unread @ NoBackupAt::Unread) => return Err(unread),
+        };
+        let mut saves: Vec<Save> = earlier
             .into_iter()
             .filter(|earlier| !earlier.is_the_same_way_as(&this))
             .collect();
         saves.push(this);
-        saves
+        Ok(saves)
     }
 
     /// The backups that count, newest first: metadata that can be read and whose image
@@ -703,13 +741,13 @@ impl BackupStore {
         self.dir.join(format!("{id}.meta"))
     }
 
-    /// The image `meta` records, read from this store's own place for it: the bytes that
-    /// were saved, or why the metadata does not stand for a backup. The id has to be an
-    /// id and the start of the recorded hash, the recorded path has to be the image's
-    /// place in this directory, and the file there, which may not be a link, has to be
-    /// exactly as long as an image of its kind, hash to the recorded hash and hold the
-    /// tables the metadata lists. So wire bytes under a `.dbh` name, or the reverse, never
-    /// count, whatever the metadata says of them.
+    /// The image `meta` records, read by `read` from this store's own place for it: the
+    /// bytes that were saved, or why the metadata does not stand for a backup. The id has
+    /// to be an id and the start of the recorded hash, the recorded path has to be the
+    /// image's place in this directory, and the file there, which may not be a link, has
+    /// to be exactly as long as an image of its kind, hash to the recorded hash and hold
+    /// the tables the metadata lists. So wire bytes under a `.dbh` name, or the reverse,
+    /// never count, whatever the metadata says of them.
     ///
     /// One kind of backup is let off its tables: a `.dbh` the simulator saved before
     /// tables were listed, whose metadata has the simulator's header, lists no tables and
@@ -717,7 +755,11 @@ impl BackupStore {
     /// it. A `.dbh` recorded as a unit's, a `.wire`, or metadata that records a line is
     /// never let off. No save writes such metadata any more:
     /// [`BackupStore::save_verified`] refuses an image that lists no tables.
-    fn image_of(&self, meta: &BackupMeta) -> Result<Vec<u8>, NotCounted> {
+    fn image_read_by(
+        &self,
+        meta: &BackupMeta,
+        read: &ReadAFile<'_>,
+    ) -> Result<Vec<u8>, NotCounted> {
         if !kxprov_api::is_backup_id(&meta.id) || !meta.sha256.starts_with(&meta.id) {
             return Err(NotCounted::NotItsId);
         }
@@ -725,7 +767,7 @@ impl BackupStore {
         if meta.path != its_place {
             return Err(NotCounted::NotItsPath);
         }
-        let bytes = read_regular_file_not_a_link(&its_place, image_len(meta.header))?;
+        let bytes = read(&its_place, image_len(meta.header))?;
         if bytes.len() != image_len(meta.header) {
             return Err(NotCounted::ImageTooShort);
         }
@@ -787,32 +829,56 @@ impl BackupStore {
     /// The backup that the metadata file at `meta_path` stands for, with its image, if
     /// it counts. A link at the metadata path is not followed and does not count.
     fn counted_at(&self, meta_path: &Path) -> Option<(BackupMeta, Vec<u8>)> {
+        self.looked_at(meta_path, &read_regular_file_not_a_link)
+            .ok()
+    }
+
+    /// The backup that the metadata file at `meta_path` stands for, with its image, or
+    /// what kept it from being one. Files are read by `read`. What keeps metadata that
+    /// is there from counting is said in the log; that there is none is not.
+    ///
+    /// A file that could not be read is kept apart from one that was read and found
+    /// wanting. The second is known not to be a backup. The first is not known to be
+    /// anything.
+    fn looked_at(
+        &self,
+        meta_path: &Path,
+        read: &ReadAFile<'_>,
+    ) -> Result<(BackupMeta, Vec<u8>), NoBackupAt> {
         let named = meta_path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let data = match read_regular_file_not_a_link(meta_path, META_LIMIT) {
+        let data = match read(meta_path, META_LIMIT) {
             Ok(data) => data,
+            Err(ReadRefused::Unreadable(gone)) if gone.kind() == std::io::ErrorKind::NotFound => {
+                return Err(NoBackupAt::NoMetadata);
+            }
             Err(refused) => {
                 tracing::warn!(
                     metadata = %named,
                     reason = %refused,
                     "backup metadata is skipped: it could not be read"
                 );
-                return None;
+                return Err(match refused {
+                    ReadRefused::NotAFile
+                    | ReadRefused::TargetGone
+                    | ReadRefused::TooLong { .. } => NoBackupAt::DoesNotCount,
+                    _ => NoBackupAt::Unread,
+                });
             }
         };
         let Ok(meta) = serde_json::from_slice::<BackupMeta>(&data) else {
             tracing::warn!(metadata = %named, "backup metadata is skipped: it does not parse");
-            return None;
+            return Err(NoBackupAt::DoesNotCount);
         };
         let checked = if named == meta.id {
-            self.image_of(&meta)
+            self.image_read_by(&meta, read)
         } else {
             Err(NotCounted::NotItsName)
         };
         match checked {
-            Ok(image) => Some((meta, image)),
+            Ok(image) => Ok((meta, image)),
             Err(why) => {
                 tracing::warn!(
                     metadata = %named,
@@ -820,7 +886,10 @@ impl BackupStore {
                     reason = %why,
                     "backup metadata does not count as a backup"
                 );
-                None
+                Err(match why {
+                    NotCounted::ImageUnreadable => NoBackupAt::Unread,
+                    _ => NoBackupAt::DoesNotCount,
+                })
             }
         }
     }
@@ -1069,6 +1138,14 @@ impl BackupStore {
     /// profile are those of this save, and the saves before it are kept beside them (see
     /// [`BackupMeta::saves`]). A save that fails with nothing saved before it leaves
     /// neither an image nor metadata behind.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupError::SavedBackupUnread`] when the image is already there and its
+    /// metadata, or the image again, cannot be read for a reason that says nothing of
+    /// what they hold. The saves on record are then not known, and nothing is written
+    /// rather than write over them. Metadata that is not there, or that was read and
+    /// does not count, does not stop a save.
     pub fn save_verified(
         &self,
         image: &BackupImage,
@@ -1108,7 +1185,8 @@ impl BackupStore {
             profile: taken.profile,
         };
         let saves = if before == OnDisk::ThisImage {
-            self.saves_with(&meta_path, this)
+            self.saves_with(&meta_path, this, files.read)
+                .map_err(|_unread| BackupError::SavedBackupUnread { id: id.clone() })?
         } else {
             if let Err(e) = (files.write)(&path, &image.bytes) {
                 Self::take_back(before, &saving, files);
@@ -1199,6 +1277,13 @@ mod save_tests {
 
     fn fixture() -> Result<Fixture, TestError> {
         fixture_at_home_on(Profile::Prod)
+    }
+
+    impl BackupStore {
+        /// The image `meta` records, as the store reads it when it lists its backups.
+        fn image_of(&self, meta: &BackupMeta) -> Result<Vec<u8>, NotCounted> {
+            self.image_read_by(meta, &super::read_regular_file_not_a_link)
+        }
     }
 
     /// A store in the data directory of a daemon whose config names `home`.
@@ -2590,6 +2675,7 @@ mod save_tests {
                 &Files {
                     write: &the_metadata_lands_but_is_not_durable,
                     remove_committed: &removed_but_not_for_good,
+                    ..Files::committed()
                 },
             );
             assert!(matches!(failed, Err(BackupError::Io(_))), "{failed:?}");
@@ -2619,6 +2705,7 @@ mod save_tests {
                 &Files {
                     write: &the_metadata_lands_but_is_not_durable,
                     remove_committed: &removed_but_not_for_good,
+                    ..Files::committed()
                 },
             )
         });
@@ -2667,6 +2754,7 @@ mod save_tests {
                 &Files {
                     write: &the_metadata_lands_but_is_not_durable,
                     remove_committed: &watched,
+                    ..Files::committed()
                 },
             );
             assert!(matches!(failed, Err(BackupError::Io(_))), "{failed:?}");
@@ -3141,7 +3229,11 @@ mod save_tests {
                 assert_eq!(older.profile, None);
                 let its_one_save =
                     way(older.created_at_ms, line, OperationalMode::Production, home);
-                assert_eq!(fx.store.saves_of(&older), [its_one_save], "{home:?}");
+                assert_eq!(
+                    fx.store.saves_of(&older).as_ref(),
+                    [its_one_save],
+                    "{home:?}"
+                );
                 assert_eq!(fx.store.profiles_of(&older), [home], "{home:?}");
 
                 let again = save_as(&fx, &image, line, OperationalMode::Testing, again_under)?;
@@ -3471,7 +3563,22 @@ mod save_tests {
     #[test]
     fn a_save_over_a_backup_that_does_not_count_takes_nothing_from_it() -> TestResult {
         type Spoil = fn(&Fixture, &BackupMeta, &BackupImage) -> TestResult;
-        let spoilt_in: [(&str, Spoil); 4] = [
+        let spoilt_in: [(&str, Spoil); 6] = [
+            (
+                "its metadata is longer than any metadata",
+                |fx, saved, _image| {
+                    Ok(std::fs::write(
+                        meta_path_of(fx, saved),
+                        vec![b' '; super::META_LIMIT + 1],
+                    )?)
+                },
+            ),
+            ("its metadata is a link", |fx, saved, _image| {
+                let meta_path = meta_path_of(fx, saved);
+                let moved = meta_path.with_extension("moved");
+                std::fs::rename(&meta_path, &moved)?;
+                Ok(std::os::unix::fs::symlink(&moved, &meta_path)?)
+            }),
             (
                 "its metadata records another digest",
                 |fx, saved, _image| {
@@ -3544,6 +3651,136 @@ mod save_tests {
                     "{how}: nor one saved in Production mode"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_that_cannot_read_the_backup_it_writes_over_writes_nothing_and_loses_no_save(
+    ) -> TestResult {
+        let of_its_tables = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
+        for which in ["metadata", "image"] {
+            for why in [
+                std::io::ErrorKind::PermissionDenied,
+                std::io::ErrorKind::Other,
+            ] {
+                for image in every_kind_of_image()? {
+                    let fx = fixture_at_home_on(Profile::Test)?;
+                    let line = line_of(&image);
+                    let on_prod = save_as(
+                        &fx,
+                        &image,
+                        line,
+                        OperationalMode::Production,
+                        Profile::Prod,
+                    )?;
+                    let meta_path = meta_path_of(&fx, &on_prod);
+                    let as_it_was = std::fs::read(&meta_path)?;
+                    let not_read = if which == "metadata" {
+                        meta_path.clone()
+                    } else {
+                        on_prod.path.clone()
+                    };
+                    let all_but_that_one = |path: &Path, limit: usize| {
+                        if path == not_read {
+                            Err(super::ReadRefused::Unreadable(std::io::Error::from(why)))
+                        } else {
+                            super::read_regular_file_not_a_link(path, limit)
+                        }
+                    };
+
+                    let refused = fx.store.save_with(
+                        &image,
+                        &fx.goliath,
+                        Taken {
+                            line,
+                            operational_mode: OperationalMode::Testing,
+                            profile: Profile::Test,
+                        },
+                        &Files {
+                            read: &all_but_that_one,
+                            ..Files::committed()
+                        },
+                    );
+
+                    assert!(
+                        matches!(
+                            &refused,
+                            Err(BackupError::SavedBackupUnread { id }) if *id == on_prod.id
+                        ),
+                        "the {which}, {why:?}: {refused:?}"
+                    );
+                    assert_eq!(
+                        std::fs::read(&meta_path)?,
+                        as_it_was,
+                        "the {which}, {why:?}: the metadata is as it was"
+                    );
+                    assert_eq!(fx.store.list()?, vec![on_prod.clone()]);
+                    assert_eq!(
+                        for_a_write_on(&fx, Profile::Prod, line)?,
+                        Some(on_prod.clone()),
+                        "the {which}, {why:?}: prod still has its backup"
+                    );
+                    assert_eq!(
+                        production_digest_on(&fx, line)?,
+                        Some(of_its_tables.clone()),
+                        "the {which}, {why:?}: and the switch to Production its digest"
+                    );
+
+                    let once_it_reads =
+                        save_as(&fx, &image, line, OperationalMode::Testing, Profile::Test)?;
+                    assert_eq!(
+                        fx.store.profiles_of(&once_it_reads),
+                        [Profile::Test, Profile::Prod],
+                        "the {which}, {why:?}: taken again when it can be read, both saves \
+                         are on record"
+                    );
+                }
+            }
+        }
+        let said = BackupError::SavedBackupUnread {
+            id: "0123456789abcdef".into(),
+        }
+        .to_string();
+        assert!(
+            said.contains("0123456789abcdef") && said.contains("nothing was written"),
+            "{said}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_of_an_image_whose_metadata_is_gone_begins_its_record_again_and_says_nothing(
+    ) -> TestResult {
+        for image in every_kind_of_image()? {
+            let fx = fixture_at_home_on(Profile::Test)?;
+            let line = line_of(&image);
+            let on_prod = save_as(
+                &fx,
+                &image,
+                line,
+                OperationalMode::Production,
+                Profile::Prod,
+            )?;
+            std::fs::remove_file(meta_path_of(&fx, &on_prod))?;
+            assert!(on_prod.path.exists());
+
+            let (again, log) =
+                logged(|| save_as(&fx, &image, line, OperationalMode::Testing, Profile::Test));
+            let again = again?;
+            assert_eq!(again.id, on_prod.id);
+            assert_eq!(
+                again.saves,
+                [way(
+                    again.created_at_ms,
+                    line,
+                    OperationalMode::Testing,
+                    Profile::Test
+                )],
+                "there was no metadata, so there was nothing to keep and nothing to lose"
+            );
+            assert_eq!(log, "", "and no metadata is not a fault");
+            assert_eq!(fx.store.list()?, vec![again]);
         }
         Ok(())
     }

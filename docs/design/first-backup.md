@@ -198,7 +198,9 @@ gate before it opens the apply in the journal. It takes no backup itself.
   backup of an unchanged unit has the same file names whichever profile takes it, so
   two daemons that save into one directory write over each other's metadata. A
   `backups` link that leads nowhere or back to itself is refused too
-  (`BackupsDirUnresolved`).
+  (`BackupsDirUnresolved`). The backups directories are compared with each other and
+  not with the data directories: a `backups` that leads somewhere that is no profile's
+  backups directory shares no store and is not refused.
 - **Every save of an image is on record.** A second backup of an unchanged unit has the
   same id, because the id is the start of the image's hash, and its save writes the
   metadata again. The line, the mode, the profile and the time are facts about a save,
@@ -218,7 +220,14 @@ gate before it opens the apply in the journal. It takes no backup itself.
   already there keeps the saves of the backup it writes over only if that backup
   counts. Metadata that does not parse, records another path or another digest, or
   whose image is not the one that was saved, was not a backup, and what it says of
-  earlier saves is not believed: the record begins again with this save.
+  earlier saves is not believed: the record begins again with this save. So it does
+  when there is no metadata at all.
+- **A backup that cannot be read is not written over.** If the metadata that is there,
+  or its image, cannot be read for a reason that says nothing of what it holds (an I/O
+  error, a permission), the save is refused with `SavedBackupUnread` and writes
+  nothing. The file may well be a backup that counts, and a save that went on would
+  write over the record of its saves, which is how a Production save is lost. Taking
+  the backup again once the file can be read keeps every save.
 - **Metadata from before `saves` stands for one save**, the one its own fields
   describe: on the line its header says, in the mode it records if it records one, and
   under the profile it records or, failing that, the profile of its directory. When
