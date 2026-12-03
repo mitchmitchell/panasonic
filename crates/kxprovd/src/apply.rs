@@ -7,7 +7,7 @@ use crate::plan_live::verify_live_diff_hash;
 use crate::plan_store::PlanStore;
 use crate::time::now_ms;
 use crate::transport::{open, AnyTransport};
-use crate::write_back::{write_back, Frame, WriteBackKind};
+use crate::write_back::{write_back, Frame, WriteBackError, WriteBackKind};
 use crate::write_log::{JobWriteLog, WriteEvent, WriteLogError, WriteTarget};
 use kxprov_api::Profile;
 use kxtd1232::frame::Access;
@@ -36,7 +36,29 @@ pub enum ApplyError {
     #[error("write log: {0}")]
     WriteLog(#[from] WriteLogError),
     #[error("{failure}; the frames it wrote were not all put back: {rollback}")]
-    NotRolledBack { failure: String, rollback: String },
+    NotRolledBack {
+        failure: Box<ApplyError>,
+        #[source]
+        rollback: RollbackError,
+    },
+}
+
+/// Why an apply's frames were not all put back.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum RollbackError {
+    /// A frame to put back could not be built from the plan's base bytes.
+    #[error("a frame to put back could not be built: {0}")]
+    Frame(#[source] WriteLogError),
+    /// The line for the rollback's own session did not open.
+    #[error("transport: {0}")]
+    Transport(String),
+    /// The rollback's own session did not sign on.
+    #[error("sign-on: {0}")]
+    SignOn(#[source] kxtd1232::Error),
+    /// A frame was not put back and read back, or its intent was not logged.
+    #[error("{0}")]
+    WriteBack(#[source] WriteBackError),
 }
 
 /// How an apply failed, by whether anything that could change the unit was sent. LOCKED
@@ -151,7 +173,7 @@ pub fn run_apply(
             match roll_back(config, port, job_id, log, b0_id, touched) {
                 Ok(()) => Err(ApplyFailure::RolledBack(failure)),
                 Err(rollback) => Err(ApplyFailure::MayHaveSent(ApplyError::NotRolledBack {
-                    failure: failure.to_string(),
+                    failure: Box::new(failure),
                     rollback,
                 })),
             }
@@ -198,24 +220,25 @@ fn roll_back(
     log: &JobWriteLog<'_>,
     b0_id: Option<String>,
     touched: &[(ChunkWrite, WriteTarget)],
-) -> Result<(), String> {
+) -> Result<(), RollbackError> {
     let frames = touched
         .iter()
         .rev()
         .map(|(w, _)| Frame::new(w.table, w.record, w.word, w.base.clone()))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+        .map_err(RollbackError::Frame)?;
     let pwd = config.password.clone();
-    let transport = open(config, port, job_id).map_err(|e| format!("transport: {e}"))?;
+    let transport =
+        open(config, port, job_id).map_err(|e| RollbackError::Transport(e.to_string()))?;
     let mut client = crate::transport::client(config, transport, Access::ReadWrite);
-    crate::transport::login(&mut client, &pwd).map_err(|e| e.to_string())?;
+    crate::transport::login(&mut client, &pwd).map_err(RollbackError::SignOn)?;
     write_back(
         &mut client,
         log,
         &WriteBackKind::Rollback { b0_id },
         &frames,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|failed| RollbackError::WriteBack(failed.error))?;
     crate::discard::end_kxtd_session_binary(&mut client);
     Ok(())
 }
@@ -288,7 +311,7 @@ pub fn lock_on_apply_failure(
 
 #[cfg(test)]
 mod tests {
-    use super::{ApplyError, ApplyFailure};
+    use super::{ApplyError, ApplyFailure, RollbackError};
     use crate::backup::BackupError;
     use std::error::Error;
 
@@ -308,5 +331,26 @@ mod tests {
             let cause = with_a_cause.source().map(ToString::to_string);
             assert_eq!(cause, Some(BackupError::NoBackupForWrite.to_string()));
         }
+    }
+
+    #[test]
+    fn an_apply_that_was_not_rolled_back_keeps_both_causes_typed() {
+        let failed = ApplyError::NotRolledBack {
+            failure: Box::new(ApplyError::ReadBackMismatch(0x25, 3, 0)),
+            rollback: RollbackError::Transport("no line".into()),
+        };
+
+        assert_eq!(
+            failed.to_string(),
+            "read-back mismatch at table 0x25 record 3 word 0; the frames it wrote were not all \
+             put back: transport: no line"
+        );
+        let cause = failed
+            .source()
+            .and_then(|e| e.downcast_ref::<RollbackError>());
+        assert!(
+            matches!(cause, Some(RollbackError::Transport(_))),
+            "{cause:?}"
+        );
     }
 }
