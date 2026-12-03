@@ -3340,7 +3340,7 @@ mod apply_outcome_tests {
         for open in [true, false] {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, Profile::Prod, true).await?;
-            let b0 = ctx.backups.list()?.first().map(|meta| meta.clone());
+            let b0 = ctx.backups.list()?.first().cloned();
             let b0 = b0.ok_or("no B0")?;
             let apply =
                 ctx.write_log
