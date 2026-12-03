@@ -60,14 +60,7 @@ pub enum RestoreRefused {
     NoB0(String),
     #[error("apply {apply_id} recorded another backup as B0, not {named}")]
     OtherB0 { apply_id: String, named: String },
-    #[error("a write of table {table:#x}, record {record}, word {word} is refused: {why}")]
-    NotWritable {
-        table: u8,
-        record: u16,
-        word: u16,
-        why: String,
-    },
-    #[error("{0}")]
+    #[error(transparent)]
     NotAllowed(#[from] kxtd1232::error::NotAllowed),
     #[error("the backup is refused: {0}")]
     Backup(String),
@@ -267,4 +260,40 @@ pub fn report_b1(
     })
     .map_err(|e| B1Refused::WriteLog(e.to_string()))?;
     Ok(comparison)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    fn chain_walk(err: &dyn Error) -> String {
+        let mut walked = err.to_string();
+        let mut cur = err.source();
+        while let Some(e) = cur {
+            walked.push_str(": ");
+            walked.push_str(&e.to_string());
+            cur = e.source();
+        }
+        walked
+    }
+
+    #[test]
+    fn a_not_allowed_restore_shows_its_cause_once_in_a_chain_walk() {
+        let cases = [
+            tables::check_writable_frame(0x25, 0, 6, 4).expect_err("not a frame"),
+            tables::check_writable_frame(0x01, 0, 0, 70).expect_err("not editable"),
+        ];
+        for cause in cases {
+            let text = cause.to_string();
+            let refused = RestoreRefused::from(cause);
+            assert_eq!(refused.to_string(), text, "{refused}");
+            assert_eq!(
+                chain_walk(&refused).matches(&text).count(),
+                1,
+                "{}",
+                chain_walk(&refused)
+            );
+        }
+    }
 }
