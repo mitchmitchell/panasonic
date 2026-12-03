@@ -4018,4 +4018,52 @@ mod save_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn a_production_save_on_one_line_is_not_replaced_by_the_same_way_of_saving_on_the_other(
+    ) -> TestResult {
+        let [_with_a_header, headerless] = images()?;
+        let of_its_tables = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
+        for (first, then) in [
+            (BackupLine::Serial, BackupLine::Simulator),
+            (BackupLine::Simulator, BackupLine::Serial),
+        ] {
+            let fx = fixture()?;
+            let on_first = save_as(
+                &fx,
+                &headerless,
+                first,
+                OperationalMode::Production,
+                Profile::Prod,
+            )?;
+            let on_then = save_as(
+                &fx,
+                &headerless,
+                then,
+                OperationalMode::Production,
+                Profile::Prod,
+            )?;
+            assert_eq!(on_first.id, on_then.id, "{first:?} then {then:?}");
+            assert_eq!(
+                on_then.saves.len(),
+                2,
+                "{first:?} then {then:?}: one save for each line is on record: {:?}",
+                on_then.saves
+            );
+            for line in [first, then] {
+                assert_eq!(
+                    production_digest_on(&fx, line)?.as_ref(),
+                    Some(&of_its_tables),
+                    "{first:?} then {then:?}: the Production save on {line:?} is still there \
+                     for the switch back to Production to compare the unit with"
+                );
+                assert_eq!(
+                    for_a_write_on(&fx, Profile::Prod, line)?.map(|backup| backup.id),
+                    Some(on_first.id.clone()),
+                    "{first:?} then {then:?}: a write on prod on {line:?} still has its backup"
+                );
+            }
+        }
+        Ok(())
+    }
 }
