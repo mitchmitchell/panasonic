@@ -45,6 +45,7 @@ pub mod tokens;
 pub mod transition;
 pub mod transport;
 pub mod worker;
+pub mod write_log;
 
 use api::ApiState;
 use approval::ApprovalBook;
@@ -234,7 +235,7 @@ impl Daemon {
 
         let journal = Journal::new(&config.data_dir);
         let locked = LockedStore::new(&config.data_dir);
-        journal.replay(&locked)?;
+        journal.replay(&locked, &write_log::WriteLog::new(&config.data_dir))?;
 
         let plans = PlanStore::new(config.data_dir.join("plans"))?;
         let backups = BackupStore::for_daemon(&config)?;
@@ -273,6 +274,7 @@ impl Daemon {
             plans: PlanStore::new(config.data_dir.join("plans"))?,
             backups: BackupStore::for_daemon(&config)?,
             journal: Journal::new(&config.data_dir),
+            write_log: write_log::WriteLog::new(&config.data_dir),
             goliath: goliath.clone(),
             locked: LockedStore::new(&config.data_dir),
             gates: Arc::clone(&gates),
