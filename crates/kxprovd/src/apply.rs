@@ -7,6 +7,7 @@ use crate::plan_live::verify_live_diff_hash;
 use crate::plan_store::PlanStore;
 use crate::time::now_ms;
 use crate::transport::{open, AnyTransport};
+use crate::write_log::{JobWriteLog, WriteEvent, WriteLogError, WriteTarget};
 use kxprov_api::Profile;
 use kxtd1232::frame::Access;
 use kxtd1232::plan::ChunkWrite;
@@ -31,6 +32,8 @@ pub enum ApplyError {
     GateForAnotherWrite,
     #[error("transport: {0}")]
     Transport(String),
+    #[error("write log: {0}")]
+    WriteLog(#[from] WriteLogError),
 }
 
 /// How an apply failed, by whether anything that could change the unit was sent. LOCKED
@@ -63,10 +66,11 @@ impl From<BeforeAnyWrite> for ApplyFailure {
     }
 }
 
-/// A session signed on for writing, and the writes it is about to send.
+/// A session signed on for writing, and the writes it is about to send, each with the
+/// target that will be logged before the frame.
 struct ReadyToWrite {
     client: Client<AnyTransport>,
-    writes: Vec<ChunkWrite>,
+    writes: Vec<(ChunkWrite, WriteTarget)>,
 }
 
 pub struct ApplyJob<'a> {
@@ -77,6 +81,8 @@ pub struct ApplyJob<'a> {
     /// The backup gate's answer for this write. The gate is asked once, before the apply
     /// is journaled, so that the journal names the backup the gate accepted.
     pub backup: &'a BackupForWrite,
+    /// Where each write is recorded before it is sent and again once it is read back.
+    pub log: &'a JobWriteLog<'a>,
 }
 
 /// Refuses an apply on any transport but the simulator.
@@ -100,6 +106,14 @@ pub fn refuse_off_the_simulator(config: &Config) -> Result<(), ApplyError> {
 /// transport, a backup gate passed for another write, the plan, the check of the unit
 /// against the plan, opening the line or signing on. [`ApplyFailure::MayHaveSent`] for
 /// any failure from the first write frame on, whether or not that frame reached the unit.
+///
+/// Each write is recorded in the job's write log before its frame is sent, and again
+/// once it is read back. No frame is sent whose intent could not be recorded: when that
+/// is the first write it is [`ApplyFailure::NothingSent`], and when a write was already
+/// sent it is [`ApplyFailure::MayHaveSent`]. A write that was read back and could not be
+/// recorded so is [`ApplyFailure::MayHaveSent`]. A write with no true target (an odd
+/// number of bytes, no words, or more than [`crate::write_log::MAX_WRITE_WORDS`]) refuses
+/// the apply before any session is opened and before any intent is logged.
 pub fn run_apply(
     config: &Config,
     port: &crate::port::DeviceArbiter,
@@ -107,16 +121,27 @@ pub fn run_apply(
     plans: &PlanStore,
     job: ApplyJob<'_>,
 ) -> Result<usize, ApplyFailure> {
+    let log = job.log;
     let ReadyToWrite { mut client, writes } = ready_to_write(config, port, profile, plans, job)?;
-    for w in &writes {
+    for (sent_before, (w, target)) in writes.iter().enumerate() {
+        let intent = log.record(WriteEvent::WriteIntent { target: *target });
+        match intent.map_err(ApplyError::WriteLog) {
+            Ok(()) => {}
+            Err(e) if sent_before == 0 => return Err(ApplyFailure::NothingSent(e)),
+            Err(e) => return Err(ApplyFailure::MayHaveSent(e)),
+        }
         apply_one_write(&mut client, w).map_err(ApplyFailure::MayHaveSent)?;
+        log.record(WriteEvent::WriteVerified { target: *target })
+            .map_err(|e| ApplyFailure::MayHaveSent(e.into()))?;
     }
     crate::discard::end_kxtd_session_binary(&mut client);
     Ok(writes.len())
 }
 
-/// Everything an apply does before its first write frame. Nothing here sends a frame
-/// that can change the unit: the two sessions it opens read and sign on, and no more.
+/// Everything an apply does before its first write frame. The writes are checked for a
+/// true target first, so a write that cannot be framed refuses before any session is
+/// opened. Nothing here then sends a frame that can change the unit: the two sessions
+/// it opens read and sign on, and no more.
 fn ready_to_write(
     config: &Config,
     port: &crate::port::DeviceArbiter,
@@ -130,6 +155,7 @@ fn ready_to_write(
         diff_hash,
         token,
         backup,
+        log: _,
     } = job;
     refuse_off_the_simulator(config)?;
     if !backup.is_for(profile, config.transport) {
@@ -137,18 +163,22 @@ fn ready_to_write(
     }
     let now = now_ms();
     let rec = plans.verify_for_apply(plan_id, diff_hash, profile, token, now)?;
-    verify_live_diff_hash(config, port, job_id, profile, plans, plan_id, diff_hash)?;
-    let writes: Vec<ChunkWrite> = rec
+    let writes = rec
         .writes
         .iter()
-        .map(|w| ChunkWrite {
-            table: w.table,
-            record: w.record,
-            word: w.word,
-            base: w.base.clone(),
-            new: w.new.clone(),
+        .map(|w| {
+            let write = ChunkWrite {
+                table: w.table,
+                record: w.record,
+                word: w.word,
+                base: w.base.clone(),
+                new: w.new.clone(),
+            };
+            let target = WriteTarget::try_from(&write)?;
+            Ok::<_, ApplyError>((write, target))
         })
-        .collect();
+        .collect::<Result<Vec<_>, ApplyError>>()?;
+    verify_live_diff_hash(config, port, job_id, profile, plans, plan_id, diff_hash)?;
     let pwd = config.password.clone();
     let transport = open(config, port, job_id).map_err(ApplyError::Transport)?;
     let mut client = crate::transport::client(config, transport, Access::ReadWrite);

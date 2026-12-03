@@ -29,6 +29,7 @@ fn an_apply_that_never_finished(data_dir: &Path) -> Result<String, TestError> {
         plan_id: "plan".into(),
         diff_hash: "hash".into(),
         backup_id: "backup".into(),
+        backup_sha256: "sha".into(),
     })?;
     Ok(std::fs::read_to_string(data_dir.join("journal.jsonl"))?)
 }
