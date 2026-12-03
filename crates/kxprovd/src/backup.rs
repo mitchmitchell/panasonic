@@ -83,11 +83,11 @@ pub enum BackupError {
     )]
     NoProdProfileBackup,
     #[error(
-        "the backup already saved under id {id} could not be read, so the record of its \
-         saves cannot be kept; nothing was written. Take the backup again, and if this \
-         comes back look at the files of that id in the backups directory"
+        "the backup already saved under id {id} was not read ({why}), so the record of \
+         its saves cannot be kept; nothing was written. Take the backup again, and if \
+         this comes back look at the files of that id in the backups directory"
     )]
-    SavedBackupUnread { id: String },
+    SavedBackupUnread { id: String, why: String },
 }
 
 pub use kxprov_api::BackupLine;
@@ -594,7 +594,7 @@ impl Files<'static> {
 }
 
 /// Why the metadata file at a path gives no backup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum NoBackupAt {
     /// There is no metadata file there.
     NoMetadata,
@@ -603,8 +603,9 @@ enum NoBackupAt {
     DoesNotCount,
     /// The metadata could not be read, or its image was not read: it was not there, was
     /// not a file, was too long to be one or could not be read. That says nothing of
-    /// what they hold. They may well be a backup that counts.
-    Unread,
+    /// what they hold. They may well be a backup that counts. `why` says which of the
+    /// two files it was and what kept it from being read, and names no path.
+    Unread { why: String },
 }
 
 /// The backup a save is writing: its id, and where its image and its metadata go.
@@ -728,18 +729,19 @@ impl BackupStore {
     ///
     /// # Errors
     ///
-    /// [`NoBackupAt::Unread`] when the backup that is there could not be read. Its saves
-    /// are then not known, and a save that went on would write over them.
+    /// When the backup that is there was not read ([`NoBackupAt::Unread`]): which of its
+    /// files that was, and why. Its saves are then not known, and a save that went on
+    /// would write over them.
     fn saves_with(
         &self,
         meta_path: &Path,
         this: Save,
         read: &ReadAFile<'_>,
-    ) -> Result<Vec<Save>, NoBackupAt> {
+    ) -> Result<Vec<Save>, String> {
         let earlier = match self.looked_at(meta_path, read) {
             Ok((earlier, _image)) => self.saves_of(&earlier).into_owned(),
             Err(NoBackupAt::NoMetadata | NoBackupAt::DoesNotCount) => Vec::new(),
-            Err(unread @ NoBackupAt::Unread) => return Err(unread),
+            Err(NoBackupAt::Unread { why }) => return Err(why),
         };
         let mut saves: Vec<Save> = earlier
             .into_iter()
@@ -894,7 +896,12 @@ impl BackupStore {
                     ReadRefused::NotAFile
                     | ReadRefused::TargetGone
                     | ReadRefused::TooLong { .. } => NoBackupAt::DoesNotCount,
-                    _ => NoBackupAt::Unread,
+                    ReadRefused::Unreadable(error) => NoBackupAt::Unread {
+                        why: format!("its metadata cannot be read: {error}"),
+                    },
+                    not_yet_known => NoBackupAt::Unread {
+                        why: format!("its metadata was not read: {not_yet_known}"),
+                    },
                 });
             }
         };
@@ -920,8 +927,17 @@ impl BackupStore {
                     NotCounted::ImageMissing
                     | NotCounted::ImageNotAFile
                     | NotCounted::ImageTooLong
-                    | NotCounted::ImageUnreadable => NoBackupAt::Unread,
-                    _ => NoBackupAt::DoesNotCount,
+                    | NotCounted::ImageUnreadable => NoBackupAt::Unread {
+                        why: why.to_string(),
+                    },
+                    NotCounted::NotItsName
+                    | NotCounted::NotItsId
+                    | NotCounted::NotItsPath
+                    | NotCounted::ImageTooShort
+                    | NotCounted::ImageChanged
+                    | NotCounted::ImageUndecodable
+                    | NotCounted::NotItsTables
+                    | NotCounted::DigestNotItsImage => NoBackupAt::DoesNotCount,
                 })
             }
         }
@@ -1183,8 +1199,9 @@ impl BackupStore {
     /// [`BackupError::SavedBackupUnread`] when the image is already there and its
     /// metadata, or the image again, cannot be read for a reason that says nothing of
     /// what they hold. The saves on record are then not known, and nothing is written
-    /// rather than write over them. Metadata that is not there, or that was read and
-    /// does not count, does not stop a save.
+    /// rather than write over them. The error says which of the two files was not read
+    /// and why. Metadata that is not there, or that was read and does not count, does
+    /// not stop a save.
     pub fn save_verified(
         &self,
         image: &BackupImage,
@@ -1225,7 +1242,10 @@ impl BackupStore {
         };
         let saves = if before == OnDisk::ThisImage {
             self.saves_with(&meta_path, this, files.read)
-                .map_err(|_unread| BackupError::SavedBackupUnread { id: id.clone() })?
+                .map_err(|why| BackupError::SavedBackupUnread {
+                    id: id.clone(),
+                    why,
+                })?
         } else {
             if let Err(e) = (files.write)(&path, &image.bytes) {
                 Self::take_back(before, &saving, files);
@@ -3778,25 +3798,39 @@ mod save_tests {
             Image,
         }
         type Refusal = fn(usize) -> ReadRefused;
-        let not_read_because: [(&str, File, Refusal); 6] = [
-            ("the metadata cannot be opened", File::Metadata, |_limit| {
+        let the_metadata_for = |kind: ErrorKind| {
+            format!(
+                "its metadata cannot be read: {}",
+                std::io::Error::from(kind)
+            )
+        };
+        let not_read_because: [(String, File, Refusal); 6] = [
+            (
+                the_metadata_for(ErrorKind::PermissionDenied),
+                File::Metadata,
+                |_limit| ReadRefused::Unreadable(ErrorKind::PermissionDenied.into()),
+            ),
+            (
+                the_metadata_for(ErrorKind::UnexpectedEof),
+                File::Metadata,
+                |_limit| ReadRefused::Unreadable(ErrorKind::UnexpectedEof.into()),
+            ),
+            ("its image cannot be read".into(), File::Image, |_limit| {
                 ReadRefused::Unreadable(ErrorKind::PermissionDenied.into())
             }),
-            ("the metadata cannot be read", File::Metadata, |_limit| {
-                ReadRefused::Unreadable(ErrorKind::Other.into())
-            }),
-            ("the image cannot be read", File::Image, |_limit| {
-                ReadRefused::Unreadable(ErrorKind::PermissionDenied.into())
-            }),
-            ("the image is not there", File::Image, |_limit| {
+            ("its image is not there".into(), File::Image, |_limit| {
                 ReadRefused::Unreadable(ErrorKind::NotFound.into())
             }),
-            ("the image is not a file", File::Image, |_limit| {
-                ReadRefused::NotAFile
-            }),
-            ("the image is too long", File::Image, |limit| {
-                ReadRefused::TooLong { limit }
-            }),
+            (
+                "its image is not a regular file".into(),
+                File::Image,
+                |_limit| ReadRefused::NotAFile,
+            ),
+            (
+                "its image is longer than any backup of its kind".into(),
+                File::Image,
+                |limit| ReadRefused::TooLong { limit },
+            ),
         ];
         let of_its_tables = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
         for (why, which, refusal) in not_read_because {
@@ -3841,7 +3875,8 @@ mod save_tests {
                 assert!(
                     matches!(
                         &refused,
-                        Err(BackupError::SavedBackupUnread { id }) if *id == on_prod.id
+                        Err(BackupError::SavedBackupUnread { id, why: said })
+                            if *id == on_prod.id && *said == why
                     ),
                     "{why}: {refused:?}"
                 );
@@ -3873,11 +3908,14 @@ mod save_tests {
         }
         let said = BackupError::SavedBackupUnread {
             id: "0123456789abcdef".into(),
+            why: "its image is not there".into(),
         }
         .to_string();
         assert!(
-            said.contains("0123456789abcdef") && said.contains("nothing was written"),
-            "{said}"
+            said.contains("0123456789abcdef")
+                && said.contains("(its image is not there)")
+                && said.contains("nothing was written"),
+            "the refusal names the backup, the file and what happened to the save: {said}"
         );
         Ok(())
     }

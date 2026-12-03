@@ -231,9 +231,11 @@ gate before it opens the apply in the journal. It takes no backup itself.
   cannot be read for a reason that says nothing of what it holds (an I/O error, a
   permission), or its image is not read a second time (it cannot be read, or is no
   longer there or no longer a file of its length, though the save has just found it),
-  the save is refused with `SavedBackupUnread` and writes nothing. The file may well be a backup that counts, and a save that went on would
-  write over the record of its saves, which is how a Production save is lost. Taking
-  the backup again once the file can be read keeps every save.
+  the save is refused with `SavedBackupUnread` and writes nothing. The refusal says
+  which of the two files was not read and why. The file may well be a backup that
+  counts, and a save that went on would write over the record of its saves, which is
+  how a Production save is lost. Taking the backup again once the file can be read
+  keeps every save.
 - **Metadata from before `saves` stands for one save**, the one its own fields
   describe: on the line its header says, in the mode it records if it records one, and
   under the profile it records or, failing that, the profile of its directory. When
