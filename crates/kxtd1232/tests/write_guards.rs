@@ -117,3 +117,15 @@ fn a_write_must_be_one_of_the_tables_own_frames() {
         Err(NotAllowed::NotEditable(0x01))
     );
 }
+
+#[test]
+fn a_word_count_above_255_is_not_a_table_frame() {
+    use kxtd1232::tables::check_writable_frame;
+    assert!(check_writable_frame(0x25, 490, 0, 80).is_ok());
+    for words in [80 + 256, 80 + 512, 80 + 65280] {
+        assert!(
+            check_writable_frame(0x25, 490, 0, words).is_err(),
+            "{words} words must not wrap to an 80-word frame"
+        );
+    }
+}
