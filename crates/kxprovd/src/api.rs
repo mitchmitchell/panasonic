@@ -11,7 +11,7 @@ use crate::peer::{PeerPolicy, PeerRole};
 use crate::plan_live::verify_live_diff_hash;
 use crate::plan_store::PlanStore;
 use crate::queue::QueueError;
-use crate::queue::{JobKind, JobOutcome, JobQueue};
+use crate::queue::{ApplyRequest, JobKind, JobOutcome, JobQueue, NotQueued};
 use crate::time::now_ms;
 use crate::tokens::{TokenError, TokenStore};
 use crate::worker::backup_info;
@@ -863,28 +863,37 @@ async fn apply_plan(
         );
     }
 
-    let enqueue_result = state
+    let queued = state
         .queue
-        .enqueue(
-            JobKind::ApplyPlan {
+        .enqueue_or_hand_back(
+            JobKind::ApplyPlan(ApplyRequest {
                 plan_id: params.plan_id.clone(),
                 diff_hash: params.diff_hash.clone(),
                 token_id: token.clone(),
-            },
+                approval: approval_lease,
+            }),
             Some(JobPrincipal::Token(token)),
             now,
         )
         .await;
-
-    if let (Some(lease), Err(e)) = (approval_lease, &enqueue_result) {
-        return Err(rollback_apply_approval_after_enqueue_fail(
-            &state.approvals,
-            lease,
-            *e,
-        ));
-    }
-
-    let (job_id, _rx) = enqueue_result.map_err(queue_err)?;
+    let (job_id, _rx) = match queued {
+        Ok(queued) => queued,
+        Err(NotQueued {
+            error,
+            kind:
+                JobKind::ApplyPlan(ApplyRequest {
+                    approval: Some(lease),
+                    ..
+                }),
+        }) => {
+            return Err(rollback_apply_approval_after_enqueue_fail(
+                &state.approvals,
+                lease,
+                error,
+            ))
+        }
+        Err(NotQueued { error, .. }) => return Err(queue_err(error)),
+    };
 
     Ok(ResponseResult::Job(kxprov_api::JobRef { job_id }))
 }
@@ -1007,7 +1016,7 @@ mod apply_plan_tests {
             peer_policy: PeerPolicy::new(1001, 1000),
             tokens: TokenStore::load_insecure(cfg.tokens_path.clone()).unwrap(),
             queue,
-            backups: BackupStore::new(data.join("backups")).unwrap(),
+            backups: BackupStore::new(data.join("backups"), cfg.profile).unwrap(),
             plans: PlanStore::new(data.join("plans")).unwrap(),
             approvals: ApprovalBook::new(&data),
             locked: LockedStore::new(&data),
@@ -1315,7 +1324,7 @@ mod unbuilt_sim_trigger_tests {
             peer_policy: cfg.peer_policy.clone(),
             tokens: TokenStore::load_insecure(cfg.tokens_path.clone()).unwrap(),
             queue: Arc::new(JobQueue::new(tx)),
-            backups: BackupStore::new(data.join("backups")).unwrap(),
+            backups: BackupStore::new(data.join("backups"), cfg.profile).unwrap(),
             plans: PlanStore::new(data.join("plans")).unwrap(),
             approvals: ApprovalBook::new(&data),
             locked: LockedStore::new(&data),
@@ -1446,7 +1455,7 @@ mod smdr_dispatch_tests {
             peer_policy: cfg.peer_policy.clone(),
             tokens: TokenStore::load_insecure(cfg.tokens_path.clone()).unwrap(),
             queue: Arc::new(JobQueue::new(tx)),
-            backups: BackupStore::new(data.join("backups")).unwrap(),
+            backups: BackupStore::new(data.join("backups"), cfg.profile).unwrap(),
             plans: PlanStore::new(data.join("plans")).unwrap(),
             approvals: ApprovalBook::new(&data),
             locked: LockedStore::new(&data),

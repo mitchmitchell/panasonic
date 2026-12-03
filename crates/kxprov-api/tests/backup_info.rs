@@ -1,6 +1,6 @@
-//! `BackupInfo::has_header` across daemon versions.
+//! `BackupInfo::has_header` and `BackupInfo::line` across daemon versions.
 
-use kxprov_api::{BackupInfo, GoliathCopyStatus};
+use kxprov_api::{BackupInfo, BackupLine, GoliathCopyStatus};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -24,6 +24,34 @@ fn a_headerless_backup_says_so_on_the_wire() -> TestResult {
     let text = serde_json::to_string(&headerless)?;
     assert!(text.contains(r#""has_header":false"#), "{text}");
     assert_eq!(serde_json::from_str::<BackupInfo>(&text)?, headerless);
+    Ok(())
+}
+
+#[test]
+fn a_reply_that_does_not_say_the_line_reads_as_not_saying() -> TestResult {
+    let info: BackupInfo = serde_json::from_str(REPLY_WITHOUT_THE_FIELD)?;
+    assert_eq!(info.line, None);
+    let text = serde_json::to_string(&info)?;
+    assert!(!text.contains("line"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn the_line_a_backup_was_taken_on_is_a_word_on_the_wire() -> TestResult {
+    for (line, word) in [
+        (BackupLine::Simulator, r#""line":"simulator""#),
+        (BackupLine::Serial, r#""line":"serial""#),
+    ] {
+        let info = BackupInfo {
+            line: Some(line),
+            ..serde_json::from_str(REPLY_WITHOUT_THE_FIELD)?
+        };
+        let text = serde_json::to_string(&info)?;
+        assert!(text.contains(word), "{text}");
+        assert_eq!(serde_json::from_str::<BackupInfo>(&text)?, info);
+    }
+    let unknown = REPLY_WITHOUT_THE_FIELD.replace('}', r#","line":"wire"}"#);
+    assert!(serde_json::from_str::<BackupInfo>(&unknown).is_err());
     Ok(())
 }
 

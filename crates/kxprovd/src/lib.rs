@@ -236,7 +236,7 @@ impl Daemon {
         journal.replay(&locked)?;
 
         let plans = PlanStore::new(config.data_dir.join("plans"))?;
-        let backups = BackupStore::new(config.data_dir.join("backups"))?;
+        let backups = BackupStore::for_daemon(&config)?;
         let goliath = GoliathQueue::new(config.goliath_target.clone())?;
         let approvals = ApprovalBook::new(&config.data_dir);
         let transition = transition::TransitionBlockStore::new(&config.data_dir);
@@ -270,7 +270,7 @@ impl Daemon {
             port: Arc::clone(&port),
             profile: Arc::clone(&profile),
             plans: PlanStore::new(config.data_dir.join("plans"))?,
-            backups: BackupStore::new(config.data_dir.join("backups"))?,
+            backups: BackupStore::for_daemon(&config)?,
             journal: Journal::new(&config.data_dir),
             goliath: goliath.clone(),
             locked: LockedStore::new(&config.data_dir),
@@ -429,6 +429,20 @@ impl Daemon {
         let (cfg, socket) =
             Self::sim_test_config(data_dir.as_ref(), peer_uid, profile, gateway_uid, admin_uid);
         Ok((Self::start_test(cfg)?, socket))
+    }
+
+    /// Starts a daemon for a test on a config the test has put together itself, with the
+    /// test tokens file at the config's tokens path.
+    ///
+    /// # Errors
+    ///
+    /// Whatever stopped the daemon from starting.
+    #[cfg(feature = "test-util")]
+    pub fn try_for_tests_on(
+        config: Config,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        test_util::write_integration_tokens(&config.tokens_path);
+        Self::start_test(config)
     }
 
     #[cfg(feature = "test-util")]

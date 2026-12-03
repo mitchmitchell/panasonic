@@ -40,10 +40,15 @@ struct SubmitRecord {
     at_ms: u64,
 }
 
-/// Handle returned by [`ApprovalBook::consume`]; rollback must target this row only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What [`ApprovalBook::consume`] returns: the row it spent, and what that row was an
+/// approval of. It cannot be copied, and releasing it gives it up, so one consume is
+/// undone at most once.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ConsumedApproval {
     item_index: usize,
+    plan_id: PlanId,
+    diff_hash: DiffHash,
+    profile: Profile,
 }
 
 pub struct ApprovalBook {
@@ -170,10 +175,24 @@ impl ApprovalBook {
         }
         a.consumed = true;
         self.save(&store)?;
-        Ok(ConsumedApproval { item_index: idx })
+        Ok(ConsumedApproval {
+            item_index: idx,
+            plan_id: plan_id.clone(),
+            diff_hash: diff_hash.clone(),
+            profile,
+        })
     }
 
-    /// Undo [`Self::consume`] when an apply job never entered the queue (enqueue failure).
+    /// Undoes [`Self::consume`] for an apply that sent nothing: one whose job never
+    /// entered the queue, or whose job ended before its first write frame. The lease
+    /// names the row by its place in the book, and rows are only ever added, so that
+    /// place is the row's for as long as the book exists.
+    ///
+    /// # Errors
+    ///
+    /// [`ApprovalError::NotFound`] when the row at the lease's place is not spent, or
+    /// is not an approval of the plan, the diff hash and the profile the lease was taken
+    /// for. Nothing is changed then.
     pub fn release_consumed(&self, lease: ConsumedApproval) -> Result<(), ApprovalError> {
         let _guard = self.lock.lock().expect("approval book lock");
         let mut store = self.load()?;
@@ -181,7 +200,7 @@ impl ApprovalBook {
             .items
             .get_mut(lease.item_index)
             .ok_or(ApprovalError::NotFound)?;
-        if !a.consumed {
+        if !a.consumed || !a.matches(&lease.plan_id, &lease.diff_hash, lease.profile) {
             return Err(ApprovalError::NotFound);
         }
         a.consumed = false;
@@ -244,6 +263,78 @@ mod tests {
         assert!(!book.has_active(&plan_id, &diff, Profile::Prod, 0));
         book.release_consumed(lease).unwrap();
         assert!(book.has_active(&plan_id, &diff, Profile::Prod, 0));
+    }
+
+    #[test]
+    fn a_lease_releases_only_the_row_it_was_taken_for_and_only_while_it_is_spent(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let book = ApprovalBook::new(dir.path());
+        let writer = TokenId("writer".into());
+        let approver = || TokenId("approver".into());
+        let (first, its_diff) = (PlanId("first".into()), DiffHash("d1".into()));
+        let (second, other_diff) = (PlanId("second".into()), DiffHash("d2".into()));
+        book.submit(
+            first.clone(),
+            its_diff.clone(),
+            Profile::Prod,
+            &writer,
+            approver(),
+            0,
+        )?;
+        book.submit(
+            second.clone(),
+            other_diff.clone(),
+            Profile::Prod,
+            &writer,
+            approver(),
+            0,
+        )?;
+        let lease = book.consume(&first, &its_diff, Profile::Prod, 0)?;
+        assert_eq!(lease.item_index, 0);
+
+        let not_what_the_row_approves = [
+            (second.clone(), other_diff.clone(), Profile::Prod),
+            (second.clone(), its_diff.clone(), Profile::Prod),
+            (first.clone(), other_diff.clone(), Profile::Prod),
+            (first.clone(), its_diff.clone(), Profile::Test),
+        ];
+        for (plan_id, diff_hash, profile) in not_what_the_row_approves {
+            let for_something_else = ConsumedApproval {
+                item_index: 0,
+                plan_id,
+                diff_hash,
+                profile,
+            };
+            let said = format!("{for_something_else:?}");
+            let refused = book.release_consumed(for_something_else);
+            assert!(
+                matches!(refused, Err(ApprovalError::NotFound)),
+                "{said}: {refused:?}"
+            );
+            assert!(
+                !book.has_active(&first, &its_diff, Profile::Prod, 0),
+                "{said}"
+            );
+            assert!(book.is_consumed_for_apply(&first, &its_diff, Profile::Prod));
+        }
+
+        let of_a_row_that_is_not_spent = ConsumedApproval {
+            item_index: 1,
+            plan_id: second.clone(),
+            diff_hash: other_diff.clone(),
+            profile: Profile::Prod,
+        };
+        let refused = book.release_consumed(of_a_row_that_is_not_spent);
+        assert!(
+            matches!(refused, Err(ApprovalError::NotFound)),
+            "{refused:?}"
+        );
+        assert!(book.has_active(&second, &other_diff, Profile::Prod, 0));
+
+        book.release_consumed(lease)?;
+        assert!(book.has_active(&first, &its_diff, Profile::Prod, 0));
+        Ok(())
     }
 
     #[test]

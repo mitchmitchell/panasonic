@@ -151,6 +151,14 @@ pub fn is_backup_id(text: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The line a backup's tables were read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupLine {
+    Simulator,
+    Serial,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupInfo {
     pub id: String,
@@ -163,6 +171,10 @@ pub struct BackupInfo {
     /// backup had a header.
     #[serde(default = "backup_has_header")]
     pub has_header: bool,
+    /// The line the backup's tables were read from. A backup stands for a write only on
+    /// that line. Absent in replies from a daemon that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<BackupLine>,
 }
 
 fn backup_has_header() -> bool {

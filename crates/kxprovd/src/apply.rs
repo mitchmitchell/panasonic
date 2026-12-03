@@ -1,6 +1,6 @@
 //! Simulator apply with per-block read-back (Tester: replies have no sequence number).
 
-use crate::backup::BackupStore;
+use crate::backup::BackupForWrite;
 use crate::config::Config;
 use crate::locked::LockedStore;
 use crate::plan_live::verify_live_diff_hash;
@@ -27,6 +27,8 @@ pub enum ApplyError {
     ReadBackMismatch(u8, u16, u16),
     #[error("simulator-only")]
     NotSim,
+    #[error("the backup gate was passed for another profile or line than this write's")]
+    GateForAnotherWrite,
     #[error("transport: {0}")]
     Transport(String),
 }
@@ -72,6 +74,22 @@ pub struct ApplyJob<'a> {
     pub plan_id: &'a kxprov_api::PlanId,
     pub diff_hash: &'a kxprov_api::DiffHash,
     pub token: &'a kxprov_api::TokenId,
+    /// The backup gate's answer for this write. The gate is asked once, before the apply
+    /// is journaled, so that the journal names the backup the gate accepted.
+    pub backup: &'a BackupForWrite,
+}
+
+/// Refuses an apply on any transport but the simulator.
+///
+/// # Errors
+///
+/// [`ApplyError::NotSim`] on the serial transport.
+pub fn refuse_off_the_simulator(config: &Config) -> Result<(), ApplyError> {
+    if config.transport == crate::config::TransportKind::Sim {
+        Ok(())
+    } else {
+        Err(ApplyError::NotSim)
+    }
 }
 
 /// Applies a plan: every write is sent and read back.
@@ -79,19 +97,17 @@ pub struct ApplyJob<'a> {
 /// # Errors
 ///
 /// [`ApplyFailure::NothingSent`] when a step before the first write frame failed: the
-/// transport, the backup gate, the plan, the check of the unit against the plan, opening
-/// the line or signing on. [`ApplyFailure::MayHaveSent`] for any failure from the first
-/// write frame on, whether or not that frame reached the unit.
+/// transport, a backup gate passed for another write, the plan, the check of the unit
+/// against the plan, opening the line or signing on. [`ApplyFailure::MayHaveSent`] for
+/// any failure from the first write frame on, whether or not that frame reached the unit.
 pub fn run_apply(
     config: &Config,
     port: &crate::port::DeviceArbiter,
     profile: Profile,
     plans: &PlanStore,
-    backups: &BackupStore,
     job: ApplyJob<'_>,
 ) -> Result<usize, ApplyFailure> {
-    let ReadyToWrite { mut client, writes } =
-        ready_to_write(config, port, profile, plans, backups, job)?;
+    let ReadyToWrite { mut client, writes } = ready_to_write(config, port, profile, plans, job)?;
     for w in &writes {
         apply_one_write(&mut client, w).map_err(ApplyFailure::MayHaveSent)?;
     }
@@ -106,7 +122,6 @@ fn ready_to_write(
     port: &crate::port::DeviceArbiter,
     profile: Profile,
     plans: &PlanStore,
-    backups: &BackupStore,
     job: ApplyJob<'_>,
 ) -> Result<ReadyToWrite, BeforeAnyWrite> {
     let ApplyJob {
@@ -114,12 +129,12 @@ fn ready_to_write(
         plan_id,
         diff_hash,
         token,
+        backup,
     } = job;
-    let sim_transport = config.transport == crate::config::TransportKind::Sim;
-    if !sim_transport {
-        return Err(ApplyError::NotSim.into());
+    refuse_off_the_simulator(config)?;
+    if !backup.is_for(profile, config.transport) {
+        return Err(ApplyError::GateForAnotherWrite.into());
     }
-    backups.require_backup_for_write(profile, config.transport)?;
     let now = now_ms();
     let rec = plans.verify_for_apply(plan_id, diff_hash, profile, token, now)?;
     verify_live_diff_hash(config, port, job_id, profile, plans, plan_id, diff_hash)?;

@@ -155,9 +155,10 @@ middle of one, leaves no metadata without its image.
 
 ## What the write gate asks of a backup
 
-`BackupStore::require_backup_for_write` asks one thing, and only on the prod profile:
-that a backup which counts was taken on the line the write goes to. `run_apply` checks
-it before it looks at the plan.
+`BackupStore::require_backup_for_write` finds the backup that stands behind a write: the
+newest one that counts, was taken on the line the write goes to, and was taken under
+the profile the daemon is on. Only the prod profile needs one. The apply job asks the
+gate before it opens the apply in the journal. It takes no backup itself.
 
 - **Headers play no part.** No write sends a header: an apply sends table words and
   reads each one back. So a `.wire` backup stands for a write exactly as a `.dbh` does.
@@ -167,19 +168,66 @@ it before it looks at the plan.
   from: `line` is `simulator` or `serial`. Metadata written before the field existed
   says it through its header. Only the simulator ever saved a backup with the
   simulator's header, and only the serial line saved one with no header or with the
-  unit's own.
+  unit's own. `list_backups` gives each backup's line.
 - **A backup never stands for the other line.** A backup taken on the simulator does
   not count for a write to the unit (`NoSerialBackup`), and a backup of a unit does not
   count for a write to the simulator (`NoSimulatorBackup`). With no backup at all the
   refusal is `NoBackupForWrite`.
+- **The profile is recorded.** A backup's metadata says which profile the daemon was on
+  when the backup was taken: `profile` is `sim`, `test` or `prod`. A backup taken under
+  another profile never counts for a write on prod (`NoProdProfileBackup`), so a backup
+  from before a switch to prod is not enough, and one has to be taken on prod. There is
+  no flag that lets one through.
+- **Older metadata goes by its directory.** Metadata written before `profile` existed
+  is taken to be of the profile whose data directory it is in. An older backup in the
+  prod data directory counts for prod, and one in the test or sim data directory does
+  not.
+- **Each profile has its own data directory.** The rule for older metadata holds only
+  while no two profiles share a directory, so a setup where they do is refused. When a
+  config is loaded, and again at every start, the data directories of all three
+  profiles under the provision root are looked at with every link followed. Two that
+  are one directory are refused (`SharedDataDir`), and so is one whose link leads
+  nowhere or back to itself (`DataDirUnresolved`). A `data_dir` in the config takes the
+  provision root's place and each profile keeps its own name under it, so only a link
+  can make two profiles' directories one.
+- **The same image taken again is the later backup's.** A second backup of an unchanged
+  unit has the same id, and its metadata is rewritten. Taken again under another
+  profile, it is that profile's backup from then on, and prod asks for one of its own
+  again. That fails closed: the refusal comes before any frame, and a backup taken on
+  prod puts it right. Keeping every profile a backup was taken under is tracked as
+  #170. Until then, take no backup under test or sim between the prod backup and the
+  write.
 - **Off the prod profile no backup is needed** (v2.9), whatever the directory holds. A
   directory of headerless backups, or of another line's backups, refuses no more than
-  an empty one.
+  an empty one. The gate still names the newest backup of the write's line and profile
+  when there is one.
+- **The journal names the backup the gate accepted.** `ApplyStart` records that
+  backup's id, and not the newest in the directory, so a newer backup of the other line
+  or of another profile is never the one named. The id is empty when the gate named no
+  backup, which happens only off the prod profile.
 
-Not yet done: on the prod profile a write to the unit has to take its own backup in the
-same session, after the approval and before the first write (#159). Until then the gate
-accepts any backup that counts and was taken on that line. Writes over the serial line
-are refused with `NotSim` on every profile in any case.
+What the profile rule does not hold against: someone with root on the host who copies a
+file into the prod data directory or edits a `profile` field. Backups are files only
+root can write, and no check the daemon makes on its own disk holds against root.
+
+An apply does not take a backup of its own in the same session; that stays open as #159.
+Writes over the serial line are refused with `NotSim` on every profile in any case.
+
+## An apply that sent nothing keeps its approval
+
+On the prod profile an apply runs on an approval, which is spent when the request is
+accepted. If the job then ends before its first write frame, the approval is given
+back and the same plan can be applied again without a second approval. That covers a
+refusal at the job's own gates (LOCKED, the backup gate, the simulator-only rule), a
+journal that cannot be written, and every step of the apply before the first write
+frame: the plan, the check of the unit against the plan, opening the line, signing on.
+
+From the first write frame on, the approval stays spent, whether or not the frame
+reached the unit. If an approval cannot be given back, the job's message says so.
+
+If a refusal before the first write frame cannot itself be closed in the journal, the
+approval still goes back, because nothing was sent. The apply stays open in the
+journal, so the next start locks, and the job's message is the journal's.
 
 The header lookups are a separate matter. `backup_header_tail` and
 `header_tail_from_backup` decide only whether a backup is saved as a `.dbh` or as a
