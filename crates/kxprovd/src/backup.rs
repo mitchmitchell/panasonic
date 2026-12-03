@@ -372,8 +372,8 @@ fn tables_in(bytes: &[u8], header: BackupHeader) -> Result<HashMap<u8, Vec<u8>>,
 ///
 /// # Errors
 ///
-/// The image does not decode as an image of its kind, or a caller-ID table in it is not
-/// whole.
+/// The image does not decode as an image of its kind. An image that decodes holds every
+/// table at its full wire length, so the digest of its caller-ID tables cannot then fail.
 fn caller_id_digest_in(bytes: &[u8], header: BackupHeader) -> Result<String, BackupError> {
     Ok(crate::caller_id::caller_id_wire_digest(&tables_in(
         bytes, header,
@@ -844,14 +844,24 @@ impl BackupStore {
     /// from that backup's image and never taken from its metadata. It is of table bodies
     /// only, so a headerless backup can supply it. A backup taken on the other line is
     /// passed over, however new it is: its tables are not this line's. `None` when
-    /// there is no such backup, or when the latest one's image does not decode: an older
-    /// backup never answers for it.
-    pub fn latest_prod_caller_id_digest(&self, line: TransportKind) -> Option<String> {
+    /// there is no Production backup of that line.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupError::Io`] when the directory cannot be read: that is not the same as
+    /// having no backup. When the latest such backup's image does not decode, the error
+    /// is why: an older backup never answers for it.
+    pub fn latest_prod_caller_id_digest(
+        &self,
+        line: TransportKind,
+    ) -> Result<Option<String>, BackupError> {
         let wanted = BackupLine::from(line);
-        let (latest, image) = self.counted().ok()?.into_iter().find(|(meta, _image)| {
+        let latest = self.counted()?.into_iter().find(|(meta, _image)| {
             meta.operational_mode == Some(OperationalMode::Production) && meta.taken_on() == wanted
-        })?;
-        caller_id_digest_in(&image, latest.header).ok()
+        });
+        latest
+            .map(|(meta, image)| caller_id_digest_in(&image, meta.header))
+            .transpose()
     }
 
     /// Reads every table, with whole-attempt retries on transient failures. `sleep` waits
@@ -1166,7 +1176,7 @@ mod save_tests {
         assert!(fx.store.list()?.is_empty());
         for line in [TransportKind::Sim, TransportKind::Serial] {
             assert_eq!(
-                fx.store.latest_prod_caller_id_digest(line),
+                fx.store.latest_prod_caller_id_digest(line)?,
                 None,
                 "{line:?}"
             );
@@ -1293,7 +1303,7 @@ mod save_tests {
             assert_eq!(fx.store.list()?, vec![saved]);
             for line in [TransportKind::Sim, TransportKind::Serial] {
                 assert_eq!(
-                    fx.store.latest_prod_caller_id_digest(line),
+                    fx.store.latest_prod_caller_id_digest(line)?,
                     (BackupLine::from(line) == line_of(&image)).then(|| of_its_tables.clone()),
                     "{:?} {line:?}: on the line it was taken on and on no other",
                     image.header
@@ -1950,7 +1960,7 @@ mod save_tests {
                 BackupLine::Serial => TransportKind::Serial,
             };
             assert_eq!(
-                fx.store.latest_prod_caller_id_digest(its_line),
+                fx.store.latest_prod_caller_id_digest(its_line)?,
                 Some(of_its_tables.clone()),
                 "{:?}: from the image, since the metadata has none to give",
                 image.header
@@ -1988,10 +1998,11 @@ mod save_tests {
             Ok(written_on.clone()),
             "it lists no tables and records no digest, so it counts on its length alone"
         );
-        assert_eq!(
-            fx.store.latest_prod_caller_id_digest(TransportKind::Sim),
-            None,
-            "and it has no digest to give, because it does not decode"
+        let no_digest_to_give = fx.store.latest_prod_caller_id_digest(TransportKind::Sim);
+        assert!(
+            matches!(no_digest_to_give, Err(BackupError::DbhImage(_))),
+            "and it has no digest to give, because it does not decode, which is what the \
+             lookup says: {no_digest_to_give:?}"
         );
         let records_one = BackupMeta {
             caller_id_digest: Some(a_digest_of_other_tables()),
@@ -2014,7 +2025,7 @@ mod save_tests {
         let older = save_for_production(&fx, &image)?;
         assert!(fx
             .store
-            .latest_prod_caller_id_digest(TransportKind::Sim)
+            .latest_prod_caller_id_digest(TransportKind::Sim)?
             .is_some());
 
         let written_on = last_byte_changed(&image.bytes)?;
@@ -2031,10 +2042,40 @@ mod save_tests {
             "both count, the placed one first"
         );
 
-        assert_eq!(
-            fx.store.latest_prod_caller_id_digest(TransportKind::Sim),
-            None
+        let of_the_latest = fx.store.latest_prod_caller_id_digest(TransportKind::Sim);
+        assert!(
+            matches!(of_the_latest, Err(BackupError::DbhImage(_))),
+            "the latest one does not decode, and the answer is that, not the older one's \
+             digest and not that there is no backup: {of_the_latest:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_listed_is_not_a_store_with_no_production_backup() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save_for_production(&fx, &image)?;
+        for line in [TransportKind::Sim, TransportKind::Serial] {
+            let with_nothing_of_that_line_or_with_one =
+                fx.store.latest_prod_caller_id_digest(line)?;
+            assert_eq!(
+                with_nothing_of_that_line_or_with_one.is_some(),
+                line == TransportKind::Sim,
+                "{line:?}: a store that can be listed answers with a digest or with none"
+            );
+        }
+        let not_a_directory = BackupStore {
+            dir: saved.path.clone(),
+            home: Profile::Prod,
+        };
+        for line in [TransportKind::Sim, TransportKind::Serial] {
+            let unlistable = not_a_directory.latest_prod_caller_id_digest(line);
+            assert!(
+                matches!(unlistable, Err(BackupError::Io(_))),
+                "{line:?}: {unlistable:?}"
+            );
+        }
         Ok(())
     }
 
@@ -2064,12 +2105,13 @@ mod save_tests {
         assert_eq!(listed, [newer.id, older.id]);
 
         assert_eq!(
-            fx.store.latest_prod_caller_id_digest(TransportKind::Sim),
+            fx.store.latest_prod_caller_id_digest(TransportKind::Sim)?,
             Some(of_the_simulators),
             "the newer backup is of the serial line, and is passed over"
         );
         assert_eq!(
-            fx.store.latest_prod_caller_id_digest(TransportKind::Serial),
+            fx.store
+                .latest_prod_caller_id_digest(TransportKind::Serial)?,
             Some(of_the_units)
         );
         Ok(())

@@ -328,7 +328,8 @@ fn a_newer_headerless_backup_never_becomes_the_header_source() -> TestResult {
 fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestResult {
     let fx = fixture()?;
     assert_eq!(
-        fx.store.latest_prod_caller_id_digest(TransportKind::Serial),
+        fx.store
+            .latest_prod_caller_id_digest(TransportKind::Serial)?,
         None
     );
     let mut other_numbers = db_marked(2)?;
@@ -339,7 +340,8 @@ fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestR
     assert_ne!(testing.caller_id_digest, production.caller_id_digest);
 
     assert_eq!(
-        fx.store.latest_prod_caller_id_digest(TransportKind::Serial),
+        fx.store
+            .latest_prod_caller_id_digest(TransportKind::Serial)?,
         Some(caller_id_wire_digest(&db_marked(1)?)?),
         "of the Production backup, though the Testing one is newer"
     );
@@ -424,7 +426,8 @@ fn the_switch_to_production_passes_on_a_headerless_production_backup_alone() -> 
     assert_eq!(headerless.header, BackupHeader::None);
     verify_enter_production(&fx.config, &port, &fx.store)?;
     assert_eq!(
-        fx.store.latest_prod_caller_id_digest(TransportKind::Serial),
+        fx.store
+            .latest_prod_caller_id_digest(TransportKind::Serial)?,
         None,
         "it was taken on the fixture's line, and gives no digest for the other"
     );
@@ -559,7 +562,7 @@ fn the_switch_to_production_takes_no_digest_from_metadata_that_records_another()
     std::fs::write(&meta_path, serde_json::to_vec_pretty(&records_another)?)?;
     assert!(fx.store.list()?.is_empty(), "the image is untouched");
     assert_eq!(
-        fx.store.latest_prod_caller_id_digest(fx.config.transport),
+        fx.store.latest_prod_caller_id_digest(fx.config.transport)?,
         None
     );
     assert!(matches!(
@@ -577,6 +580,30 @@ fn the_switch_to_production_takes_no_digest_from_metadata_that_records_another()
 }
 
 #[test]
+fn the_switch_to_production_says_so_when_the_backup_directory_cannot_be_read() -> TestResult {
+    let fx = fixture()?;
+    let port = device_arbiter(&fx.config);
+    save_production(&fx, &synthetic_db(), None)?;
+    verify_enter_production(&fx.config, &port, &fx.store)?;
+
+    std::fs::remove_dir_all(fx.store.dir())?;
+    std::fs::write(fx.store.dir(), b"not a directory")?;
+
+    let looked_up = fx.store.latest_prod_caller_id_digest(fx.config.transport);
+    assert!(
+        matches!(looked_up, Err(BackupError::Io(_))),
+        "{looked_up:?}"
+    );
+    let refused = verify_enter_production(&fx.config, &port, &fx.store);
+    assert!(
+        matches!(refused, Err(TransitionError::Backup(BackupError::Io(_)))),
+        "a directory that cannot be read is not a directory with no Production backup: \
+         {refused:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn the_switch_to_production_takes_no_digest_from_a_backup_whose_image_is_gone() -> TestResult {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
@@ -585,7 +612,7 @@ fn the_switch_to_production_takes_no_digest_from_a_backup_whose_image_is_gone() 
 
     std::fs::remove_file(&saved.path)?;
     assert_eq!(
-        fx.store.latest_prod_caller_id_digest(fx.config.transport),
+        fx.store.latest_prod_caller_id_digest(fx.config.transport)?,
         None
     );
     assert!(matches!(
