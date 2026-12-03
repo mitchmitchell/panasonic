@@ -57,8 +57,8 @@ pub enum RollbackError {
     #[error("sign-on: {0}")]
     SignOn(#[source] kxtd1232::Error),
     /// A frame was not put back and read back, or its intent was not logged.
-    #[error("{0}")]
-    WriteBack(#[source] WriteBackError),
+    #[error(transparent)]
+    WriteBack(WriteBackError),
 }
 
 /// How an apply failed, by whether anything that could change the unit was sent. LOCKED
@@ -228,8 +228,7 @@ fn roll_back(
         .collect::<Result<Vec<_>, _>>()
         .map_err(RollbackError::Frame)?;
     let pwd = config.password.clone();
-    let transport =
-        open(config, port, job_id).map_err(|e| RollbackError::Transport(e.to_string()))?;
+    let transport = open(config, port, job_id).map_err(RollbackError::Transport)?;
     let mut client = crate::transport::client(config, transport, Access::ReadWrite);
     crate::transport::login(&mut client, &pwd).map_err(RollbackError::SignOn)?;
     write_back(
@@ -352,5 +351,15 @@ mod tests {
             matches!(cause, Some(RollbackError::Transport(_))),
             "{cause:?}"
         );
+    }
+
+    #[test]
+    fn a_write_back_failure_in_a_rollback_is_reported_once_by_a_chain_walker() {
+        let inner = crate::write_back::WriteBackError::NotWrittenBack(0x25, 3, 0);
+        let text = inner.to_string();
+        let failed = RollbackError::WriteBack(inner);
+
+        assert_eq!(failed.to_string(), text);
+        assert!(failed.source().is_none(), "{:?}", failed.source());
     }
 }
