@@ -17,11 +17,11 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ApplyError {
-    #[error("protocol: {0}")]
+    #[error("protocol")]
     Protocol(#[from] kxtd1232::Error),
-    #[error("plan: {0}")]
+    #[error("plan")]
     Plan(#[from] crate::plan_store::PlanError),
-    #[error("backup: {0}")]
+    #[error("backup")]
     Backup(#[from] crate::backup::BackupError),
     #[error("no verified backup; header tail unavailable")]
     NoBackup,
@@ -33,7 +33,7 @@ pub enum ApplyError {
     GateForAnotherWrite,
     #[error("transport: {0}")]
     Transport(String),
-    #[error("write log: {0}")]
+    #[error("write log")]
     WriteLog(#[from] WriteLogError),
     #[error("{failure}; the frames it wrote were not all put back")]
     NotRolledBack {
@@ -73,15 +73,15 @@ impl ApplyError {
                     rollback.report()
                 )
             }
-            Self::Protocol(_)
-            | Self::Plan(_)
-            | Self::Backup(_)
-            | Self::NoBackup
+            Self::Protocol(e) => format!("{self}: {e}"),
+            Self::Plan(e) => format!("{self}: {e}"),
+            Self::Backup(e) => format!("{self}: {e}"),
+            Self::WriteLog(e) => format!("{self}: {e}"),
+            Self::NoBackup
             | Self::ReadBackMismatch(..)
             | Self::NotSim
             | Self::GateForAnotherWrite
-            | Self::Transport(_)
-            | Self::WriteLog(_) => self.to_string(),
+            | Self::Transport(_) => self.to_string(),
         }
     }
 }
@@ -348,6 +348,8 @@ pub fn lock_on_apply_failure(
 mod tests {
     use super::{ApplyError, ApplyFailure, RollbackError};
     use crate::backup::BackupError;
+    use crate::plan_store::PlanError;
+    use crate::write_log::WriteLogError;
     use std::error::Error;
 
     #[test]
@@ -539,5 +541,35 @@ mod tests {
             "{}",
             transport.report()
         );
+    }
+
+    #[test]
+    fn report_keeps_the_cause_of_a_protocol_plan_backup_or_write_log_error() {
+        let cases: [ApplyError; 4] = [
+            ApplyError::Protocol(kxtd1232::Error::Timeout),
+            ApplyError::Plan(PlanError::NotFound),
+            ApplyError::Backup(BackupError::NoBackupForWrite),
+            ApplyError::WriteLog(WriteLogError::Empty),
+        ];
+        for failed in cases {
+            let cause = failed.source().expect("source").to_string();
+            assert!(
+                !failed.to_string().contains(&cause),
+                "Display {failed} still interpolates {cause}"
+            );
+            assert_eq!(failed.report(), format!("{failed}: {cause}"), "{failed:?}");
+            assert_eq!(
+                chain_walk(&failed).matches(&cause).count(),
+                1,
+                "{}",
+                chain_walk(&failed)
+            );
+            assert_eq!(
+                failed.report().matches(&cause).count(),
+                1,
+                "{}",
+                failed.report()
+            );
+        }
     }
 }

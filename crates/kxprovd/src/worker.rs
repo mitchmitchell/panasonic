@@ -674,7 +674,7 @@ fn apply_job(
         Err(ApplyFailure::NothingSent(refused)) => Err(logged_nothing_sent(
             &log,
             journal_apply_abort(ctx, job_id)
-                .unwrap_or_else(|| Refusal::because("apply", refused.to_string())),
+                .unwrap_or_else(|| Refusal::because("apply", refused.report())),
         )),
         Err(ApplyFailure::RolledBack(failed)) => {
             let rolled_back = journal_apply_abort(ctx, job_id)
@@ -766,7 +766,7 @@ fn logged_nothing_sent(log: &JobWriteLog<'_>, refusal: Refusal) -> NothingSent {
 fn backup_gate(ctx: &WorkerCtx, profile: Profile) -> Result<BackupForWrite, NothingSent> {
     ctx.backups
         .require_backup_for_write(profile, ctx.config.transport)
-        .map_err(|e| NothingSent::because("apply", ApplyError::Backup(e).to_string()))
+        .map_err(|e| NothingSent::because("apply", ApplyError::Backup(e).report()))
 }
 
 /// Records an apply whose every write was sent and read back: its end goes to the write
