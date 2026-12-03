@@ -175,6 +175,11 @@ pub struct BackupInfo {
     /// that line. Absent in replies from a daemon that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<BackupLine>,
+    /// Every profile the backup was taken under, the profile of its latest save first. A
+    /// backup stands for a write on prod only when prod is among them. Empty, and absent
+    /// from the reply, when the daemon does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<Profile>,
 }
 
 fn backup_has_header() -> bool {

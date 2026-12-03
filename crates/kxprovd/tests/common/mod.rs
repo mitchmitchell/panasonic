@@ -123,6 +123,7 @@ fn write_stand_in_backup(
             OperationalMode::Production => kxprov_api::Profile::Prod,
             OperationalMode::Testing => kxprov_api::Profile::Test,
         }),
+        saves: Vec::new(),
     };
     std::fs::write(
         backups_dir.join(format!("{id}.meta")),

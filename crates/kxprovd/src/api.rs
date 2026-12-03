@@ -670,7 +670,7 @@ async fn list_backups(state: &ApiState) -> Result<ResponseResult, ApiErrorBody> 
         .map_err(|e| api_err("io", &e.to_string()))?;
     let backups = list
         .into_iter()
-        .map(|m| backup_info(&m, &state.goliath))
+        .map(|m| backup_info(&m, &state.backups, &state.goliath))
         .collect();
     Ok(ResponseResult::ListBackups(kxprov_api::ListBackupsResult {
         backups,

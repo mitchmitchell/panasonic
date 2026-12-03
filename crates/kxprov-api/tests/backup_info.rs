@@ -1,6 +1,7 @@
-//! `BackupInfo::has_header` and `BackupInfo::line` across daemon versions.
+//! `BackupInfo::has_header`, `BackupInfo::line` and `BackupInfo::profiles` across daemon
+//! versions.
 
-use kxprov_api::{BackupInfo, BackupLine, GoliathCopyStatus};
+use kxprov_api::{BackupInfo, BackupLine, GoliathCopyStatus, Profile};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -51,6 +52,41 @@ fn the_line_a_backup_was_taken_on_is_a_word_on_the_wire() -> TestResult {
         assert_eq!(serde_json::from_str::<BackupInfo>(&text)?, info);
     }
     let unknown = REPLY_WITHOUT_THE_FIELD.replace('}', r#","line":"wire"}"#);
+    assert!(serde_json::from_str::<BackupInfo>(&unknown).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_reply_that_does_not_say_the_profiles_reads_as_not_saying() -> TestResult {
+    let info: BackupInfo = serde_json::from_str(REPLY_WITHOUT_THE_FIELD)?;
+    assert!(info.profiles.is_empty());
+    let text = serde_json::to_string(&info)?;
+    assert!(!text.contains("profiles"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn the_profiles_a_backup_was_taken_under_are_words_on_the_wire_in_their_order() -> TestResult {
+    for (profiles, words) in [
+        (vec![Profile::Prod], r#""profiles":["prod"]"#),
+        (
+            vec![Profile::Test, Profile::Prod],
+            r#""profiles":["test","prod"]"#,
+        ),
+        (
+            vec![Profile::Sim, Profile::Test, Profile::Prod],
+            r#""profiles":["sim","test","prod"]"#,
+        ),
+    ] {
+        let info = BackupInfo {
+            profiles,
+            ..serde_json::from_str(REPLY_WITHOUT_THE_FIELD)?
+        };
+        let text = serde_json::to_string(&info)?;
+        assert!(text.contains(words), "{text}");
+        assert_eq!(serde_json::from_str::<BackupInfo>(&text)?, info);
+    }
+    let unknown = REPLY_WITHOUT_THE_FIELD.replace('}', r#","profiles":["staging"]}"#);
     assert!(serde_json::from_str::<BackupInfo>(&unknown).is_err());
     Ok(())
 }
