@@ -2546,6 +2546,167 @@ mod apply_outcome_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_restore_whose_verified_entry_cannot_be_logged_locks() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), 1);
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+        drop(refused_appends);
+
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, message }
+                if code == "restore" && !message.contains("end was not written")),
+            "{outcome:?}"
+        );
+        assert!(ctx.locked.in_force().locked);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_whose_end_cannot_be_logged_locks() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), 2);
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+        drop(refused_appends);
+
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, .. } if code == "write_log"),
+            "{outcome:?}"
+        );
+        assert!(ctx.locked.in_force().locked);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_backup_taken_on_another_line_is_not_restored_from() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, _b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let other = a_newer_backup(
+            &ctx,
+            &image_from_wire(&synthetic_db(), Some(&NOT_THE_SIMULATORS_OWN))?,
+            BackupLine::Serial,
+            Profile::Prod,
+        )?;
+        let before = commands_received(&ctx)?.len();
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: other.id,
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, message }
+                if code == "restore" && message.contains("another line")),
+            "{outcome:?}"
+        );
+        assert_eq!(commands_received(&ctx)?.len(), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_names_every_apply_it_is_given() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let [first] =
+            <[WriteTarget; 1]>::try_from(targets_of(&ctx, &plan)?).map_err(|_| "not one target")?;
+        let spec = kxtd1232::tables::spec(first.table).ok_or("no spec")?;
+        let (record, word, words) = spec
+            .frames()
+            .into_iter()
+            .find(|(record, word, _)| (*record, *word) != (first.record, first.word))
+            .ok_or("no other frame")?;
+        let second = WriteTarget {
+            table: first.table,
+            record,
+            word,
+            words: u16::from(words),
+        };
+        let b0 = ctx.backups.verified(&b0_id)?.meta;
+        let b0_point = RestorePoint::of(&b0, Profile::Prod);
+        let first_apply = an_apply_logged_with(&ctx, Some(b0_point.clone()), first)?;
+        let second_apply = an_apply_logged_with(&ctx, Some(b0_point), second)?;
+        {
+            let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
+            let mut simulator = simulator.lock().map_err(|_| "poisoned")?;
+            let table = simulator.db.get_mut(&second.table).ok_or("no table")?;
+            let start = usize::from(second.record) * usize::from(spec.record_bytes)
+                + 2 * usize::from(second.word);
+            for byte in &mut table[start..start + 2 * usize::from(second.words)] {
+                *byte ^= 0xff;
+            }
+        }
+        assert_ne!(unit_table(&ctx, 0x25)?, base);
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Applies(vec![first_apply, second_apply]),
+            },
+        )
+        .await;
+
+        assert!(matches!(outcome, JobOutcome::Restore(_)), "{outcome:?}");
+        assert_eq!(unit_table(&ctx, 0x25)?, base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_closes_an_apply_that_was_cut_short_and_locks() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let targets = targets_of(&ctx, &plan)?;
+        let cut =
+            ctx.write_log
+                .start_apply("job-cut-before", Profile::Prod, BackupLine::Simulator)?;
+        cut.record(WriteEvent::ApplyIntent {
+            plan_id: "p".into(),
+            diff_hash: "d".into(),
+            b0: None,
+        })?;
+        cut.record(WriteEvent::WriteIntent { target: targets[0] })?;
+        assert!(!ctx.locked.in_force().locked);
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(targets),
+            },
+        )
+        .await;
+
+        assert!(matches!(outcome, JobOutcome::Restore(_)), "{outcome:?}");
+        assert!(
+            ctx.locked.in_force().locked,
+            "an earlier cut-short apply locks"
+        );
+        assert!(ctx.write_log.open_applies()?.is_empty());
+        Ok(())
+    }
+
     fn unit_table(ctx: &WorkerCtx, table: u8) -> Result<Vec<u8>, TestError> {
         let simulator = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
         let simulator = simulator

@@ -2178,6 +2178,18 @@ mod save_tests {
     }
 
     #[test]
+    fn verified_refuses_a_counted_image_that_does_not_decode() -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let written_on = last_byte_changed(&image.bytes)?;
+        assert!(dbh_image::tables(&written_on).is_err());
+        let placed = placed_by_hand(&fx, &written_on, BackupHeader::Simulator, &[])?;
+        assert_eq!(fx.store.image_of(&placed), Ok(written_on));
+        assert!(fx.store.verified(&placed.id).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_dbh_from_before_tables_were_listed_counts_on_its_length_alone() -> TestResult {
         let fx = fixture()?;
         let [image, headerless] = images()?;
