@@ -3493,6 +3493,54 @@ mod apply_outcome_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_backup_taken_again_on_test_is_still_restored_from_on_prod() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        *ctx.profile.write().await = Profile::Test;
+        let again = match run_backup(&ctx, "job-again-on-test", OperationalMode::Testing).await {
+            JobOutcome::BackupNow(done) => done.backup,
+            other => return Err(format!("no backup: {other:?}").into()),
+        };
+        *ctx.profile.write().await = Profile::Prod;
+        let [b0] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
+            .map_err(|listed| format!("not one backup: {listed:?}"))?;
+        assert_eq!(
+            b0.id, again.id,
+            "the simulator has not changed, so it is the same backup"
+        );
+        assert_eq!(
+            b0.profile,
+            Some(Profile::Test),
+            "its latest save is the one under test"
+        );
+        let base = unit_table(&ctx, 0x25)?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let written = apply(&ctx, &plan, approval).await;
+        assert!(
+            matches!(written, JobOutcome::ApplyPlan { .. }),
+            "{written:?}"
+        );
+        assert_ne!(unit_table(&ctx, 0x25)?, base, "the apply wrote");
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0.id.clone(),
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+
+        let JobOutcome::Restore(done) = outcome else {
+            return Err(format!("not restored: {outcome:?}").into());
+        };
+        assert_eq!((done.backup_id.as_str(), done.frames), (b0.id.as_str(), 1));
+        assert_eq!(unit_table(&ctx, 0x25)?, base);
+        Ok(())
+    }
+
     /// An apply the write log holds whose B0 is `b0`, with one write intent for `target`.
     fn an_apply_logged_with(
         ctx: &WorkerCtx,

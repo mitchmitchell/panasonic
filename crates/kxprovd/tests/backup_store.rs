@@ -12,8 +12,10 @@ use kxprovd::backup::{
 use kxprovd::config::{profile_data_dir, Config, TransportKind};
 use kxprovd::goliath::GoliathQueue;
 use kxprovd::plan_store::PlanStore;
+use kxprovd::restore::{plan_restore, RestoreRefused, RestoreRequest, RestoreScope};
 use kxprovd::transition::{caller_id_wire_digest, verify_enter_production, TransitionError};
 use kxprovd::transport::{device_arbiter, open};
+use kxprovd::write_log::{WriteLog, WriteTarget};
 use kxtd1232::dbh_image;
 use kxtd1232::tables::TABLES;
 use kxtd1232::wire_image;
@@ -1479,5 +1481,80 @@ fn verified_takes_a_backup_id_and_never_a_path() -> TestResult {
         fx.tmp.path().join(format!("{}.meta", saved.id)),
     )?;
     assert!(fx.store.verified(&format!("../{}", saved.id)).is_err());
+    Ok(())
+}
+
+/// One frame of table 0x25 that may be written, as a restore names it.
+fn a_writable_frame() -> Result<WriteTarget, TestError> {
+    let spec = kxtd1232::tables::spec(0x25).ok_or("no table 0x25")?;
+    let (record, word, words) = spec
+        .frames()
+        .first()
+        .copied()
+        .ok_or("the table has no frames")?;
+    Ok(WriteTarget {
+        table: 0x25,
+        record,
+        word,
+        words: u16::from(words),
+    })
+}
+
+fn save_headerless_on(
+    fx: &Fixture,
+    wire: &Wire,
+    line: BackupLine,
+    profile: Profile,
+) -> Result<BackupMeta, TestError> {
+    let image = image_from_wire(wire, None)?;
+    Ok(fx.store.save_verified(
+        &image,
+        &fx.goliath,
+        Taken {
+            line,
+            operational_mode: OperationalMode::Production,
+            profile,
+        },
+    )?)
+}
+
+#[test]
+fn a_restore_goes_by_every_save_of_the_backup_and_not_only_by_its_latest() -> TestResult {
+    for (first, then) in [
+        (BackupLine::Serial, BackupLine::Simulator),
+        (BackupLine::Simulator, BackupLine::Serial),
+    ] {
+        let fx = fixture()?;
+        let wire = db_marked(1)?;
+        save_headerless_on(&fx, &wire, first, Profile::Prod)?;
+        let backup = save_headerless_on(&fx, &wire, then, Profile::Test)?;
+        assert_eq!(
+            (backup.taken_on(), backup.profile),
+            (then, Some(Profile::Test)),
+            "its latest save"
+        );
+        let log = WriteLog::new(&fx.config.data_dir);
+        let request = RestoreRequest {
+            backup_id: backup.id.clone(),
+            scope: RestoreScope::Frames(vec![a_writable_frame()?]),
+        };
+
+        for (profile, line) in [(Profile::Prod, first), (Profile::Test, then)] {
+            let planned = plan_restore(&request, &log, &fx.store, profile, line)?;
+            assert_eq!(
+                (planned.b0.profile, planned.b0.line),
+                (profile, line),
+                "{first:?} then {then:?}: the restore point is named for the save the restore \
+                 stands on"
+            );
+        }
+        for (profile, line) in [(Profile::Prod, then), (Profile::Test, first)] {
+            let refused = plan_restore(&request, &log, &fx.store, profile, line);
+            assert!(
+                matches!(refused, Err(RestoreRefused::BackupOfAnotherWrite)),
+                "{first:?} then {then:?}: no save under {profile:?} on {line:?}: {refused:?}"
+            );
+        }
+    }
     Ok(())
 }
