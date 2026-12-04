@@ -85,11 +85,52 @@ pub enum BackupError {
     )]
     NoProdProfileBackup,
     #[error(
-        "the backup already saved under id {id} was not read ({why}), so the record of \
+        "the backup already saved under id {id} was not read ({cause}), so the record of \
          its saves cannot be kept; nothing was written. Take the backup again, and if \
          this comes back look at the files of that id in the backups directory"
     )]
-    SavedBackupUnread { id: String, why: String },
+    SavedBackupUnread { id: String, cause: UnreadBackup },
+}
+
+/// Which file of a backup already saved was not read, and how its read was refused.
+///
+/// As a sentence it names the file and what kept it from being read, and never a path.
+/// The sentence holds the whole cause, so nothing here is given as a `source()` as
+/// well: an error is said once when its sources are walked. The refusal of the read,
+/// and the I/O error in it where there was one, are reached by matching.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum UnreadBackup {
+    /// The metadata file.
+    Metadata(ReadRefused),
+    /// The image file.
+    Image(ReadRefused),
+}
+
+impl std::fmt::Display for UnreadBackup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Metadata(ReadRefused::Unreadable(error)) => {
+                write!(f, "its metadata cannot be read: {error}")
+            }
+            Self::Metadata(refused) => write!(f, "its metadata was not read: {refused}"),
+            Self::Image(ReadRefused::Unreadable(gone))
+                if gone.kind() == std::io::ErrorKind::NotFound =>
+            {
+                write!(f, "its image is not there")
+            }
+            Self::Image(ReadRefused::NotAFile | ReadRefused::TargetGone) => {
+                write!(f, "its image is not a regular file")
+            }
+            Self::Image(ReadRefused::TooLong { .. }) => {
+                write!(f, "its image is longer than any backup of its kind")
+            }
+            Self::Image(ReadRefused::Unreadable(error)) => {
+                write!(f, "its image cannot be read: {error}")
+            }
+            Self::Image(refused) => write!(f, "its image was not read: {refused}"),
+        }
+    }
 }
 
 pub use kxprov_api::BackupLine;
@@ -270,9 +311,12 @@ impl BackupForWrite {
     }
 }
 
-/// Why metadata in the backup directory does not stand for a backup. A backup counts
-/// only while its image is at the path its metadata records and is still the image that
-/// was saved.
+/// Why metadata in the backup directory does not stand for a backup, once it and its
+/// image have been read. A backup counts only while its image is at the path its
+/// metadata records and is still the image that was saved.
+///
+/// Every reason here is one found by reading. A file whose read was refused is not
+/// among them: nothing is known of what it holds, and that is an [`UnreadBackup`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 enum NotCounted {
     #[error("its file is not named for its id")]
@@ -281,16 +325,8 @@ enum NotCounted {
     NotItsId,
     #[error("the path it records is not its image's place in this directory")]
     NotItsPath,
-    #[error("its image is not there")]
-    ImageMissing,
-    #[error("its image is not a regular file")]
-    ImageNotAFile,
-    #[error("its image is longer than any backup of its kind")]
-    ImageTooLong,
     #[error("its image is shorter than a backup of its kind")]
     ImageTooShort,
-    #[error("its image cannot be read")]
-    ImageUnreadable,
     #[error("its image is not the one that was saved")]
     ImageChanged,
     #[error("its image does not decode as a backup of its kind")]
@@ -299,26 +335,6 @@ enum NotCounted {
     NotItsTables,
     #[error("its image does not hold the caller-ID tables whose digest its metadata records")]
     DigestNotItsImage,
-}
-
-impl From<ReadRefused> for NotCounted {
-    fn from(refused: ReadRefused) -> Self {
-        match refused {
-            ReadRefused::Unreadable(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Self::ImageMissing
-            }
-            ReadRefused::NotAFile | ReadRefused::TargetGone => Self::ImageNotAFile,
-            ReadRefused::TooLong { .. } => Self::ImageTooLong,
-            ReadRefused::Unreadable(_) => Self::ImageUnreadable,
-            not_yet_known => {
-                tracing::warn!(
-                    reason = %not_yet_known,
-                    "a backup image was refused for a reason this version does not know"
-                );
-                Self::ImageUnreadable
-            }
-        }
-    }
 }
 
 /// The most that is read of a backup's metadata file. Metadata is a few kilobytes.
@@ -604,7 +620,7 @@ impl Files<'static> {
 }
 
 /// Why the metadata file at a path gives no backup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum NoBackupAt {
     /// There is no metadata file there.
     NoMetadata,
@@ -613,9 +629,23 @@ enum NoBackupAt {
     DoesNotCount,
     /// The metadata could not be read, or its image was not read: it was not there, was
     /// not a file, was too long to be one or could not be read. That says nothing of
-    /// what they hold. They may well be a backup that counts. `why` says which of the
-    /// two files it was and what kept it from being read, and names no path.
-    Unread { why: String },
+    /// what they hold. They may well be a backup that counts.
+    Unread(UnreadBackup),
+}
+
+/// What kept a backup's image from being given.
+#[derive(Debug)]
+enum ImageNotGiven {
+    /// Its read was refused, so nothing is known of what it holds.
+    Refused(ReadRefused),
+    /// The metadata, or the image, was read and is not the backup's.
+    Wanting(NotCounted),
+}
+
+impl From<NotCounted> for ImageNotGiven {
+    fn from(why: NotCounted) -> Self {
+        Self::Wanting(why)
+    }
 }
 
 /// The backup a save is writing: its id, and where its image and its metadata go.
@@ -740,18 +770,18 @@ impl BackupStore {
     /// # Errors
     ///
     /// When the backup that is there was not read ([`NoBackupAt::Unread`]): which of its
-    /// files that was, and why. Its saves are then not known, and a save that went on
-    /// would write over them.
+    /// files that was, and how its read was refused. Its saves are then not known, and
+    /// a save that went on would write over them.
     fn saves_with(
         &self,
         meta_path: &Path,
         this: Save,
         read: &ReadAFile<'_>,
-    ) -> Result<Vec<Save>, String> {
+    ) -> Result<Vec<Save>, UnreadBackup> {
         let earlier = match self.looked_at(meta_path, read) {
             Ok((earlier, _image)) => self.saves_of(&earlier).into_owned(),
             Err(NoBackupAt::NoMetadata | NoBackupAt::DoesNotCount) => Vec::new(),
-            Err(NoBackupAt::Unread { why }) => return Err(why),
+            Err(NoBackupAt::Unread(cause)) => return Err(cause),
         };
         let mut saves: Vec<Save> = earlier
             .into_iter()
@@ -784,7 +814,9 @@ impl BackupStore {
     }
 
     /// The image `meta` records, read by `read` from this store's own place for it: the
-    /// bytes that were saved, or why the metadata does not stand for a backup. The id has
+    /// bytes that were saved, or what kept them from being given. That is either the
+    /// refusal of the image's read, after which nothing is known of the image, or the
+    /// reason the metadata does not stand for a backup. The id has
     /// to be an id and the start of the recorded hash, the recorded path has to be the
     /// image's place in this directory, and the file there, which may not be a link, has
     /// to be exactly as long as an image of its kind, hash to the recorded hash and hold
@@ -801,20 +833,20 @@ impl BackupStore {
         &self,
         meta: &BackupMeta,
         read: &ReadAFile<'_>,
-    ) -> Result<Vec<u8>, NotCounted> {
+    ) -> Result<Vec<u8>, ImageNotGiven> {
         if !kxprov_api::is_backup_id(&meta.id) || !meta.sha256.starts_with(&meta.id) {
-            return Err(NotCounted::NotItsId);
+            return Err(NotCounted::NotItsId.into());
         }
         let its_place = self.image_path(&meta.id, meta.header);
         if meta.path != its_place {
-            return Err(NotCounted::NotItsPath);
+            return Err(NotCounted::NotItsPath.into());
         }
-        let bytes = read(&its_place, image_len(meta.header))?;
+        let bytes = read(&its_place, image_len(meta.header)).map_err(ImageNotGiven::Refused)?;
         if bytes.len() != image_len(meta.header) {
-            return Err(NotCounted::ImageTooShort);
+            return Err(NotCounted::ImageTooShort.into());
         }
         if hex::encode(Sha256::digest(&bytes)) != meta.sha256 {
-            return Err(NotCounted::ImageChanged);
+            return Err(NotCounted::ImageChanged.into());
         }
         let as_described = if meta.is_from_before_tables_were_listed() {
             Ok(())
@@ -823,14 +855,16 @@ impl BackupStore {
         };
         match as_described {
             Ok(()) => {}
-            Err(NotAsListed::OtherTables) => return Err(NotCounted::NotItsTables),
-            Err(NotAsListed::Undecodable(_)) => return Err(NotCounted::ImageUndecodable),
+            Err(NotAsListed::OtherTables) => return Err(NotCounted::NotItsTables.into()),
+            Err(NotAsListed::Undecodable(_)) => {
+                return Err(NotCounted::ImageUndecodable.into());
+            }
         }
         if let Some(recorded) = &meta.caller_id_digest {
             match caller_id_digest_in(&bytes, meta.header) {
                 Ok(of_the_image) if of_the_image == *recorded => {}
-                Ok(_) => return Err(NotCounted::DigestNotItsImage),
-                Err(_) => return Err(NotCounted::ImageUndecodable),
+                Ok(_) => return Err(NotCounted::DigestNotItsImage.into()),
+                Err(_) => return Err(NotCounted::ImageUndecodable.into()),
             }
         }
         Ok(bytes)
@@ -927,12 +961,9 @@ impl BackupStore {
                     ReadRefused::NotAFile
                     | ReadRefused::TargetGone
                     | ReadRefused::TooLong { .. } => NoBackupAt::DoesNotCount,
-                    ReadRefused::Unreadable(error) => NoBackupAt::Unread {
-                        why: format!("its metadata cannot be read: {error}"),
-                    },
-                    not_yet_known => NoBackupAt::Unread {
-                        why: format!("its metadata was not read: {not_yet_known}"),
-                    },
+                    unreadable_or_not_yet_known => {
+                        NoBackupAt::Unread(UnreadBackup::Metadata(unreadable_or_not_yet_known))
+                    }
                 });
             }
         };
@@ -943,33 +974,28 @@ impl BackupStore {
         let checked = if named == meta.id {
             self.image_read_by(&meta, read)
         } else {
-            Err(NotCounted::NotItsName)
+            Err(NotCounted::NotItsName.into())
         };
         match checked {
             Ok(image) => Ok((meta, image)),
-            Err(why) => {
+            Err(ImageNotGiven::Refused(refused)) => {
+                let cause = UnreadBackup::Image(refused);
+                tracing::warn!(
+                    metadata = %named,
+                    backup_id = %meta.id,
+                    reason = %cause,
+                    "backup metadata does not count as a backup"
+                );
+                Err(NoBackupAt::Unread(cause))
+            }
+            Err(ImageNotGiven::Wanting(why)) => {
                 tracing::warn!(
                     metadata = %named,
                     backup_id = %meta.id,
                     reason = %why,
                     "backup metadata does not count as a backup"
                 );
-                Err(match why {
-                    NotCounted::ImageMissing
-                    | NotCounted::ImageNotAFile
-                    | NotCounted::ImageTooLong
-                    | NotCounted::ImageUnreadable => NoBackupAt::Unread {
-                        why: why.to_string(),
-                    },
-                    NotCounted::NotItsName
-                    | NotCounted::NotItsId
-                    | NotCounted::NotItsPath
-                    | NotCounted::ImageTooShort
-                    | NotCounted::ImageChanged
-                    | NotCounted::ImageUndecodable
-                    | NotCounted::NotItsTables
-                    | NotCounted::DigestNotItsImage => NoBackupAt::DoesNotCount,
-                })
+                Err(NoBackupAt::DoesNotCount)
             }
         }
     }
@@ -1297,9 +1323,9 @@ impl BackupStore {
         };
         let saves = if before == OnDisk::ThisImage {
             self.saves_with(&meta_path, this, files.read)
-                .map_err(|why| BackupError::SavedBackupUnread {
+                .map_err(|cause| BackupError::SavedBackupUnread {
                     id: id.clone(),
-                    why,
+                    cause,
                 })?
         } else {
             if let Err(e) = (files.write)(&path, &image.bytes) {
@@ -1366,8 +1392,8 @@ pub fn goliath_status(meta: &BackupMeta, goliath: &GoliathQueue) -> GoliathCopyS
 mod save_tests {
     use super::{
         image_from_wire, BackupError, BackupHeader, BackupImage, BackupLine, BackupMeta,
-        BackupStore, Files, HeaderSource, HeaderTail, NoBackupAt, NotCounted, OnDisk, Save,
-        TableDigest, Taken, DBH_EXTENSION, ID_HEX_DIGITS,
+        BackupStore, Files, HeaderSource, HeaderTail, ImageNotGiven, NoBackupAt, NotCounted,
+        OnDisk, ReadRefused, Save, TableDigest, Taken, UnreadBackup, DBH_EXTENSION, ID_HEX_DIGITS,
     };
     use crate::atomic_write::Removal;
     use crate::config::TransportKind;
@@ -1377,6 +1403,7 @@ mod save_tests {
     use kxtd1232::{dbh_image, wire_image};
     use kxtd1232_sim::synthetic_db;
     use sha2::{Digest, Sha256};
+    use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
@@ -1398,10 +1425,74 @@ mod save_tests {
         fixture_at_home_on(Profile::Prod)
     }
 
+    /// How a read was refused, in a form two of which can be compared. A refusal can
+    /// hold an I/O error, which cannot be compared; here it is told by its kind.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Refused {
+        Unreadable(ErrorKind),
+        TargetGone,
+        NotAFile,
+        TooLong,
+        NotKnownHere,
+    }
+
+    impl From<&ReadRefused> for Refused {
+        fn from(refused: &ReadRefused) -> Self {
+            match refused {
+                ReadRefused::Unreadable(error) => Self::Unreadable(error.kind()),
+                ReadRefused::TargetGone => Self::TargetGone,
+                ReadRefused::NotAFile => Self::NotAFile,
+                ReadRefused::TooLong { .. } => Self::TooLong,
+                _ => Self::NotKnownHere,
+            }
+        }
+    }
+
+    /// What a look at a backup found, in a form two of which can be compared.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Found {
+        ABackup(BackupMeta, Vec<u8>),
+        NoMetadata,
+        DoesNotCount,
+        MetadataNotRead(Refused),
+        ImageNotRead(Refused),
+    }
+
+    impl From<Result<(BackupMeta, Vec<u8>), NoBackupAt>> for Found {
+        fn from(looked: Result<(BackupMeta, Vec<u8>), NoBackupAt>) -> Self {
+            match looked {
+                Ok((meta, image)) => Self::ABackup(meta, image),
+                Err(NoBackupAt::NoMetadata) => Self::NoMetadata,
+                Err(NoBackupAt::DoesNotCount) => Self::DoesNotCount,
+                Err(NoBackupAt::Unread(UnreadBackup::Metadata(refused))) => {
+                    Self::MetadataNotRead(Refused::from(&refused))
+                }
+                Err(NoBackupAt::Unread(UnreadBackup::Image(refused))) => {
+                    Self::ImageNotRead(Refused::from(&refused))
+                }
+            }
+        }
+    }
+
     impl BackupStore {
-        /// The image `meta` records, as the store reads it when it lists its backups.
-        fn image_of(&self, meta: &BackupMeta) -> Result<Vec<u8>, NotCounted> {
-            self.image_read_by(meta, &super::read_regular_file_not_a_link)
+        /// The image `meta` records, as the store reads it when it lists its backups, or
+        /// the reason it was read and found wanting.
+        ///
+        /// # Errors
+        ///
+        /// The refusal, when the read of the image was refused. That is no reason of
+        /// that kind: nothing is known of an image that was not read.
+        fn image_of(&self, meta: &BackupMeta) -> Result<Result<Vec<u8>, NotCounted>, ReadRefused> {
+            match self.image_read_by(meta, &super::read_regular_file_not_a_link) {
+                Ok(image) => Ok(Ok(image)),
+                Err(ImageNotGiven::Wanting(why)) => Ok(Err(why)),
+                Err(ImageNotGiven::Refused(refused)) => Err(refused),
+            }
+        }
+
+        /// How the read of the image `meta` records was refused, if it was.
+        fn image_refused_of(&self, meta: &BackupMeta) -> Option<Refused> {
+            self.image_of(meta).err().as_ref().map(Refused::from)
         }
     }
 
@@ -1645,7 +1736,7 @@ mod save_tests {
         for image in every_kind_of_image()? {
             let fx = fixture()?;
             let saved = save_for_production(&fx, &image)?;
-            assert_eq!(fx.store.image_of(&saved), Ok(image.bytes.clone()));
+            assert_eq!(fx.store.image_of(&saved)?, Ok(image.bytes.clone()));
             let of_its_tables = crate::caller_id::caller_id_wire_digest(&synthetic_db())?;
             assert_eq!(saved.caller_id_digest.as_ref(), Some(&of_its_tables));
             assert_eq!(fx.store.list()?, vec![saved]);
@@ -1667,7 +1758,10 @@ mod save_tests {
             let fx = fixture()?;
             let saved = save_for_production(&fx, &image)?;
             std::fs::remove_file(&saved.path)?;
-            assert_eq!(fx.store.image_of(&saved), Err(NotCounted::ImageMissing));
+            assert_eq!(
+                fx.store.image_refused_of(&saved),
+                Some(Refused::Unreadable(ErrorKind::NotFound))
+            );
             nothing_counts(&fx)?;
             assert!(
                 meta_path_of(&fx, &saved).exists(),
@@ -1683,7 +1777,7 @@ mod save_tests {
             let fx = fixture()?;
             let saved = save_for_production(&fx, &image)?;
             std::fs::write(&saved.path, last_byte_changed(&image.bytes)?)?;
-            assert_eq!(fx.store.image_of(&saved), Err(NotCounted::ImageChanged));
+            assert_eq!(fx.store.image_of(&saved)?, Err(NotCounted::ImageChanged));
             nothing_counts(&fx)?;
 
             std::fs::write(&saved.path, &image.bytes)?;
@@ -1707,26 +1801,26 @@ mod save_tests {
 
             std::fs::write(&saved.path, cut)?;
             assert_eq!(
-                fx.store.image_of(&saved),
+                fx.store.image_of(&saved)?,
                 Err(NotCounted::ImageTooShort),
                 "cut short"
             );
             std::fs::write(&saved.path, &longer)?;
             assert_eq!(
-                fx.store.image_of(&saved),
-                Err(NotCounted::ImageTooLong),
+                fx.store.image_refused_of(&saved),
+                Some(Refused::TooLong),
                 "one byte more"
             );
             std::fs::remove_file(&saved.path)?;
             assert_eq!(
-                fx.store.image_of(&saved),
-                Err(NotCounted::ImageMissing),
+                fx.store.image_refused_of(&saved),
+                Some(Refused::Unreadable(ErrorKind::NotFound)),
                 "removed"
             );
             std::os::unix::fs::symlink(fx.store.dir().join("nothing-here"), &saved.path)?;
             assert_eq!(
-                fx.store.image_of(&saved),
-                Err(NotCounted::ImageNotAFile),
+                fx.store.image_refused_of(&saved),
+                Some(Refused::NotAFile),
                 "a link to nothing"
             );
             std::fs::remove_file(&saved.path)?;
@@ -1734,15 +1828,15 @@ mod save_tests {
             std::fs::write(&elsewhere, whole)?;
             std::os::unix::fs::symlink(&elsewhere, &saved.path)?;
             assert_eq!(
-                fx.store.image_of(&saved),
-                Err(NotCounted::ImageNotAFile),
+                fx.store.image_refused_of(&saved),
+                Some(Refused::NotAFile),
                 "a link to the very image that was saved"
             );
             std::fs::remove_file(&saved.path)?;
             std::fs::create_dir(&saved.path)?;
             assert_eq!(
-                fx.store.image_of(&saved),
-                Err(NotCounted::ImageNotAFile),
+                fx.store.image_refused_of(&saved),
+                Some(Refused::NotAFile),
                 "a directory"
             );
             nothing_counts(&fx)?;
@@ -1763,37 +1857,58 @@ mod save_tests {
             path: not_a_directory.image_path(&saved.id, saved.header),
             ..saved
         };
-        assert_eq!(
-            not_a_directory.image_of(&kept_under_a_file),
-            Err(NotCounted::ImageUnreadable)
+        let refused = not_a_directory.image_refused_of(&kept_under_a_file);
+        assert!(
+            matches!(refused, Some(Refused::Unreadable(kind)) if kind != ErrorKind::NotFound),
+            "{refused:?}"
         );
         Ok(())
     }
 
     #[test]
-    fn every_refusal_of_a_read_has_its_own_reason_for_not_counting() {
-        use kxprov_api::bounded_read::ReadRefused;
-        let refused_as = |refused: ReadRefused| NotCounted::from(refused);
-        let io = |kind: std::io::ErrorKind| ReadRefused::Unreadable(std::io::Error::from(kind));
-
-        assert_eq!(
-            refused_as(io(std::io::ErrorKind::NotFound)),
-            NotCounted::ImageMissing
-        );
-        assert_eq!(
-            refused_as(io(std::io::ErrorKind::PermissionDenied)),
-            NotCounted::ImageUnreadable
-        );
-        assert_eq!(refused_as(ReadRefused::NotAFile), NotCounted::ImageNotAFile);
-        assert_eq!(
-            refused_as(ReadRefused::TargetGone),
-            NotCounted::ImageNotAFile,
-            "a link to nothing is a link, whichever read met it"
-        );
-        assert_eq!(
-            refused_as(ReadRefused::TooLong { limit: 1 }),
-            NotCounted::ImageTooLong
-        );
+    fn an_unread_backup_says_which_file_it_was_and_what_kept_it_from_being_read() {
+        let io = |kind: ErrorKind| ReadRefused::Unreadable(std::io::Error::from(kind));
+        let denied = std::io::Error::from(ErrorKind::PermissionDenied);
+        let said: [(UnreadBackup, String); 8] = [
+            (
+                UnreadBackup::Metadata(io(ErrorKind::PermissionDenied)),
+                format!("its metadata cannot be read: {denied}"),
+            ),
+            (
+                UnreadBackup::Metadata(ReadRefused::NotAFile),
+                format!("its metadata was not read: {}", ReadRefused::NotAFile),
+            ),
+            (
+                UnreadBackup::Image(io(ErrorKind::NotFound)),
+                "its image is not there".into(),
+            ),
+            (
+                UnreadBackup::Image(ReadRefused::NotAFile),
+                "its image is not a regular file".into(),
+            ),
+            (
+                UnreadBackup::Image(ReadRefused::TargetGone),
+                "its image is not a regular file".into(),
+            ),
+            (
+                UnreadBackup::Image(ReadRefused::TooLong { limit: 1 }),
+                "its image is longer than any backup of its kind".into(),
+            ),
+            (
+                UnreadBackup::Image(io(ErrorKind::PermissionDenied)),
+                format!("its image cannot be read: {denied}"),
+            ),
+            (
+                UnreadBackup::Image(io(ErrorKind::UnexpectedEof)),
+                format!(
+                    "its image cannot be read: {}",
+                    std::io::Error::from(ErrorKind::UnexpectedEof)
+                ),
+            ),
+        ];
+        for (cause, in_these_words) in said {
+            assert_eq!(cause.to_string(), in_these_words, "{cause:?}");
+        }
     }
 
     fn rewritten(fx: &Fixture, meta: &BackupMeta) -> TestResult {
@@ -1839,7 +1954,7 @@ mod save_tests {
             let fx = fixture()?;
             let of_its_own_kind = placed_by_hand(&fx, &image.bytes, image.header, &image.tables)?;
             assert_eq!(
-                fx.store.image_of(&of_its_own_kind),
+                fx.store.image_of(&of_its_own_kind)?,
                 Ok(image.bytes.clone()),
                 "{:?}: what is placed by hand counts when it is what it says",
                 image.header
@@ -1851,7 +1966,7 @@ mod save_tests {
             let (_, cut) = whole.split_last().ok_or("an empty image")?;
             let cut_and_described_truly = placed_by_hand(&fx, cut, image.header, &image.tables)?;
             assert_eq!(
-                fx.store.image_of(&cut_and_described_truly),
+                fx.store.image_of(&cut_and_described_truly)?,
                 Err(NotCounted::ImageTooShort),
                 "{:?}: one byte short, under metadata that hashes to it",
                 image.header
@@ -1868,7 +1983,7 @@ mod save_tests {
                 Some(std::ffi::OsStr::new(DBH_EXTENSION))
             );
             assert_eq!(
-                fx.store.image_of(&wire_bytes_called_a_dbh),
+                fx.store.image_of(&wire_bytes_called_a_dbh)?,
                 Err(NotCounted::ImageTooShort),
                 "{header:?}"
             );
@@ -1882,7 +1997,7 @@ mod save_tests {
             };
             rewritten(&fx, &only_the_header_changed)?;
             assert_eq!(
-                fx.store.image_of(&only_the_header_changed),
+                fx.store.image_of(&only_the_header_changed)?,
                 Err(NotCounted::NotItsPath),
                 "{header:?}: a .wire whose metadata is edited to claim a header"
             );
@@ -1897,8 +2012,8 @@ mod save_tests {
             &with_a_header.tables,
         )?;
         assert_eq!(
-            fx.store.image_of(&dbh_bytes_called_a_wire),
-            Err(NotCounted::ImageTooLong)
+            fx.store.image_refused_of(&dbh_bytes_called_a_wire),
+            Some(Refused::TooLong)
         );
         nothing_counts(&fx)?;
         Ok(())
@@ -1927,7 +2042,7 @@ mod save_tests {
                     ..saved.clone()
                 };
                 assert_eq!(
-                    fx.store.image_of(&records_elsewhere),
+                    fx.store.image_of(&records_elsewhere)?,
                     Err(NotCounted::NotItsPath),
                     "{}: with the image in its place",
                     elsewhere.display()
@@ -1954,7 +2069,7 @@ mod save_tests {
                 ..saved.clone()
             };
             assert_eq!(
-                fx.store.image_of(&records_the_copy_outside),
+                fx.store.image_of(&records_the_copy_outside)?,
                 Err(NotCounted::NotItsPath),
                 "with the image only where the metadata says"
             );
@@ -1980,7 +2095,7 @@ mod save_tests {
                 ..saved.clone()
             };
             assert_eq!(
-                fx.store.image_of(&renamed),
+                fx.store.image_of(&renamed)?,
                 Err(NotCounted::NotItsId),
                 "{id:?}"
             );
@@ -1992,7 +2107,7 @@ mod save_tests {
                 ..saved.clone()
             };
             assert_eq!(
-                fx.store.image_of(&starts_its_own_hash),
+                fx.store.image_of(&starts_its_own_hash)?,
                 Err(NotCounted::NotItsId),
                 "{not_hex:?}"
             );
@@ -2008,10 +2123,10 @@ mod save_tests {
         };
         assert_ne!(another_hash_with_this_id.sha256, saved.sha256);
         assert_eq!(
-            fx.store.image_of(&another_hash_with_this_id),
+            fx.store.image_of(&another_hash_with_this_id)?,
             Err(NotCounted::ImageChanged)
         );
-        assert_eq!(fx.store.image_of(&saved), Ok(image.bytes));
+        assert_eq!(fx.store.image_of(&saved)?, Ok(image.bytes));
 
         let from_inside_the_hash = saved.sha256.get(1..=ID_HEX_DIGITS);
         let from_its_end = saved.sha256.get(saved.sha256.len() - ID_HEX_DIGITS..);
@@ -2027,7 +2142,7 @@ mod save_tests {
             };
             rewritten(&fx, &named_from_elsewhere_in_its_hash)?;
             assert_eq!(
-                fx.store.image_of(&named_from_elsewhere_in_its_hash),
+                fx.store.image_of(&named_from_elsewhere_in_its_hash)?,
                 Err(NotCounted::NotItsId),
                 "{id}: an id is the start of the hash, not any 16 digits of it"
             );
@@ -2045,7 +2160,7 @@ mod save_tests {
         let another_name = fx.store.dir().join("0123456789abcdef.meta");
         std::fs::rename(&its_own_name, &another_name)?;
         assert_eq!(
-            fx.store.image_of(&saved),
+            fx.store.image_of(&saved)?,
             Ok(image.bytes),
             "the image itself is whole"
         );
@@ -2186,7 +2301,7 @@ mod save_tests {
             let listed_wrongly = with_the_first_table_listed_wrongly(&saved)?;
             assert_eq!(listed_wrongly.sha256, saved.sha256);
             assert_eq!(
-                fx.store.image_of(&listed_wrongly),
+                fx.store.image_of(&listed_wrongly)?,
                 Err(NotCounted::NotItsTables)
             );
 
@@ -2214,7 +2329,7 @@ mod save_tests {
             &headerless.tables,
         )?;
         assert_eq!(
-            fx.store.image_of(&placed),
+            fx.store.image_of(&placed)?,
             Err(NotCounted::ImageUndecodable)
         );
         nothing_counts(&fx)?;
@@ -2234,7 +2349,7 @@ mod save_tests {
                 &with_a_header.tables,
             )?;
             assert_eq!(
-                fx.store.image_of(&placed),
+                fx.store.image_of(&placed)?,
                 Err(NotCounted::ImageUndecodable),
                 "{header:?}"
             );
@@ -2245,7 +2360,7 @@ mod save_tests {
         let saved = save_for_production(&fx, &headerless)?;
         let listed_wrongly = with_the_first_table_listed_wrongly(&saved)?;
         assert_eq!(
-            fx.store.image_of(&listed_wrongly),
+            fx.store.image_of(&listed_wrongly)?,
             Err(NotCounted::NotItsTables),
             "an image that decodes and holds other tables is the other reason"
         );
@@ -2272,7 +2387,7 @@ mod save_tests {
             rewritten(&fx, &records_another)?;
 
             assert_eq!(
-                fx.store.image_of(&records_another),
+                fx.store.image_of(&records_another)?,
                 Err(NotCounted::DigestNotItsImage),
                 "{:?}: the image is untouched, and still it is not the one described",
                 image.header
@@ -2298,7 +2413,7 @@ mod save_tests {
             rewritten(&fx, &records_none)?;
 
             assert_eq!(
-                fx.store.image_of(&records_none),
+                fx.store.image_of(&records_none)?,
                 Ok(image.bytes.clone()),
                 "{:?}: metadata from before the digest was recorded is not refused for that",
                 image.header
@@ -2332,7 +2447,7 @@ mod save_tests {
         assert!(lists_none_and_records_another.is_from_before_tables_were_listed());
         rewritten(&fx, &lists_none_and_records_another)?;
         assert_eq!(
-            fx.store.image_of(&lists_none_and_records_another),
+            fx.store.image_of(&lists_none_and_records_another)?,
             Err(NotCounted::DigestNotItsImage)
         );
         nothing_counts(&fx)?;
@@ -2343,7 +2458,7 @@ mod save_tests {
         let placed = placed_by_hand(&fx, &written_on, BackupHeader::Simulator, &[])?;
         assert_eq!(placed.caller_id_digest, None);
         assert_eq!(
-            fx.store.image_of(&placed),
+            fx.store.image_of(&placed)?,
             Ok(written_on.clone()),
             "it lists no tables and records no digest, so it counts on its length alone"
         );
@@ -2359,7 +2474,7 @@ mod save_tests {
         };
         rewritten(&fx, &records_one)?;
         assert_eq!(
-            fx.store.image_of(&records_one),
+            fx.store.image_of(&records_one)?,
             Err(NotCounted::ImageUndecodable),
             "a digest that is recorded has to be confirmed, and this image cannot confirm it"
         );
@@ -2473,7 +2588,7 @@ mod save_tests {
         let written_on = last_byte_changed(&image.bytes)?;
         assert!(dbh_image::tables(&written_on).is_err());
         let placed = placed_by_hand(&fx, &written_on, BackupHeader::Simulator, &[])?;
-        assert_eq!(fx.store.image_of(&placed), Ok(written_on));
+        assert_eq!(fx.store.image_of(&placed)?, Ok(written_on));
         assert!(fx.store.verified(&placed.id).is_err());
         Ok(())
     }
@@ -2489,7 +2604,7 @@ mod save_tests {
             line: None,
             ..saved.clone()
         };
-        assert_eq!(fx.store.image_of(&from_before), Ok(image.bytes.clone()));
+        assert_eq!(fx.store.image_of(&from_before)?, Ok(image.bytes.clone()));
 
         for named in [BackupLine::Serial, BackupLine::Simulator] {
             let fx = fixture()?;
@@ -2500,7 +2615,7 @@ mod save_tests {
             };
             rewritten(&fx, &lists_none_and_records_a_line)?;
             assert_eq!(
-                fx.store.image_of(&lists_none_and_records_a_line),
+                fx.store.image_of(&lists_none_and_records_a_line)?,
                 Err(NotCounted::NotItsTables),
                 "{named:?}: the line was recorded only after tables were listed, so this is \
                  not metadata from before, and it is not let off"
@@ -2514,7 +2629,7 @@ mod save_tests {
             ..wire
         };
         assert_eq!(
-            fx.store.image_of(&a_wire_that_lists_none),
+            fx.store.image_of(&a_wire_that_lists_none)?,
             Err(NotCounted::NotItsTables),
             "a wire image was never saved without its tables listed"
         );
@@ -2530,7 +2645,7 @@ mod save_tests {
         assert_eq!(a_units_dbh_that_lists_none.taken_on(), BackupLine::Serial);
         rewritten(&fx, &a_units_dbh_that_lists_none)?;
         assert_eq!(
-            fx.store.image_of(&a_units_dbh_that_lists_none),
+            fx.store.image_of(&a_units_dbh_that_lists_none)?,
             Err(NotCounted::NotItsTables),
             "no .dbh with a unit's header was ever saved without its tables listed"
         );
@@ -2546,7 +2661,7 @@ mod save_tests {
         };
         rewritten(&fx, &recorded_on_the_serial_line)?;
         assert_eq!(
-            fx.store.image_of(&recorded_on_the_serial_line),
+            fx.store.image_of(&recorded_on_the_serial_line)?,
             Err(NotCounted::ImageUndecodable),
             "a unit's .dbh that lists none is decoded like any other, whatever line it records"
         );
@@ -3773,17 +3888,17 @@ mod save_tests {
 
     /// What a look at the metadata file of `saved` finds, with files read as the store
     /// reads them.
-    fn look_at(fx: &Fixture, saved: &BackupMeta) -> Result<(BackupMeta, Vec<u8>), NoBackupAt> {
-        fx.store.looked_at(
-            &meta_path_of(fx, saved),
-            &super::read_regular_file_not_a_link,
-        )
+    fn look_at(fx: &Fixture, saved: &BackupMeta) -> Found {
+        fx.store
+            .looked_at(
+                &meta_path_of(fx, saved),
+                &super::read_regular_file_not_a_link,
+            )
+            .into()
     }
 
     #[test]
     fn a_look_at_a_backup_tells_one_found_wanting_from_one_that_was_not_read() -> TestResult {
-        use super::ReadRefused;
-        use std::io::ErrorKind;
         type Spoil = fn(&Fixture, &BackupMeta, &BackupImage) -> Result<BackupMeta, TestError>;
         let [image, headerless] = images()?;
 
@@ -3791,7 +3906,7 @@ mod save_tests {
         let saved = save_for_production(&fx, &image)?;
         assert_eq!(
             look_at(&fx, &saved),
-            Ok((saved, image.bytes.clone())),
+            Found::ABackup(saved, image.bytes.clone()),
             "a backup as it was saved"
         );
 
@@ -3838,10 +3953,10 @@ mod save_tests {
         for (reason, spoil) in found_wanting {
             let fx = fixture()?;
             let spoilt = spoil(&fx, &save_for_production(&fx, &image)?, &image)?;
-            assert_eq!(fx.store.image_of(&spoilt), Err(reason));
+            assert_eq!(fx.store.image_of(&spoilt)?, Err(reason));
             assert_eq!(
                 look_at(&fx, &spoilt),
-                Err(NoBackupAt::DoesNotCount),
+                Found::DoesNotCount,
                 "read and found wanting"
             );
         }
@@ -3855,23 +3970,22 @@ mod save_tests {
             &headerless.tables,
         )?;
         assert_eq!(
-            fx.store.image_of(&does_not_decode),
+            fx.store.image_of(&does_not_decode)?,
             Err(NotCounted::ImageUndecodable)
         );
-        assert_eq!(
-            look_at(&fx, &does_not_decode),
-            Err(NoBackupAt::DoesNotCount)
-        );
+        assert_eq!(look_at(&fx, &does_not_decode), Found::DoesNotCount);
 
         let fx = fixture()?;
         let saved = save_for_production(&fx, &image)?;
         let another_name = fx.store.dir().join("0123456789abcdef.meta");
         std::fs::rename(meta_path_of(&fx, &saved), &another_name)?;
-        assert_eq!(fx.store.image_of(&saved), Ok(image.bytes.clone()));
+        assert_eq!(fx.store.image_of(&saved)?, Ok(image.bytes.clone()));
         assert_eq!(
-            fx.store
-                .looked_at(&another_name, &super::read_regular_file_not_a_link),
-            Err(NoBackupAt::DoesNotCount),
+            Found::from(
+                fx.store
+                    .looked_at(&another_name, &super::read_regular_file_not_a_link)
+            ),
+            Found::DoesNotCount,
             "metadata in a file not named for its id"
         );
 
@@ -3880,21 +3994,24 @@ mod save_tests {
         std::fs::write(meta_path_of(&fx, &saved), b"not json")?;
         assert_eq!(
             look_at(&fx, &saved),
-            Err(NoBackupAt::DoesNotCount),
+            Found::DoesNotCount,
             "metadata that does not parse"
         );
 
-        let not_read: [(NotCounted, Spoil); 3] = [
-            (NotCounted::ImageMissing, |_fx, saved, _image| {
-                std::fs::remove_file(&saved.path)?;
-                Ok(saved.clone())
-            }),
-            (NotCounted::ImageNotAFile, |_fx, saved, _image| {
+        let not_read: [(Refused, Spoil); 3] = [
+            (
+                Refused::Unreadable(ErrorKind::NotFound),
+                |_fx, saved, _image| {
+                    std::fs::remove_file(&saved.path)?;
+                    Ok(saved.clone())
+                },
+            ),
+            (Refused::NotAFile, |_fx, saved, _image| {
                 std::fs::remove_file(&saved.path)?;
                 std::fs::create_dir(&saved.path)?;
                 Ok(saved.clone())
             }),
-            (NotCounted::ImageTooLong, |_fx, saved, image| {
+            (Refused::TooLong, |_fx, saved, image| {
                 std::fs::write(
                     &saved.path,
                     [image.bytes.as_slice(), [0u8].as_slice()].concat(),
@@ -3902,12 +4019,11 @@ mod save_tests {
                 Ok(saved.clone())
             }),
         ];
-        for (reason, spoil) in not_read {
+        for (refused, spoil) in not_read {
             let fx = fixture()?;
             let spoilt = spoil(&fx, &save_for_production(&fx, &image)?, &image)?;
-            let why = reason.to_string();
-            assert_eq!(fx.store.image_of(&spoilt), Err(reason));
-            assert_eq!(look_at(&fx, &spoilt), Err(NoBackupAt::Unread { why }));
+            assert_eq!(fx.store.image_refused_of(&spoilt), Some(refused));
+            assert_eq!(look_at(&fx, &spoilt), Found::ImageNotRead(refused));
         }
 
         let fx = fixture()?;
@@ -3921,32 +4037,26 @@ mod save_tests {
             }
         };
         assert_eq!(
-            fx.store.looked_at(&meta_path, &with_the_image_refused),
-            Err(NoBackupAt::Unread {
-                why: NotCounted::ImageUnreadable.to_string()
-            })
+            Found::from(fx.store.looked_at(&meta_path, &with_the_image_refused)),
+            Found::ImageNotRead(Refused::Unreadable(ErrorKind::PermissionDenied))
         );
 
         type Refusal = fn(usize) -> ReadRefused;
-        let the_metadata_is_refused_as: [(Refusal, NoBackupAt); 5] = [
-            (|_limit| ReadRefused::NotAFile, NoBackupAt::DoesNotCount),
-            (|_limit| ReadRefused::TargetGone, NoBackupAt::DoesNotCount),
-            (
-                |limit| ReadRefused::TooLong { limit },
-                NoBackupAt::DoesNotCount,
-            ),
+        let the_metadata_is_refused_as: [(Refusal, Found); 6] = [
+            (|_limit| ReadRefused::NotAFile, Found::DoesNotCount),
+            (|_limit| ReadRefused::TargetGone, Found::DoesNotCount),
+            (|limit| ReadRefused::TooLong { limit }, Found::DoesNotCount),
             (
                 |_limit| ReadRefused::Unreadable(ErrorKind::NotFound.into()),
-                NoBackupAt::NoMetadata,
+                Found::NoMetadata,
             ),
             (
                 |_limit| ReadRefused::Unreadable(ErrorKind::PermissionDenied.into()),
-                NoBackupAt::Unread {
-                    why: format!(
-                        "its metadata cannot be read: {}",
-                        std::io::Error::from(ErrorKind::PermissionDenied)
-                    ),
-                },
+                Found::MetadataNotRead(Refused::Unreadable(ErrorKind::PermissionDenied)),
+            ),
+            (
+                |_limit| ReadRefused::Unreadable(ErrorKind::UnexpectedEof.into()),
+                Found::MetadataNotRead(Refused::Unreadable(ErrorKind::UnexpectedEof)),
             ),
         ];
         for (refusal, found) in the_metadata_is_refused_as {
@@ -3958,8 +4068,8 @@ mod save_tests {
                 }
             };
             assert_eq!(
-                fx.store.looked_at(&meta_path, &with_the_metadata_refused),
-                Err(found),
+                Found::from(fx.store.looked_at(&meta_path, &with_the_metadata_refused)),
+                found,
                 "{:?}",
                 refusal(super::META_LIMIT)
             );
@@ -4106,37 +4216,72 @@ mod save_tests {
         Ok(())
     }
 
+    /// What a reporter that walks the sources of `error` would say.
+    fn chain_walk(error: &dyn std::error::Error) -> String {
+        std::iter::successors(Some(error), |said| said.source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ")
+    }
+
+    #[test]
+    fn a_refused_save_says_its_cause_once_in_a_chain_walk() {
+        use std::error::Error;
+        let text = std::io::Error::from(ErrorKind::PermissionDenied).to_string();
+        let denied = || ReadRefused::Unreadable(ErrorKind::PermissionDenied.into());
+        for cause in [
+            UnreadBackup::Metadata(denied()),
+            UnreadBackup::Image(denied()),
+        ] {
+            assert!(cause.source().is_none(), "{:?}", cause.source());
+            assert_eq!(
+                chain_walk(&cause).matches(&text).count(),
+                1,
+                "{}",
+                chain_walk(&cause)
+            );
+            let refused = BackupError::SavedBackupUnread {
+                id: "0123456789abcdef".into(),
+                cause,
+            };
+            assert!(refused.source().is_none(), "{:?}", refused.source());
+            assert_eq!(
+                chain_walk(&refused).matches(&text).count(),
+                1,
+                "{}",
+                chain_walk(&refused)
+            );
+        }
+    }
+
     #[test]
     fn a_save_that_cannot_read_the_backup_it_writes_over_writes_nothing_and_loses_no_save(
     ) -> TestResult {
-        use super::ReadRefused;
-        use std::io::ErrorKind;
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum File {
             Metadata,
             Image,
         }
         type Refusal = fn(usize) -> ReadRefused;
-        let the_metadata_for = |kind: ErrorKind| {
-            format!(
-                "its metadata cannot be read: {}",
-                std::io::Error::from(kind)
-            )
+        let said_of = |file: &str, kind: ErrorKind| {
+            format!("its {file} cannot be read: {}", std::io::Error::from(kind))
         };
         let not_read_because: [(String, File, Refusal); 6] = [
             (
-                the_metadata_for(ErrorKind::PermissionDenied),
+                said_of("metadata", ErrorKind::PermissionDenied),
                 File::Metadata,
                 |_limit| ReadRefused::Unreadable(ErrorKind::PermissionDenied.into()),
             ),
             (
-                the_metadata_for(ErrorKind::UnexpectedEof),
+                said_of("metadata", ErrorKind::UnexpectedEof),
                 File::Metadata,
                 |_limit| ReadRefused::Unreadable(ErrorKind::UnexpectedEof.into()),
             ),
-            ("its image cannot be read".into(), File::Image, |_limit| {
-                ReadRefused::Unreadable(ErrorKind::PermissionDenied.into())
-            }),
+            (
+                said_of("image", ErrorKind::PermissionDenied),
+                File::Image,
+                |_limit| ReadRefused::Unreadable(ErrorKind::PermissionDenied.into()),
+            ),
             ("its image is not there".into(), File::Image, |_limit| {
                 ReadRefused::Unreadable(ErrorKind::NotFound.into())
             }),
@@ -4191,14 +4336,41 @@ mod save_tests {
                     },
                 );
 
-                assert!(
-                    matches!(
-                        &refused,
-                        Err(BackupError::SavedBackupUnread { id, why: said })
-                            if *id == on_prod.id && *said == why
-                    ),
-                    "{why}: {refused:?}"
+                let Err(refused) = refused else {
+                    return Err(format!("{why}: the save was not refused").into());
+                };
+                let BackupError::SavedBackupUnread { id, cause } = &refused else {
+                    return Err(format!("{why}: refused for another reason: {refused:?}").into());
+                };
+                assert_eq!(*id, on_prod.id, "{why}");
+                let (file, how) = match cause {
+                    UnreadBackup::Metadata(how) => (File::Metadata, how),
+                    UnreadBackup::Image(how) => (File::Image, how),
+                };
+                let as_the_read_gave_it = refusal(0);
+                assert_eq!(
+                    (file, Refused::from(how)),
+                    (which, Refused::from(&as_the_read_gave_it)),
+                    "{why}: the cause is the file that was not read and the refusal of its \
+                     read, with the I/O error in it where there was one"
                 );
+                let said = refused.to_string();
+                assert!(
+                    said.contains(&on_prod.id) && said.contains(&format!("({why})")),
+                    "{why}: the refusal names the backup, the file and what kept it from \
+                     being read: {said}"
+                );
+                assert!(
+                    !said.contains(&fx.store.dir().display().to_string()),
+                    "{why}: and no path: {said}"
+                );
+                if let Some(io_error) = why.split_once(": ").map(|(_file, io_error)| io_error) {
+                    assert_eq!(
+                        said.matches(io_error).count(),
+                        1,
+                        "{why}: the I/O error is said once: {said}"
+                    );
+                }
                 assert_eq!(
                     std::fs::read(&meta_path)?,
                     as_it_was,
@@ -4227,7 +4399,7 @@ mod save_tests {
         }
         let said = BackupError::SavedBackupUnread {
             id: "0123456789abcdef".into(),
-            why: "its image is not there".into(),
+            cause: UnreadBackup::Image(ReadRefused::Unreadable(ErrorKind::NotFound.into())),
         }
         .to_string();
         assert!(
@@ -4389,7 +4561,6 @@ mod save_tests {
     #[test]
     fn a_save_over_metadata_that_does_not_count_for_any_one_reason_begins_its_record_again(
     ) -> TestResult {
-        use super::ReadRefused;
         type Spoil = fn(&BackupMeta) -> BackupMeta;
         let in_the_metadata: [(&str, Spoil); 4] = [
             ("its file is not named for its id", |saved| BackupMeta {
