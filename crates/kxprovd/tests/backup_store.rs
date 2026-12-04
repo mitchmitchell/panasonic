@@ -1531,6 +1531,12 @@ fn verified_takes_a_backup_id_and_never_a_path() -> TestResult {
     Ok(())
 }
 
+/// Whether `why` is the refusal of `with_its_latest_save_at` to set a time that an earlier
+/// save of the backup is not before, and not some other failure on the way.
+fn is_the_refusal_to_place(why: &TestError) -> bool {
+    why.to_string().contains("which is not before")
+}
+
 #[test]
 fn a_latest_save_is_not_placed_before_an_earlier_save_of_the_same_backup() -> TestResult {
     let fx = fixture()?;
@@ -1553,7 +1559,7 @@ fn a_latest_save_is_not_placed_before_an_earlier_save_of_the_same_backup() -> Te
     let refused = with_its_latest_save_at(&saved_twice, the_next_placed_ms());
 
     assert!(
-        refused.is_err(),
+        refused.as_ref().is_err_and(is_the_refusal_to_place),
         "the earlier save has the clock's time: {refused:?}"
     );
     assert_eq!(
@@ -1576,8 +1582,15 @@ fn a_latest_save_is_not_placed_before_an_earlier_save_of_the_same_backup() -> Te
     assert_eq!(again.saves.len(), 2);
     let at_the_same_time = with_its_latest_save_at(&again, placed_first.created_at_ms);
     assert!(
-        at_the_same_time.is_err(),
+        at_the_same_time
+            .as_ref()
+            .is_err_and(is_the_refusal_to_place),
         "two saves at one time are in no order: {at_the_same_time:?}"
+    );
+    assert_eq!(
+        fx.store.list()?,
+        vec![again.clone()],
+        "and the metadata is as the save left it"
     );
     let a_millisecond_later = with_its_latest_save_at(&again, placed_first.created_at_ms + 1)?;
     assert_eq!(fx.store.list()?, vec![a_millisecond_later]);
