@@ -4386,4 +4386,151 @@ mod save_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn a_save_over_metadata_that_does_not_count_for_any_one_reason_begins_its_record_again(
+    ) -> TestResult {
+        use super::ReadRefused;
+        type Spoil = fn(&BackupMeta) -> BackupMeta;
+        let in_the_metadata: [(&str, Spoil); 4] = [
+            ("its file is not named for its id", |saved| BackupMeta {
+                id: "0000000000000000".into(),
+                ..saved.clone()
+            }),
+            ("its id does not start its own hash", |saved| BackupMeta {
+                sha256: {
+                    let mut changed = saved.sha256.clone();
+                    changed.replace_range(
+                        0..1,
+                        if saved.sha256.starts_with('f') {
+                            "0"
+                        } else {
+                            "f"
+                        },
+                    );
+                    changed
+                },
+                ..saved.clone()
+            }),
+            ("its metadata records another hash", |saved| BackupMeta {
+                sha256: {
+                    let mut changed = saved.sha256.clone();
+                    let last = changed.len() - 1;
+                    changed.replace_range(
+                        last..,
+                        if saved.sha256.ends_with('f') {
+                            "0"
+                        } else {
+                            "f"
+                        },
+                    );
+                    changed
+                },
+                ..saved.clone()
+            }),
+            ("its metadata lists other tables", |saved| {
+                let mut tables = saved.tables.clone();
+                if let Some(first) = tables.first_mut() {
+                    first.bytes += 1;
+                }
+                BackupMeta {
+                    tables,
+                    ..saved.clone()
+                }
+            }),
+        ];
+        for (how, spoil) in in_the_metadata {
+            for image in every_kind_of_image()? {
+                let fx = fixture_at_home_on(Profile::Test)?;
+                let line = line_of(&image);
+                let on_prod = save_as(
+                    &fx,
+                    &image,
+                    line,
+                    OperationalMode::Production,
+                    Profile::Prod,
+                )?;
+                std::fs::write(
+                    meta_path_of(&fx, &on_prod),
+                    serde_json::to_vec_pretty(&spoil(&on_prod))?,
+                )?;
+                assert!(fx.store.list()?.is_empty(), "{how}: it no longer counts");
+                let again = save_as(&fx, &image, line, OperationalMode::Testing, Profile::Test)?;
+                assert_eq!(
+                    again.saves,
+                    [way(
+                        again.created_at_ms,
+                        line,
+                        OperationalMode::Testing,
+                        Profile::Test
+                    )],
+                    "{how}: nothing is taken from it"
+                );
+                assert_eq!(production_digest_on(&fx, line)?, None, "{how}");
+            }
+        }
+
+        type Reads = fn(&Path, &Path, usize) -> Result<Vec<u8>, ReadRefused>;
+        let through_the_hook: [(&str, Reads); 2] = [
+            (
+                "its metadata is a link to nothing",
+                |meta_path, path, limit| {
+                    if path == meta_path {
+                        Err(ReadRefused::TargetGone)
+                    } else {
+                        super::read_regular_file_not_a_link(path, limit)
+                    }
+                },
+            ),
+            (
+                "its image reads shorter than any backup of its kind",
+                |meta_path, path, limit| {
+                    let mut read = super::read_regular_file_not_a_link(path, limit)?;
+                    if path != meta_path {
+                        read.pop();
+                    }
+                    Ok(read)
+                },
+            ),
+        ];
+        for (how, reads) in through_the_hook {
+            for image in every_kind_of_image()? {
+                let fx = fixture_at_home_on(Profile::Test)?;
+                let line = line_of(&image);
+                let on_prod = save_as(
+                    &fx,
+                    &image,
+                    line,
+                    OperationalMode::Production,
+                    Profile::Prod,
+                )?;
+                let meta_path = meta_path_of(&fx, &on_prod);
+                let as_read = |path: &Path, limit: usize| reads(&meta_path, path, limit);
+                let again = fx.store.save_with(
+                    &image,
+                    &fx.goliath,
+                    Taken {
+                        line,
+                        operational_mode: OperationalMode::Testing,
+                        profile: Profile::Test,
+                    },
+                    &Files {
+                        read: &as_read,
+                        ..Files::committed()
+                    },
+                )?;
+                assert_eq!(
+                    again.saves,
+                    [way(
+                        again.created_at_ms,
+                        line,
+                        OperationalMode::Testing,
+                        Profile::Test
+                    )],
+                    "{how}: it did not count, so nothing is taken from it and the save is not refused"
+                );
+            }
+        }
+        Ok(())
+    }
 }
