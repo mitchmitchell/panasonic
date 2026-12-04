@@ -89,24 +89,22 @@ pub enum BackupError {
          its saves cannot be kept; nothing was written. Take the backup again, and if \
          this comes back look at the files of that id in the backups directory"
     )]
-    SavedBackupUnread {
-        id: String,
-        #[source]
-        cause: UnreadBackup,
-    },
+    SavedBackupUnread { id: String, cause: UnreadBackup },
 }
 
 /// Which file of a backup already saved was not read, and how its read was refused.
 ///
 /// As a sentence it names the file and what kept it from being read, and never a path.
-/// The refusal itself is the source, and through it the I/O error where there was one.
+/// The sentence holds the whole cause, so nothing here is given as a `source()` as
+/// well: an error is said once when its sources are walked. The refusal of the read,
+/// and the I/O error in it where there was one, are reached by matching.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum UnreadBackup {
     /// The metadata file.
-    Metadata(#[source] ReadRefused),
+    Metadata(ReadRefused),
     /// The image file.
-    Image(#[source] ReadRefused),
+    Image(ReadRefused),
 }
 
 impl std::fmt::Display for UnreadBackup {
@@ -4218,12 +4216,42 @@ mod save_tests {
         Ok(())
     }
 
-    /// The kind of the I/O error at the end of the chain of sources of `error`, if there
-    /// is an I/O error in it.
-    fn io_error_under(error: &(dyn std::error::Error + 'static)) -> Option<ErrorKind> {
-        std::iter::successors(Some(error), |under| under.source())
-            .find_map(|under| under.downcast_ref::<std::io::Error>())
-            .map(std::io::Error::kind)
+    /// What a reporter that walks the sources of `error` would say.
+    fn chain_walk(error: &dyn std::error::Error) -> String {
+        std::iter::successors(Some(error), |said| said.source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ")
+    }
+
+    #[test]
+    fn a_refused_save_says_its_cause_once_in_a_chain_walk() {
+        use std::error::Error;
+        let text = std::io::Error::from(ErrorKind::PermissionDenied).to_string();
+        let denied = || ReadRefused::Unreadable(ErrorKind::PermissionDenied.into());
+        for cause in [
+            UnreadBackup::Metadata(denied()),
+            UnreadBackup::Image(denied()),
+        ] {
+            assert!(cause.source().is_none(), "{:?}", cause.source());
+            assert_eq!(
+                chain_walk(&cause).matches(&text).count(),
+                1,
+                "{}",
+                chain_walk(&cause)
+            );
+            let refused = BackupError::SavedBackupUnread {
+                id: "0123456789abcdef".into(),
+                cause,
+            };
+            assert!(refused.source().is_none(), "{:?}", refused.source());
+            assert_eq!(
+                chain_walk(&refused).matches(&text).count(),
+                1,
+                "{}",
+                chain_walk(&refused)
+            );
+        }
     }
 
     #[test]
@@ -4323,12 +4351,8 @@ mod save_tests {
                 assert_eq!(
                     (file, Refused::from(how)),
                     (which, Refused::from(&as_the_read_gave_it)),
-                    "{why}: the cause is the file that was not read and the refusal of its read"
-                );
-                assert_eq!(
-                    io_error_under(&refused),
-                    io_error_under(&as_the_read_gave_it),
-                    "{why}: the I/O error, where there was one, is reached through the sources"
+                    "{why}: the cause is the file that was not read and the refusal of its \
+                     read, with the I/O error in it where there was one"
                 );
                 let said = refused.to_string();
                 assert!(
