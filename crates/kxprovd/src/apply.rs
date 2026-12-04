@@ -7,20 +7,22 @@ use crate::plan_live::verify_live_diff_hash;
 use crate::plan_store::PlanStore;
 use crate::time::now_ms;
 use crate::transport::{open, AnyTransport};
+use crate::write_back::{write_back, Frame, WriteBackError, WriteBackKind};
 use crate::write_log::{JobWriteLog, WriteEvent, WriteLogError, WriteTarget};
 use kxprov_api::Profile;
 use kxtd1232::frame::Access;
 use kxtd1232::plan::ChunkWrite;
+use kxtd1232::tables;
 use kxtd1232::Client;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ApplyError {
-    #[error("protocol: {0}")]
+    #[error("protocol")]
     Protocol(#[from] kxtd1232::Error),
-    #[error("plan: {0}")]
+    #[error("plan")]
     Plan(#[from] crate::plan_store::PlanError),
-    #[error("backup: {0}")]
+    #[error("backup")]
     Backup(#[from] crate::backup::BackupError),
     #[error("no verified backup; header tail unavailable")]
     NoBackup,
@@ -32,8 +34,71 @@ pub enum ApplyError {
     GateForAnotherWrite,
     #[error("transport: {0}")]
     Transport(String),
-    #[error("write log: {0}")]
+    #[error("write log")]
     WriteLog(#[from] WriteLogError),
+    #[error("not allowed")]
+    NotAllowed(#[from] kxtd1232::error::NotAllowed),
+    #[error("{}; the frames it wrote were not all put back", failure.report())]
+    NotRolledBack {
+        failure: Box<ApplyError>,
+        #[source]
+        rollback: RollbackError,
+    },
+}
+
+/// Why an apply's frames were not all put back.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum RollbackError {
+    /// A frame to put back could not be built from the plan's base bytes.
+    #[error("a frame to put back could not be built")]
+    Frame(#[source] WriteLogError),
+    /// The line for the rollback's own session did not open.
+    #[error("transport: {0}")]
+    Transport(String),
+    /// The rollback's own session did not sign on.
+    #[error("sign-on failed")]
+    SignOn(#[source] kxtd1232::Error),
+    /// A frame was not put back and read back, or its intent was not logged.
+    #[error(transparent)]
+    WriteBack(WriteBackError),
+}
+
+impl ApplyError {
+    /// What an operator is shown: this failure, and, when the frames were not put back,
+    /// the rollback cause after it, once.
+    pub fn report(&self) -> String {
+        match self {
+            Self::NotRolledBack { failure, rollback } => {
+                format!(
+                    "{}; the frames it wrote were not all put back: {}",
+                    failure.report(),
+                    rollback.report()
+                )
+            }
+            Self::Protocol(e) => format!("{self}: {e}"),
+            Self::Plan(e) => format!("{self}: {e}"),
+            Self::Backup(e) => format!("{self}: {e}"),
+            Self::WriteLog(e) => format!("{self}: {e}"),
+            Self::NotAllowed(e) => format!("{self}: {e}"),
+            Self::NoBackup
+            | Self::ReadBackMismatch(..)
+            | Self::NotSim
+            | Self::GateForAnotherWrite
+            | Self::Transport(_) => self.to_string(),
+        }
+    }
+}
+
+impl RollbackError {
+    fn report(&self) -> String {
+        match self {
+            Self::Frame(e) => format!("a frame to put back could not be built: {e}"),
+            Self::Transport(e) => format!("transport: {e}"),
+            Self::SignOn(e) => format!("sign-on failed: {e}"),
+            Self::WriteBack(e) => e.report(),
+        }
+    }
 }
 
 /// How an apply failed, by whether anything that could change the unit was sent. LOCKED
@@ -43,8 +108,13 @@ pub enum ApplyFailure {
     /// The apply stopped before its first write frame. The unit is as it was.
     #[error(transparent)]
     NothingSent(ApplyError),
-    /// The apply stopped at its first write frame or after it. What the unit holds is
-    /// not known.
+    /// The apply stopped at its first write frame or after it, and every frame it had
+    /// logged an intent for was written back from the plan's base bytes and read back.
+    /// The unit is as it was before the apply.
+    #[error(transparent)]
+    RolledBack(ApplyError),
+    /// The apply stopped at its first write frame or after it, and its frames were not
+    /// all put back. What the unit holds is not known.
     #[error(transparent)]
     MayHaveSent(ApplyError),
 }
@@ -104,16 +174,21 @@ pub fn refuse_off_the_simulator(config: &Config) -> Result<(), ApplyError> {
 ///
 /// [`ApplyFailure::NothingSent`] when a step before the first write frame failed: the
 /// transport, a backup gate passed for another write, the plan, the check of the unit
-/// against the plan, opening the line or signing on. [`ApplyFailure::MayHaveSent`] for
-/// any failure from the first write frame on, whether or not that frame reached the unit.
+/// against the plan, opening the line or signing on. Any failure from the first write
+/// frame on, whether or not that frame reached the unit, is followed by a rollback: every
+/// frame the apply logged an intent for is written back, last first, from the plan's base
+/// bytes, on a session of its own, through the one write-back path of
+/// [`crate::write_back`], and each is read back. [`ApplyFailure::RolledBack`] when that
+/// worked, so that the unit is as it was; [`ApplyFailure::MayHaveSent`] when any frame
+/// could not be put back or the rollback could not be logged.
 ///
 /// Each write is recorded in the job's write log before its frame is sent, and again
 /// once it is read back. No frame is sent whose intent could not be recorded: when that
 /// is the first write it is [`ApplyFailure::NothingSent`], and when a write was already
-/// sent it is [`ApplyFailure::MayHaveSent`]. A write that was read back and could not be
-/// recorded so is [`ApplyFailure::MayHaveSent`]. A write with no true target (an odd
-/// number of bytes, no words, or more than [`crate::write_log::MAX_WRITE_WORDS`]) refuses
-/// the apply before any session is opened and before any intent is logged.
+/// sent it ends in a rollback. A write that was read back and could not be recorded so
+/// ends in a rollback too. A write with no true target (an odd number of bytes, no
+/// words, or more than [`crate::write_log::MAX_WRITE_WORDS`]) refuses the apply before
+/// any session is opened and before any intent is logged.
 pub fn run_apply(
     config: &Config,
     port: &crate::port::DeviceArbiter,
@@ -122,20 +197,89 @@ pub fn run_apply(
     job: ApplyJob<'_>,
 ) -> Result<usize, ApplyFailure> {
     let log = job.log;
+    let job_id = job.job_id;
+    let b0_id = job.backup.backup().map(|b0| b0.id.clone());
     let ReadyToWrite { mut client, writes } = ready_to_write(config, port, profile, plans, job)?;
-    for (sent_before, (w, target)) in writes.iter().enumerate() {
-        let intent = log.record(WriteEvent::WriteIntent { target: *target });
-        match intent.map_err(ApplyError::WriteLog) {
-            Ok(()) => {}
-            Err(e) if sent_before == 0 => return Err(ApplyFailure::NothingSent(e)),
-            Err(e) => return Err(ApplyFailure::MayHaveSent(e)),
+    let mut intended = 0;
+    match send_writes(&mut client, &writes, log, &mut intended) {
+        Ok(()) => {
+            crate::discard::end_kxtd_session_binary(&mut client);
+            Ok(writes.len())
         }
-        apply_one_write(&mut client, w).map_err(ApplyFailure::MayHaveSent)?;
-        log.record(WriteEvent::WriteVerified { target: *target })
-            .map_err(|e| ApplyFailure::MayHaveSent(e.into()))?;
+        Err(Stopped::BeforeAnyFrame(e)) => Err(ApplyFailure::NothingSent(e)),
+        Err(Stopped::AfterAFrame(failure)) => {
+            drop(client);
+            let touched = &writes[..intended];
+            match roll_back(config, port, job_id, log, b0_id, touched) {
+                Ok(()) => Err(ApplyFailure::RolledBack(failure)),
+                Err(rollback) => Err(ApplyFailure::MayHaveSent(ApplyError::NotRolledBack {
+                    failure: Box::new(failure),
+                    rollback,
+                })),
+            }
+        }
     }
+}
+
+/// Where an apply stopped while sending its writes.
+enum Stopped {
+    /// At the first write's intent: no frame was sent.
+    BeforeAnyFrame(ApplyError),
+    /// At a frame that was sent or may have been, or after one.
+    AfterAFrame(ApplyError),
+}
+
+/// Sends every write in turn. `intended` counts the writes whose intent was logged, the
+/// one that failed included.
+fn send_writes(
+    client: &mut Client<AnyTransport>,
+    writes: &[(ChunkWrite, WriteTarget)],
+    log: &JobWriteLog<'_>,
+    intended: &mut usize,
+) -> Result<(), Stopped> {
+    for (w, target) in writes {
+        let logged = log.record(WriteEvent::WriteIntent { target: *target });
+        match logged.map_err(ApplyError::WriteLog) {
+            Ok(()) => *intended += 1,
+            Err(e) if *intended == 0 => return Err(Stopped::BeforeAnyFrame(e)),
+            Err(e) => return Err(Stopped::AfterAFrame(e)),
+        }
+        apply_one_write(client, w).map_err(Stopped::AfterAFrame)?;
+        log.record(WriteEvent::WriteVerified { target: *target })
+            .map_err(|e| Stopped::AfterAFrame(e.into()))?;
+    }
+    Ok(())
+}
+
+/// Puts back, last first, every write of `touched` from the plan's base bytes, on a
+/// session of its own. The reason it could not, as text.
+fn roll_back(
+    config: &Config,
+    port: &crate::port::DeviceArbiter,
+    job_id: &str,
+    log: &JobWriteLog<'_>,
+    b0_id: Option<String>,
+    touched: &[(ChunkWrite, WriteTarget)],
+) -> Result<(), RollbackError> {
+    let frames = touched
+        .iter()
+        .rev()
+        .map(|(w, _)| Frame::new(w.table, w.record, w.word, w.base.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(RollbackError::Frame)?;
+    let pwd = config.password.clone();
+    let transport = open(config, port, job_id).map_err(RollbackError::Transport)?;
+    let mut client = crate::transport::client(config, transport, Access::ReadWrite);
+    crate::transport::login(&mut client, &pwd).map_err(RollbackError::SignOn)?;
+    write_back(
+        &mut client,
+        log,
+        &WriteBackKind::Rollback { b0_id },
+        &frames,
+    )
+    .map_err(|failed| RollbackError::WriteBack(failed.error))?;
     crate::discard::end_kxtd_session_binary(&mut client);
-    Ok(writes.len())
+    Ok(())
 }
 
 /// Everything an apply does before its first write frame. The writes are checked for a
@@ -175,6 +319,7 @@ fn ready_to_write(
                 new: w.new.clone(),
             };
             let target = WriteTarget::try_from(&write)?;
+            tables::check_writable_frame(target.table, target.record, target.word, target.words)?;
             Ok::<_, ApplyError>((write, target))
         })
         .collect::<Result<Vec<_>, ApplyError>>()?;
@@ -206,8 +351,10 @@ pub fn lock_on_apply_failure(
 
 #[cfg(test)]
 mod tests {
-    use super::{ApplyError, ApplyFailure};
+    use super::{ApplyError, ApplyFailure, RollbackError};
     use crate::backup::BackupError;
+    use crate::plan_store::PlanError;
+    use crate::write_log::WriteLogError;
     use std::error::Error;
 
     #[test]
@@ -226,5 +373,258 @@ mod tests {
             let cause = with_a_cause.source().map(ToString::to_string);
             assert_eq!(cause, Some(BackupError::NoBackupForWrite.to_string()));
         }
+    }
+
+    #[test]
+    fn an_apply_that_was_not_rolled_back_keeps_both_causes_typed() {
+        let failed = ApplyError::NotRolledBack {
+            failure: Box::new(ApplyError::ReadBackMismatch(0x25, 3, 0)),
+            rollback: RollbackError::Transport("no line".into()),
+        };
+
+        assert_eq!(
+            failed.to_string(),
+            "read-back mismatch at table 0x25 record 3 word 0; the frames it wrote were not all \
+             put back"
+        );
+        let cause = failed
+            .source()
+            .and_then(|e| e.downcast_ref::<RollbackError>());
+        assert!(
+            matches!(cause, Some(RollbackError::Transport(e)) if e == "no line"),
+            "{cause:?}"
+        );
+        let walked = format!("{failed}: {}", failed.source().expect("source"));
+        assert_eq!(walked.matches("transport: no line").count(), 1, "{walked}");
+        assert!(
+            !failed.to_string().contains("transport: no line"),
+            "{}",
+            failed.to_string()
+        );
+        let reported = failed.report();
+        assert_eq!(
+            reported.matches("transport: no line").count(),
+            1,
+            "{reported}"
+        );
+        assert!(reported.contains("read-back mismatch"), "{reported}");
+    }
+
+    #[test]
+    fn a_write_back_failure_in_a_rollback_is_reported_once_by_a_chain_walker() {
+        let inner = crate::write_back::WriteBackError::NotWrittenBack(0x25, 3, 0);
+        let text = inner.to_string();
+        let failed = RollbackError::WriteBack(inner);
+
+        assert_eq!(failed.to_string(), text);
+        assert!(failed.source().is_none(), "{:?}", failed.source());
+    }
+
+    fn chain_walk(err: &dyn Error) -> String {
+        let mut walked = err.to_string();
+        let mut cur = err.source();
+        while let Some(e) = cur {
+            walked.push_str(": ");
+            walked.push_str(&e.to_string());
+            cur = e.source();
+        }
+        walked
+    }
+
+    fn not_rolled_back(rollback: RollbackError) -> ApplyError {
+        ApplyError::NotRolledBack {
+            failure: Box::new(ApplyError::ReadBackMismatch(0x25, 3, 0)),
+            rollback,
+        }
+    }
+
+    #[test]
+    fn a_protocol_error_in_a_rollback_is_in_the_chain_once() {
+        let cause = kxtd1232::Error::Timeout;
+        let text = cause.to_string();
+        let failed = not_rolled_back(RollbackError::WriteBack(
+            crate::write_back::WriteBackError::Protocol(cause),
+        ));
+
+        assert_eq!(
+            chain_walk(&failed).matches(&text).count(),
+            1,
+            "{}",
+            chain_walk(&failed)
+        );
+        assert!(
+            !failed.to_string().contains(&text),
+            "{}",
+            failed.to_string()
+        );
+        assert_eq!(
+            failed.report().matches(&text).count(),
+            1,
+            "{}",
+            failed.report()
+        );
+        assert!(
+            failed.report().starts_with("read-back mismatch"),
+            "{}",
+            failed.report()
+        );
+        assert!(
+            failed.report().contains("protocol: "),
+            "{}",
+            failed.report()
+        );
+    }
+
+    #[test]
+    fn a_write_log_error_in_a_rollback_is_in_the_chain_once() {
+        let cause = crate::write_log::WriteLogError::Empty;
+        let text = cause.to_string();
+        let as_write_back = not_rolled_back(RollbackError::WriteBack(
+            crate::write_back::WriteBackError::WriteLog(cause),
+        ));
+        assert_eq!(
+            chain_walk(&as_write_back).matches(&text).count(),
+            1,
+            "{}",
+            chain_walk(&as_write_back)
+        );
+        assert_eq!(as_write_back.report().matches(&text).count(), 1);
+
+        let as_frame =
+            not_rolled_back(RollbackError::Frame(crate::write_log::WriteLogError::Empty));
+        assert_eq!(
+            chain_walk(&as_frame).matches(&text).count(),
+            1,
+            "{}",
+            chain_walk(&as_frame)
+        );
+        assert!(
+            !as_frame.to_string().contains(&text),
+            "{}",
+            as_frame.to_string()
+        );
+        assert_eq!(
+            as_frame.report().matches(&text).count(),
+            1,
+            "{}",
+            as_frame.report()
+        );
+        assert!(
+            as_frame
+                .report()
+                .contains("a frame to put back could not be built: "),
+            "{}",
+            as_frame.report()
+        );
+    }
+
+    #[test]
+    fn report_puts_a_source_only_cause_in_the_operator_text() {
+        let sign_on = not_rolled_back(RollbackError::SignOn(kxtd1232::Error::Timeout));
+        let text = kxtd1232::Error::Timeout.to_string();
+        assert!(
+            !sign_on.to_string().contains(&text),
+            "{}",
+            sign_on.to_string()
+        );
+        assert_eq!(
+            sign_on.report().matches(&text).count(),
+            1,
+            "{}",
+            sign_on.report()
+        );
+        assert!(
+            sign_on.report().contains("sign-on failed: "),
+            "{}",
+            sign_on.report()
+        );
+
+        let transport = not_rolled_back(RollbackError::Transport("no line".into()));
+        assert_eq!(
+            transport.report().matches("transport: no line").count(),
+            1,
+            "{}",
+            transport.report()
+        );
+    }
+
+    #[test]
+    fn report_keeps_the_cause_of_a_protocol_plan_backup_or_write_log_error() {
+        let cases: [ApplyError; 4] = [
+            ApplyError::Protocol(kxtd1232::Error::Timeout),
+            ApplyError::Plan(PlanError::NotFound),
+            ApplyError::Backup(BackupError::NoBackupForWrite),
+            ApplyError::WriteLog(WriteLogError::Empty),
+        ];
+        for failed in cases {
+            let cause = failed.source().expect("source").to_string();
+            assert!(
+                !failed.to_string().contains(&cause),
+                "Display {failed} still interpolates {cause}"
+            );
+            assert_eq!(failed.report(), format!("{failed}: {cause}"), "{failed:?}");
+            assert_eq!(
+                chain_walk(&failed).matches(&cause).count(),
+                1,
+                "{}",
+                chain_walk(&failed)
+            );
+            assert_eq!(
+                failed.report().matches(&cause).count(),
+                1,
+                "{}",
+                failed.report()
+            );
+        }
+    }
+
+    #[test]
+    fn a_protocol_failure_of_an_apply_that_was_not_rolled_back_is_in_the_chain_once() {
+        let cause = kxtd1232::Error::Timeout;
+        let text = cause.to_string();
+        let failed = ApplyError::NotRolledBack {
+            failure: Box::new(ApplyError::Protocol(cause)),
+            rollback: RollbackError::Transport("no line".into()),
+        };
+
+        assert!(failed.to_string().contains(&text), "{}", failed.to_string());
+        assert_eq!(
+            chain_walk(&failed).matches(&text).count(),
+            1,
+            "{}",
+            chain_walk(&failed)
+        );
+        assert_eq!(
+            failed.report().matches(&text).count(),
+            1,
+            "{}",
+            failed.report()
+        );
+        assert!(
+            failed.report().starts_with("protocol: "),
+            "{}",
+            failed.report()
+        );
+    }
+
+    #[test]
+    fn a_not_allowed_apply_shows_its_cause_once() {
+        let cause = kxtd1232::tables::check_writable_frame(0x25, 0, 6, 4).expect_err("not a frame");
+        let text = cause.to_string();
+        let failed = ApplyError::from(cause);
+        let mut walked = failed.to_string();
+        let mut cur = failed.source();
+        while let Some(e) = cur {
+            walked.push_str(": ");
+            walked.push_str(&e.to_string());
+            cur = e.source();
+        }
+        assert_eq!(walked.matches(&text).count(), 1, "{walked}");
+        assert_eq!(
+            failed.report().matches(&text).count(),
+            1,
+            "{}",
+            failed.report()
+        );
     }
 }

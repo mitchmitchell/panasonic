@@ -190,7 +190,7 @@ fn apply_with_no_plan_behind(
     )
     .map_err(|failure| match failure {
         ApplyFailure::NothingSent(refused) => refused,
-        ApplyFailure::MayHaveSent(failed) => {
+        ApplyFailure::RolledBack(failed) | ApplyFailure::MayHaveSent(failed) => {
             ApplyError::Transport(format!("an apply with no plan sent a write: {failed}"))
         }
     })
@@ -1463,5 +1463,21 @@ fn the_serial_transport_takes_a_header_only_from_a_backup_with_the_units_own() -
     )?;
     assert_eq!(fx.store.pre_write_header_tail(&serial)?, units_own);
     assert_eq!(fx.store.backup_header_tail(&serial)?, Some(units_own));
+    Ok(())
+}
+
+#[test]
+fn verified_takes_a_backup_id_and_never_a_path() -> TestResult {
+    let fx = fixture()?;
+    let saved = save_headerless(&fx, 1)?;
+    assert!(fx.store.verified(&saved.id).is_ok());
+    std::fs::copy(
+        fx.tmp
+            .path()
+            .join("backups")
+            .join(format!("{}.meta", saved.id)),
+        fx.tmp.path().join(format!("{}.meta", saved.id)),
+    )?;
+    assert!(fx.store.verified(&format!("../{}", saved.id)).is_err());
     Ok(())
 }
