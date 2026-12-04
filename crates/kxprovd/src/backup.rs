@@ -2964,9 +2964,8 @@ mod save_tests {
     fn an_identical_second_save_keeps_the_image_and_replaces_the_metadata() -> TestResult {
         let fx = fixture()?;
         let [image, _headerless] = images()?;
-        let first = save(&fx, &image)?;
+        let first = as_if_saved_at(&fx, &save(&fx, &image)?, 1_000)?;
         let inode = std::fs::metadata(&first.path)?.ino();
-        std::thread::sleep(std::time::Duration::from_millis(3));
         let second = fx.store.save_verified(
             &image,
             &fx.goliath,

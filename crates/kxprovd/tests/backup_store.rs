@@ -24,14 +24,19 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 type TestError = Box<dyn std::error::Error>;
 type TestResult = Result<(), TestError>;
 type Wire = HashMap<u8, Vec<u8>>;
 
-const DISTINCT_TIMESTAMP_PAUSE: Duration = Duration::from_millis(3);
 const COPY_DEADLINE: Duration = Duration::from_secs(10);
+const BETWEEN_LOOKS_AT_THE_COPY: Duration = Duration::from_millis(3);
+
+/// How far apart the save helpers place the backups they save: wide enough for a test to
+/// place one of its own between two of them.
+const BETWEEN_PLACED_SAVES_MS: u64 = 1_000;
 
 struct Fixture {
     tmp: tempfile::TempDir,
@@ -88,8 +93,53 @@ fn taken(image: &BackupImage, mode: OperationalMode) -> Taken {
     }
 }
 
-/// Saves a backup of `wire` in `store` as a daemon on `profile` would, and waits long
-/// enough for the next one saved to be newer.
+/// A time for a backup a save helper has just saved: later than every time given before
+/// it, and long before any time the clock reads.
+fn the_next_placed_ms() -> u64 {
+    static PLACED_SO_FAR: AtomicU64 = AtomicU64::new(0);
+    PLACED_SO_FAR.fetch_add(BETWEEN_PLACED_SAVES_MS, Ordering::Relaxed) + BETWEEN_PLACED_SAVES_MS
+}
+
+/// Writes the metadata of `saved` again as if its latest save had happened at `at_ms`,
+/// and gives the metadata as it now reads. A test that needs one backup to be older than
+/// another says so with a time, and none waits for the clock to move.
+///
+/// Only the latest save is moved. The store goes by the latest time among a backup's
+/// saves, so an earlier save left at or after `at_ms` would still decide the backup's
+/// place, and the saves would no longer be in the order they happened in. That is so
+/// when the earlier save was not placed by a helper and has the clock's time. It is
+/// refused, and nothing is written.
+fn with_its_latest_save_at(saved: &BackupMeta, at_ms: u64) -> Result<BackupMeta, TestError> {
+    let mut placed = saved.clone();
+    placed.created_at_ms = at_ms;
+    let (latest, earlier) = placed
+        .saves
+        .split_last_mut()
+        .ok_or("the backup records no save")?;
+    if let Some(not_before) = earlier.iter().find(|save| save.at_ms >= at_ms) {
+        return Err(format!(
+            "an earlier save of backup {} is at {} ms, which is not before {at_ms} ms",
+            saved.id, not_before.at_ms
+        )
+        .into());
+    }
+    latest.at_ms = at_ms;
+    std::fs::write(
+        saved.path.with_extension("meta"),
+        serde_json::to_vec_pretty(&placed)?,
+    )?;
+    Ok(placed)
+}
+
+/// Places `saved` after every backup a save helper has saved so far. Those times are in
+/// the first minutes of 1970, so a backup saved after this one, at the clock's time, is
+/// newer than it without the clock having to move in between.
+fn placed_after_the_earlier_ones(saved: &BackupMeta) -> Result<BackupMeta, TestError> {
+    with_its_latest_save_at(saved, the_next_placed_ms())
+}
+
+/// Saves a backup of `wire` in `store` as a daemon on `profile` would, and places it so
+/// that the next one saved is newer.
 fn save_under(
     store: &BackupStore,
     fx: &Fixture,
@@ -106,8 +156,7 @@ fn save_under(
             ..taken(&image, OperationalMode::Production)
         },
     )?;
-    std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
-    Ok(meta)
+    placed_after_the_earlier_ones(&meta)
 }
 
 /// Rewrites the metadata of `saved` as a daemon from before the profile was recorded
@@ -140,8 +189,7 @@ fn save(
     let meta = fx
         .store
         .save_verified(&image, &fx.goliath, taken(&image, mode))?;
-    std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
-    Ok(meta)
+    placed_after_the_earlier_ones(&meta)
 }
 
 fn save_headerless(fx: &Fixture, marker: u8) -> Result<BackupMeta, TestError> {
@@ -383,8 +431,7 @@ fn save_production(
             profile: Profile::Prod,
         },
     )?;
-    std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
-    Ok(meta)
+    placed_after_the_earlier_ones(&meta)
 }
 
 #[test]
@@ -709,7 +756,7 @@ fn the_digest_lookup_goes_by_the_recorded_mode_and_not_by_the_recorded_profile()
             "{not_prod:?}: the write gate asks the other question, and its answer is no"
         );
 
-        std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
+        placed_after_the_earlier_ones(&in_production_mode)?;
         let mut other_names = wire.clone();
         let names = other_names.get_mut(&0x25).ok_or("no table 0x25")?;
         *names.first_mut().ok_or("table 0x25 is empty")? ^= 0xFF;
@@ -859,7 +906,7 @@ fn the_off_site_copy_of_a_headerless_backup_keeps_its_wire_name() -> TestResult 
         if Instant::now() >= deadline {
             return Err("the off-site copy did not finish".into());
         }
-        std::thread::sleep(DISTINCT_TIMESTAMP_PAUSE);
+        std::thread::sleep(BETWEEN_LOOKS_AT_THE_COPY);
     }
     assert_eq!(
         fx.goliath.status(&meta.id),
@@ -1481,6 +1528,72 @@ fn verified_takes_a_backup_id_and_never_a_path() -> TestResult {
         fx.tmp.path().join(format!("{}.meta", saved.id)),
     )?;
     assert!(fx.store.verified(&format!("../{}", saved.id)).is_err());
+    Ok(())
+}
+
+/// Whether `why` is the refusal of `with_its_latest_save_at` to set a time that an earlier
+/// save of the backup is not before, and not some other failure on the way.
+fn is_the_refusal_to_place(why: &TestError) -> bool {
+    why.to_string().contains("which is not before")
+}
+
+#[test]
+fn a_latest_save_is_not_placed_before_an_earlier_save_of_the_same_backup() -> TestResult {
+    let fx = fixture()?;
+    let image = image_from_wire(&db_marked(1)?, None)?;
+    let at_the_clocks_time = |line, profile| {
+        fx.store.save_verified(
+            &image,
+            &fx.goliath,
+            Taken {
+                line,
+                operational_mode: OperationalMode::Production,
+                profile,
+            },
+        )
+    };
+    at_the_clocks_time(BackupLine::Serial, Profile::Prod)?;
+    let saved_twice = at_the_clocks_time(BackupLine::Simulator, Profile::Test)?;
+    assert_eq!(saved_twice.saves.len(), 2);
+
+    let refused = with_its_latest_save_at(&saved_twice, the_next_placed_ms());
+
+    assert!(
+        refused.as_ref().is_err_and(is_the_refusal_to_place),
+        "the earlier save has the clock's time: {refused:?}"
+    );
+    assert_eq!(
+        fx.store.list()?,
+        vec![saved_twice],
+        "and the metadata is as the save left it"
+    );
+
+    let fx = fixture()?;
+    let wire = db_marked(2)?;
+    let placed_first = save_under(&fx.store, &fx, &wire, None, Profile::Prod)?;
+    let again = fx.store.save_verified(
+        &image_from_wire(&wire, None)?,
+        &fx.goliath,
+        Taken {
+            profile: Profile::Test,
+            ..taken(&image_from_wire(&wire, None)?, OperationalMode::Production)
+        },
+    )?;
+    assert_eq!(again.saves.len(), 2);
+    let at_the_same_time = with_its_latest_save_at(&again, placed_first.created_at_ms);
+    assert!(
+        at_the_same_time
+            .as_ref()
+            .is_err_and(is_the_refusal_to_place),
+        "two saves at one time are in no order: {at_the_same_time:?}"
+    );
+    assert_eq!(
+        fx.store.list()?,
+        vec![again.clone()],
+        "and the metadata is as the save left it"
+    );
+    let a_millisecond_later = with_its_latest_save_at(&again, placed_first.created_at_ms + 1)?;
+    assert_eq!(fx.store.list()?, vec![a_millisecond_later]);
     Ok(())
 }
 
