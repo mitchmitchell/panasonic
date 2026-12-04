@@ -1306,8 +1306,8 @@ pub fn goliath_status(meta: &BackupMeta, goliath: &GoliathQueue) -> GoliathCopyS
 mod save_tests {
     use super::{
         image_from_wire, BackupError, BackupHeader, BackupImage, BackupLine, BackupMeta,
-        BackupStore, Files, HeaderSource, HeaderTail, NotCounted, OnDisk, Save, TableDigest, Taken,
-        DBH_EXTENSION, ID_HEX_DIGITS,
+        BackupStore, Files, HeaderSource, HeaderTail, NoBackupAt, NotCounted, OnDisk, Save,
+        TableDigest, Taken, DBH_EXTENSION, ID_HEX_DIGITS,
     };
     use crate::atomic_write::Removal;
     use crate::config::TransportKind;
@@ -3692,10 +3692,214 @@ mod save_tests {
         Ok(())
     }
 
+    /// `hex` with its digit at `at` changed to another.
+    fn with_the_digit_changed(hex: &str, at: usize) -> Result<String, TestError> {
+        let mut digits: Vec<char> = hex.chars().collect();
+        let digit = digits.get_mut(at).ok_or("no such digit")?;
+        *digit = if *digit == '0' { '1' } else { '0' };
+        Ok(digits.into_iter().collect())
+    }
+
+    /// What a look at the metadata file of `saved` finds, with files read as the store
+    /// reads them.
+    fn look_at(fx: &Fixture, saved: &BackupMeta) -> Result<(BackupMeta, Vec<u8>), NoBackupAt> {
+        fx.store.looked_at(
+            &meta_path_of(fx, saved),
+            &super::read_regular_file_not_a_link,
+        )
+    }
+
+    #[test]
+    fn a_look_at_a_backup_tells_one_found_wanting_from_one_that_was_not_read() -> TestResult {
+        use super::ReadRefused;
+        use std::io::ErrorKind;
+        type Spoil = fn(&Fixture, &BackupMeta, &BackupImage) -> Result<BackupMeta, TestError>;
+        let [image, headerless] = images()?;
+
+        let fx = fixture()?;
+        let saved = save_for_production(&fx, &image)?;
+        assert_eq!(
+            look_at(&fx, &saved),
+            Ok((saved, image.bytes.clone())),
+            "a backup as it was saved"
+        );
+
+        let found_wanting: [(NotCounted, Spoil); 6] = [
+            (NotCounted::NotItsId, |fx, saved, _image| {
+                let spoilt = BackupMeta {
+                    sha256: with_the_digit_changed(&saved.sha256, 0)?,
+                    ..saved.clone()
+                };
+                rewritten(fx, &spoilt)?;
+                Ok(spoilt)
+            }),
+            (NotCounted::NotItsPath, |fx, saved, _image| {
+                let spoilt = BackupMeta {
+                    path: saved.path.with_extension("elsewhere"),
+                    ..saved.clone()
+                };
+                rewritten(fx, &spoilt)?;
+                Ok(spoilt)
+            }),
+            (NotCounted::ImageTooShort, |_fx, saved, image| {
+                let (_, cut) = image.bytes.split_last().ok_or("an empty image")?;
+                std::fs::write(&saved.path, cut)?;
+                Ok(saved.clone())
+            }),
+            (NotCounted::ImageChanged, |_fx, saved, image| {
+                std::fs::write(&saved.path, last_byte_changed(&image.bytes)?)?;
+                Ok(saved.clone())
+            }),
+            (NotCounted::NotItsTables, |fx, saved, _image| {
+                let spoilt = with_the_first_table_listed_wrongly(saved)?;
+                rewritten(fx, &spoilt)?;
+                Ok(spoilt)
+            }),
+            (NotCounted::DigestNotItsImage, |fx, saved, _image| {
+                let spoilt = BackupMeta {
+                    caller_id_digest: Some(a_digest_of_other_tables()),
+                    ..saved.clone()
+                };
+                rewritten(fx, &spoilt)?;
+                Ok(spoilt)
+            }),
+        ];
+        for (reason, spoil) in found_wanting {
+            let fx = fixture()?;
+            let spoilt = spoil(&fx, &save_for_production(&fx, &image)?, &image)?;
+            assert_eq!(fx.store.image_of(&spoilt), Err(reason));
+            assert_eq!(
+                look_at(&fx, &spoilt),
+                Err(NoBackupAt::DoesNotCount),
+                "read and found wanting"
+            );
+        }
+
+        let fx = fixture()?;
+        let (first, rest) = headerless.bytes.split_first().ok_or("an empty image")?;
+        let does_not_decode = placed_by_hand(
+            &fx,
+            &[[!first].as_slice(), rest].concat(),
+            BackupHeader::None,
+            &headerless.tables,
+        )?;
+        assert_eq!(
+            fx.store.image_of(&does_not_decode),
+            Err(NotCounted::ImageUndecodable)
+        );
+        assert_eq!(
+            look_at(&fx, &does_not_decode),
+            Err(NoBackupAt::DoesNotCount)
+        );
+
+        let fx = fixture()?;
+        let saved = save_for_production(&fx, &image)?;
+        let another_name = fx.store.dir().join("0123456789abcdef.meta");
+        std::fs::rename(meta_path_of(&fx, &saved), &another_name)?;
+        assert_eq!(fx.store.image_of(&saved), Ok(image.bytes.clone()));
+        assert_eq!(
+            fx.store
+                .looked_at(&another_name, &super::read_regular_file_not_a_link),
+            Err(NoBackupAt::DoesNotCount),
+            "metadata in a file not named for its id"
+        );
+
+        let fx = fixture()?;
+        let saved = save_for_production(&fx, &image)?;
+        std::fs::write(meta_path_of(&fx, &saved), b"not json")?;
+        assert_eq!(
+            look_at(&fx, &saved),
+            Err(NoBackupAt::DoesNotCount),
+            "metadata that does not parse"
+        );
+
+        let not_read: [(NotCounted, Spoil); 3] = [
+            (NotCounted::ImageMissing, |_fx, saved, _image| {
+                std::fs::remove_file(&saved.path)?;
+                Ok(saved.clone())
+            }),
+            (NotCounted::ImageNotAFile, |_fx, saved, _image| {
+                std::fs::remove_file(&saved.path)?;
+                std::fs::create_dir(&saved.path)?;
+                Ok(saved.clone())
+            }),
+            (NotCounted::ImageTooLong, |_fx, saved, image| {
+                std::fs::write(
+                    &saved.path,
+                    [image.bytes.as_slice(), [0u8].as_slice()].concat(),
+                )?;
+                Ok(saved.clone())
+            }),
+        ];
+        for (reason, spoil) in not_read {
+            let fx = fixture()?;
+            let spoilt = spoil(&fx, &save_for_production(&fx, &image)?, &image)?;
+            let why = reason.to_string();
+            assert_eq!(fx.store.image_of(&spoilt), Err(reason));
+            assert_eq!(look_at(&fx, &spoilt), Err(NoBackupAt::Unread { why }));
+        }
+
+        let fx = fixture()?;
+        let saved = save_for_production(&fx, &image)?;
+        let meta_path = meta_path_of(&fx, &saved);
+        let with_the_image_refused = |path: &Path, limit: usize| {
+            if path == saved.path {
+                Err(ReadRefused::Unreadable(ErrorKind::PermissionDenied.into()))
+            } else {
+                super::read_regular_file_not_a_link(path, limit)
+            }
+        };
+        assert_eq!(
+            fx.store.looked_at(&meta_path, &with_the_image_refused),
+            Err(NoBackupAt::Unread {
+                why: NotCounted::ImageUnreadable.to_string()
+            })
+        );
+
+        type Refusal = fn(usize) -> ReadRefused;
+        let the_metadata_is_refused_as: [(Refusal, NoBackupAt); 5] = [
+            (|_limit| ReadRefused::NotAFile, NoBackupAt::DoesNotCount),
+            (|_limit| ReadRefused::TargetGone, NoBackupAt::DoesNotCount),
+            (
+                |limit| ReadRefused::TooLong { limit },
+                NoBackupAt::DoesNotCount,
+            ),
+            (
+                |_limit| ReadRefused::Unreadable(ErrorKind::NotFound.into()),
+                NoBackupAt::NoMetadata,
+            ),
+            (
+                |_limit| ReadRefused::Unreadable(ErrorKind::PermissionDenied.into()),
+                NoBackupAt::Unread {
+                    why: format!(
+                        "its metadata cannot be read: {}",
+                        std::io::Error::from(ErrorKind::PermissionDenied)
+                    ),
+                },
+            ),
+        ];
+        for (refusal, found) in the_metadata_is_refused_as {
+            let with_the_metadata_refused = |path: &Path, limit: usize| {
+                if path == meta_path {
+                    Err(refusal(limit))
+                } else {
+                    super::read_regular_file_not_a_link(path, limit)
+                }
+            };
+            assert_eq!(
+                fx.store.looked_at(&meta_path, &with_the_metadata_refused),
+                Err(found),
+                "{:?}",
+                refusal(super::META_LIMIT)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_save_over_a_backup_that_does_not_count_takes_nothing_from_it() -> TestResult {
         type Spoil = fn(&Fixture, &BackupMeta, &BackupImage) -> TestResult;
-        let spoilt_in: [(&str, Spoil); 6] = [
+        let spoilt_in: [(&str, Spoil); 11] = [
             (
                 "its metadata is longer than any metadata",
                 |fx, saved, _image| {
@@ -3710,6 +3914,50 @@ mod save_tests {
                 let moved = meta_path.with_extension("moved");
                 std::fs::rename(&meta_path, &moved)?;
                 Ok(std::os::unix::fs::symlink(&moved, &meta_path)?)
+            }),
+            ("its metadata is a link to nothing", |fx, saved, _image| {
+                let meta_path = meta_path_of(fx, saved);
+                std::fs::remove_file(&meta_path)?;
+                Ok(std::os::unix::fs::symlink(
+                    fx.store.dir().join("nothing-here"),
+                    &meta_path,
+                )?)
+            }),
+            ("its metadata records another id", |fx, saved, _image| {
+                Ok(std::fs::write(
+                    meta_path_of(fx, saved),
+                    serde_json::to_vec_pretty(&BackupMeta {
+                        id: with_the_digit_changed(&saved.id, 0)?,
+                        ..saved.clone()
+                    })?,
+                )?)
+            }),
+            (
+                "its metadata records a hash that its id does not start",
+                |fx, saved, _image| {
+                    rewritten(
+                        fx,
+                        &BackupMeta {
+                            sha256: with_the_digit_changed(&saved.sha256, 0)?,
+                            ..saved.clone()
+                        },
+                    )
+                },
+            ),
+            (
+                "its metadata records another hash that its id starts",
+                |fx, saved, _image| {
+                    rewritten(
+                        fx,
+                        &BackupMeta {
+                            sha256: with_the_digit_changed(&saved.sha256, ID_HEX_DIGITS)?,
+                            ..saved.clone()
+                        },
+                    )
+                },
+            ),
+            ("its metadata lists other tables", |fx, saved, _image| {
+                rewritten(fx, &with_the_first_table_listed_wrongly(saved)?)
             }),
             (
                 "its metadata records another digest",
