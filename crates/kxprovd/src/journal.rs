@@ -510,7 +510,12 @@ mod tests {
                 WriteEvent::ApplyOutcome { end, .. } => Some(end),
                 WriteEvent::ApplyIntent { .. }
                 | WriteEvent::WriteIntent { .. }
-                | WriteEvent::WriteVerified { .. } => None,
+                | WriteEvent::WriteVerified { .. }
+                | WriteEvent::RestoreIntent { .. }
+                | WriteEvent::RestoreVerified { .. }
+                | WriteEvent::RollbackIntent { .. }
+                | WriteEvent::RollbackVerified { .. }
+                | WriteEvent::B1Digest { .. } => None,
             })
             .collect())
     }

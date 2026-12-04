@@ -57,9 +57,27 @@ pub fn prod_write_gate(
     None
 }
 
+/// The gate of a restore from a verified backup. A restore is the one write a LOCKED
+/// daemon may make, so it does not go through the `Locked` arm of [`prod_write_gate`]:
+/// every other gate stands as it does for an apply.
+pub fn restore_write_gate(
+    profile: Profile,
+    serial_transport: bool,
+    live_writes_approved: bool,
+    transition_blocked: bool,
+) -> Option<ProdWriteGate> {
+    prod_write_gate(
+        profile,
+        serial_transport,
+        false,
+        live_writes_approved,
+        transition_blocked,
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{prod_write_gate, ProdWriteGate};
+    use super::{prod_write_gate, restore_write_gate, ProdWriteGate};
     use kxprov_api::Profile;
 
     #[test]
@@ -122,6 +140,32 @@ mod tests {
         assert_eq!(
             prod_write_gate(Profile::Prod, false, true, true, false),
             Some(ProdWriteGate::Locked)
+        );
+    }
+
+    #[test]
+    fn a_restore_is_gated_like_a_write_in_all_but_the_lock() {
+        const EITHER: [bool; 2] = [false, true];
+        for profile in [Profile::Prod, Profile::Test, Profile::Sim] {
+            for serial in EITHER {
+                for live in EITHER {
+                    for blocked in EITHER {
+                        assert_eq!(
+                            restore_write_gate(profile, serial, live, blocked),
+                            prod_write_gate(profile, serial, false, live, blocked),
+                            "{profile:?} serial={serial} live={live} blocked={blocked}"
+                        );
+                        assert_ne!(
+                            restore_write_gate(profile, serial, live, blocked),
+                            Some(ProdWriteGate::Locked)
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            restore_write_gate(Profile::Prod, false, false, false),
+            Some(ProdWriteGate::LiveWrites)
         );
     }
 }

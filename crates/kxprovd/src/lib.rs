@@ -28,6 +28,7 @@ pub mod port;
 pub use port::journal as lease_journal;
 pub mod queue;
 pub mod rate_limit;
+pub mod restore;
 pub mod signon_transcript;
 pub mod sim_mark;
 pub mod smdr_api;
@@ -45,6 +46,7 @@ pub mod tokens;
 pub mod transition;
 pub mod transport;
 pub mod worker;
+pub mod write_back;
 pub mod write_log;
 
 use api::ApiState;
