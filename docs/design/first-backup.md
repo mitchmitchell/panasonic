@@ -232,7 +232,10 @@ gate before it opens the apply in the journal. It takes no backup itself.
   permission), or its image is not read a second time (it cannot be read, or is no
   longer there or no longer a file of its length, though the save has just found it),
   the save is refused with `SavedBackupUnread` and writes nothing. The refusal says
-  which of the two files was not read and why. The file may well be a backup that
+  which of the two files was not read and why, and names no path. In the daemon its
+  cause is a type, `UnreadBackup`: the file, and the refusal of its read, with the
+  I/O error under it where there was one. A client sees the same sentence as the
+  failed job's message and gets no code for it. The file may well be a backup that
   counts, and a save that went on would write over the record of its saves, which is
   how a Production save is lost. Taking the backup again once the file can be read
   keeps every save.
