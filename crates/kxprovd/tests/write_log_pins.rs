@@ -30,7 +30,7 @@ fn a_b1_digest_pins_nothing_even_in_the_apply_it_is_logged_with() -> TestResult 
         }),
     })?;
     apply.record(WriteEvent::B1Digest {
-        b0_id: "aaaaaaaaaaaaaaaa".into(),
+        b0_id: "cccccccccccccccc".into(),
         b1_id: "bbbbbbbbbbbbbbbb".into(),
         b0_sha256: SHA.into(),
         b1_sha256: SHA.into(),

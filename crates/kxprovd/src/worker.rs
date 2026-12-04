@@ -2564,7 +2564,7 @@ mod apply_outcome_tests {
 
         assert!(
             matches!(&outcome, JobOutcome::Err { code, message }
-                if code == "restore" && !message.contains("end was not written")),
+                if code == "restore" && message.starts_with("write log:")),
             "{outcome:?}"
         );
         assert!(ctx.locked.in_force().locked);
