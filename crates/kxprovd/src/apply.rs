@@ -395,7 +395,7 @@ mod tests {
             matches!(cause, Some(RollbackError::Transport(e)) if e == "no line"),
             "{cause:?}"
         );
-        let walked = format!("{failed}: {}", failed.source().expect("source"));
+        let walked = chain_walk(&failed);
         assert_eq!(walked.matches("transport: no line").count(), 1, "{walked}");
         assert!(
             !failed.to_string().contains("transport: no line"),
