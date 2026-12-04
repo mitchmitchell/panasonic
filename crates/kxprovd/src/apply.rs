@@ -602,13 +602,7 @@ mod tests {
         let cause = kxtd1232::tables::check_writable_frame(0x25, 0, 6, 4).expect_err("not a frame");
         let text = cause.to_string();
         let failed = ApplyError::from(cause);
-        let mut walked = failed.to_string();
-        let mut cur = failed.source();
-        while let Some(e) = cur {
-            walked.push_str(": ");
-            walked.push_str(&e.to_string());
-            cur = e.source();
-        }
+        let walked = chain_walk(&failed);
         assert_eq!(walked.matches(&text).count(), 1, "{walked}");
         assert_eq!(
             failed.report().matches(&text).count(),
