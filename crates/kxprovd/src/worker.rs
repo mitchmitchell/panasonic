@@ -294,11 +294,15 @@ async fn run_backup(
     outcome
 }
 
+/// Reads the unit and saves what it read. The backup records the profile the daemon is
+/// on when the job starts, before the line is opened: a switch of profile while the unit
+/// is read does not make it a backup of the profile switched to.
 async fn backup_job(
     ctx: &WorkerCtx,
     job_id: &str,
     operational_mode: OperationalMode,
 ) -> JobOutcome {
+    let profile = *ctx.profile.read().await;
     let temp = ctx
         .config
         .profile_data_dir()
@@ -334,7 +338,7 @@ async fn backup_job(
         wire: &wire,
         header_tail: header_tail.as_ref(),
         operational_mode,
-        profile: *ctx.profile.read().await,
+        profile,
     };
     let meta = match commit_backup(ctx, commit) {
         Ok(meta) => meta,
@@ -349,7 +353,7 @@ async fn backup_job(
     );
     crate::discard::journal_truncate_best_effort(&ctx.journal);
     JobOutcome::BackupNow(kxprov_api::BackupNowResult {
-        backup: backup_info(&meta, &ctx.goliath),
+        backup: backup_info(&meta, &ctx.backups, &ctx.goliath),
     })
 }
 
@@ -626,7 +630,7 @@ fn apply_job(
     let backup = backup_gate(ctx, profile)?;
     let b0 = backup
         .backup()
-        .map(|accepted| RestorePoint::of(accepted, ctx.backups.taken_under(accepted)));
+        .map(|accepted| RestorePoint::of(accepted, backup.profile(), backup.line()));
     close_open_applies(ctx, job_id)?;
     let log = ctx
         .write_log
@@ -821,8 +825,10 @@ fn journal_apply_abort(ctx: &WorkerCtx, job_id: &str) -> Option<Refusal> {
         .map(|e| Refusal::because("journal", format!("ApplyAbort not persisted: {e}")))
 }
 
+/// What a reply says of the backup `meta`, which is in `store`.
 pub fn backup_info(
     meta: &crate::backup::BackupMeta,
+    store: &crate::backup::BackupStore,
     goliath: &crate::goliath::GoliathQueue,
 ) -> BackupInfo {
     BackupInfo {
@@ -833,6 +839,7 @@ pub fn backup_info(
         goliath: crate::backup::goliath_status(meta, goliath),
         has_header: meta.header.is_present(),
         line: Some(meta.taken_on()),
+        profiles: store.profiles_of(meta),
     }
 }
 
@@ -1688,6 +1695,112 @@ mod apply_outcome_tests {
         assert_eq!(
             b0_named_in_the_journal(&ctx)?,
             Some((accepted.id, accepted.sha256))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_on_prod_stands_on_a_backup_taken_on_prod_and_then_again_on_test() -> TestResult
+    {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        *ctx.profile.write().await = Profile::Test;
+        let again = match run_backup(&ctx, "job-again-on-test", OperationalMode::Testing).await {
+            JobOutcome::BackupNow(done) => done.backup,
+            other => return Err(format!("no backup: {other:?}").into()),
+        };
+        *ctx.profile.write().await = Profile::Prod;
+        let [accepted] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
+            .map_err(|listed| format!("not one backup: {listed:?}"))?;
+        assert_eq!(
+            accepted.id, again.id,
+            "the simulator has not changed, so it is the same backup"
+        );
+        assert_eq!(accepted.profile, Some(Profile::Test));
+        assert_eq!(
+            ctx.backups.profiles_of(&accepted),
+            [Profile::Test, Profile::Prod]
+        );
+        assert_eq!(
+            again.profiles,
+            [Profile::Test, Profile::Prod],
+            "the reply names both, the later first"
+        );
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        inject(&ctx, Fault::SilentWrite)?;
+
+        let outcome = apply(&ctx, &plan, approval).await;
+
+        assert!(
+            failed_as_an_apply(&outcome, "read-back mismatch"),
+            "the write went out behind that backup: {outcome:?}"
+        );
+        let logged = logged_for_the_apply(&ctx)?;
+        let Some(WriteEvent::ApplyIntent { b0: Some(b0), .. }) = logged.first() else {
+            return Err("no apply intent".into());
+        };
+        assert_eq!(b0.backup_id, accepted.id);
+        assert_eq!(
+            b0.profile,
+            Profile::Prod,
+            "the restore point is named for the profile it stood under, not for the one it \
+             was last taken on"
+        );
+        assert_eq!(
+            b0_named_in_the_journal(&ctx)?,
+            Some((accepted.id, accepted.sha256))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_restore_point_is_named_for_the_line_of_the_write_and_not_the_backups_latest_save(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let [on_prod] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
+            .map_err(|listed| format!("not one backup: {listed:?}"))?;
+        assert_eq!(on_prod.taken_on(), BackupLine::Simulator);
+        let its_image = BackupImage {
+            bytes: std::fs::read(&on_prod.path)?,
+            header: on_prod.header,
+            tables: on_prod.tables.clone(),
+        };
+        let on_the_other_line = ctx.backups.save_verified(
+            &its_image,
+            &ctx.goliath,
+            Taken {
+                line: BackupLine::Serial,
+                operational_mode: OperationalMode::Testing,
+                profile: Profile::Test,
+            },
+        )?;
+        assert_eq!(on_the_other_line.id, on_prod.id);
+        assert_eq!(
+            on_the_other_line.taken_on(),
+            BackupLine::Serial,
+            "its fields now say the other line"
+        );
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        inject(&ctx, Fault::SilentWrite)?;
+
+        let outcome = apply(&ctx, &plan, approval).await;
+
+        assert!(
+            failed_as_an_apply(&outcome, "read-back mismatch"),
+            "the write went out behind the save under prod on this line: {outcome:?}"
+        );
+        let logged = logged_for_the_apply(&ctx)?;
+        let Some(WriteEvent::ApplyIntent { b0: Some(b0), .. }) = logged.first() else {
+            return Err("no apply intent".into());
+        };
+        assert_eq!(b0.backup_id, on_prod.id);
+        assert_eq!(
+            (b0.profile, b0.line),
+            (Profile::Prod, BackupLine::Simulator),
+            "the restore point is the save the gate went by"
         );
         Ok(())
     }
@@ -2644,7 +2757,7 @@ mod apply_outcome_tests {
             words: u16::from(words),
         };
         let b0 = ctx.backups.verified(&b0_id)?.meta;
-        let b0_point = RestorePoint::of(&b0, Profile::Prod);
+        let b0_point = RestorePoint::of(&b0, Profile::Prod, b0.taken_on());
         let first_apply = an_apply_logged_with(&ctx, Some(b0_point.clone()), first)?;
         let second_apply = an_apply_logged_with(&ctx, Some(b0_point), second)?;
         {
@@ -3027,7 +3140,7 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let (ctx, b0_id, base, plan) = written_by_a_test(&tmp, profile).await?;
             let b0 = ctx.backups.verified(&b0_id)?.meta;
-            let b0_point = RestorePoint::of(&b0, profile);
+            let b0_point = RestorePoint::of(&b0, profile, b0.taken_on());
             let targets = targets_of(&ctx, &plan)?;
             let [target] =
                 <[WriteTarget; 1]>::try_from(targets.clone()).map_err(|_| "not one target")?;
@@ -3380,6 +3493,54 @@ mod apply_outcome_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_backup_taken_again_on_test_is_still_restored_from_on_prod() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        *ctx.profile.write().await = Profile::Test;
+        let again = match run_backup(&ctx, "job-again-on-test", OperationalMode::Testing).await {
+            JobOutcome::BackupNow(done) => done.backup,
+            other => return Err(format!("no backup: {other:?}").into()),
+        };
+        *ctx.profile.write().await = Profile::Prod;
+        let [b0] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
+            .map_err(|listed| format!("not one backup: {listed:?}"))?;
+        assert_eq!(
+            b0.id, again.id,
+            "the simulator has not changed, so it is the same backup"
+        );
+        assert_eq!(
+            b0.profile,
+            Some(Profile::Test),
+            "its latest save is the one under test"
+        );
+        let base = unit_table(&ctx, 0x25)?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let written = apply(&ctx, &plan, approval).await;
+        assert!(
+            matches!(written, JobOutcome::ApplyPlan { .. }),
+            "{written:?}"
+        );
+        assert_ne!(unit_table(&ctx, 0x25)?, base, "the apply wrote");
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0.id.clone(),
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+
+        let JobOutcome::Restore(done) = outcome else {
+            return Err(format!("not restored: {outcome:?}").into());
+        };
+        assert_eq!((done.backup_id.as_str(), done.frames), (b0.id.as_str(), 1));
+        assert_eq!(unit_table(&ctx, 0x25)?, base);
+        Ok(())
+    }
+
     /// An apply the write log holds whose B0 is `b0`, with one write intent for `target`.
     fn an_apply_logged_with(
         ctx: &WorkerCtx,
@@ -3664,7 +3825,7 @@ mod apply_outcome_tests {
             apply.record(WriteEvent::ApplyIntent {
                 plan_id: "p".into(),
                 diff_hash: "d".into(),
-                b0: Some(RestorePoint::of(&b0, Profile::Prod)),
+                b0: Some(RestorePoint::of(&b0, Profile::Prod, b0.taken_on())),
             })?;
             if !open {
                 apply.ended(ApplyEnd::Applied, None)?;
@@ -3722,7 +3883,7 @@ mod apply_outcome_tests {
                 "{verdict:?}"
             );
         }
-        let b0_point = RestorePoint::of(&b0, Profile::Prod);
+        let b0_point = RestorePoint::of(&b0, Profile::Prod, b0.taken_on());
         let missing = report_b1(&ctx.backups, &b1_job, &b0_point, "0123456789abcdef");
         assert!(matches!(missing, Err(B1Refused::Backup(_))), "{missing:?}");
         assert_eq!(ctx.write_log.load()?.len(), logged);
@@ -3971,14 +4132,89 @@ mod backup_job_tests {
 
             let outcome = run_backup(&ctx, "job-backup", OperationalMode::Production).await;
 
-            assert!(
-                matches!(outcome, JobOutcome::BackupNow(_)),
-                "{profile:?}: {outcome:?}"
-            );
+            let JobOutcome::BackupNow(done) = outcome else {
+                return Err(format!("{profile:?}: {outcome:?}").into());
+            };
             let saved = only_backup(&ctx)?;
             assert_eq!(saved.profile, Some(profile));
-            assert_eq!(ctx.backups.taken_under(&saved), profile);
+            assert_eq!(ctx.backups.profiles_of(&saved), [profile]);
+            assert_eq!(done.backup.profiles, [profile], "the reply says it too");
         }
+        Ok(())
+    }
+
+    static THE_PROFILE_OF_THE_DAEMON_THAT_IS_SWITCHED: std::sync::Mutex<
+        Option<std::sync::Arc<tokio::sync::RwLock<Profile>>>,
+    > = std::sync::Mutex::new(None);
+
+    /// Holds the daemon that [`switch_the_daemon_to_prod`] switches, and lets go of it
+    /// when the test that holds it ends, so no later test finds a daemon that is gone.
+    struct TheDaemonThatIsSwitched;
+
+    impl TheDaemonThatIsSwitched {
+        fn is(profile: std::sync::Arc<tokio::sync::RwLock<Profile>>) -> Self {
+            *THE_PROFILE_OF_THE_DAEMON_THAT_IS_SWITCHED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(profile);
+            Self
+        }
+    }
+
+    impl Drop for TheDaemonThatIsSwitched {
+        fn drop(&mut self) {
+            *THE_PROFILE_OF_THE_DAEMON_THAT_IS_SWITCHED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    fn switch_the_daemon_to_prod(_waited_ms: u64) {
+        let its_profile = THE_PROFILE_OF_THE_DAEMON_THAT_IS_SWITCHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(its_profile) = its_profile else {
+            return;
+        };
+        if let Ok(mut now) = its_profile.try_write() {
+            *now = Profile::Prod;
+        };
+    }
+
+    #[tokio::test]
+    async fn a_backup_is_of_the_profile_it_started_on_though_the_daemon_is_switched_as_it_reads(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let mut ctx = ctx(&tmp)?;
+        *ctx.profile.write().await = Profile::Test;
+        ctx.read_backoff = switch_the_daemon_to_prod;
+        let _until_the_test_ends = TheDaemonThatIsSwitched::is(ctx.profile.clone());
+        simulator(&ctx, |pbx| pbx.inject(Fault::Nak))?;
+
+        let outcome = run_backup(&ctx, "job-switched", OperationalMode::Testing).await;
+
+        let JobOutcome::BackupNow(done) = outcome else {
+            return Err(format!("backup failed: {outcome:?}").into());
+        };
+        assert_eq!(
+            *ctx.profile.read().await,
+            Profile::Prod,
+            "the daemon was switched between two attempts of the read"
+        );
+        let saved = only_backup(&ctx)?;
+        assert_eq!(saved.profile, Some(Profile::Test));
+        assert_eq!(ctx.backups.profiles_of(&saved), [Profile::Test]);
+        assert_eq!(done.backup.profiles, [Profile::Test]);
+        let for_prod = ctx
+            .backups
+            .require_backup_for_write(Profile::Prod, ctx.config.transport);
+        assert!(
+            matches!(
+                for_prod,
+                Err(crate::backup::BackupError::NoProdProfileBackup)
+            ),
+            "a read that began under test is not a backup taken on prod: {for_prod:?}"
+        );
         Ok(())
     }
 

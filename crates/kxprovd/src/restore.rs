@@ -143,7 +143,7 @@ pub fn plan_restore(
         }
         tables::check_writable_frame(target.table, target.record, target.word, target.words)?;
     }
-    if verified.meta.taken_on() != line || backups.taken_under(&verified.meta) != profile {
+    if !backups.was_taken_under_on(&verified.meta, profile, line) {
         return Err(RestoreRefused::BackupOfAnotherWrite);
     }
     let frames = distinct
@@ -176,7 +176,7 @@ pub fn plan_restore(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Planned {
-        b0: RestorePoint::of(&verified.meta, backups.taken_under(&verified.meta)),
+        b0: RestorePoint::of(&verified.meta, profile, line),
         frames,
     })
 }

@@ -324,3 +324,105 @@ async fn after_a_switch_to_prod_no_backup_in_the_test_directory_stands_until_one
     written(&mut api).await?;
     Ok(())
 }
+
+/// Switches the daemon to `mode` and `profile` as the root admin, and gives its answer.
+async fn switched_to(
+    admin: &mut ApiClient,
+    mode: OperationalMode,
+    profile: Profile,
+) -> Result<ResponseResult, ApiError> {
+    admin
+        .call(RequestBody::SetMode {
+            params: SetModeParams { mode, profile },
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_backup_taken_on_prod_and_again_on_test_still_stands_for_a_write_on_prod() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let (_daemon, sock, mut api) = prod_daemon(&tmp).await?;
+    let on_prod = taken_now(&mut api).await?;
+    assert_eq!(on_prod.profiles, [Profile::Prod]);
+
+    let mut admin = ApiClient::connect(&sock).await?;
+    let on_test = switched_to(&mut admin, OperationalMode::Production, Profile::Test).await?;
+    assert!(
+        matches!(&on_test, ResponseResult::SetMode(now) if now.profile == Profile::Test),
+        "{on_test:?}"
+    );
+    let again = taken_now(&mut api).await?;
+    assert_eq!(
+        again.id, on_prod.id,
+        "the unit has not changed, so it is the same backup"
+    );
+    assert_eq!(again.profiles, [Profile::Test, Profile::Prod]);
+    let back_on_prod = switched_to(&mut admin, OperationalMode::Production, Profile::Prod).await?;
+    assert!(
+        matches!(&back_on_prod, ResponseResult::SetMode(now) if now.profile == Profile::Prod),
+        "{back_on_prod:?}"
+    );
+    let [only] = <[BackupInfo; 1]>::try_from(listed(&mut api).await?)
+        .map_err(|listed| format!("not one backup: {listed:?}"))?;
+    assert_eq!(
+        only.profiles,
+        [Profile::Test, Profile::Prod],
+        "the list says what the backup was taken under, so it says why prod accepts it"
+    );
+
+    let plan = planned(&mut api).await?;
+    approve(&sock, &plan).await?;
+    queued_on_the_one_approval(&mut api, &plan).await?;
+    written(&mut api).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_testing_backup_of_an_unchanged_unit_does_not_bar_the_way_back_to_production(
+) -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let (_daemon, sock, mut api) = prod_daemon(&tmp).await?;
+    let in_production = taken_now(&mut api).await?;
+
+    let mut admin = ApiClient::connect(&sock).await?;
+    let to_testing = switched_to(&mut admin, OperationalMode::Testing, Profile::Test).await?;
+    assert!(
+        matches!(
+            &to_testing,
+            ResponseResult::SetMode(now)
+                if now.mode == OperationalMode::Testing && now.profile == Profile::Test
+        ),
+        "{to_testing:?}"
+    );
+    let in_testing = taken_now(&mut api).await?;
+    assert_eq!(
+        in_testing.id, in_production.id,
+        "the unit has not changed, so it is the same backup, saved again in Testing mode"
+    );
+    assert_eq!(in_testing.profiles, [Profile::Test, Profile::Prod]);
+
+    let back = switched_to(&mut admin, OperationalMode::Production, Profile::Prod).await;
+    assert!(
+        matches!(
+            &back,
+            Ok(ResponseResult::SetMode(now))
+                if now.mode == OperationalMode::Production && now.profile == Profile::Prod
+        ),
+        "the Production backup is still there for the unit to be compared with: {back:?}"
+    );
+    let block = backups_of(&tmp, Profile::Prod)
+        .parent()
+        .ok_or("the backups directory has no parent")?
+        .join("transition-block.json");
+    assert!(
+        !block.exists(),
+        "the switch set no block: {:?}",
+        std::fs::read_to_string(&block)
+    );
+
+    let plan = planned(&mut api).await?;
+    approve(&sock, &plan).await?;
+    queued_on_the_one_approval(&mut api, &plan).await?;
+    written(&mut api).await?;
+    Ok(())
+}

@@ -82,13 +82,16 @@ pub struct RestorePoint {
 }
 
 impl RestorePoint {
-    /// The restore point for `meta`, taken under `profile`.
-    pub fn of(meta: &BackupMeta, profile: Profile) -> Self {
+    /// The restore point for `meta`, as it was saved under `profile` on `line`. An image
+    /// can have been saved more than one way, so the caller says which save it means.
+    /// For an apply that is the profile and the line the write gate accepted the backup
+    /// for, not those of its latest save.
+    pub fn of(meta: &BackupMeta, profile: Profile, line: BackupLine) -> Self {
         Self {
             backup_id: meta.id.clone(),
             sha256: meta.sha256.clone(),
             profile,
-            line: meta.taken_on(),
+            line,
         }
     }
 }

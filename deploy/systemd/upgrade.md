@@ -148,9 +148,30 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
   refused apply was opened in the journal and cannot then be closed there, the approval
   still comes back, and the daemon is LOCKED at its next start. If the apply could not
   be opened in the journal at all, the approval comes back and nothing is left open.
-- **The same backup taken again on another profile is that profile's.** A backup of an
-  unchanged unit has the same id. Taken on prod and then again on test or sim, it no
-  longer counts for prod, and the refusal says so. Take a backup on prod and apply
-  again; the same approval still holds. This is tracked as #170.
-- **`list_backups` gives each backup's line.** `line` is `simulator` or `serial`. An
-  older client ignores it.
+- **A backup's metadata keeps every save of it.** A backup of an unchanged unit has the
+  same id as the one before it, and its save writes the metadata again. Earlier
+  versions kept only the mode, the profile and the time of the latest save. This one
+  also keeps a new field, `saves`, with each way the image was saved and when. Two
+  things follow.
+  - *A backup taken on prod and again on test or sim still counts for prod.* An
+    earlier version made it the later profile's backup only, and prod then asked for a
+    backup of its own again.
+  - *A backup taken in Testing mode no longer bars the way back to Production.* In an
+    earlier version, a Testing-mode backup of a unit that had not changed since its
+    last Production backup turned that backup into a Testing one. The switch back to
+    Production was then refused with `transition_no_backup`, and nothing short of
+    editing the metadata put it right. Now the Production save stays on record.
+  A backup that an earlier version already wrote over in this way has lost what it
+  was before, and the upgrade does not bring that back. For a write on prod, take a
+  backup on prod once. A daemon that is already refused the switch to Production this
+  way stays refused: its Production backup's metadata has to be put right by hand.
+  Other backups from earlier versions need nothing done to them. An earlier daemon
+  that reads the new metadata ignores `saves` and goes by the latest save alone, which
+  only makes it refuse more.
+- **Each profile needs a backups directory of its own.** `backups` in a profile's data
+  directory may be a link. The daemon does not start, and `kxprovd --check-config`
+  fails, if two profiles' `backups` lead to the same directory, or if one is a link
+  that leads nowhere. The message names the profiles and the directory.
+- **`list_backups` gives each backup's line and profiles.** `line` is `simulator` or
+  `serial`. `profiles` lists every profile the backup was taken under, the latest
+  first. An older client ignores both.

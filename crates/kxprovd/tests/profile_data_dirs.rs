@@ -316,3 +316,193 @@ fn no_daemon_starts_where_two_profiles_have_one_data_directory() -> TestResult {
     assert!(!config.socket_path.exists());
     Ok(())
 }
+
+/// Where `profile` keeps its backups under this fixture's provision root.
+fn backups_dir_of(etc: &Etc, profile: Profile) -> PathBuf {
+    etc.data_dir_of(profile)
+        .join(kxprovd::config::BACKUPS_DIR_NAME)
+}
+
+#[test]
+fn a_profile_whose_backups_directory_is_a_link_to_anothers_is_refused_on_every_profile(
+) -> TestResult {
+    let pairs = [
+        (Profile::Prod, Profile::Test, [Profile::Test, Profile::Prod]),
+        (Profile::Test, Profile::Prod, [Profile::Test, Profile::Prod]),
+        (Profile::Prod, Profile::Sim, [Profile::Sim, Profile::Prod]),
+        (Profile::Sim, Profile::Test, [Profile::Sim, Profile::Test]),
+    ];
+    for (a_link, to, named) in pairs {
+        let etc = Etc::new()?;
+        for profile in EVERY_PROFILE {
+            std::fs::create_dir(etc.data_dir_of(profile))?;
+            if profile != a_link {
+                std::fs::create_dir(backups_dir_of(&etc, profile))?;
+            }
+        }
+        symlink(backups_dir_of(&etc, to), backups_dir_of(&etc, a_link))?;
+        let the_one_directory = backups_dir_of(&etc, to).canonicalize()?;
+        for started_on in EVERY_PROFILE {
+            let outcome = loaded(&etc.config(started_on, None)?);
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(ConfigError::SharedBackupsDir { first, second, dir })
+                        if [*first, *second] == named && *dir == the_one_directory
+                ),
+                "{a_link:?} -> {to:?}, started on {started_on:?}: {outcome:?}"
+            );
+        }
+        let message = loaded(&etc.config(Profile::Prod, None)?)
+            .err()
+            .ok_or("it loaded")?
+            .to_string();
+        for profile in named {
+            let name = kxprov_api::profile_dir_name(profile);
+            assert!(message.contains(name), "{message}");
+        }
+        assert!(message.contains("same backups directory"), "{message}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_backups_directory_that_is_a_link_to_a_place_of_its_own_loads() -> TestResult {
+    let etc = Etc::new()?;
+    let another_disk = etc.dir.path().join("another-disk");
+    std::fs::create_dir(&another_disk)?;
+    for profile in EVERY_PROFILE {
+        std::fs::create_dir(etc.data_dir_of(profile))?;
+        let its_own = another_disk.join(kxprov_api::profile_dir_name(profile));
+        std::fs::create_dir(&its_own)?;
+        symlink(&its_own, backups_dir_of(&etc, profile))?;
+    }
+    for started_on in EVERY_PROFILE {
+        let outcome = loaded(&etc.config(started_on, None)?);
+        assert!(outcome.is_ok(), "started on {started_on:?}: {outcome:?}");
+    }
+
+    let etc = Etc::new()?;
+    for profile in EVERY_PROFILE {
+        std::fs::create_dir(etc.data_dir_of(profile))?;
+    }
+    std::fs::create_dir(backups_dir_of(&etc, Profile::Prod))?;
+    let with_one_made_and_two_yet_to_be = loaded(&etc.config(Profile::Prod, None)?);
+    assert!(
+        with_one_made_and_two_yet_to_be.is_ok(),
+        "{with_one_made_and_two_yet_to_be:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_backups_directory_is_compared_with_the_other_backups_directories_and_not_with_the_data_ones(
+) -> TestResult {
+    for (a_link, to) in [
+        (Profile::Prod, Profile::Test),
+        (Profile::Test, Profile::Prod),
+        (Profile::Sim, Profile::Prod),
+        (Profile::Prod, Profile::Sim),
+    ] {
+        let etc = Etc::new()?;
+        for profile in EVERY_PROFILE {
+            std::fs::create_dir(etc.data_dir_of(profile))?;
+            if profile != a_link {
+                std::fs::create_dir(backups_dir_of(&etc, profile))?;
+            }
+        }
+        symlink(etc.data_dir_of(to), backups_dir_of(&etc, a_link))?;
+        for started_on in EVERY_PROFILE {
+            let outcome = loaded(&etc.config(started_on, None)?);
+            assert!(
+                outcome.is_ok(),
+                "{a_link:?}'s backups lead to {to:?}'s data directory, which is no profile's \
+                 backups directory; started on {started_on:?}: {outcome:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_backups_directory_that_is_a_link_to_nothing_is_refused_by_name() -> TestResult {
+    for a_link in EVERY_PROFILE {
+        let etc = Etc::new()?;
+        for profile in EVERY_PROFILE {
+            std::fs::create_dir(etc.data_dir_of(profile))?;
+        }
+        symlink(
+            etc.dir.path().join("not-there"),
+            backups_dir_of(&etc, a_link),
+        )?;
+        for started_on in EVERY_PROFILE {
+            let outcome = loaded(&etc.config(started_on, None)?);
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(ConfigError::BackupsDirUnresolved { profile, dir, source })
+                        if *profile == a_link
+                            && *dir == backups_dir_of(&etc, a_link)
+                            && source.kind() == std::io::ErrorKind::NotFound
+                ),
+                "{a_link:?}, started on {started_on:?}: {outcome:?}"
+            );
+        }
+        let message = loaded(&etc.config(a_link, None)?)
+            .err()
+            .ok_or("it loaded")?
+            .to_string();
+        assert!(
+            message.contains("backups directory")
+                && message.contains(kxprov_api::profile_dir_name(a_link)),
+            "{message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn no_daemon_starts_where_two_profiles_have_one_backups_directory() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let uid = nix::unistd::getuid().as_raw();
+    let config = Config::sim_test(root.clone(), root.join("kxprovd.sock"), uid);
+    let backups_of =
+        |profile| profile_data_dir(&root, profile).join(kxprovd::config::BACKUPS_DIR_NAME);
+    for profile in [Profile::Sim, Profile::Prod] {
+        std::fs::create_dir_all(profile_data_dir(&root, profile))?;
+    }
+    std::fs::create_dir(backups_of(Profile::Prod))?;
+    assert!(config.validate().is_ok());
+    symlink(backups_of(Profile::Prod), backups_of(Profile::Sim))?;
+    assert!(
+        matches!(
+            config.validate(),
+            Err(ConfigError::SharedBackupsDir {
+                first: Profile::Sim,
+                second: Profile::Prod,
+                ..
+            })
+        ),
+        "{:?}",
+        config.validate()
+    );
+
+    let Err(refused) = Daemon::start(config.clone()) else {
+        return Err("a daemon started".into());
+    };
+    assert!(
+        refused.to_string().contains("same backups directory"),
+        "{refused}"
+    );
+    let made: Vec<_> = std::fs::read_dir(&config.data_dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        made,
+        [std::ffi::OsString::from(kxprovd::config::BACKUPS_DIR_NAME)],
+        "a start that is refused makes nothing in the data directory"
+    );
+    assert!(!config.socket_path.exists());
+    Ok(())
+}

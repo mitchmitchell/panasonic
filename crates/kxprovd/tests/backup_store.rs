@@ -12,8 +12,10 @@ use kxprovd::backup::{
 use kxprovd::config::{profile_data_dir, Config, TransportKind};
 use kxprovd::goliath::GoliathQueue;
 use kxprovd::plan_store::PlanStore;
+use kxprovd::restore::{plan_restore, RestoreRefused, RestoreRequest, RestoreScope};
 use kxprovd::transition::{caller_id_wire_digest, verify_enter_production, TransitionError};
 use kxprovd::transport::{device_arbiter, open};
+use kxprovd::write_log::{WriteLog, WriteTarget};
 use kxtd1232::dbh_image;
 use kxtd1232::tables::TABLES;
 use kxtd1232::wire_image;
@@ -109,17 +111,21 @@ fn save_under(
 }
 
 /// Rewrites the metadata of `saved` as a daemon from before the profile was recorded
-/// wrote it: with no `profile` at all. Gives the metadata as it now reads.
+/// wrote it: with no `profile` at all, and no record of its saves. Gives the metadata as
+/// it now reads.
 fn as_saved_before_the_profile_was_recorded(saved: &BackupMeta) -> Result<BackupMeta, TestError> {
     let meta_path = saved.path.with_extension("meta");
     let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&meta_path)?)?;
     let fields = json.as_object_mut().ok_or("metadata is not an object")?;
-    fields
-        .remove("profile")
-        .ok_or("the metadata recorded no profile")?;
+    for from_a_later_version in ["profile", "saves"] {
+        fields
+            .remove(from_a_later_version)
+            .ok_or_else(|| format!("the metadata recorded no {from_a_later_version}"))?;
+    }
     std::fs::write(&meta_path, serde_json::to_vec_pretty(&json)?)?;
     Ok(BackupMeta {
         profile: None,
+        saves: Vec::new(),
         ..saved.clone()
     })
 }
@@ -637,6 +643,7 @@ fn the_switch_to_production_says_so_when_the_latest_image_does_not_decode() -> T
         tables: Vec::new(),
         line: None,
         profile: None,
+        saves: Vec::new(),
     };
     std::fs::write(
         fx.store.dir().join(format!("{id}.meta")),
@@ -1321,37 +1328,34 @@ fn a_backup_taken_under_another_profile_is_refused_for_a_prod_write_after_a_swit
 }
 
 #[test]
-fn the_same_image_taken_again_under_another_profile_is_that_profiles_backup() -> TestResult {
-    let fx = fixture()?;
-    let tail = simulator_header_tail()?;
-    let unchanged = db_marked(1)?;
-    let on_prod = save_under(&fx.store, &fx, &unchanged, Some(&tail), Profile::Prod)?;
-    fx.store
-        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+fn a_prod_backup_taken_again_on_another_profile_still_stands_behind_an_apply_on_prod() -> TestResult
+{
+    for again_under in [Profile::Test, Profile::Sim] {
+        let fx = fixture()?;
+        let tail = simulator_header_tail()?;
+        let unchanged = db_marked(1)?;
+        let on_prod = save_under(&fx.store, &fx, &unchanged, Some(&tail), Profile::Prod)?;
+        let again = save_under(&fx.store, &fx, &unchanged, Some(&tail), again_under)?;
+        assert_eq!(again.id, on_prod.id, "the unit has not changed");
+        assert_eq!(again.profile, Some(again_under));
+        assert_eq!(fx.store.profiles_of(&again), [again_under, Profile::Prod]);
+        assert_eq!(fx.store.list()?, vec![again.clone()]);
 
-    let on_test = save_under(&fx.store, &fx, &unchanged, Some(&tail), Profile::Test)?;
-    assert_eq!(on_test.id, on_prod.id, "the unit has not changed");
-    assert_eq!(fx.store.list()?, vec![on_test]);
-    let for_prod = fx
-        .store
-        .require_backup_for_write(Profile::Prod, TransportKind::Sim);
-    assert!(
-        matches!(for_prod, Err(BackupError::NoProdProfileBackup)),
-        "the metadata is that of the later backup, so prod asks for one of its own again: \
-         {for_prod:?}"
-    );
-    let said = BackupError::NoProdProfileBackup.to_string();
-    assert!(
-        said.contains("one taken, or taken again, on another profile")
-            && said.contains("take a backup on the prod profile"),
-        "the refusal covers a backup taken again, and says what puts it right: {said}"
-    );
-
-    let on_prod_again = save_under(&fx.store, &fx, &unchanged, Some(&tail), Profile::Prod)?;
-    let once_taken_on_prod_again = fx
-        .store
-        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
-    assert_eq!(once_taken_on_prod_again.backup(), Some(&on_prod_again));
+        let for_prod = fx
+            .store
+            .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+        assert_eq!(
+            for_prod.backup(),
+            Some(&again),
+            "{again_under:?}: the later save takes nothing from the one on prod"
+        );
+        let applied = apply_with_no_plan(&fx, Profile::Prod);
+        assert!(
+            matches!(applied, Err(ApplyError::Plan(_))),
+            "{again_under:?}: the apply gets past the backup gate, and is refused only for \
+             having no plan: {applied:?}"
+        );
+    }
     Ok(())
 }
 
@@ -1373,7 +1377,7 @@ fn a_backup_that_records_no_profile_is_of_the_profile_whose_data_directory_it_is
         let saved = save_under(&store, &fx, &db_marked(1)?, Some(&tail), Profile::Test)?;
         let older = as_saved_before_the_profile_was_recorded(&saved)?;
         assert_eq!(store.list()?, vec![older.clone()], "{home:?}");
-        assert_eq!(store.taken_under(&older), home);
+        assert_eq!(store.profiles_of(&older), [home]);
 
         let for_prod = store.require_backup_for_write(Profile::Prod, TransportKind::Sim);
         if counts_for_prod {
@@ -1477,5 +1481,80 @@ fn verified_takes_a_backup_id_and_never_a_path() -> TestResult {
         fx.tmp.path().join(format!("{}.meta", saved.id)),
     )?;
     assert!(fx.store.verified(&format!("../{}", saved.id)).is_err());
+    Ok(())
+}
+
+/// One frame of table 0x25 that may be written, as a restore names it.
+fn a_writable_frame() -> Result<WriteTarget, TestError> {
+    let spec = kxtd1232::tables::spec(0x25).ok_or("no table 0x25")?;
+    let (record, word, words) = spec
+        .frames()
+        .first()
+        .copied()
+        .ok_or("the table has no frames")?;
+    Ok(WriteTarget {
+        table: 0x25,
+        record,
+        word,
+        words: u16::from(words),
+    })
+}
+
+fn save_headerless_on(
+    fx: &Fixture,
+    wire: &Wire,
+    line: BackupLine,
+    profile: Profile,
+) -> Result<BackupMeta, TestError> {
+    let image = image_from_wire(wire, None)?;
+    Ok(fx.store.save_verified(
+        &image,
+        &fx.goliath,
+        Taken {
+            line,
+            operational_mode: OperationalMode::Production,
+            profile,
+        },
+    )?)
+}
+
+#[test]
+fn a_restore_goes_by_every_save_of_the_backup_and_not_only_by_its_latest() -> TestResult {
+    for (first, then) in [
+        (BackupLine::Serial, BackupLine::Simulator),
+        (BackupLine::Simulator, BackupLine::Serial),
+    ] {
+        let fx = fixture()?;
+        let wire = db_marked(1)?;
+        save_headerless_on(&fx, &wire, first, Profile::Prod)?;
+        let backup = save_headerless_on(&fx, &wire, then, Profile::Test)?;
+        assert_eq!(
+            (backup.taken_on(), backup.profile),
+            (then, Some(Profile::Test)),
+            "its latest save"
+        );
+        let log = WriteLog::new(&fx.config.data_dir);
+        let request = RestoreRequest {
+            backup_id: backup.id.clone(),
+            scope: RestoreScope::Frames(vec![a_writable_frame()?]),
+        };
+
+        for (profile, line) in [(Profile::Prod, first), (Profile::Test, then)] {
+            let planned = plan_restore(&request, &log, &fx.store, profile, line)?;
+            assert_eq!(
+                (planned.b0.profile, planned.b0.line),
+                (profile, line),
+                "{first:?} then {then:?}: the restore point is named for the save the restore \
+                 stands on"
+            );
+        }
+        for (profile, line) in [(Profile::Prod, then), (Profile::Test, first)] {
+            let refused = plan_restore(&request, &log, &fx.store, profile, line);
+            assert!(
+                matches!(refused, Err(RestoreRefused::BackupOfAnotherWrite)),
+                "{first:?} then {then:?}: no save under {profile:?} on {line:?}: {refused:?}"
+            );
+        }
+    }
     Ok(())
 }
