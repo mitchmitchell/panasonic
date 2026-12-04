@@ -1399,6 +1399,7 @@ mod save_tests {
     use crate::config::TransportKind;
     use crate::dbh::HEADER_TAIL_LEN;
     use crate::goliath::GoliathQueue;
+    use crate::test_chain::chain_walk;
     use kxprov_api::{OperationalMode, Profile};
     use kxtd1232::{dbh_image, wire_image};
     use kxtd1232_sim::synthetic_db;
@@ -4214,14 +4215,6 @@ mod save_tests {
             }
         }
         Ok(())
-    }
-
-    /// What a reporter that walks the sources of `error` would say.
-    fn chain_walk(error: &dyn std::error::Error) -> String {
-        std::iter::successors(Some(error), |said| said.source())
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(": ")
     }
 
     #[test]
