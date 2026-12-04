@@ -16,13 +16,12 @@ pub(crate) fn chain_walk(error: &dyn Error) -> String {
         .join(": ")
 }
 
-#[cfg(test)]
 mod tests {
     use super::chain_walk;
     use std::error::Error;
     use std::fmt;
 
-    /// An error that says `0` and has `1` as its source.
+    /// An error that says its first field and has its second, if any, as its source.
     #[derive(Debug)]
     struct Said(&'static str, Option<Box<Said>>);
 
