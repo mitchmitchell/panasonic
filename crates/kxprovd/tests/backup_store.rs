@@ -103,14 +103,27 @@ fn the_next_placed_ms() -> u64 {
 /// Writes the metadata of `saved` again as if its latest save had happened at `at_ms`,
 /// and gives the metadata as it now reads. A test that needs one backup to be older than
 /// another says so with a time, and none waits for the clock to move.
-fn as_if_saved_at(saved: &BackupMeta, at_ms: u64) -> Result<BackupMeta, TestError> {
+///
+/// Only the latest save is moved. The store goes by the latest time among a backup's
+/// saves, so an earlier save left at or after `at_ms` would still decide the backup's
+/// place, and the saves would no longer be in the order they happened in. That is so
+/// when the earlier save was not placed by a helper and has the clock's time. It is
+/// refused, and nothing is written.
+fn with_its_latest_save_at(saved: &BackupMeta, at_ms: u64) -> Result<BackupMeta, TestError> {
     let mut placed = saved.clone();
     placed.created_at_ms = at_ms;
-    placed
+    let (latest, earlier) = placed
         .saves
-        .last_mut()
-        .ok_or("the backup records no save")?
-        .at_ms = at_ms;
+        .split_last_mut()
+        .ok_or("the backup records no save")?;
+    if let Some(not_before) = earlier.iter().find(|save| save.at_ms >= at_ms) {
+        return Err(format!(
+            "an earlier save of backup {} is at {} ms, which is not before {at_ms} ms",
+            saved.id, not_before.at_ms
+        )
+        .into());
+    }
+    latest.at_ms = at_ms;
     std::fs::write(
         saved.path.with_extension("meta"),
         serde_json::to_vec_pretty(&placed)?,
@@ -122,7 +135,7 @@ fn as_if_saved_at(saved: &BackupMeta, at_ms: u64) -> Result<BackupMeta, TestErro
 /// the first minutes of 1970, so a backup saved after this one, at the clock's time, is
 /// newer than it without the clock having to move in between.
 fn placed_after_the_earlier_ones(saved: &BackupMeta) -> Result<BackupMeta, TestError> {
-    as_if_saved_at(saved, the_next_placed_ms())
+    with_its_latest_save_at(saved, the_next_placed_ms())
 }
 
 /// Saves a backup of `wire` in `store` as a daemon on `profile` would, and places it so
@@ -1515,6 +1528,59 @@ fn verified_takes_a_backup_id_and_never_a_path() -> TestResult {
         fx.tmp.path().join(format!("{}.meta", saved.id)),
     )?;
     assert!(fx.store.verified(&format!("../{}", saved.id)).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_latest_save_is_not_placed_before_an_earlier_save_of_the_same_backup() -> TestResult {
+    let fx = fixture()?;
+    let image = image_from_wire(&db_marked(1)?, None)?;
+    let at_the_clocks_time = |line, profile| {
+        fx.store.save_verified(
+            &image,
+            &fx.goliath,
+            Taken {
+                line,
+                operational_mode: OperationalMode::Production,
+                profile,
+            },
+        )
+    };
+    at_the_clocks_time(BackupLine::Serial, Profile::Prod)?;
+    let saved_twice = at_the_clocks_time(BackupLine::Simulator, Profile::Test)?;
+    assert_eq!(saved_twice.saves.len(), 2);
+
+    let refused = with_its_latest_save_at(&saved_twice, the_next_placed_ms());
+
+    assert!(
+        refused.is_err(),
+        "the earlier save has the clock's time: {refused:?}"
+    );
+    assert_eq!(
+        fx.store.list()?,
+        vec![saved_twice],
+        "and the metadata is as the save left it"
+    );
+
+    let fx = fixture()?;
+    let wire = db_marked(2)?;
+    let placed_first = save_under(&fx.store, &fx, &wire, None, Profile::Prod)?;
+    let again = fx.store.save_verified(
+        &image_from_wire(&wire, None)?,
+        &fx.goliath,
+        Taken {
+            profile: Profile::Test,
+            ..taken(&image_from_wire(&wire, None)?, OperationalMode::Production)
+        },
+    )?;
+    assert_eq!(again.saves.len(), 2);
+    let at_the_same_time = with_its_latest_save_at(&again, placed_first.created_at_ms);
+    assert!(
+        at_the_same_time.is_err(),
+        "two saves at one time are in no order: {at_the_same_time:?}"
+    );
+    let a_millisecond_later = with_its_latest_save_at(&again, placed_first.created_at_ms + 1)?;
+    assert_eq!(fx.store.list()?, vec![a_millisecond_later]);
     Ok(())
 }
 
