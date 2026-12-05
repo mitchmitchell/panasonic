@@ -19,6 +19,12 @@
 //! the header ends after that table's id and the low byte of its length. No byte of the
 //! header is padding.
 //!
+//! The header made here is that of a master cabinet's file, which is what the vendor's
+//! tool takes a generated file for. In the vendor's files that Reverse Engineer
+//! compared (PR 188), the byte at `0x1E` is zero in every master file and is not zero
+//! in a slave cabinet's. It is taken, and not proven, to be a cabinet or model flag.
+//! This module writes zero there and makes no other kind of file.
+//!
 //! A header made here says nothing about the unit the tables were read from, and
 //! nothing here reads a header.
 

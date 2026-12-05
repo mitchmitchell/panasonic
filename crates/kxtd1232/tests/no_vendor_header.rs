@@ -4,8 +4,9 @@
 //!
 //! The `.DBH` header is no longer such a block. On 2026-11-29 Mitch allowed the format
 //! stamp and the table layout in the repo, in place of his rule of Oct 22 (design v2.4
-//! §15) that kept header bytes 0x1E-0xFF out of code and fixtures. `kxtd1232::dbh_header`
-//! builds the whole header from those two and a label (issue 155), and pastes no block.
+//! §15) that kept header bytes 0x1E-0xFF out of code and fixtures. His words were relayed
+//! by the Executive Assistant and are recorded on issue 155. `kxtd1232::dbh_header`
+//! builds the whole header from those two and a label, and pastes no block.
 //!
 //! The real bytes of anything can't appear here, so this test fails on any embedded opaque
 //! block: binary files, DBH images, a run of 64 or more byte literals with varying values,
