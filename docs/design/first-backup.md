@@ -114,6 +114,11 @@ A save looks at what is already under its id before it writes:
 - If the backup that counts under the id holds other tables, the first 16 digits are
   the same and the backups are not. The save is refused (`IdInUse`). So is a save that
   finds, at its image's path, a file of other tables whose digest starts with that id.
+- If the backup that counts under the id is one whose tables cannot be made out, it is
+  not known whether it is the same backup or another. The save is refused and nothing
+  is written (`SavedBackupUndecodable`), and the refusal gives the reason the image did
+  not decode. Only a simulator image from before tables were listed counts without
+  being decoded, and its id would also have to be the start of this digest.
 - If the record, or the image it names, cannot be read for a reason that says nothing
   of what they hold, the save is refused and nothing is written
   (`SavedBackupUnread`). The record may name an image of another kind, so this holds

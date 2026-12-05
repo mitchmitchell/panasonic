@@ -90,6 +90,12 @@ pub enum BackupError {
          this comes back look at the files of that id in the backups directory"
     )]
     SavedBackupUnread { id: String, cause: UnreadBackup },
+    #[error(
+        "the backup already saved under id {id} counts, and the tables in its image could \
+         not be made out ({cause}), so it cannot be told whether this is the same backup; \
+         nothing was written. Look at the files of that id in the backups directory"
+    )]
+    SavedBackupUndecodable { id: String, cause: Box<BackupError> },
 }
 
 /// Which file of a backup already saved was not read, and how its read was refused.
@@ -506,7 +512,7 @@ fn tables_sha256_in(bytes: &[u8], header: BackupHeader) -> Result<String, Backup
 /// # Errors
 ///
 /// A table is absent or not its full wire length.
-pub fn tables_sha256(wire: &HashMap<u8, Vec<u8>>) -> Result<String, TableImageError> {
+fn tables_sha256(wire: &HashMap<u8, Vec<u8>>) -> Result<String, TableImageError> {
     let canonical = wire_image::encode(|id| wire.get(&id).map(Vec::as_slice))?;
     Ok(hex::encode(Sha256::digest(canonical)))
 }
@@ -724,12 +730,12 @@ impl From<NotCounted> for ImageNotGiven {
     }
 }
 
-/// The image that a backup's metadata describes: how long it is, what it hashes to,
-/// where it is and what kind of file it is.
+/// The image that a backup's metadata describes: how long it is, what it hashes to
+/// and what kind of file it is. Where it is follows from its id and its kind
+/// ([`BackupStore::image_path`]), and is not carried here.
 struct StoredImage {
     bytes: u64,
     sha256: String,
-    path: PathBuf,
     header: BackupHeader,
 }
 
@@ -873,9 +879,12 @@ impl BackupStore {
     ///
     /// # Errors
     ///
-    /// - [`BackupError::IdInUse`]: the backup stored under the id holds other tables,
-    ///   or its tables cannot be made out. The first [`ID_HEX_DIGITS`] digits are the
-    ///   same and the backups are not.
+    /// - [`BackupError::IdInUse`]: the backup stored under the id holds other tables.
+    ///   The first [`ID_HEX_DIGITS`] digits are the same and the backups are not.
+    /// - [`BackupError::SavedBackupUndecodable`]: the backup stored under the id counts
+    ///   and the tables in its image cannot be made out, so it is not known whether it
+    ///   is this backup or another. Only an image from before tables were listed counts
+    ///   without being decoded.
     /// - [`BackupError::SavedBackupUnread`]: the record, or the image it names, was not
     ///   read, for a reason that says nothing of what they hold. The saves on record
     ///   are then not known, and a save that went on would write over them. An image
@@ -889,16 +898,16 @@ impl BackupStore {
         read: &ReadAFile<'_>,
     ) -> Result<Option<BackupMeta>, BackupError> {
         match self.looked_at(saving.meta_path, read) {
-            Ok((stored, its_image)) => {
-                let its_tables = tables_sha256_in(&its_image, stored.header);
-                if its_tables.is_ok_and(|its_tables| its_tables == tables_sha256) {
-                    Ok(Some(stored))
-                } else {
-                    Err(BackupError::IdInUse {
-                        id: saving.id.to_string(),
-                    })
-                }
-            }
+            Ok((stored, its_image)) => match tables_sha256_in(&its_image, stored.header) {
+                Ok(its_tables) if its_tables == tables_sha256 => Ok(Some(stored)),
+                Ok(_) => Err(BackupError::IdInUse {
+                    id: saving.id.to_string(),
+                }),
+                Err(cause) => Err(BackupError::SavedBackupUndecodable {
+                    id: saving.id.to_string(),
+                    cause: Box::new(cause),
+                }),
+            },
             Err(NoBackupAt::NoMetadata | NoBackupAt::DoesNotCount) => Ok(None),
             Err(NoBackupAt::Unread(cause)) => {
                 if before != OnDisk::ThisImage && cause.is_an_image_that_is_not_there() {
@@ -1414,6 +1423,10 @@ impl BackupStore {
     ///   stop a save, and neither does a record whose image is gone.
     /// - [`BackupError::IdInUse`] when what is already under the id is a backup of other
     ///   tables.
+    /// - [`BackupError::SavedBackupUndecodable`] when what is already under the id counts
+    ///   and its tables cannot be made out. Only an image from before tables were listed
+    ///   counts without being decoded, so this takes such an image whose id is also the
+    ///   start of this digest.
     pub fn save_verified(
         &self,
         image: &BackupImage,
@@ -1490,7 +1503,6 @@ impl BackupStore {
                 StoredImage {
                     bytes: stored.bytes,
                     sha256: stored.sha256.clone(),
-                    path: stored.path.clone(),
                     header: stored.header,
                 },
                 self.saves_after(stored, this),
@@ -1499,19 +1511,19 @@ impl BackupStore {
                 StoredImage {
                     bytes: image.bytes.len() as u64,
                     sha256: hash,
-                    path: path.clone(),
                     header: image.header,
                 },
                 vec![this],
             ),
         };
+        let its_path = self.image_path(&id, its_image.header);
         let meta = BackupMeta {
             id: id.clone(),
             created_at_ms,
             bytes: its_image.bytes,
             sha256: its_image.sha256,
             tables_sha256: Some(tables_sha256),
-            path: its_image.path,
+            path: its_path.clone(),
             caller_id_digest: Some(caller_id_digest),
             operational_mode: Some(taken.operational_mode),
             header: its_image.header,
@@ -1529,7 +1541,7 @@ impl BackupStore {
             }
             return Err(e);
         }
-        goliath.enqueue_copy(&meta, &meta.path);
+        goliath.enqueue_copy(&meta, &its_path);
         self.prune_to_keep(DEFAULT_BACKUP_KEEP, in_use)?;
         Ok(meta)
     }
@@ -2378,6 +2390,28 @@ mod save_tests {
                 assert_eq!(fx.store.list()?, vec![saved.clone()], "{rule}, {id}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_that_gives_the_digest_of_its_tables_as_null_records_none() -> TestResult {
+        let [image, _headerless] = images()?;
+        let fx = fixture()?;
+        let saved_before = placed_by_hand(&fx, &image.bytes, image.header, &image.tables)?;
+        let meta_path = meta_path_of(&fx, &saved_before);
+        let mut written: serde_json::Value = serde_json::from_slice(&std::fs::read(&meta_path)?)?;
+        written
+            .as_object_mut()
+            .ok_or("metadata that is not an object")?
+            .insert("tables_sha256".to_string(), serde_json::Value::Null);
+        std::fs::write(&meta_path, serde_json::to_vec(&written)?)?;
+
+        assert_eq!(
+            fx.store.list()?,
+            vec![saved_before],
+            "null records none: the backup is read by the hash of its file, as \
+             `kxprov backup verify` reads it"
+        );
         Ok(())
     }
 
@@ -5255,14 +5289,23 @@ mod save_tests {
                 "{before:?}: other tables under the same id are another backup: {in_use:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_backup_whose_tables_cannot_be_made_out_refuses_the_save_and_says_why() -> TestResult
+    {
+        let read = &super::read_regular_file_not_a_link;
+        let of_these_tables = tables_sha256(&synthetic_db())?;
+        let [image, _headerless] = images()?;
+        let does_not_decode = last_byte_changed(&image.bytes)?;
+        let Err(why_not) = tables_sha256_in(&does_not_decode, BackupHeader::Simulator) else {
+            return Err("an image with its last byte changed decoded".into());
+        };
 
         let fx = fixture()?;
-        let counts_on_its_length_alone = placed_by_hand(
-            &fx,
-            &last_byte_changed(&image.bytes)?,
-            BackupHeader::Simulator,
-            &[],
-        )?;
+        let counts_on_its_length_alone =
+            placed_by_hand(&fx, &does_not_decode, BackupHeader::Simulator, &[])?;
         assert_eq!(
             fx.store.list()?,
             vec![counts_on_its_length_alone.clone()],
@@ -5274,14 +5317,46 @@ mod save_tests {
             path: &counts_on_its_length_alone.path,
             meta_path: &meta_path,
         };
-        let in_use = fx
-            .store
-            .stored_under(&saving, &of_these_tables, OnDisk::Nothing, read);
-        assert!(
-            matches!(&in_use, Err(BackupError::IdInUse { id })
-                if *id == counts_on_its_length_alone.id),
-            "a backup whose tables cannot be made out is not taken for the same one: {in_use:?}"
-        );
+        for before in [OnDisk::Nothing, OnDisk::ThisImage, OnDisk::Stray] {
+            let refused = match fx
+                .store
+                .stored_under(&saving, &of_these_tables, before, read)
+            {
+                Err(refused) => refused,
+                Ok(taken_for) => {
+                    return Err(format!(
+                        "{before:?}: a backup whose tables cannot be made out was taken for \
+                         {taken_for:?}"
+                    )
+                    .into())
+                }
+            };
+            let BackupError::SavedBackupUndecodable { id, cause } = &refused else {
+                return Err(format!(
+                    "{before:?}: whether it is another backup is not known, and it is not \
+                     said to be one: {refused:?}"
+                )
+                .into());
+            };
+            assert_eq!(*id, counts_on_its_length_alone.id, "{before:?}");
+            assert_eq!(
+                cause.to_string(),
+                why_not.to_string(),
+                "{before:?}: the cause is why the image did not decode"
+            );
+            let walked = chain_walk(&refused);
+            assert_eq!(
+                walked.matches(&why_not.to_string()).count(),
+                1,
+                "{before:?}: the cause is said once when the sources are walked: {walked}"
+            );
+            assert!(
+                walked.contains(&counts_on_its_length_alone.id)
+                    && walked.contains("nothing was written"),
+                "{before:?}: the refusal names the backup and says what happened to the \
+                 save: {walked}"
+            );
+        }
         Ok(())
     }
 

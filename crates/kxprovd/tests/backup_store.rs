@@ -956,17 +956,7 @@ fn a_save_of_tables_stored_as_another_kind_of_file_copies_the_stored_file_off_si
 fn the_off_site_copy_of_a_headerless_backup_keeps_its_wire_name() -> TestResult {
     let fx = fixture()?;
     let meta = save_headerless(&fx, 7)?;
-    let deadline = Instant::now() + COPY_DEADLINE;
-    while fx.goliath.status(&meta.id) == kxprov_api::GoliathCopyStatus::Pending {
-        if Instant::now() >= deadline {
-            return Err("the off-site copy did not finish".into());
-        }
-        std::thread::sleep(BETWEEN_LOOKS_AT_THE_COPY);
-    }
-    assert_eq!(
-        fx.goliath.status(&meta.id),
-        kxprov_api::GoliathCopyStatus::Ok
-    );
+    assert_eq!(copy_ended(&fx, &meta)?, kxprov_api::GoliathCopyStatus::Ok);
 
     let copy = fx.goliath.target().join(format!("{}.wire", meta.id));
     assert_eq!(std::fs::read(&copy)?, std::fs::read(&meta.path)?);
@@ -1094,8 +1084,12 @@ fn a_failed_save_keeps_its_image_when_the_metadata_path_cannot_be_cleared() -> T
     for (header_tail, extension) in [(None, WIRE_EXTENSION), (Some(&tail), DBH_EXTENSION)] {
         let fx = fixture()?;
         let image = image_from_wire(&db_marked(9)?, header_tail)?;
-        let id =
-            kxprovd::backup::tables_sha256(&db_marked(9)?)?[..BACKUP_ID_HEX_DIGITS].to_string();
+        let of_its_tables =
+            hex::encode(Sha256::digest(image_from_wire(&db_marked(9)?, None)?.bytes));
+        let id = of_its_tables
+            .get(..BACKUP_ID_HEX_DIGITS)
+            .ok_or("a short hash")?
+            .to_string();
         let cannot_be_replaced_or_removed = fx.store.dir().join(format!("{id}.meta"));
         std::fs::create_dir(&cannot_be_replaced_or_removed)?;
 

@@ -906,6 +906,10 @@ fn an_id_in_the_metadata_is_held_to_the_digest_the_metadata_says_it_is_cut_from(
             &beside(&by_its_own_hash, None)?,
             "as a daemon wrote it before: the id starts the file's own hash",
         )?;
+        passes(
+            &beside(&by_its_own_hash, Some(serde_json::Value::Null))?,
+            "null records no digest of the tables, as the daemon reads it",
+        )?;
 
         rejected(
             &verify(&beside(
@@ -928,6 +932,10 @@ fn an_id_in_the_metadata_is_held_to_the_digest_the_metadata_says_it_is_cut_from(
         );
         rejected(
             &verify(&beside(&by_its_tables, None)?)?,
+            "the id it gives is not the start of its sha256, which that id is cut from",
+        );
+        rejected(
+            &verify(&beside(&by_its_tables, Some(serde_json::Value::Null))?)?,
             "the id it gives is not the start of its sha256, which that id is cut from",
         );
     }

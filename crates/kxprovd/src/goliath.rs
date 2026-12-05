@@ -93,16 +93,15 @@ fn copy_one(
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let data = std::fs::read(src)?;
     crate::atomic_write::write_committed(&target.join(name), &data)?;
-    let mut meta = serde_json::json!({
-        "backup_id": id,
-        "sha256": sha256,
-        "profile": "sim",
-    });
-    if let (Some(tables_sha256), Some(fields)) = (tables_sha256, meta.as_object_mut()) {
-        fields.insert("tables_sha256".to_string(), tables_sha256.into());
+    let mut meta = serde_json::Map::new();
+    meta.insert("backup_id".to_string(), id.into());
+    meta.insert("sha256".to_string(), sha256.into());
+    meta.insert("profile".to_string(), "sim".into());
+    if let Some(tables_sha256) = tables_sha256 {
+        meta.insert("tables_sha256".to_string(), tables_sha256.into());
     }
     crate::atomic_write::write_committed(
         &target.join(format!("{id}.meta.json")),
-        meta.to_string().as_bytes(),
+        serde_json::Value::Object(meta).to_string().as_bytes(),
     )
 }

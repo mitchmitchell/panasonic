@@ -687,14 +687,15 @@ fn stated_id_is(meta: &serde_json::Value, named: &str) -> Result<(), MetaMismatc
 /// Which digest the metadata says the backup's id is cut from. Metadata that records
 /// `tables_sha256` says the digest of the tables, and what it records has to be that
 /// digest. Metadata that records none was written before ids were cut from the tables,
-/// and says the whole-file hash.
+/// and says the whole-file hash. `null` records none, as the daemon reads it.
 fn stated_cut_from(
     meta: &serde_json::Value,
     verified: &Verified,
 ) -> Result<IdCutFrom, MetaMismatch> {
     let unreadable = |why: String| MetaMismatch::Unreadable(why);
-    let Some(stated) = meta.get("tables_sha256") else {
-        return Ok(IdCutFrom::File);
+    let stated = match meta.get("tables_sha256") {
+        None | Some(serde_json::Value::Null) => return Ok(IdCutFrom::File),
+        Some(stated) => stated,
     };
     let stated = stated
         .as_str()
