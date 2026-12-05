@@ -20,6 +20,10 @@ type TestResult = Result<(), TestError>;
 const FILE_LEN: usize = 60_692;
 const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/generated_dbh.rs");
 
+/// Whether a build is older than its source. A build made at the same moment its
+/// source was changed counts as new. That is by choice: on a file system that keeps
+/// times to the second, a build that follows a change at once has the same time, and
+/// it must not be refused.
 fn built_before_its_source_was_last_changed(
     built: &Path,
     source: &Path,
@@ -110,9 +114,15 @@ fn a_build_is_old_only_when_its_source_was_changed_after_it() -> TestResult {
     let a_minute = Duration::from_secs(60);
     changed_at(&built, when_built)?;
 
-    changed_at(&source, when_built + a_minute)?;
+    let later = when_built
+        .checked_add(a_minute)
+        .ok_or("no time a minute later")?;
+    let earlier = when_built
+        .checked_sub(a_minute)
+        .ok_or("no time a minute earlier")?;
+    changed_at(&source, later)?;
     assert!(built_before_its_source_was_last_changed(&built, &source)?);
-    changed_at(&source, when_built - a_minute)?;
+    changed_at(&source, earlier)?;
     assert!(!built_before_its_source_was_last_changed(&built, &source)?);
     changed_at(&source, when_built)?;
     assert!(
