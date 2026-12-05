@@ -78,7 +78,12 @@ async fn b3_backup_now_requires_write_scope_not_read() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut c = ApiClient::connect(&sock).await.unwrap();
     let err = c
-        .call_auth(RequestBody::BackupNow, Some(bearer_auth(READER_SECRET)))
+        .call_auth(
+            RequestBody::BackupNow {
+                params: Default::default(),
+            },
+            Some(bearer_auth(READER_SECRET)),
+        )
         .await
         .expect_err("read scope");
     assert!(

@@ -116,7 +116,9 @@ async fn sim_profile_skips_approval() {
     };
     let ResponseResult::BackupNow(_) = gw
         .call_auth(
-            RequestBody::BackupNow,
+            RequestBody::BackupNow {
+                params: Default::default(),
+            },
             Some(common::bearer_auth(common::WRITER_SECRET)),
         )
         .await

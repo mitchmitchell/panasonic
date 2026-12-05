@@ -95,7 +95,9 @@ async fn testing_to_production_mismatch_blocks_writes() {
     let mut gw = ApiClient::connect(&sock).await.unwrap();
     let ResponseResult::BackupNow(first) = gw
         .call_auth(
-            RequestBody::BackupNow,
+            RequestBody::BackupNow {
+                params: Default::default(),
+            },
             Some(common::bearer_auth(common::WRITER_SECRET)),
         )
         .await

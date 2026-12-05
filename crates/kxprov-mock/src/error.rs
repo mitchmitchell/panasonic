@@ -33,6 +33,11 @@ pub enum BackendError {
     JobNotFound,
     #[error("invalid request: {0}")]
     BadRequest(&'static str),
+    #[error(
+        "the note is not a label, and no backup was taken: \
+         a note is at most 30 bytes of printable ASCII"
+    )]
+    BadNote,
     #[error("phone system port unavailable")]
     PbxTransport,
     #[error("phone system did not complete the exchange")]

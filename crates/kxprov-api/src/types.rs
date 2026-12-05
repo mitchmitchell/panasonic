@@ -181,6 +181,13 @@ pub struct BackupInfo {
     /// older replies, where every backup had a header.
     #[serde(default = "backup_has_header")]
     pub has_header: bool,
+    /// The label in the header of the stored file, with the spaces that pad it taken
+    /// off. It is read from the file, so it is the label the file holds and not the
+    /// note of whichever request is being answered. Absent for a backup whose header
+    /// the daemon did not generate, whatever that header starts with, and in replies
+    /// from a daemon that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// The line the backup's tables were read from. A backup stands for a write only on
     /// that line. Absent in replies from a daemon that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,6 +220,32 @@ pub struct ListBackupsResult {
 pub struct BackupNowResult {
     pub backup: BackupInfo,
 }
+
+/// What a caller may say of the backup it asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupNowParams {
+    /// A note for the backup: at most 30 bytes of printable ASCII. It is written into the
+    /// file's header as its label. It is not for secrets: it is stored in the clear, in
+    /// the file and in the off-site copy.
+    ///
+    /// A note that is absent, empty or all spaces is no note, and the backup gets the
+    /// default label. A note that is not a label is refused, and no backup is taken.
+    /// A note never changes a backup's id. If the same tables are already stored, the
+    /// stored file stands with the label it has: [`BackupInfo::label`] in the reply says
+    /// which label that is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl BackupNowParams {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The error code of a `backup_now` refused because its note is not a label. No backup
+/// was taken, and none was queued.
+pub const BAD_NOTE: &str = "bad_note";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyPlanParams {
@@ -247,7 +280,12 @@ pub enum RequestBody {
     SetMode {
         params: SetModeParams,
     },
-    BackupNow,
+    /// Takes a backup. A request with no `params` asks for one with no note, as every
+    /// request did before there were any.
+    BackupNow {
+        #[serde(default, skip_serializing_if = "BackupNowParams::is_default")]
+        params: BackupNowParams,
+    },
     ListBackups,
     ApplyPlan {
         params: ApplyPlanParams,
@@ -293,7 +331,7 @@ impl RequestBody {
             RequestBody::PlanChange { .. }
             | RequestBody::SubmitApproval { .. }
             | RequestBody::SetMode { .. }
-            | RequestBody::BackupNow
+            | RequestBody::BackupNow { .. }
             | RequestBody::ApplyPlan { .. }
             | RequestBody::Unlock { .. } => true,
             #[cfg(feature = "sim-fault-triggers")]

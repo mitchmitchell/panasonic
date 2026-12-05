@@ -141,7 +141,12 @@ async fn sim_apply_without_approval() {
     };
 
     let ResponseResult::BackupNow(_) = gw
-        .call_auth(RequestBody::BackupNow, Some(bearer_auth(WRITER_SECRET)))
+        .call_auth(
+            RequestBody::BackupNow {
+                params: Default::default(),
+            },
+            Some(bearer_auth(WRITER_SECRET)),
+        )
         .await
         .unwrap()
     else {
@@ -229,7 +234,12 @@ async fn prod_apply_single_use_approval() {
     };
 
     let ResponseResult::BackupNow(_) = gw
-        .call_auth(RequestBody::BackupNow, Some(bearer_auth(WRITER_SECRET)))
+        .call_auth(
+            RequestBody::BackupNow {
+                params: Default::default(),
+            },
+            Some(bearer_auth(WRITER_SECRET)),
+        )
         .await
         .unwrap()
     else {

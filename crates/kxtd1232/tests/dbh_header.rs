@@ -387,6 +387,85 @@ fn a_note_with_a_byte_that_is_not_printable_ascii_is_refused_and_never_stripped(
 }
 
 #[test]
+fn a_file_asked_for_with_no_note_gets_the_default_label_and_never_a_blank_one() -> TestResult {
+    let blank = Label::new("")?;
+    assert_ne!(Label::default(), blank);
+    for no_note in [None, Some(""), Some(" "), Some("   ")] {
+        assert_eq!(Label::for_note(no_note)?, Label::default(), "{no_note:?}");
+    }
+    let all_of_it_spaces = " ".repeat(LABEL_LEN);
+    assert_eq!(
+        Label::for_note(Some(&all_of_it_spaces))?,
+        Label::default(),
+        "a note of nothing but spaces is no note, however many"
+    );
+    assert_eq!(
+        Label::new(&all_of_it_spaces)?,
+        blank,
+        "a blank label can still be made, and only by asking for one"
+    );
+
+    for note in ["BEFORE THE MOVE", " A", "A ", "x", DEFAULT_LABEL] {
+        assert_eq!(Label::for_note(Some(note))?, Label::new(note)?, "{note:?}");
+    }
+    assert_ne!(Label::for_note(Some(" A"))?, Label::default());
+    Ok(())
+}
+
+#[test]
+fn a_note_that_is_not_a_label_is_refused_where_no_note_need_be_given() {
+    let one_space_too_many = " ".repeat(LABEL_LEN + 1);
+    assert_eq!(
+        Label::for_note(Some(&one_space_too_many)),
+        Err(LabelError::TooLong { bytes: 31 }),
+        "a note that is too long is not taken for no note because it is all spaces"
+    );
+    for (note, refused) in [
+        (
+            "1234567890123456789012345678901",
+            LabelError::TooLong { bytes: 31 },
+        ),
+        ("\n", LabelError::NotPrintable { at: 0 }),
+        ("  \t", LabelError::NotPrintable { at: 2 }),
+        ("CAF\u{c9}", LabelError::NotPrintable { at: 3 }),
+    ] {
+        assert_eq!(Label::for_note(Some(note)), Err(refused), "{note:?}");
+    }
+}
+
+#[test]
+fn the_text_of_a_label_is_its_note_without_the_padding() -> TestResult {
+    assert_eq!(Label::new("BEFORE THE MOVE")?.text(), "BEFORE THE MOVE");
+    assert_eq!(Label::default().text(), DEFAULT_LABEL);
+    assert_eq!(Label::new("")?.text(), "");
+    assert_eq!(
+        Label::new("A   ")?.text(),
+        "A",
+        "spaces at the end of a note are the padding"
+    );
+    assert_eq!(
+        Label::new("  A B")?.text(),
+        "  A B",
+        "spaces at the start and inside are kept"
+    );
+    let fills_it = "123456789012345678901234567890";
+    assert_eq!(Label::new(fills_it)?.text(), fills_it);
+
+    let printable: Vec<u8> = (0x20..=0x7E).collect();
+    for chunk in printable.chunks(LABEL_LEN) {
+        let note = std::str::from_utf8(chunk)?;
+        let label = Label::new(note)?;
+        assert_eq!(label.text(), note.trim_end_matches(' '), "{note:?}");
+        assert_eq!(
+            Label::new(&label.text())?,
+            label,
+            "the text of a label makes the label again"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn the_default_label_is_a_label_by_the_same_rules_and_names_no_unit() -> TestResult {
     assert_eq!(DEFAULT_LABEL, "KX-PROVISION BACKUP");
     assert_eq!(Label::default(), Label::new(DEFAULT_LABEL)?);

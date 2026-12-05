@@ -45,7 +45,9 @@ fn manifest_of_the_simulator() -> Result<Vec<String>, TestError> {
 async fn backup_now(client: &mut ApiClient) -> Result<kxprov_api::BackupInfo, TestError> {
     let reply = client
         .call_auth(
-            RequestBody::BackupNow,
+            RequestBody::BackupNow {
+                params: Default::default(),
+            },
             Some(common::bearer_auth(common::WRITER_SECRET)),
         )
         .await?;
@@ -63,7 +65,7 @@ fn saved_meta(backups: &Path, id: &str) -> Result<BackupMeta, TestError> {
 fn a_backup_of_the_serial_line(dir: &Path) -> Result<(BackupMeta, GoliathQueue), TestError> {
     let store = BackupStore::new(dir.join("serial"), kxprov_api::Profile::Test)?;
     let copies = GoliathQueue::new(dir.join("serial-copies"))?;
-    let image = image_from_wire(&synthetic_db())?;
+    let image = image_from_wire(&synthetic_db(), &kxtd1232::dbh_header::Label::default())?;
     let meta = store.save_verified(
         &image,
         &copies,

@@ -20,6 +20,7 @@ use kxprov_api::{
     RequestBody, RequestEnvelope, Response, ResponseResult, Scope, SetModeParams, SetModeResult,
     SubmitApprovalParams, SubmitApprovalResult, TokenId, UnlockParams, UnlockResult, WhoamiResult,
 };
+use kxtd1232::dbh_header::{Label, LabelError};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -250,10 +251,19 @@ async fn dispatch(
             submit_approval(state, params, approver).await
         }
         RequestBody::SetMode { params } => set_mode(state, cred, params.clone()).await,
-        RequestBody::BackupNow => {
+        RequestBody::BackupNow { params } => {
             if let Err(e) = require_backup_access(state, cred, role, &env.auth) {
                 return err_response(id, e);
             }
+            let label = match Label::for_note(params.note.as_deref()) {
+                Ok(label) => label,
+                Err(not_a_label) => {
+                    return err_response(
+                        id,
+                        api_err(kxprov_api::BAD_NOTE, &bad_note_message(&not_a_label)),
+                    )
+                }
+            };
             let mode = state
                 .mode
                 .read_stored_mode()
@@ -262,6 +272,7 @@ async fn dispatch(
                 state,
                 JobKind::BackupNow {
                     operational_mode: mode,
+                    label,
                 },
                 None,
             )
@@ -666,11 +677,11 @@ async fn status_snapshot(
 async fn list_backups(state: &ApiState) -> Result<ResponseResult, ApiErrorBody> {
     let list = state
         .backups
-        .list()
+        .list_with_labels()
         .map_err(|e| api_err("io", &e.to_string()))?;
     let backups = list
         .into_iter()
-        .map(|m| backup_info(&m, &state.backups, &state.goliath))
+        .map(|(meta, label)| backup_info(&meta, label, &state.backups, &state.goliath))
         .collect();
     Ok(ResponseResult::ListBackups(kxprov_api::ListBackupsResult {
         backups,
@@ -953,6 +964,12 @@ fn rollback_apply_approval_after_enqueue_fail(
     queue_err(queue)
 }
 
+/// What a caller is told when the note it sent with a backup is not a label. No backup
+/// is taken. The message says the rule and never repeats the note.
+fn bad_note_message(why: &LabelError) -> String {
+    format!("the note is not a label, and no backup was taken: {why}")
+}
+
 async fn run_job(
     state: &ApiState,
     kind: JobKind,
@@ -971,7 +988,7 @@ fn map_outcome(outcome: JobOutcome) -> Result<ResponseResult, ApiErrorBody> {
     match outcome {
         JobOutcome::ReadFields(r) => Ok(ResponseResult::ReadFields(r)),
         JobOutcome::PlanChange(r) => Ok(ResponseResult::PlanChange(r)),
-        JobOutcome::BackupNow(r) => Ok(ResponseResult::BackupNow(r)),
+        JobOutcome::BackupNow(r) => Ok(ResponseResult::BackupNow(*r)),
         JobOutcome::ApplyPlan { .. } => Err(api_err("internal", "apply uses job_id response")),
         JobOutcome::Restore(_) => Err(api_err("internal", "restore uses job_id response")),
         JobOutcome::Err { code, message } => Err(api_err(&code, &message)),

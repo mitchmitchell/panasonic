@@ -15,7 +15,7 @@ use kxprovd::restore::{plan_restore, report_b1, RestoreRefused, RestoreRequest, 
 use kxprovd::transition::{caller_id_wire_digest, verify_enter_production, TransitionError};
 use kxprovd::transport::device_arbiter;
 use kxprovd::write_log::{ApplyEnd, Comparison, RestorePoint, WriteEvent, WriteLog, WriteTarget};
-use kxtd1232::dbh_header::{GENERATOR_VERSION, LABEL_LEN};
+use kxtd1232::dbh_header::{Label, GENERATOR_VERSION, LABEL_LEN};
 use kxtd1232::dbh_image;
 use kxtd1232::tables::TABLES;
 use kxtd1232::wire_image;
@@ -88,7 +88,11 @@ fn stored_by_an_older_daemon(
     let scratch = tempfile::tempdir()?;
     let elsewhere = BackupStore::new(scratch.path().join("backups"), Profile::Prod)?;
     let its_own_copies = GoliathQueue::new(scratch.path().join("goliath"))?;
-    let as_saved_now = elsewhere.save_verified(&image_from_wire(wire)?, &its_own_copies, taken)?;
+    let as_saved_now = elsewhere.save_verified(
+        &image_from_wire(wire, &Label::default())?,
+        &its_own_copies,
+        taken,
+    )?;
     let (bytes, extension) = match header {
         BackupHeader::None => (
             wire_image::encode(|id| wire.get(&id).map(Vec::as_slice))?,
@@ -183,7 +187,7 @@ fn save_under(
     profile: Profile,
 ) -> Result<BackupMeta, TestError> {
     let meta = store.save_verified(
-        &image_from_wire(wire)?,
+        &image_from_wire(wire, &Label::default())?,
         &fx.goliath,
         Taken {
             profile,
@@ -219,9 +223,11 @@ fn save(
     line: BackupLine,
     mode: OperationalMode,
 ) -> Result<BackupMeta, TestError> {
-    let meta = fx
-        .store
-        .save_verified(&image_from_wire(wire)?, &fx.goliath, on(line, mode))?;
+    let meta = fx.store.save_verified(
+        &image_from_wire(wire, &Label::default())?,
+        &fx.goliath,
+        on(line, mode),
+    )?;
     placed_after_the_earlier_ones(&meta)
 }
 
@@ -522,7 +528,9 @@ fn the_switch_to_production_passes_on_a_production_backup_of_its_own_line_alone(
 #[test]
 fn metadata_written_before_the_header_was_recorded_reads_as_the_simulators() -> TestResult {
     let fx = fixture()?;
-    let mut image = image_from_wire(&synthetic_db())?.bytes().to_vec();
+    let mut image = image_from_wire(&synthetic_db(), &Label::default())?
+        .bytes()
+        .to_vec();
     image
         .get_mut(LABEL_LEN..dbh_image::HEADER_LEN)
         .ok_or("a file shorter than its header")?
@@ -750,7 +758,7 @@ fn the_digest_lookup_goes_by_the_recorded_mode_and_not_by_the_recorded_profile()
             .join(format!("production-mode-on-{not_prod:?}"));
         let store = BackupStore::new(dir, Profile::Prod)?;
         let wire = db_marked(u8::try_from(nth)? + 1)?;
-        let image = image_from_wire(&wire)?;
+        let image = image_from_wire(&wire, &Label::default())?;
         let in_production_mode = store.save_verified(
             &image,
             &fx.goliath,
@@ -780,7 +788,7 @@ fn the_digest_lookup_goes_by_the_recorded_mode_and_not_by_the_recorded_profile()
             caller_id_wire_digest(&wire)?
         );
         let in_testing_mode = store.save_verified(
-            &image_from_wire(&other_names)?,
+            &image_from_wire(&other_names, &Label::default())?,
             &fx.goliath,
             taken(OperationalMode::Testing, Profile::Prod),
         )?;
@@ -800,7 +808,7 @@ fn the_digest_lookup_goes_by_the_recorded_mode_and_not_by_the_recorded_profile()
     let only_testing_mode =
         BackupStore::new(fx.tmp.path().join("testing-mode-on-prod"), Profile::Prod)?;
     only_testing_mode.save_verified(
-        &image_from_wire(&synthetic_db())?,
+        &image_from_wire(&synthetic_db(), &Label::default())?,
         &fx.goliath,
         taken(OperationalMode::Testing, Profile::Prod),
     )?;
@@ -944,7 +952,7 @@ fn a_save_that_moves_a_backup_to_a_generated_dbh_copies_the_generated_file_off_s
     );
 
     let again = fx.store.save_verified(
-        &image_from_wire(&db_marked(7)?)?,
+        &image_from_wire(&db_marked(7)?, &Label::default())?,
         &fx.goliath,
         on(BackupLine::Serial, OperationalMode::Testing),
     )?;
@@ -1012,7 +1020,7 @@ fn a_short_or_missing_table_is_refused_by_name() -> TestResult {
     );
     let missing_text = format!("table {:#04x} is missing, expected {full} bytes", spec.id);
     for (wire, text) in [(&short, &short_text), (&missing, &missing_text)] {
-        match image_from_wire(wire) {
+        match image_from_wire(wire, &Label::default()) {
             Err(BackupError::Table(e)) => assert_eq!(&e.to_string(), text),
             other => return Err(format!("expected a table error, got {other:?}").into()),
         }
@@ -1024,7 +1032,7 @@ fn a_short_or_missing_table_is_refused_by_name() -> TestResult {
 fn a_failed_save_keeps_its_image_when_the_metadata_path_cannot_be_cleared() -> TestResult {
     let fx = fixture()?;
     let wire = db_marked(9)?;
-    let image = image_from_wire(&wire)?;
+    let image = image_from_wire(&wire, &Label::default())?;
     let of_its_tables = hex::encode(Sha256::digest(wire_image::encode(|id| {
         wire.get(&id).map(Vec::as_slice)
     })?));
@@ -1468,7 +1476,7 @@ fn is_the_refusal_to_place(why: &TestError) -> bool {
 #[test]
 fn a_latest_save_is_not_placed_before_an_earlier_save_of_the_same_backup() -> TestResult {
     let fx = fixture()?;
-    let image = image_from_wire(&db_marked(1)?)?;
+    let image = image_from_wire(&db_marked(1)?, &Label::default())?;
     let at_the_clocks_time = |line, profile| {
         fx.store.save_verified(
             &image,
@@ -1500,7 +1508,7 @@ fn a_latest_save_is_not_placed_before_an_earlier_save_of_the_same_backup() -> Te
     let wire = db_marked(2)?;
     let placed_first = save_under(&fx.store, &fx, &wire, BackupLine::Serial, Profile::Prod)?;
     let again = fx.store.save_verified(
-        &image_from_wire(&wire)?,
+        &image_from_wire(&wire, &Label::default())?,
         &fx.goliath,
         Taken {
             profile: Profile::Test,
@@ -1547,7 +1555,7 @@ fn save_on(
     line: BackupLine,
     profile: Profile,
 ) -> Result<BackupMeta, TestError> {
-    let image = image_from_wire(wire)?;
+    let image = image_from_wire(wire, &Label::default())?;
     Ok(fx.store.save_verified(
         &image,
         &fx.goliath,
@@ -1647,7 +1655,7 @@ fn a_backup_that_moved_to_a_generated_dbh_is_still_the_b0_its_applies_recorded()
         let apply_id = a_logged_apply_that_recorded(&log, recorded.clone())?;
 
         let moved = fx.store.save_verified(
-            &image_from_wire(&wire)?,
+            &image_from_wire(&wire, &Label::default())?,
             &fx.goliath,
             on(BackupLine::Serial, OperationalMode::Testing),
         )?;

@@ -115,9 +115,41 @@ impl Label {
         }
     }
 
+    /// The label of a file asked for with `note`, where no note need be given.
+    ///
+    /// A note that is absent, empty or all spaces is no note, and the label is
+    /// [`DEFAULT_LABEL`]: a file does not get a blank label because a field was sent
+    /// empty. Any other note makes the label [`Label::new`] makes of it, and
+    /// [`Label::new`] is still the way to a blank label.
+    ///
+    /// # Errors
+    ///
+    /// As [`Label::new`]. A note that is too long is refused for its length even
+    /// where it is all spaces.
+    pub fn for_note(note: Option<&str>) -> Result<Self, LabelError> {
+        let given = Self::new(note.unwrap_or_default())?;
+        Ok(if given.is_blank() {
+            Self::default()
+        } else {
+            given
+        })
+    }
+
     /// The label as the header holds it.
     pub const fn as_bytes(&self) -> &[u8; LABEL_LEN] {
         &self.0
+    }
+
+    /// The label as text, without the spaces that pad it. Spaces at the end of the
+    /// note it was made from cannot be told from the padding and are gone with it.
+    /// Spaces at the start are kept.
+    pub fn text(&self) -> String {
+        let padded: String = self.0.iter().copied().map(char::from).collect();
+        padded.trim_end_matches(char::from(PADDING)).to_owned()
+    }
+
+    fn is_blank(&self) -> bool {
+        self.0.iter().all(|byte| *byte == PADDING)
     }
 }
 
