@@ -1,8 +1,13 @@
-//! Clean-room guard (design v2.4 §15, decision 74). The DBH header block 0x1E-0xFF is
-//! copied vendor content. It must never be embedded in code or fixtures: a DBH writer reads
-//! it at runtime from the unit's pre-write backup and refuses to write without one.
+//! Clean-room guard (decision 74). Nothing that a unit, a capture or a file of the
+//! vendor's tool holds is embedded in this repo: no table contents, no backup and no
+//! `.DBH` file.
 //!
-//! The real bytes can't appear here either, so this test fails on any embedded opaque
+//! The `.DBH` header is no longer such a block. On 2026-11-29 Mitch allowed the format
+//! stamp and the table layout in the repo, in place of his rule of Oct 22 (design v2.4
+//! §15) that kept header bytes 0x1E-0xFF out of code and fixtures. `kxtd1232::dbh_header`
+//! builds the whole header from those two and a label (issue 155), and pastes no block.
+//!
+//! The real bytes of anything can't appear here, so this test fails on any embedded opaque
 //! block: binary files, DBH images, a run of 64 or more byte literals with varying values,
 //! or a hex string of 128 or more digits. A synthetic placeholder should be a short pattern
 //! or a generated value, not a pasted block.

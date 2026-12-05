@@ -16,6 +16,7 @@
 pub mod attempts;
 pub mod changes;
 pub mod client;
+pub mod dbh_header;
 pub mod dbh_image;
 pub mod echo;
 pub mod error;
