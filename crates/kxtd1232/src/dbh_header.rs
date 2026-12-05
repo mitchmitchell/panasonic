@@ -23,7 +23,7 @@
 //! nothing here reads a header.
 
 use crate::dbh_image::{append_table, bytes_in_file, file_len, file_order, HEADER_LEN};
-use crate::tables::{TableSpec, CID_NAMES, CID_NUMBERS};
+use crate::tables::{TableSpec, CID_NAMES, CID_NUMBERS, TABLES};
 use crate::wire_image::TableImageError;
 use std::fmt;
 
@@ -43,10 +43,12 @@ const FIRST_PRINTABLE: u8 = b' ';
 const LAST_PRINTABLE: u8 = b'~';
 const FORMAT_STAMP: &[u8; 5] = b"3.11K";
 
-/// The tables whose directory entries give twice the bytes they take in the file. Every
-/// file of the vendor's tool that Reverse Engineer checked has them so (issue 155). Why
-/// is not known.
-const TWICE_IN_THE_DIRECTORY: [u8; 2] = [CID_NUMBERS, CID_NAMES];
+/// Whether a table's directory entry gives twice the bytes the table takes in the
+/// file. Every file of the vendor's tool that Reverse Engineer checked has the two
+/// caller-ID tables so (issue 155). Why is not known.
+const fn is_twice_in_the_directory(table: u8) -> bool {
+    matches!(table, CID_NUMBERS | CID_NAMES)
+}
 
 /// Why a note cannot be the label of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,13 +130,23 @@ fn padded(note: &[u8]) -> [u8; LABEL_LEN] {
     label
 }
 
-fn length_in_directory(spec: &TableSpec) -> usize {
-    if TWICE_IN_THE_DIRECTORY.contains(&spec.id) {
+const fn length_in_directory(spec: &TableSpec) -> usize {
+    if is_twice_in_the_directory(spec.id) {
         2 * bytes_in_file(spec)
     } else {
         bytes_in_file(spec)
     }
 }
+
+/// A directory entry has two bytes for a length. The build stops here if the length of
+/// any table would not fit them, so [`directory_entry`] never drops a byte of one.
+const _: () = {
+    let mut next = 0;
+    while next < TABLES.len() {
+        assert!(length_in_directory(&TABLES[next]) <= u16::MAX as usize);
+        next += 1;
+    }
+};
 
 fn directory_entry(spec: &TableSpec) -> [u8; 3] {
     let [low, high, ..] = length_in_directory(spec).to_le_bytes();
@@ -147,6 +159,10 @@ fn directory_entry(spec: &TableSpec) -> [u8; 3] {
 /// the directory entry of every table in file order, and the header is the first
 /// [`HEADER_LEN`] bytes of that. So it ends inside the entry of the first table after
 /// the directory tables, and that is what its last two bytes are.
+///
+/// The entries of the tables are more than enough to reach the end of the header. If
+/// they ever were not, the bytes after them would be zeros. The tests here and in
+/// `tests/dbh_header.rs` hold that this does not happen.
 pub fn header(label: &Label) -> [u8; HEADER_LEN] {
     let bytes = label
         .as_bytes()
@@ -174,7 +190,7 @@ pub fn header(label: &Label) -> [u8; HEADER_LEN] {
 /// return at its full wire length. No file is made in that case.
 pub fn file<'a>(
     label: &Label,
-    table: impl Fn(u8) -> Option<&'a [u8]>,
+    mut table: impl FnMut(u8) -> Option<&'a [u8]>,
 ) -> Result<Vec<u8>, TableImageError> {
     let mut file = Vec::with_capacity(file_len());
     file.extend_from_slice(&header(label));
@@ -182,4 +198,24 @@ pub fn file<'a>(
         append_table(&mut file, spec, table(spec.id))?;
     }
     Ok(file)
+}
+
+/// Tests of what only this module can see. They do not use `kxtd1232_sim`: it is a
+/// dev-dependency that links this crate as it is built without its tests, so its types
+/// are not the types here. Only `tests/` and `examples/` use it.
+#[cfg(test)]
+mod tests {
+    use super::{directory_entry, FORMAT_STAMP, LABEL_LEN};
+    use crate::dbh_image::{file_order, HEADER_LEN};
+
+    #[test]
+    fn the_entries_of_the_tables_reach_the_end_of_the_header() {
+        let before_the_directory = LABEL_LEN + 2 + FORMAT_STAMP.len() + 1;
+        let entries: usize = file_order().map(|spec| directory_entry(spec).len()).sum();
+        assert!(
+            before_the_directory + entries >= HEADER_LEN,
+            "the header would end in zeros: {before_the_directory} bytes and {entries} bytes \
+             of entries do not fill {HEADER_LEN}"
+        );
+    }
 }

@@ -60,13 +60,13 @@ pub fn file_order() -> impl Iterator<Item = &'static TableSpec> {
         .chain(TABLES.iter().filter(after_directory))
 }
 
-fn has_second_half(spec: &TableSpec) -> bool {
+const fn has_second_half(spec: &TableSpec) -> bool {
     spec.id >= HALF_TABLE_THRESHOLD
 }
 
 /// The bytes a table takes in a `.DBH` file: its wire bytes, and as many again for a
 /// table that has a second half.
-pub(crate) fn bytes_in_file(spec: &TableSpec) -> usize {
+pub(crate) const fn bytes_in_file(spec: &TableSpec) -> usize {
     if has_second_half(spec) {
         2 * spec.wire_bytes()
     } else {

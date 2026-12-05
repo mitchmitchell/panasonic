@@ -92,7 +92,7 @@ fn tables_that_tell_themselves_apart() -> BTreeMap<u8, Vec<u8>> {
         .iter()
         .map(|spec| {
             let bytes = (0..spec.wire_bytes())
-                .map(|i| spec.id.wrapping_mul(31).wrapping_add(i as u8))
+                .map(|i| spec.id.wrapping_mul(31).wrapping_add((i % 256) as u8))
                 .collect();
             (spec.id, bytes)
         })
