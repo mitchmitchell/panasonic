@@ -779,6 +779,32 @@ struct StoredImage {
     bytes: u64,
     sha256: String,
     generator: Option<u32>,
+    /// The label it holds ([`label_in`]). The metadata does not record it.
+    label: Option<String>,
+}
+
+/// A backup that counts and is already stored under the id a save is about to use:
+/// its record, and the label its image holds, read from the image as it was read and
+/// checked to count the backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredBackup {
+    meta: BackupMeta,
+    label: Option<String>,
+}
+
+/// A backup as a save left it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    /// The record the save wrote.
+    pub meta: BackupMeta,
+    /// The label in the header of the stored file ([`label_in`]).
+    ///
+    /// Where the save wrote the file, it is the label of the image the save was given.
+    /// Where a generated file was already stored and stood, it is that file's label,
+    /// read from the file as the save read and checked it, and the label of the image
+    /// the save was given is not it. The save has the bytes in hand either way, so no
+    /// file is read again for this.
+    pub label: Option<String>,
 }
 
 /// The backup a save is writing: its id, and where its image and its metadata go.
@@ -949,10 +975,13 @@ impl BackupStore {
         saving: &Saving<'_>,
         tables_sha256: &str,
         read: &ReadAFile<'_>,
-    ) -> Result<Option<BackupMeta>, BackupError> {
+    ) -> Result<Option<StoredBackup>, BackupError> {
         match self.looked_at(saving.meta_path, read) {
             Ok((stored, its_image)) => match tables_sha256_in(&its_image, stored.header) {
-                Ok(its_tables) if its_tables == tables_sha256 => Ok(Some(stored)),
+                Ok(its_tables) if its_tables == tables_sha256 => Ok(Some(StoredBackup {
+                    label: label_in(&its_image, stored.header),
+                    meta: stored,
+                })),
                 Ok(_) => Err(BackupError::IdInUse {
                     id: saving.id.to_string(),
                 }),
@@ -990,7 +1019,9 @@ impl BackupStore {
     /// As [`BackupStore::list`], each backup with the label its image holds
     /// ([`label_in`]). The label is read from the image as it was read and checked to
     /// count the backup. No record of a label is kept beside the file, so what is given
-    /// here is what the file holds.
+    /// here is what the file holds. A backup whose files cannot be read does not count
+    /// and is not listed, and why is said in the log: no backup is listed without the
+    /// label its file has.
     pub fn list_with_labels(&self) -> Result<Vec<(BackupMeta, Option<String>)>, std::io::Error> {
         Ok(self
             .counted()?
@@ -1000,21 +1031,6 @@ impl BackupStore {
                 (meta, label)
             })
             .collect())
-    }
-
-    /// The label that the image of the backup `id` holds ([`label_in`]), read from the
-    /// image as it is stored now and checked as it is to count the backup. `None`
-    /// where no backup `id` counts here.
-    ///
-    /// A save does not write over a generated image that is already stored, so this,
-    /// asked after a save, gives the label the stored file has. That is the label of
-    /// the save's own image only where the save wrote the file.
-    pub fn label_of(&self, id: &str) -> Option<String> {
-        if !kxprov_api::is_backup_id(id) {
-            return None;
-        }
-        let (meta, image) = self.counted_at(&self.meta_path(id))?;
-        label_in(&image, meta.header)
     }
 
     /// Where this store keeps the image of the backup `id` whose header is `header`. It
@@ -1485,13 +1501,16 @@ impl BackupStore {
     /// As [`BackupStore::save_verified`], and the backups named in `in_use` are not pruned
     /// to make room, whatever their age. They are kept in addition to the newest
     /// [`DEFAULT_BACKUP_KEEP`], so that a restore that goes by a recorded id finds it.
+    ///
+    /// It gives the record with the label the stored file holds ([`Saved`]), which is
+    /// what a caller that asked for the backup is told.
     pub fn save_verified_keeping(
         &self,
         image: &BackupImage,
         goliath: &GoliathQueue,
         taken: Taken,
         in_use: &[String],
-    ) -> Result<BackupMeta, BackupError> {
+    ) -> Result<Saved, BackupError> {
         self.save_with_keeping(image, goliath, taken, &Files::committed(), in_use)
     }
 
@@ -1503,6 +1522,7 @@ impl BackupStore {
         files: &Files<'_>,
     ) -> Result<BackupMeta, BackupError> {
         self.save_with_keeping(image, goliath, taken, files, &[])
+            .map(|saved| saved.meta)
     }
 
     fn save_with_keeping(
@@ -1512,7 +1532,7 @@ impl BackupStore {
         taken: Taken,
         files: &Files<'_>,
         in_use: &[String],
-    ) -> Result<BackupMeta, BackupError> {
+    ) -> Result<Saved, BackupError> {
         if image.tables.is_empty() {
             return Err(BackupError::NoTablesListed);
         }
@@ -1539,7 +1559,7 @@ impl BackupStore {
         };
         let stands = stored
             .as_ref()
-            .filter(|stored| !stored.header.is_from_before_headers_were_generated());
+            .filter(|stored| !stored.meta.header.is_from_before_headers_were_generated());
         if stands.is_none() && before != OnDisk::ThisImage {
             if let Err(e) = (files.write)(&path, &image.bytes) {
                 match (&stored, before) {
@@ -1554,18 +1574,20 @@ impl BackupStore {
         }
         let its_image = match stands {
             Some(stored) => StoredImage {
-                bytes: stored.bytes,
-                sha256: stored.sha256.clone(),
-                generator: stored.generator,
+                bytes: stored.meta.bytes,
+                sha256: stored.meta.sha256.clone(),
+                generator: stored.meta.generator,
+                label: stored.label.clone(),
             },
             None => StoredImage {
                 bytes: image.bytes.len() as u64,
                 sha256: hash,
                 generator: Some(GENERATOR_VERSION),
+                label: label_in(&image.bytes, BackupImage::HEADER),
             },
         };
         let saves = match &stored {
-            Some(stored) => self.saves_after(stored, this),
+            Some(stored) => self.saves_after(&stored.meta, this),
             None => vec![this],
         };
         let meta = BackupMeta {
@@ -1595,7 +1617,10 @@ impl BackupStore {
         }
         goliath.enqueue_copy(&meta, &path);
         self.prune_to_keep(DEFAULT_BACKUP_KEEP, in_use)?;
-        Ok(meta)
+        Ok(Saved {
+            meta,
+            label: its_image.label,
+        })
     }
 
     fn prune_to_keep(&self, keep: usize, in_use: &[String]) -> Result<(), BackupError> {
@@ -1631,8 +1656,9 @@ mod save_tests {
     use super::{
         id_of, image_from_wire, label_in, tables_sha256, tables_sha256_in, BackupError,
         BackupHeader, BackupImage, BackupLine, BackupMeta, BackupStore, Files, FoundOnDisk,
-        ImageNotGiven, NoBackupAt, NotCounted, OnDisk, ReadRefused, Save, Saving, TableDigest,
-        Taken, UnreadBackup, DBH_EXTENSION, ID_HEX_DIGITS, WIRE_EXTENSION,
+        ImageNotGiven, NoBackupAt, NotCounted, OnDisk, ReadRefused, Save, Saved, Saving,
+        StoredBackup, TableDigest, Taken, UnreadBackup, DBH_EXTENSION, ID_HEX_DIGITS,
+        WIRE_EXTENSION,
     };
     use crate::atomic_write::Removal;
     use crate::config::TransportKind;
@@ -5686,8 +5712,11 @@ mod save_tests {
         };
         assert_eq!(
             fx.store.stored_under(&saving, &of_these_tables, read)?,
-            Some(stored.clone()),
-            "a backup of the same tables is the same backup"
+            Some(StoredBackup {
+                meta: stored.clone(),
+                label: Some(DEFAULT_LABEL.to_owned()),
+            }),
+            "a backup of the same tables is the same backup, found with the label its file has"
         );
         let in_use = fx.store.stored_under(&saving, &of_other_tables, read);
         assert!(
@@ -6595,6 +6624,27 @@ mod save_tests {
         Ok(())
     }
 
+    /// Saves `image` as the backup job does, which is told the label the stored file
+    /// holds.
+    fn saved_telling(
+        fx: &Fixture,
+        image: &BackupImage,
+        taken: Taken,
+    ) -> Result<Saved, BackupError> {
+        fx.store
+            .save_verified_keeping(image, &fx.goliath, taken, &[])
+    }
+
+    /// The backups the store lists, by id, each with the label the list gives it.
+    fn labels_listed(fx: &Fixture) -> Result<Vec<(String, Option<String>)>, TestError> {
+        Ok(fx
+            .store
+            .list_with_labels()?
+            .into_iter()
+            .map(|(meta, label)| (meta.id, label))
+            .collect())
+    }
+
     #[test]
     fn a_note_changes_the_file_and_never_the_id() -> TestResult {
         let plain = image()?;
@@ -6603,59 +6653,78 @@ mod save_tests {
         assert_eq!(noted.tables, plain.tables);
 
         let (one, other) = (fixture()?, fixture()?);
-        let with_no_note = save_for_production(&one, &plain)?;
-        let with_a_note = save_for_production(&other, &noted)?;
-        assert_eq!(with_a_note.id, with_no_note.id);
-        assert_eq!(with_a_note.id, id_of(&tables_sha256(&synthetic_db())?));
-        assert_eq!(with_a_note.tables_sha256, with_no_note.tables_sha256);
-        assert_eq!(with_a_note.caller_id_digest, with_no_note.caller_id_digest);
+        let in_production = taken(OperationalMode::Production);
+        let with_no_note = saved_telling(&one, &plain, in_production)?;
+        let with_a_note = saved_telling(&other, &noted, in_production)?;
+        assert_eq!(with_a_note.meta.id, with_no_note.meta.id);
+        assert_eq!(with_a_note.meta.id, id_of(&tables_sha256(&synthetic_db())?));
+        assert_eq!(
+            with_a_note.meta.tables_sha256,
+            with_no_note.meta.tables_sha256
+        );
+        assert_eq!(
+            with_a_note.meta.caller_id_digest,
+            with_no_note.meta.caller_id_digest
+        );
         assert_ne!(
-            with_a_note.sha256, with_no_note.sha256,
+            with_a_note.meta.sha256, with_no_note.meta.sha256,
             "the hash of the file is of its label too"
         );
-        assert_eq!(std::fs::read(&with_a_note.path)?, noted.bytes);
+        assert_eq!(std::fs::read(&with_a_note.meta.path)?, noted.bytes);
+        assert_eq!(with_a_note.label, told("BEFORE THE MOVE"));
+        assert_eq!(with_no_note.label, told(DEFAULT_LABEL));
         assert_eq!(
-            other.store.label_of(&with_a_note.id),
-            told("BEFORE THE MOVE")
+            labels_listed(&other)?,
+            vec![(with_a_note.meta.id, told("BEFORE THE MOVE"))]
         );
-        assert_eq!(one.store.label_of(&with_no_note.id), told(DEFAULT_LABEL));
+        assert_eq!(
+            labels_listed(&one)?,
+            vec![(with_no_note.meta.id, told(DEFAULT_LABEL))]
+        );
         Ok(())
     }
 
     #[test]
-    fn a_save_under_another_note_leaves_the_stored_file_and_the_label_it_has() -> TestResult {
+    fn a_save_under_another_note_leaves_the_stored_file_and_tells_the_label_it_has() -> TestResult {
         let fx = fixture()?;
-        let first = save_for_production(&fx, &image_under("FIRST")?)?;
-        let as_stored = std::fs::read(&first.path)?;
-        let inode = std::fs::metadata(&first.path)?.ino();
+        let first = saved_telling(
+            &fx,
+            &image_under("FIRST")?,
+            taken(OperationalMode::Production),
+        )?;
+        assert_eq!(first.label, told("FIRST"));
+        let as_stored = std::fs::read(&first.meta.path)?;
+        let inode = std::fs::metadata(&first.meta.path)?.ino();
 
         for later_note in ["SECOND", "", DEFAULT_LABEL, "FIRST"] {
-            let again = save(&fx, &image_under(later_note)?)?;
-            assert_eq!(again.id, first.id, "{later_note:?}");
+            let again = saved_telling(
+                &fx,
+                &image_under(later_note)?,
+                taken(OperationalMode::Testing),
+            )?;
+            assert_eq!(again.meta.id, first.meta.id, "{later_note:?}");
             assert_eq!(
-                (again.sha256.as_str(), again.bytes),
-                (first.sha256.as_str(), first.bytes),
+                (again.meta.sha256.as_str(), again.meta.bytes),
+                (first.meta.sha256.as_str(), first.meta.bytes),
                 "{later_note:?}: the record goes on describing the stored file"
             );
-            assert_eq!(std::fs::read(&again.path)?, as_stored, "{later_note:?}");
             assert_eq!(
-                std::fs::metadata(&again.path)?.ino(),
+                std::fs::read(&again.meta.path)?,
+                as_stored,
+                "{later_note:?}"
+            );
+            assert_eq!(
+                std::fs::metadata(&again.meta.path)?.ino(),
                 inode,
                 "{later_note:?}"
             );
             assert_eq!(
-                fx.store.label_of(&again.id),
+                again.label,
                 told("FIRST"),
-                "{later_note:?}: the label told is the stored file's, and not the later note"
+                "{later_note:?}: the save tells the stored file's label, and not the later note"
             );
         }
-        let listed: Vec<(String, Option<String>)> = fx
-            .store
-            .list_with_labels()?
-            .into_iter()
-            .map(|(meta, label)| (meta.id, label))
-            .collect();
-        assert_eq!(listed, vec![(first.id, told("FIRST"))]);
+        assert_eq!(labels_listed(&fx)?, vec![(first.meta.id, told("FIRST"))]);
         Ok(())
     }
 
@@ -6666,84 +6735,86 @@ mod save_tests {
             let kept = kept(older)?;
             let before = stored_for_production(&fx, &kept)?;
             assert_eq!(
-                fx.store.label_of(&before.id),
-                None,
-                "{older:?}: no label is told of a file of an older kind"
-            );
-            assert_eq!(
                 fx.store.list_with_labels()?,
                 vec![(before.clone(), None)],
-                "{older:?}"
+                "{older:?}: no label is told of a file of an older kind"
             );
 
-            let moved = save_as(
+            let moved = saved_telling(
                 &fx,
                 &image_under("AFTER THE UPGRADE")?,
-                line_of(&kept),
-                OperationalMode::Production,
-                Profile::Prod,
+                Taken {
+                    line: line_of(&kept),
+                    operational_mode: OperationalMode::Production,
+                    profile: Profile::Prod,
+                },
             )?;
-            assert_eq!(moved.id, before.id, "{older:?}");
-            assert_eq!(moved.header, BackupHeader::Generated, "{older:?}");
+            assert_eq!(moved.meta.id, before.id, "{older:?}");
+            assert_eq!(moved.meta.header, BackupHeader::Generated, "{older:?}");
             assert_eq!(
-                fx.store.label_of(&moved.id),
+                moved.label,
                 told("AFTER THE UPGRADE"),
                 "{older:?}: the save that wrote the generated file gave it its label"
+            );
+            assert_eq!(
+                labels_listed(&fx)?,
+                vec![(moved.meta.id, told("AFTER THE UPGRADE"))],
+                "{older:?}"
             );
         }
         Ok(())
     }
 
     #[test]
-    fn no_label_is_told_of_a_backup_that_does_not_count() -> TestResult {
+    fn a_save_tells_the_label_of_the_file_it_leaves_whatever_was_at_its_place() -> TestResult {
+        let in_production = taken(OperationalMode::Production);
         let fx = fixture()?;
-        let saved = save_for_production(&fx, &image_under("KEPT")?)?;
-        assert_eq!(fx.store.label_of(&saved.id), told("KEPT"));
+        let cut_short = image_under("CUT SHORT")?;
+        let first = saved_telling(&fx, &cut_short, in_production)?;
+        let path = first.meta.path.clone();
+        let meta_path = meta_path_of(&fx, &first.meta);
 
-        let no_such_backup = "0123456789abcdef";
-        assert_ne!(no_such_backup, saved.id);
-        for not_stored_here in [
-            no_such_backup.to_owned(),
-            String::new(),
-            "..".to_owned(),
-            format!("../{}", saved.id),
-            format!("{}.dbh", saved.id),
-            saved.id.to_uppercase(),
-            saved.id.chars().take(ID_HEX_DIGITS - 1).collect(),
-        ] {
-            assert_eq!(
-                fx.store.label_of(&not_stored_here),
-                None,
-                "{not_stored_here:?}"
-            );
-        }
+        std::fs::remove_file(&meta_path)?;
+        let inode = std::fs::metadata(&path)?.ino();
+        let finished = saved_telling(&fx, &cut_short, in_production)?;
+        assert_eq!(
+            std::fs::metadata(&path)?.ino(),
+            inode,
+            "the very image that is there is not written again"
+        );
+        assert_eq!(finished.label, told("CUT SHORT"));
 
-        let aside = fx.store.dir().join("aside");
-        std::fs::create_dir(&aside)?;
-        std::fs::copy(
-            meta_path_of(&fx, &saved),
-            aside.join(format!("{}.meta", saved.id)),
-        )?;
+        std::fs::remove_file(&meta_path)?;
+        let another = image_under("ANOTHER NOTE")?;
+        let over_it = saved_telling(&fx, &another, in_production)?;
+        assert_eq!(over_it.meta.id, first.meta.id);
         assert_eq!(
-            fx.store.label_of(&format!("aside/{}", saved.id)),
-            None,
-            "an id is not a path: metadata that is not in its place in the store is not read"
+            std::fs::read(&path)?,
+            another.bytes,
+            "a file with no record is not a backup, and the save writes its own image"
         );
+        assert_eq!(over_it.label, told("ANOTHER NOTE"));
 
-        let mut under_another_label = std::fs::read(&saved.path)?;
-        *under_another_label.first_mut().ok_or("an empty image")? = b'W';
+        let mut changed = another.bytes.clone();
+        *changed.first_mut().ok_or("an empty image")? = b'W';
         assert_eq!(
-            label_in(&under_another_label, BackupHeader::Generated),
-            told("WEPT"),
-            "the file put in its place holds a label"
+            label_in(&changed, BackupHeader::Generated),
+            told("WNOTHER NOTE"),
+            "the file put in its place holds a label of its own"
         );
-        std::fs::write(&saved.path, &under_another_label)?;
+        std::fs::write(&path, &changed)?;
         assert_eq!(
-            fx.store.label_of(&saved.id),
-            None,
-            "a file that is not the one on record is not read for its label"
+            fx.store.list_with_labels()?,
+            Vec::new(),
+            "a file that is not the one on record is not listed, whatever label it holds"
         );
-        assert_eq!(fx.store.list_with_labels()?, Vec::new());
+        let after_it = saved_telling(&fx, &image_under("THIRD")?, in_production)?;
+        assert_eq!(
+            after_it.label,
+            told("THIRD"),
+            "a record that does not count does not stand, and the save tells what it wrote"
+        );
+        assert_eq!(labels_listed(&fx)?, vec![(first.meta.id, told("THIRD"))]);
         Ok(())
     }
 

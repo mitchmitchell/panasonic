@@ -70,12 +70,13 @@ takes a note.
   backup of tables that are stored already keeps the label it has. The later note is
   dropped. It is recorded nowhere.
 - **What is told of a backup is the label its stored file holds.** `backup_now` and
-  `list_backups` give `label`, with the padding taken off. The daemon reads it from
-  the file, as it read and checked the file to count the backup, each time it is
-  asked. No record of a label is kept beside the file, and the note of the request
-  being answered is never given back as the label. So a caller that sent a note
-  compares it with `label` in the reply: where they differ, the stored file stood and
-  the note was not applied.
+  `list_backups` give `label`, with the padding taken off. It is always read from the
+  bytes of the file, and never taken from a request. `list_backups` reads it from each
+  file as it reads and checks the file to count the backup. `backup_now` gives the
+  label of the file the save wrote or, where a stored file stood, of that file as the
+  save read and checked it. No record of a label is kept beside the file. So a caller
+  that sent a note compares it with `label` in the reply: where they differ, the
+  stored file stood and the note was not applied.
 - **No label is told of a file whose header the daemon did not generate.** `label` is
   absent for a `simulator`, `unit` or `none` backup: nothing is said of what another
   header starts with. When such a record moves to a generated `.dbh`, the new file

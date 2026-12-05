@@ -259,6 +259,9 @@ impl DaemonBackend for MockDaemon {
         })
     }
 
+    /// Every backup the mock takes is a new one, so its label is always the note's.
+    /// The mock has no stored file that could stand under another label: what a real
+    /// daemon tells then is held by the tests that run against one.
     async fn backup_now(
         &self,
         caller: &CallerIdentity,

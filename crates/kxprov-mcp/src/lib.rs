@@ -758,13 +758,16 @@ mod backup_tool_tests {
         Ok(())
     }
 
+    /// What the tool makes of parameters that hold no note. That a client which sends
+    /// no `arguments` at all reaches the tool with such parameters is the router's
+    /// doing, and `tests/backup_now_arguments.rs` holds it through the router.
     #[tokio::test]
-    async fn a_call_with_no_arguments_is_a_backup_with_no_note() -> TestResult {
+    async fn parameters_with_no_note_in_them_ask_for_a_backup_with_no_note() -> TestResult {
         let none_sent = serde_json::json!({});
         assert_eq!(
             arguments(none_sent.clone())?.note,
             None,
-            "a client that sends no arguments is given an empty object by the tool router"
+            "parameters with nothing in them hold no note"
         );
         assert_eq!(arguments(serde_json::json!({ "note": null }))?.note, None);
         let told = backup_now(&server(), arguments(none_sent)?).await?;

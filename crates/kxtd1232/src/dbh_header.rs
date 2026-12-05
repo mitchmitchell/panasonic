@@ -143,6 +143,10 @@ impl Label {
     /// The label as text, without the spaces that pad it. Spaces at the end of the
     /// note it was made from cannot be told from the padding and are gone with it.
     /// Spaces at the start are kept.
+    ///
+    /// Every byte of a label is printable ASCII ([`Label::new`] lets no other in), so
+    /// each byte is one character of the text. A label that could hold any other byte
+    /// could not be turned into text this way.
     pub fn text(&self) -> String {
         let padded: String = self.0.iter().copied().map(char::from).collect();
         padded.trim_end_matches(char::from(PADDING)).to_owned()

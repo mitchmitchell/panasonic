@@ -2,7 +2,7 @@ use crate::apply::{
     lock_on_apply_failure, refuse_off_the_simulator, run_apply, ApplyError, ApplyFailure,
 };
 use crate::approval::{ApprovalBook, ConsumedApproval};
-use crate::backup::{image_from_wire, BackupForWrite, BackupMeta, BackupStore, Taken};
+use crate::backup::{image_from_wire, BackupForWrite, BackupStore, Saved, Taken};
 use crate::config::Config;
 use crate::gates::{prod_write_gate, restore_write_gate, GateState, ProdWriteGate};
 use crate::journal::{Journal, JournalEntry};
@@ -342,8 +342,11 @@ async fn backup_job(
         operational_mode,
         profile,
     };
-    let meta = match commit_backup(ctx, commit) {
-        Ok(meta) => meta,
+    let Saved {
+        meta,
+        label: stored_label,
+    } = match commit_backup(ctx, commit) {
+        Ok(saved) => saved,
         Err((code, message)) => return failed(code, message),
     };
     crate::discard::journal_append_best_effort(
@@ -355,12 +358,7 @@ async fn backup_job(
     );
     crate::discard::journal_truncate_best_effort(&ctx.journal);
     JobOutcome::BackupNow(Box::new(kxprov_api::BackupNowResult {
-        backup: backup_info(
-            &meta,
-            ctx.backups.label_of(&meta.id),
-            &ctx.backups,
-            &ctx.goliath,
-        ),
+        backup: backup_info(&meta, stored_label, &ctx.backups, &ctx.goliath),
     }))
 }
 
@@ -382,7 +380,7 @@ struct BackupCommit<'a> {
 fn commit_backup(
     ctx: &WorkerCtx,
     commit: BackupCommit<'_>,
-) -> Result<BackupMeta, (&'static str, String)> {
+) -> Result<Saved, (&'static str, String)> {
     let BackupCommit {
         temp,
         wire,
@@ -834,8 +832,8 @@ fn journal_apply_abort(ctx: &WorkerCtx, job_id: &str) -> Option<Refusal> {
 }
 
 /// What a reply says of the backup `meta`, which is in `store`. `label` is the label
-/// its image holds, read from the image by the store
-/// ([`crate::backup::BackupStore::label_of`]), and never the note of a request.
+/// its image holds, as the store read it from the image ([`crate::backup::Saved`],
+/// [`crate::backup::BackupStore::list_with_labels`]), and never the note of a request.
 pub fn backup_info(
     meta: &crate::backup::BackupMeta,
     label: Option<String>,

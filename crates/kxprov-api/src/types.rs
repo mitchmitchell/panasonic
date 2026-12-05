@@ -238,6 +238,10 @@ pub struct BackupNowParams {
 }
 
 impl BackupNowParams {
+    /// Whether nothing is said in these params. Such params are left off the wire, so
+    /// that a request with nothing to say is the request it was before there were
+    /// any. It is the whole struct that is compared: params that say anything at all,
+    /// in whatever field, are sent.
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
