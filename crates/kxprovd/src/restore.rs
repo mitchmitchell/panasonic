@@ -265,18 +265,7 @@ pub fn report_b1(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::error::Error;
-
-    fn chain_walk(err: &dyn Error) -> String {
-        let mut walked = err.to_string();
-        let mut cur = err.source();
-        while let Some(e) = cur {
-            walked.push_str(": ");
-            walked.push_str(&e.to_string());
-            cur = e.source();
-        }
-        walked
-    }
+    use crate::test_chain::chain_walk;
 
     #[test]
     fn a_not_allowed_restore_shows_its_cause_once_in_a_chain_walk() {

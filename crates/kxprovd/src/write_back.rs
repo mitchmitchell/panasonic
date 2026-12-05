@@ -179,19 +179,9 @@ fn write_back_frame(
 #[cfg(test)]
 mod tests {
     use super::{WriteBackError, WriteBackFailed};
+    use crate::test_chain::chain_walk;
     use crate::write_log::WriteLogError;
     use std::error::Error;
-
-    fn chain_walk(err: &dyn Error) -> String {
-        let mut walked = err.to_string();
-        let mut cur = err.source();
-        while let Some(e) = cur {
-            walked.push_str(": ");
-            walked.push_str(&e.to_string());
-            cur = e.source();
-        }
-        walked
-    }
 
     #[test]
     fn a_protocol_error_is_in_the_chain_once() {

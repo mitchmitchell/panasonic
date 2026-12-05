@@ -354,6 +354,7 @@ mod tests {
     use super::{ApplyError, ApplyFailure, RollbackError};
     use crate::backup::BackupError;
     use crate::plan_store::PlanError;
+    use crate::test_chain::chain_walk;
     use crate::write_log::WriteLogError;
     use std::error::Error;
 
@@ -394,7 +395,7 @@ mod tests {
             matches!(cause, Some(RollbackError::Transport(e)) if e == "no line"),
             "{cause:?}"
         );
-        let walked = format!("{failed}: {}", failed.source().expect("source"));
+        let walked = chain_walk(&failed);
         assert_eq!(walked.matches("transport: no line").count(), 1, "{walked}");
         assert!(
             !failed.to_string().contains("transport: no line"),
@@ -418,17 +419,6 @@ mod tests {
 
         assert_eq!(failed.to_string(), text);
         assert!(failed.source().is_none(), "{:?}", failed.source());
-    }
-
-    fn chain_walk(err: &dyn Error) -> String {
-        let mut walked = err.to_string();
-        let mut cur = err.source();
-        while let Some(e) = cur {
-            walked.push_str(": ");
-            walked.push_str(&e.to_string());
-            cur = e.source();
-        }
-        walked
     }
 
     fn not_rolled_back(rollback: RollbackError) -> ApplyError {
@@ -612,13 +602,7 @@ mod tests {
         let cause = kxtd1232::tables::check_writable_frame(0x25, 0, 6, 4).expect_err("not a frame");
         let text = cause.to_string();
         let failed = ApplyError::from(cause);
-        let mut walked = failed.to_string();
-        let mut cur = failed.source();
-        while let Some(e) = cur {
-            walked.push_str(": ");
-            walked.push_str(&e.to_string());
-            cur = e.source();
-        }
+        let walked = chain_walk(&failed);
         assert_eq!(walked.matches(&text).count(), 1, "{walked}");
         assert_eq!(
             failed.report().matches(&text).count(),

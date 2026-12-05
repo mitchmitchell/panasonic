@@ -38,6 +38,8 @@ pub mod smdr_loop;
 pub mod smdr_reader;
 pub mod smdr_store;
 #[cfg(test)]
+mod test_chain;
+#[cfg(test)]
 mod test_log;
 #[cfg(feature = "test-util")]
 pub mod test_util;
