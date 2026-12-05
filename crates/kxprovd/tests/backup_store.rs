@@ -547,7 +547,7 @@ fn metadata_written_before_the_header_was_recorded_reads_as_the_simulators() -> 
     assert_eq!(meta.header, BackupHeader::Simulator);
     assert!(meta.tables.is_empty());
     assert_eq!(meta.line, None);
-    assert_eq!(meta.taken_on(), BackupLine::Simulator);
+    assert_eq!(meta.taken_on(), Some(BackupLine::Simulator));
     assert_eq!(meta.generator, None);
     fx.store
         .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
@@ -1571,7 +1571,7 @@ fn a_restore_goes_by_every_save_of_the_backup_and_not_only_by_its_latest() -> Te
         let backup = save_on(&fx, &wire, then, Profile::Test)?;
         assert_eq!(
             (backup.taken_on(), backup.profile),
-            (then, Some(Profile::Test)),
+            (Some(then), Some(Profile::Test)),
             "its latest save"
         );
         let log = WriteLog::new(&fx.config.data_dir);

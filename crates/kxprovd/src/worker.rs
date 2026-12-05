@@ -832,7 +832,7 @@ pub fn backup_info(
         tables_sha256: meta.tables_sha256.clone(),
         goliath: crate::backup::goliath_status(meta, goliath),
         has_header: meta.header.is_present(),
-        line: Some(meta.taken_on()),
+        line: meta.taken_on(),
         profiles: store.profiles_of(meta),
     }
 }
@@ -1124,6 +1124,11 @@ mod apply_outcome_tests {
     const APPLY_JOB: &str = "job-apply";
     fn writer() -> TokenId {
         TokenId("writer".into())
+    }
+
+    /// The line `backup` was taken on. Every backup that counts has one.
+    fn the_line_of(backup: &BackupMeta) -> Result<BackupLine, TestError> {
+        Ok(backup.taken_on().ok_or("a backup with no line")?)
     }
 
     /// An image of a unit that is not the simulator's, as a backup of it holds it on
@@ -1758,7 +1763,7 @@ mod apply_outcome_tests {
         let ctx = worker_on(&tmp, Profile::Prod, true).await?;
         let [on_prod] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
             .map_err(|listed| format!("not one backup: {listed:?}"))?;
-        assert_eq!(on_prod.taken_on(), BackupLine::Simulator);
+        assert_eq!(on_prod.taken_on(), Some(BackupLine::Simulator));
         let its_image = image_from_wire(&ctx.backups.verified(&on_prod.id)?.tables)?;
         let on_the_other_line = ctx.backups.save_verified(
             &its_image,
@@ -1772,7 +1777,7 @@ mod apply_outcome_tests {
         assert_eq!(on_the_other_line.id, on_prod.id);
         assert_eq!(
             on_the_other_line.taken_on(),
-            BackupLine::Serial,
+            Some(BackupLine::Serial),
             "its fields now say the other line"
         );
         let plan = planned(&ctx).await?;
@@ -2752,7 +2757,7 @@ mod apply_outcome_tests {
             words: u16::from(words),
         };
         let b0 = ctx.backups.verified(&b0_id)?.meta;
-        let b0_point = RestorePoint::of(&b0, Profile::Prod, b0.taken_on());
+        let b0_point = RestorePoint::of(&b0, Profile::Prod, the_line_of(&b0)?);
         let first_apply = an_apply_logged_with(&ctx, Some(b0_point.clone()), first)?;
         let second_apply = an_apply_logged_with(&ctx, Some(b0_point), second)?;
         {
@@ -3135,7 +3140,7 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let (ctx, b0_id, base, plan) = written_by_a_test(&tmp, profile).await?;
             let b0 = ctx.backups.verified(&b0_id)?.meta;
-            let b0_point = RestorePoint::of(&b0, profile, b0.taken_on());
+            let b0_point = RestorePoint::of(&b0, profile, the_line_of(&b0)?);
             let targets = targets_of(&ctx, &plan)?;
             let [target] =
                 <[WriteTarget; 1]>::try_from(targets.clone()).map_err(|_| "not one target")?;
@@ -3821,7 +3826,7 @@ mod apply_outcome_tests {
             apply.record(WriteEvent::ApplyIntent {
                 plan_id: "p".into(),
                 diff_hash: "d".into(),
-                b0: Some(RestorePoint::of(&b0, Profile::Prod, b0.taken_on())),
+                b0: Some(RestorePoint::of(&b0, Profile::Prod, the_line_of(&b0)?)),
             })?;
             if !open {
                 apply.ended(ApplyEnd::Applied, None)?;
@@ -3880,7 +3885,7 @@ mod apply_outcome_tests {
                 "{verdict:?}"
             );
         }
-        let b0_point = RestorePoint::of(&b0, Profile::Prod, b0.taken_on());
+        let b0_point = RestorePoint::of(&b0, Profile::Prod, the_line_of(&b0)?);
         let missing = report_b1(&ctx.backups, &b1_job, &b0_point, "0123456789abcdef");
         assert!(matches!(missing, Err(B1Refused::Backup(_))), "{missing:?}");
         assert_eq!(ctx.write_log.load()?.len(), logged);
@@ -4615,8 +4620,11 @@ mod backup_job_tests {
             }
             let newest = listed.first().ok_or("no backup listed")?;
             assert_eq!(newest.tables, table_manifest(&synthetic_db())?);
-            let lines: Vec<BackupLine> = listed.iter().map(BackupMeta::taken_on).collect();
-            assert_eq!(lines, [BackupLine::Serial, BackupLine::Simulator]);
+            let lines: Vec<Option<BackupLine>> = listed.iter().map(BackupMeta::taken_on).collect();
+            assert_eq!(
+                lines,
+                [Some(BackupLine::Serial), Some(BackupLine::Simulator)]
+            );
             assert!(listed.iter().all(|meta| meta.line.is_some()));
             for (taken, line) in listed
                 .iter()

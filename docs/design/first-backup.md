@@ -468,6 +468,13 @@ backup offline. It reads files only: it opens no transport and no socket.
   state the same one. The command does not read the header to check whose it is, and
   does not make a generated header again to compare. It reports what the metadata
   says.
+- The command checks that the metadata describes the file. It does not apply every
+  rule by which the daemon counts a backup (see "What counts as a backup"). Whether a
+  `generated` record has its `line` and `tables_sha256`, whether a header is recorded
+  on the other line with no `tables_sha256`, and whether the path the metadata records
+  is the image's place are the daemon's to say. It says so in its log each time it
+  lists the directory. So metadata that passes here can still be metadata the daemon
+  does not count.
 - A comparison is by table id. A table that only one of two lists has, or that
   either list has twice, counts as differing.
 - A table that is all zeros is a warning, or an error with `--strict`. On a real unit

@@ -405,14 +405,18 @@ impl BackupMeta {
     /// The line this backup was taken on. Metadata written before the line was recorded
     /// says it through its header: only the simulator ever saved a backup with the
     /// simulator's header, and only the serial line saved one with no header or with the
-    /// unit's own. A generated header says nothing of the line, and every save of one
-    /// records the line: metadata with a generated header and no line does not count
-    /// ([`NotCounted::GeneratedNotAsSaved`]), and is given here as the simulator's, the
-    /// line on which nothing of a unit depends.
-    pub fn taken_on(&self) -> BackupLine {
-        self.line.unwrap_or(match self.header {
-            BackupHeader::Simulator | BackupHeader::Generated => BackupLine::Simulator,
-            BackupHeader::None | BackupHeader::Unit => BackupLine::Serial,
+    /// unit's own.
+    ///
+    /// `None` only for metadata with a generated header and no line. A generated header
+    /// says nothing of the line, and every save of one records the line, so no line is
+    /// made up for metadata that lacks it. Such metadata does not count
+    /// ([`NotCounted::GeneratedNotAsSaved`]), so a backup that counts always has a
+    /// line.
+    pub fn taken_on(&self) -> Option<BackupLine> {
+        self.line.or(match self.header {
+            BackupHeader::Simulator => Some(BackupLine::Simulator),
+            BackupHeader::None | BackupHeader::Unit => Some(BackupLine::Serial),
+            BackupHeader::Generated => None,
         })
     }
 
@@ -810,17 +814,20 @@ impl BackupStore {
     /// on the line its header says, in the mode it records if it records one, and under
     /// the profile it records or, failing that, the profile whose data directory it is
     /// in. A daemon saves backups nowhere else.
+    ///
+    /// Metadata that records no saves and gives no line ([`BackupMeta::taken_on`])
+    /// stands for no save at all. Only metadata that does not count is like that.
     pub fn saves_of<'a>(&self, meta: &'a BackupMeta) -> Cow<'a, [Save]> {
-        if meta.saves.is_empty() {
-            Cow::Owned(vec![Save {
-                at_ms: meta.created_at_ms,
-                line: meta.taken_on(),
-                operational_mode: meta.operational_mode,
-                profile: meta.profile.unwrap_or(self.home),
-            }])
-        } else {
-            Cow::Borrowed(&meta.saves)
+        if !meta.saves.is_empty() {
+            return Cow::Borrowed(&meta.saves);
         }
+        let its_one_save = meta.taken_on().map(|line| Save {
+            at_ms: meta.created_at_ms,
+            line,
+            operational_mode: meta.operational_mode,
+            profile: meta.profile.unwrap_or(self.home),
+        });
+        Cow::Owned(its_one_save.into_iter().collect())
     }
 
     /// Every profile `meta` was taken under, the one it was last saved under first and
@@ -2651,7 +2658,7 @@ mod save_tests {
                     },
                 )?;
                 assert_eq!(saved.line, Some(line));
-                assert_eq!(saved.taken_on(), line);
+                assert_eq!(saved.taken_on(), Some(line));
                 let [read_back] = fx.store.list()?.try_into().map_err(|_| "not one backup")?;
                 assert_eq!(read_back, saved);
             }
@@ -2674,7 +2681,7 @@ mod save_tests {
                 line: None,
                 ..saved.clone()
             };
-            assert_eq!(older.taken_on(), line, "{header:?}");
+            assert_eq!(older.taken_on(), Some(line), "{header:?}");
             for recorded in [BackupLine::Simulator, BackupLine::Serial] {
                 let newer = BackupMeta {
                     line: Some(recorded),
@@ -2682,7 +2689,7 @@ mod save_tests {
                 };
                 assert_eq!(
                     newer.taken_on(),
-                    recorded,
+                    Some(recorded),
                     "{header:?}: the recorded line is the line, whatever the header"
                 );
             }
@@ -2723,8 +2730,17 @@ mod save_tests {
             if header == BackupHeader::Generated {
                 assert_eq!(
                     older.taken_on(),
-                    BackupLine::Simulator,
-                    "{line:?}: asked its line all the same, it is given as the simulator's"
+                    None,
+                    "{line:?}: no line is made up for it"
+                );
+                assert!(
+                    fx.store
+                        .saves_of(&BackupMeta {
+                            saves: Vec::new(),
+                            ..older.clone()
+                        })
+                        .is_empty(),
+                    "{line:?}: and with no saves on record either, it stands for no save"
                 );
                 assert_eq!(
                     fx.store.image_of(&older)?,
@@ -3046,7 +3062,7 @@ mod save_tests {
         rewritten(&fx, &newer)?;
         assert_eq!(
             (older.taken_on(), newer.taken_on()),
-            (BackupLine::Simulator, BackupLine::Serial)
+            (Some(BackupLine::Simulator), Some(BackupLine::Serial))
         );
         let listed: Vec<String> = fx.store.list()?.into_iter().map(|meta| meta.id).collect();
         assert_eq!(listed, [newer.id, older.id]);
@@ -3138,7 +3154,10 @@ mod save_tests {
             line: None,
             ..units
         };
-        assert_eq!(a_units_dbh_that_lists_none.taken_on(), BackupLine::Serial);
+        assert_eq!(
+            a_units_dbh_that_lists_none.taken_on(),
+            Some(BackupLine::Serial)
+        );
         rewritten(&fx, &a_units_dbh_that_lists_none)?;
         assert_eq!(
             fx.store.image_of(&a_units_dbh_that_lists_none)?,
@@ -4345,7 +4364,7 @@ mod save_tests {
                 save_as(&fx, &image, then, OperationalMode::Testing, Profile::Test)?;
             assert_eq!(
                 on_the_other_line.taken_on(),
-                then,
+                Some(then),
                 "its fields are those of the later save"
             );
             assert_eq!(
@@ -5404,6 +5423,13 @@ mod save_tests {
             );
         }
         let headerless = kept(BackupHeader::None)?;
+        assert_eq!(
+            hex::encode(Sha256::digest(&headerless.bytes)),
+            tables_sha256_in(&headerless.bytes, BackupHeader::None)?,
+            "the hash of a .wire file is the digest of the tables in it. A restore point \
+             that a log entry knows by the hash of its .wire alone is compared on the \
+             strength of this (`write_log::compare_with_b0`)"
+        );
         assert_eq!(
             hex::encode(Sha256::digest(&headerless.bytes)),
             SYNTHETIC_TABLES_SHA256,
