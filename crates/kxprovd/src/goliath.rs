@@ -40,13 +40,14 @@ impl GoliathQueue {
         let id = meta.id.clone();
         let src = image.to_path_buf();
         let sha = meta.sha256.clone();
+        let tables_sha = meta.tables_sha256.clone();
         let state = Arc::clone(&self.state);
         let fail = self.fail_next_copy.swap(false, Ordering::SeqCst);
         std::thread::spawn(move || {
             let result = if fail {
                 false
             } else {
-                match copy_one(&target, &id, &src, &sha) {
+                match copy_one(&target, &id, &src, &sha, tables_sha.as_deref()) {
                     Ok(()) => true,
                     Err(e) => {
                         tracing::warn!(error_kind = ?e.kind(), "off-site backup copy failed");
@@ -85,19 +86,22 @@ fn copy_one(
     id: &str,
     src: &std::path::Path,
     sha256: &str,
+    tables_sha256: Option<&str>,
 ) -> std::io::Result<()> {
     let name = src
         .file_name()
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let data = std::fs::read(src)?;
     crate::atomic_write::write_committed(&target.join(name), &data)?;
-    let meta = serde_json::json!({
-        "backup_id": id,
-        "sha256": sha256,
-        "profile": "sim",
-    });
+    let mut meta = serde_json::Map::new();
+    meta.insert("backup_id".to_string(), id.into());
+    meta.insert("sha256".to_string(), sha256.into());
+    meta.insert("profile".to_string(), "sim".into());
+    if let Some(tables_sha256) = tables_sha256 {
+        meta.insert("tables_sha256".to_string(), tables_sha256.into());
+    }
     crate::atomic_write::write_committed(
         &target.join(format!("{id}.meta.json")),
-        meta.to_string().as_bytes(),
+        serde_json::Value::Object(meta).to_string().as_bytes(),
     )
 }

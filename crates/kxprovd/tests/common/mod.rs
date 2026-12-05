@@ -87,8 +87,10 @@ pub fn init_test_daemon_local_readonly(
 
 /// A stand-in backup the daemon counts: a whole `.dbh` image of the simulator's
 /// synthetic tables under a header tail of `tail_fill`, and metadata that describes it
-/// truly. Two stand-ins with different fills are two backups. It stands in only for
-/// when it was taken, in which mode, and with which caller-ID digest.
+/// truly, as a daemon wrote it before the digest of the tables was recorded: its id is
+/// the start of the file's own hash. So two stand-ins with different fills are two
+/// backups. It stands in only for when it was taken, in which mode, and with which
+/// caller-ID digest.
 fn write_stand_in_backup(
     backups_dir: &Path,
     tail_fill: u8,
@@ -113,6 +115,7 @@ fn write_stand_in_backup(
         created_at_ms,
         bytes: image.bytes.len() as u64,
         sha256,
+        tables_sha256: None,
         path: backups_dir.join(format!("{id}.dbh")),
         caller_id_digest: Some(digest.into()),
         operational_mode: Some(operational_mode),

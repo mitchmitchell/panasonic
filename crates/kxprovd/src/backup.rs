@@ -90,6 +90,12 @@ pub enum BackupError {
          this comes back look at the files of that id in the backups directory"
     )]
     SavedBackupUnread { id: String, cause: UnreadBackup },
+    #[error(
+        "the backup already saved under id {id} counts, and the tables in its image could \
+         not be made out ({cause}), so it cannot be told whether this is the same backup; \
+         nothing was written. Look at the files of that id in the backups directory"
+    )]
+    SavedBackupUndecodable { id: String, cause: Box<BackupError> },
 }
 
 /// Which file of a backup already saved was not read, and how its read was refused.
@@ -105,6 +111,18 @@ pub enum UnreadBackup {
     Metadata(ReadRefused),
     /// The image file.
     Image(ReadRefused),
+}
+
+impl UnreadBackup {
+    /// Whether this is the image, and what kept it from being read is that no file is
+    /// at its path.
+    fn is_an_image_that_is_not_there(&self) -> bool {
+        matches!(
+            self,
+            Self::Image(ReadRefused::Unreadable(gone))
+                if gone.kind() == std::io::ErrorKind::NotFound
+        )
+    }
 }
 
 impl std::fmt::Display for UnreadBackup {
@@ -209,10 +227,20 @@ pub struct TableDigest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupMeta {
+    /// The first [`kxprov_api::BACKUP_ID_HEX_DIGITS`] digits of the digest of the
+    /// backup's tables: [`BackupMeta::tables_sha256`] where that is recorded, and
+    /// `sha256` in metadata written before it was.
     pub id: String,
     pub created_at_ms: u64,
     pub bytes: u64,
+    /// The SHA-256 of the image file, whole.
     pub sha256: String,
+    /// The SHA-256 of the canonical wire image of the tables the image holds: the same
+    /// for every file that holds the same tables, whatever its kind and whatever its
+    /// header says. The id is its start. Absent in metadata written before it was
+    /// recorded, when the id was the start of `sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables_sha256: Option<String>,
     pub path: PathBuf,
     /// SHA-256 of 0x24+0x25 wire bytes at backup time (v2.8 N2).
     #[serde(default)]
@@ -321,7 +349,7 @@ impl BackupForWrite {
 enum NotCounted {
     #[error("its file is not named for its id")]
     NotItsName,
-    #[error("its id is not 16 hex digits that start its own hash")]
+    #[error("its id is not 16 hex digits that start the digest it is cut from")]
     NotItsId,
     #[error("the path it records is not its image's place in this directory")]
     NotItsPath,
@@ -333,6 +361,8 @@ enum NotCounted {
     ImageUndecodable,
     #[error("its image does not hold the tables its metadata lists")]
     NotItsTables,
+    #[error("the tables in its image do not hash to the digest its id is cut from")]
+    NotItsTablesDigest,
     #[error("its image does not hold the caller-ID tables whose digest its metadata records")]
     DigestNotItsImage,
 }
@@ -463,6 +493,30 @@ fn caller_id_digest_in(bytes: &[u8], header: BackupHeader) -> Result<String, Bac
     )?)?)
 }
 
+/// The digest of the tables that an image of the kind `header` holds: the SHA-256 of
+/// their canonical wire image, as 64 hex digits. Every file that holds the same tables
+/// has the same one, whatever its kind and whatever its header says, and a backup's id
+/// is its start.
+///
+/// # Errors
+///
+/// The image does not decode as an image of its kind.
+fn tables_sha256_in(bytes: &[u8], header: BackupHeader) -> Result<String, BackupError> {
+    Ok(tables_sha256(&tables_in(bytes, header)?)?)
+}
+
+/// The digest of a unit's tables: the SHA-256 of their canonical wire image, as 64 hex
+/// digits. A backup of them has its first [`kxprov_api::BACKUP_ID_HEX_DIGITS`] digits
+/// as its id, whatever kind of file it is saved as.
+///
+/// # Errors
+///
+/// A table is absent or not its full wire length.
+fn tables_sha256(wire: &HashMap<u8, Vec<u8>>) -> Result<String, TableImageError> {
+    let canonical = wire_image::encode(|id| wire.get(&id).map(Vec::as_slice))?;
+    Ok(hex::encode(Sha256::digest(canonical)))
+}
+
 /// What a backup's metadata records about how it was taken. The caller-ID digest is not
 /// among these: a save works it out from the image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -572,23 +626,51 @@ enum OnDisk {
     Nothing,
     /// The same image, saved by an earlier backup of an unchanged unit.
     ThisImage,
-    /// A file whose content does not hash to its own name: not a backup any more.
-    DamagedCopy,
+    /// A file that is neither this image nor another backup's: a damaged copy, or
+    /// other bytes that hold these same tables. No save stands behind it by itself.
+    Stray,
+}
+
+/// A file found at a backup's data path: its own hash and, if it decodes as an image of
+/// the kind being saved, the digest of its tables.
+#[derive(Debug, Clone, Copy)]
+struct FoundOnDisk<'a> {
+    hash: &'a str,
+    tables_sha256: Option<&'a str>,
 }
 
 impl OnDisk {
-    /// `found` is the hash of the file at the path of the image with the hash `hash`
-    /// and the id `id`, if there is a file.
-    fn of(found: Option<&str>, hash: &str, id: &str) -> Result<Self, BackupError> {
+    /// `found` is the file, if there is one, at the path of an image whose hash is
+    /// `hash` and whose tables have the digest `tables_sha256`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupError::IdInUse`] when the file holds other tables whose digest starts
+    /// with the same id: it is another backup's image.
+    fn of(
+        found: Option<FoundOnDisk<'_>>,
+        hash: &str,
+        tables_sha256: &str,
+    ) -> Result<Self, BackupError> {
+        let id = id_of(tables_sha256);
         match found {
             None => Ok(Self::Nothing),
-            Some(found) if found == hash => Ok(Self::ThisImage),
-            Some(found) if found.starts_with(id) => {
-                Err(BackupError::IdInUse { id: id.to_string() })
+            Some(found) if found.hash == hash => Ok(Self::ThisImage),
+            Some(FoundOnDisk {
+                tables_sha256: Some(its_tables),
+                ..
+            }) if its_tables != tables_sha256 && its_tables.starts_with(&id) => {
+                Err(BackupError::IdInUse { id })
             }
-            Some(_) => Ok(Self::DamagedCopy),
+            Some(_) => Ok(Self::Stray),
         }
     }
+}
+
+/// The id of the backup whose tables have the digest `tables_sha256`: its first
+/// [`ID_HEX_DIGITS`] digits.
+fn id_of(tables_sha256: &str) -> String {
+    tables_sha256.chars().take(ID_HEX_DIGITS).collect()
 }
 
 /// Waits between read attempts, for [`BackupStore::read_full_backup`].
@@ -646,6 +728,15 @@ impl From<NotCounted> for ImageNotGiven {
     fn from(why: NotCounted) -> Self {
         Self::Wanting(why)
     }
+}
+
+/// The image that a backup's metadata describes: how long it is, what it hashes to
+/// and what kind of file it is. Where it is follows from its id and its kind
+/// ([`BackupStore::image_path`]), and is not carried here.
+struct StoredImage {
+    bytes: u64,
+    sha256: String,
+    header: BackupHeader,
 }
 
 /// The backup a save is writing: its id, and where its image and its metadata go.
@@ -760,35 +851,75 @@ impl BackupStore {
             .max()
     }
 
-    /// The saves that a save of an image that is already here writes down: those of the
-    /// backup it writes over, and then `this`. A save on the same line, in the same mode
-    /// and under the same profile as `this` is replaced by it, so the record holds each
-    /// such way once, with the time it last happened, and never grows past the few ways
-    /// there are. Nothing is taken from a backup that does not count: it was not a
-    /// backup, and what it says of earlier saves is not believed.
+    /// The saves that a save writes down when a backup of the same tables is already
+    /// stored: those of `stored`, and then `this`. A save on the same line, in the same
+    /// mode and under the same profile as `this` is replaced by it, so the record holds
+    /// each such way once, with the time it last happened, and never grows past the few
+    /// ways there are.
+    fn saves_after(&self, stored: &BackupMeta, this: Save) -> Vec<Save> {
+        let mut saves: Vec<Save> = self
+            .saves_of(stored)
+            .iter()
+            .filter(|earlier| !earlier.is_the_same_way_as(&this))
+            .copied()
+            .collect();
+        saves.push(this);
+        saves
+    }
+
+    /// The backup that counts and is already stored under the id a save is about to
+    /// use, if there is one. One id names one image: a backup of the same tables is
+    /// the same backup, whatever kind of file it was saved as, so its image stands and
+    /// the save only adds to its record. `None` when there is no record, when the
+    /// record does not count, or when the image it names is gone and this very image
+    /// is not here either: nothing is taken from a backup that does not count. It was
+    /// not a backup, and what it says of earlier saves is not believed.
+    ///
+    /// `before` is what is at the path of the image being saved.
     ///
     /// # Errors
     ///
-    /// When the backup that is there was not read ([`NoBackupAt::Unread`]): which of its
-    /// files that was, and how its read was refused. Its saves are then not known, and
-    /// a save that went on would write over them.
-    fn saves_with(
+    /// - [`BackupError::IdInUse`]: the backup stored under the id holds other tables.
+    ///   The first [`ID_HEX_DIGITS`] digits are the same and the backups are not.
+    /// - [`BackupError::SavedBackupUndecodable`]: the backup stored under the id counts
+    ///   and the tables in its image cannot be made out, so it is not known whether it
+    ///   is this backup or another. Only an image from before tables were listed counts
+    ///   without being decoded.
+    /// - [`BackupError::SavedBackupUnread`]: the record, or the image it names, was not
+    ///   read, for a reason that says nothing of what they hold. The saves on record
+    ///   are then not known, and a save that went on would write over them. An image
+    ///   that is not there is such a reason only while this very image is here: then
+    ///   the read and the directory disagree.
+    fn stored_under(
         &self,
-        meta_path: &Path,
-        this: Save,
+        saving: &Saving<'_>,
+        tables_sha256: &str,
+        before: OnDisk,
         read: &ReadAFile<'_>,
-    ) -> Result<Vec<Save>, UnreadBackup> {
-        let earlier = match self.looked_at(meta_path, read) {
-            Ok((earlier, _image)) => self.saves_of(&earlier).into_owned(),
-            Err(NoBackupAt::NoMetadata | NoBackupAt::DoesNotCount) => Vec::new(),
-            Err(NoBackupAt::Unread(cause)) => return Err(cause),
-        };
-        let mut saves: Vec<Save> = earlier
-            .into_iter()
-            .filter(|earlier| !earlier.is_the_same_way_as(&this))
-            .collect();
-        saves.push(this);
-        Ok(saves)
+    ) -> Result<Option<BackupMeta>, BackupError> {
+        match self.looked_at(saving.meta_path, read) {
+            Ok((stored, its_image)) => match tables_sha256_in(&its_image, stored.header) {
+                Ok(its_tables) if its_tables == tables_sha256 => Ok(Some(stored)),
+                Ok(_) => Err(BackupError::IdInUse {
+                    id: saving.id.to_string(),
+                }),
+                Err(cause) => Err(BackupError::SavedBackupUndecodable {
+                    id: saving.id.to_string(),
+                    cause: Box::new(cause),
+                }),
+            },
+            Err(NoBackupAt::NoMetadata | NoBackupAt::DoesNotCount) => Ok(None),
+            Err(NoBackupAt::Unread(cause)) => {
+                if before != OnDisk::ThisImage && cause.is_an_image_that_is_not_there() {
+                    Ok(None)
+                } else {
+                    Err(BackupError::SavedBackupUnread {
+                        id: saving.id.to_string(),
+                        cause,
+                    })
+                }
+            }
+        }
     }
 
     /// The backups that count, newest first: metadata that can be read and whose image
@@ -817,11 +948,17 @@ impl BackupStore {
     /// bytes that were saved, or what kept them from being given. That is either the
     /// refusal of the image's read, after which nothing is known of the image, or the
     /// reason the metadata does not stand for a backup. The id has
-    /// to be an id and the start of the recorded hash, the recorded path has to be the
-    /// image's place in this directory, and the file there, which may not be a link, has
-    /// to be exactly as long as an image of its kind, hash to the recorded hash and hold
-    /// the tables the metadata lists. So wire bytes under a `.dbh` name, or the reverse,
-    /// never count, whatever the metadata says of them.
+    /// to be an id and the start of the digest it is cut from, the recorded path has to
+    /// be the image's place in this directory, and the file there, which may not be a
+    /// link, has to be exactly as long as an image of its kind, hash to the recorded
+    /// hash and hold the tables the metadata lists. So wire bytes under a `.dbh` name,
+    /// or the reverse, never count, whatever the metadata says of them.
+    ///
+    /// Which digest the id is cut from is one rule for one backup, and the two are
+    /// never mixed. Metadata that records [`BackupMeta::tables_sha256`] is read by it:
+    /// the id is its start, and the tables in the image have to hash to it, besides
+    /// the file hashing to `sha256`. Metadata written before that was recorded is read
+    /// as it was written: the id is the start of `sha256`, the file's own hash.
     ///
     /// One kind of backup is let off its tables: a `.dbh` the simulator saved before
     /// tables were listed, whose metadata has the simulator's header, lists no tables and
@@ -834,7 +971,8 @@ impl BackupStore {
         meta: &BackupMeta,
         read: &ReadAFile<'_>,
     ) -> Result<Vec<u8>, ImageNotGiven> {
-        if !kxprov_api::is_backup_id(&meta.id) || !meta.sha256.starts_with(&meta.id) {
+        let cut_from = meta.tables_sha256.as_ref().unwrap_or(&meta.sha256);
+        if !kxprov_api::is_backup_id(&meta.id) || !cut_from.starts_with(&meta.id) {
             return Err(NotCounted::NotItsId.into());
         }
         let its_place = self.image_path(&meta.id, meta.header);
@@ -858,6 +996,13 @@ impl BackupStore {
             Err(NotAsListed::OtherTables) => return Err(NotCounted::NotItsTables.into()),
             Err(NotAsListed::Undecodable(_)) => {
                 return Err(NotCounted::ImageUndecodable.into());
+            }
+        }
+        if let Some(recorded) = &meta.tables_sha256 {
+            match tables_sha256_in(&bytes, meta.header) {
+                Ok(of_the_image) if of_the_image == *recorded => {}
+                Ok(_) => return Err(NotCounted::NotItsTablesDigest.into()),
+                Err(_) => return Err(NotCounted::ImageUndecodable.into()),
             }
         }
         if let Some(recorded) = &meta.caller_id_digest {
@@ -1213,11 +1358,26 @@ impl BackupStore {
         }
     }
 
-    /// What is at `path` before an image with the hash `hash` and the id `id` is saved.
-    fn on_disk(path: &Path, hash: &str, id: &str) -> Result<OnDisk, BackupError> {
+    /// What is at `path` before an image of the kind `header` is saved there, whose
+    /// hash is `hash` and whose tables have the digest `tables_sha256`.
+    fn on_disk(
+        path: &Path,
+        header: BackupHeader,
+        hash: &str,
+        tables_sha256: &str,
+    ) -> Result<OnDisk, BackupError> {
         match std::fs::read(path) {
-            Ok(found) => OnDisk::of(Some(&hex::encode(Sha256::digest(&found))), hash, id),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::of(None, hash, id),
+            Ok(found) => {
+                let its_tables = tables_sha256_in(&found, header).ok();
+                let found = FoundOnDisk {
+                    hash: &hex::encode(Sha256::digest(&found)),
+                    tables_sha256: its_tables.as_deref(),
+                };
+                OnDisk::of(Some(found), hash, tables_sha256)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                OnDisk::of(None, hash, tables_sha256)
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -1244,21 +1404,29 @@ impl BackupStore {
         }
     }
 
-    /// Saves a verified image and its metadata. An image already saved (a second backup
-    /// of an unchanged unit has the same id) is left as it is, and a failure never
-    /// removes it. Its metadata is written again: the time, the line, the mode and the
-    /// profile are those of this save, and the saves before it are kept beside them (see
-    /// [`BackupMeta::saves`]). A save that fails with nothing saved before it leaves
-    /// neither an image nor metadata behind.
+    /// Saves a verified image and its metadata, under the id cut from the digest of its
+    /// tables. A backup of the same tables that is already saved and counts is the same
+    /// backup: its image is left as it is, whatever kind of file it is, and a failure
+    /// never removes it. Its metadata is written again: the time, the line, the mode and
+    /// the profile are those of this save, the saves before it are kept beside them (see
+    /// [`BackupMeta::saves`]), and what it says of the image is still said of the stored
+    /// file. A save that fails with nothing saved before it leaves neither an image nor
+    /// metadata behind.
     ///
     /// # Errors
     ///
-    /// [`BackupError::SavedBackupUnread`] when the image is already there and its
-    /// metadata, or the image again, cannot be read for a reason that says nothing of
-    /// what they hold. The saves on record are then not known, and nothing is written
-    /// rather than write over them. The error says which of the two files was not read
-    /// and why. Metadata that is not there, or that was read and does not count, does
-    /// not stop a save.
+    /// - [`BackupError::SavedBackupUnread`] when the record already under the id, or the
+    ///   image it names, cannot be read for a reason that says nothing of what they
+    ///   hold. The saves on record are then not known, and nothing is written rather
+    ///   than write over them. The error says which of the two files was not read and
+    ///   why. Metadata that is not there, or that was read and does not count, does not
+    ///   stop a save, and neither does a record whose image is gone.
+    /// - [`BackupError::IdInUse`] when what is already under the id is a backup of other
+    ///   tables.
+    /// - [`BackupError::SavedBackupUndecodable`] when what is already under the id counts
+    ///   and its tables cannot be made out. Only an image from before tables were listed
+    ///   counts without being decoded, so this takes such an image whose id is also the
+    ///   start of this digest.
     pub fn save_verified(
         &self,
         image: &BackupImage,
@@ -1304,8 +1472,9 @@ impl BackupStore {
         }
         check_manifest(&image.bytes, image.header, &image.tables)?;
         let caller_id_digest = caller_id_digest_in(&image.bytes, image.header)?;
+        let tables_sha256 = tables_sha256_in(&image.bytes, image.header)?;
+        let id = id_of(&tables_sha256);
         let hash = hex::encode(Sha256::digest(&image.bytes));
-        let id: String = hash.chars().take(ID_HEX_DIGITS).collect();
         let path = self.image_path(&id, image.header);
         let meta_path = self.meta_path(&id);
         let saving = Saving {
@@ -1313,7 +1482,8 @@ impl BackupStore {
             path: &path,
             meta_path: &meta_path,
         };
-        let before = Self::on_disk(&path, &hash, &id)?;
+        let before = Self::on_disk(&path, image.header, &hash, &tables_sha256)?;
+        let stored = self.stored_under(&saving, &tables_sha256, before, files.read)?;
         let created_at_ms = now_ms();
         let this = Save {
             at_ms: created_at_ms,
@@ -1321,28 +1491,42 @@ impl BackupStore {
             operational_mode: Some(taken.operational_mode),
             profile: taken.profile,
         };
-        let saves = if before == OnDisk::ThisImage {
-            self.saves_with(&meta_path, this, files.read)
-                .map_err(|cause| BackupError::SavedBackupUnread {
-                    id: id.clone(),
-                    cause,
-                })?
-        } else {
+        let its_image_is_here = stored.is_some() || before == OnDisk::ThisImage;
+        if !its_image_is_here {
             if let Err(e) = (files.write)(&path, &image.bytes) {
                 Self::take_back(before, &saving, files);
                 return Err(e.into());
             }
-            vec![this]
+        }
+        let (its_image, saves) = match &stored {
+            Some(stored) => (
+                StoredImage {
+                    bytes: stored.bytes,
+                    sha256: stored.sha256.clone(),
+                    header: stored.header,
+                },
+                self.saves_after(stored, this),
+            ),
+            None => (
+                StoredImage {
+                    bytes: image.bytes.len() as u64,
+                    sha256: hash,
+                    header: image.header,
+                },
+                vec![this],
+            ),
         };
+        let its_path = self.image_path(&id, its_image.header);
         let meta = BackupMeta {
             id: id.clone(),
             created_at_ms,
-            bytes: image.bytes.len() as u64,
-            sha256: hash,
-            path: path.clone(),
+            bytes: its_image.bytes,
+            sha256: its_image.sha256,
+            tables_sha256: Some(tables_sha256),
+            path: its_path.clone(),
             caller_id_digest: Some(caller_id_digest),
             operational_mode: Some(taken.operational_mode),
-            header: image.header,
+            header: its_image.header,
             tables: image.tables.clone(),
             line: Some(taken.line),
             profile: Some(taken.profile),
@@ -1352,10 +1536,12 @@ impl BackupStore {
             .map_err(BackupError::from)
             .and_then(|json| Ok((files.write)(&meta_path, &json)?));
         if let Err(e) = saved {
-            Self::take_back(before, &saving, files);
+            if stored.is_none() {
+                Self::take_back(before, &saving, files);
+            }
             return Err(e);
         }
-        goliath.enqueue_copy(&meta, &path);
+        goliath.enqueue_copy(&meta, &its_path);
         self.prune_to_keep(DEFAULT_BACKUP_KEEP, in_use)?;
         Ok(meta)
     }
@@ -1391,9 +1577,10 @@ pub fn goliath_status(meta: &BackupMeta, goliath: &GoliathQueue) -> GoliathCopyS
 #[cfg(all(test, feature = "inprocess-sim"))]
 mod save_tests {
     use super::{
-        image_from_wire, BackupError, BackupHeader, BackupImage, BackupLine, BackupMeta,
-        BackupStore, Files, HeaderSource, HeaderTail, ImageNotGiven, NoBackupAt, NotCounted,
-        OnDisk, ReadRefused, Save, TableDigest, Taken, UnreadBackup, DBH_EXTENSION, ID_HEX_DIGITS,
+        id_of, image_from_wire, tables_sha256, tables_sha256_in, BackupError, BackupHeader,
+        BackupImage, BackupLine, BackupMeta, BackupStore, Files, FoundOnDisk, HeaderSource,
+        HeaderTail, ImageNotGiven, NoBackupAt, NotCounted, OnDisk, ReadRefused, Save, Saving,
+        TableDigest, Taken, UnreadBackup, DBH_EXTENSION, ID_HEX_DIGITS,
     };
     use crate::atomic_write::Removal;
     use crate::config::TransportKind;
@@ -1404,6 +1591,7 @@ mod save_tests {
     use kxtd1232::{dbh_image, wire_image};
     use kxtd1232_sim::synthetic_db;
     use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
@@ -1452,7 +1640,7 @@ mod save_tests {
     /// What a look at a backup found, in a form two of which can be compared.
     #[derive(Debug, PartialEq, Eq)]
     enum Found {
-        ABackup(BackupMeta, Vec<u8>),
+        ABackup(Box<BackupMeta>, Vec<u8>),
         NoMetadata,
         DoesNotCount,
         MetadataNotRead(Refused),
@@ -1462,7 +1650,7 @@ mod save_tests {
     impl From<Result<(BackupMeta, Vec<u8>), NoBackupAt>> for Found {
         fn from(looked: Result<(BackupMeta, Vec<u8>), NoBackupAt>) -> Self {
             match looked {
-                Ok((meta, image)) => Self::ABackup(meta, image),
+                Ok((meta, image)) => Self::ABackup(Box::new(meta), image),
                 Err(NoBackupAt::NoMetadata) => Self::NoMetadata,
                 Err(NoBackupAt::DoesNotCount) => Self::DoesNotCount,
                 Err(NoBackupAt::Unread(UnreadBackup::Metadata(refused))) => {
@@ -1513,6 +1701,16 @@ mod save_tests {
             image_from_wire(&db, Some(&TAIL))?,
             image_from_wire(&db, None)?,
         ])
+    }
+
+    /// The tables of a unit that is not the synthetic one: the first byte of `table`
+    /// is another. Its backups are other backups, under another id. Units changed in
+    /// different tables differ from each other as well.
+    fn tables_changed_in(table: u8) -> Result<HashMap<u8, Vec<u8>>, TestError> {
+        let mut wire = synthetic_db();
+        let changed = wire.get_mut(&table).ok_or("no such table")?;
+        *changed.first_mut().ok_or("an empty table")? ^= 0xFF;
+        Ok(wire)
     }
 
     fn image_with_the_units_own_header() -> Result<BackupImage, TestError> {
@@ -1918,7 +2116,9 @@ mod save_tests {
     }
 
     /// Puts `bytes` in the store by hand as an image of the kind `header`, in its own
-    /// place, under metadata that hashes to those bytes and lists `tables`.
+    /// place, under metadata that hashes to those bytes and lists `tables`. The
+    /// metadata is as a daemon wrote it before the digest of the tables was recorded:
+    /// its id is the start of the file's own hash.
     fn placed_by_hand(
         fx: &Fixture,
         bytes: &[u8],
@@ -1933,6 +2133,7 @@ mod save_tests {
             created_at_ms: 1,
             bytes: u64::try_from(bytes.len())?,
             sha256,
+            tables_sha256: None,
             caller_id_digest: None,
             operational_mode: Some(OperationalMode::Production),
             header,
@@ -2079,76 +2280,191 @@ mod save_tests {
         Ok(())
     }
 
-    #[test]
-    fn metadata_whose_id_is_not_the_start_of_its_hash_does_not_count() -> TestResult {
-        let fx = fixture()?;
+    /// A backup of the simulator's image in a store of its own, under each of the two
+    /// rules for what an id is cut from: as a save writes it now, from the digest of its
+    /// tables, and as a daemon wrote it before that digest was recorded, from the hash
+    /// of its file.
+    fn saved_under_each_rule() -> Result<[(Fixture, BackupMeta, BackupImage); 2], TestError> {
         let [image, _headerless] = images()?;
-        let saved = save_for_production(&fx, &image)?;
-        let one_short: String = saved.sha256.chars().take(ID_HEX_DIGITS - 1).collect();
-        let one_more: String = saved.sha256.chars().take(ID_HEX_DIGITS + 1).collect();
-        let last_digit_changed = format!(
-            "{one_short}{}",
-            if saved.id.ends_with('0') { '1' } else { '0' }
-        );
-        for id in [String::new(), one_short, one_more, last_digit_changed] {
-            let renamed = BackupMeta {
-                id: id.clone(),
-                ..saved.clone()
-            };
-            assert_eq!(
-                fx.store.image_of(&renamed)?,
-                Err(NotCounted::NotItsId),
-                "{id:?}"
-            );
-        }
-        for not_hex in ["z".repeat(ID_HEX_DIGITS), saved.id.to_uppercase()] {
-            let starts_its_own_hash = BackupMeta {
-                id: not_hex.clone(),
-                sha256: format!("{not_hex}{}", "0".repeat(64 - ID_HEX_DIGITS)),
-                ..saved.clone()
-            };
-            assert_eq!(
-                fx.store.image_of(&starts_its_own_hash)?,
-                Err(NotCounted::NotItsId),
-                "{not_hex:?}"
-            );
-        }
-        assert!(
-            saved.id.chars().any(|digit| digit.is_ascii_lowercase()),
-            "the upper-case case above needs an id with a letter in it: {}",
-            saved.id
-        );
-        let another_hash_with_this_id = BackupMeta {
-            sha256: format!("{}{}", saved.id, "0".repeat(64 - ID_HEX_DIGITS)),
-            ..saved.clone()
-        };
-        assert_ne!(another_hash_with_this_id.sha256, saved.sha256);
-        assert_eq!(
-            fx.store.image_of(&another_hash_with_this_id)?,
-            Err(NotCounted::ImageChanged)
-        );
-        assert_eq!(fx.store.image_of(&saved)?, Ok(image.bytes));
+        let now = fixture()?;
+        let saved_now = save_for_production(&now, &image)?;
+        assert!(saved_now.tables_sha256.is_some());
+        let before = fixture()?;
+        let saved_before = placed_by_hand(&before, &image.bytes, image.header, &image.tables)?;
+        assert!(saved_before.tables_sha256.is_none());
+        Ok([
+            (now, saved_now, image.clone()),
+            (before, saved_before, image),
+        ])
+    }
 
-        let from_inside_the_hash = saved.sha256.get(1..=ID_HEX_DIGITS);
-        let from_its_end = saved.sha256.get(saved.sha256.len() - ID_HEX_DIGITS..);
-        for from_elsewhere in [from_inside_the_hash, from_its_end] {
-            let id = from_elsewhere.ok_or("a hash too short")?.to_owned();
-            assert!(saved.sha256.contains(&id) && id != saved.id, "{id}");
-            let its_image = fx.store.image_path(&id, saved.header);
-            std::fs::copy(&saved.path, &its_image)?;
-            let named_from_elsewhere_in_its_hash = BackupMeta {
-                id: id.clone(),
-                path: its_image,
-                ..saved.clone()
+    #[test]
+    fn metadata_whose_id_is_not_the_start_of_the_digest_it_is_cut_from_does_not_count() -> TestResult
+    {
+        for (fx, saved, image) in saved_under_each_rule()? {
+            let cut_from = the_digest_its_id_is_cut_from(&saved).to_string();
+            let rule = match saved.tables_sha256 {
+                Some(_) => "cut from the digest of its tables",
+                None => "cut from the hash of its file",
             };
-            rewritten(&fx, &named_from_elsewhere_in_its_hash)?;
+            assert!(cut_from.starts_with(&saved.id), "{rule}");
             assert_eq!(
-                fx.store.image_of(&named_from_elsewhere_in_its_hash)?,
-                Err(NotCounted::NotItsId),
-                "{id}: an id is the start of the hash, not any 16 digits of it"
+                fx.store.image_of(&saved)?,
+                Ok(image.bytes.clone()),
+                "{rule}"
             );
-            assert_eq!(fx.store.list()?, vec![saved.clone()], "{id}");
+
+            let one_short: String = cut_from.chars().take(ID_HEX_DIGITS - 1).collect();
+            let one_more: String = cut_from.chars().take(ID_HEX_DIGITS + 1).collect();
+            let last_digit_changed = format!(
+                "{one_short}{}",
+                if saved.id.ends_with('0') { '1' } else { '0' }
+            );
+            for id in [String::new(), one_short, one_more, last_digit_changed] {
+                let renamed = BackupMeta {
+                    id: id.clone(),
+                    ..saved.clone()
+                };
+                assert_eq!(
+                    fx.store.image_of(&renamed)?,
+                    Err(NotCounted::NotItsId),
+                    "{rule}: {id:?}"
+                );
+            }
+            for not_hex in ["z".repeat(ID_HEX_DIGITS), saved.id.to_uppercase()] {
+                let starts_its_own_digest = BackupMeta {
+                    id: not_hex.clone(),
+                    ..with_the_digest_its_id_is_cut_from(
+                        &saved,
+                        format!("{not_hex}{}", "0".repeat(64 - ID_HEX_DIGITS)),
+                    )
+                };
+                assert_eq!(
+                    fx.store.image_of(&starts_its_own_digest)?,
+                    Err(NotCounted::NotItsId),
+                    "{rule}: {not_hex:?}"
+                );
+            }
+            assert!(
+                saved.id.chars().any(|digit| digit.is_ascii_lowercase()),
+                "the upper-case case above needs an id with a letter in it: {}",
+                saved.id
+            );
+
+            let another_digest_with_this_id = with_the_digest_its_id_is_cut_from(
+                &saved,
+                format!("{}{}", saved.id, "0".repeat(64 - ID_HEX_DIGITS)),
+            );
+            assert_ne!(
+                the_digest_its_id_is_cut_from(&another_digest_with_this_id),
+                cut_from
+            );
+            let not_what_it_records = match saved.tables_sha256 {
+                Some(_) => NotCounted::NotItsTablesDigest,
+                None => NotCounted::ImageChanged,
+            };
+            assert_eq!(
+                fx.store.image_of(&another_digest_with_this_id)?,
+                Err(not_what_it_records),
+                "{rule}: the id starts the digest, and the digest is not the image's"
+            );
+
+            let from_inside_the_digest = cut_from.get(1..=ID_HEX_DIGITS);
+            let from_its_end = cut_from.get(cut_from.len() - ID_HEX_DIGITS..);
+            for from_elsewhere in [from_inside_the_digest, from_its_end] {
+                let id = from_elsewhere.ok_or("a digest too short")?.to_owned();
+                assert!(cut_from.contains(&id) && id != saved.id, "{id}");
+                let its_image = fx.store.image_path(&id, saved.header);
+                std::fs::copy(&saved.path, &its_image)?;
+                let named_from_elsewhere_in_its_digest = BackupMeta {
+                    id: id.clone(),
+                    path: its_image,
+                    ..saved.clone()
+                };
+                rewritten(&fx, &named_from_elsewhere_in_its_digest)?;
+                assert_eq!(
+                    fx.store.image_of(&named_from_elsewhere_in_its_digest)?,
+                    Err(NotCounted::NotItsId),
+                    "{rule}, {id}: an id is the start of the digest, not any 16 digits of it"
+                );
+                assert_eq!(fx.store.list()?, vec![saved.clone()], "{rule}, {id}");
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_that_gives_the_digest_of_its_tables_as_null_records_none() -> TestResult {
+        let [image, _headerless] = images()?;
+        let fx = fixture()?;
+        let saved_before = placed_by_hand(&fx, &image.bytes, image.header, &image.tables)?;
+        let meta_path = meta_path_of(&fx, &saved_before);
+        let mut written: serde_json::Value = serde_json::from_slice(&std::fs::read(&meta_path)?)?;
+        written
+            .as_object_mut()
+            .ok_or("metadata that is not an object")?
+            .insert("tables_sha256".to_string(), serde_json::Value::Null);
+        std::fs::write(&meta_path, serde_json::to_vec(&written)?)?;
+
+        assert_eq!(
+            fx.store.list()?,
+            vec![saved_before],
+            "null records none: the backup is read by the hash of its file, as \
+             `kxprov backup verify` reads it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_two_digests_an_id_can_be_cut_from_are_never_mixed() -> TestResult {
+        let [(now, saved_now, _image), (before, saved_before, _same_image)] =
+            saved_under_each_rule()?;
+        let of_its_file = saved_now.sha256.clone();
+        let of_its_tables = saved_now
+            .tables_sha256
+            .clone()
+            .ok_or("a save records the digest of its tables")?;
+        assert_eq!(saved_before.sha256, of_its_file, "the same image in both");
+        let (by_its_file, by_its_tables) = (id_of(&of_its_file), id_of(&of_its_tables));
+        assert_ne!(by_its_file, by_its_tables);
+        assert_eq!(
+            (saved_now.id.as_str(), saved_before.id.as_str()),
+            (by_its_tables.as_str(), by_its_file.as_str())
+        );
+
+        let its_image = now.store.image_path(&by_its_file, saved_now.header);
+        std::fs::copy(&saved_now.path, &its_image)?;
+        let records_its_tables_and_is_named_by_its_file = BackupMeta {
+            id: by_its_file,
+            path: its_image,
+            ..saved_now.clone()
+        };
+        rewritten(&now, &records_its_tables_and_is_named_by_its_file)?;
+        assert_eq!(
+            now.store
+                .image_of(&records_its_tables_and_is_named_by_its_file)?,
+            Err(NotCounted::NotItsId),
+            "metadata that records the digest of its tables is read by that digest alone"
+        );
+        assert_eq!(now.store.list()?, vec![saved_now]);
+
+        let its_image = before.store.image_path(&by_its_tables, saved_before.header);
+        std::fs::copy(&saved_before.path, &its_image)?;
+        let records_no_tables_digest_and_is_named_by_one = BackupMeta {
+            id: by_its_tables,
+            path: its_image,
+            ..saved_before.clone()
+        };
+        rewritten(&before, &records_no_tables_digest_and_is_named_by_one)?;
+        assert_eq!(
+            before
+                .store
+                .image_of(&records_no_tables_digest_and_is_named_by_one)?,
+            Err(NotCounted::NotItsId),
+            "metadata from before the digest of the tables was recorded is read as it was \
+             written, by the hash of its file"
+        );
+        assert_eq!(before.store.list()?, vec![saved_before]);
         Ok(())
     }
 
@@ -2263,9 +2579,9 @@ mod save_tests {
 
     #[test]
     fn the_line_is_written_in_words_and_metadata_without_one_still_reads() -> TestResult {
-        let fx = fixture()?;
         let [image, headerless] = images()?;
         for (image, word) in [(&image, "simulator"), (&headerless, "serial")] {
+            let fx = fixture()?;
             let saved = save(&fx, image)?;
             let written: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(meta_path_of(&fx, &saved))?)?;
@@ -2695,7 +3011,7 @@ mod save_tests {
         let fx = fixture()?;
         let [older_image, _headerless] = images()?;
         let older = save_for_production(&fx, &older_image)?;
-        let newer_image = image_from_wire(&synthetic_db(), Some(&NEWER_TAIL))?;
+        let newer_image = image_from_wire(&tables_changed_in(0x01)?, Some(&NEWER_TAIL))?;
         let saved_second = save_for_production(&fx, &newer_image)?;
         assert_ne!(saved_second.id, older.id);
         let newer = BackupMeta {
@@ -2763,8 +3079,9 @@ mod save_tests {
         std::fs::create_dir(dir.join("a-directory.meta"))?;
         std::os::unix::fs::symlink(dir.join("nothing-here"), dir.join("a-link-to-nothing.meta"))?;
         let fifo = dir.join("a-fifo.meta");
-        let [_with_header, headerless] = images()?;
-        let behind_a_link = save_for_production(&fx, &headerless)?;
+        let of_another_unit = image_from_wire(&tables_changed_in(0x01)?, None)?;
+        let behind_a_link = save_for_production(&fx, &of_another_unit)?;
+        assert_ne!(behind_a_link.id, good.id);
         let its_metadata = meta_path_of(&fx, &behind_a_link);
         let moved_out = fx._dir.path().join("metadata-kept-elsewhere");
         std::fs::rename(&its_metadata, &moved_out)?;
@@ -2846,13 +3163,14 @@ mod save_tests {
     #[test]
     fn metadata_that_does_not_count_is_logged_by_name_with_the_reason_and_no_path() -> TestResult {
         let fx = fixture()?;
-        let [image, headerless] = images()?;
+        let [image, _headerless] = images()?;
         let gone = save_for_production(&fx, &image)?;
         std::fs::remove_file(&gone.path)?;
+        let headerless = image_from_wire(&tables_changed_in(0x01)?, None)?;
         let changed = save_for_production(&fx, &headerless)?;
         std::fs::write(&changed.path, last_byte_changed(&headerless.bytes)?)?;
         let a_third_image = image_from_wire(
-            &synthetic_db(),
+            &tables_changed_in(0x02)?,
             Some(&HeaderTail {
                 bytes: [0x3C; HEADER_TAIL_LEN],
                 source: HeaderSource::Unit,
@@ -2895,7 +3213,11 @@ mod save_tests {
     #[test]
     fn a_listing_of_backups_that_all_count_logs_nothing() -> TestResult {
         let fx = fixture()?;
-        let both = images()?;
+        let [with_a_header, _headerless] = images()?;
+        let both = [
+            with_a_header,
+            image_from_wire(&tables_changed_in(0x01)?, None)?,
+        ];
         for image in &both {
             save_for_production(&fx, image)?;
         }
@@ -3108,18 +3430,53 @@ mod save_tests {
     }
 
     #[test]
-    fn what_is_on_disk_is_told_apart_by_its_hash() -> TestResult {
+    fn what_is_on_disk_is_told_apart_by_its_hash_and_by_the_digest_of_its_tables() -> TestResult {
         let hash = "ab".repeat(32);
-        let id: String = hash.chars().take(ID_HEX_DIGITS).collect();
-        let other_image_same_id = format!("{id}{}", "cd".repeat(24));
-        let damaged = "ef".repeat(32);
-        assert_eq!(OnDisk::of(None, &hash, &id)?, OnDisk::Nothing);
-        assert_eq!(OnDisk::of(Some(&hash), &hash, &id)?, OnDisk::ThisImage);
-        assert_eq!(OnDisk::of(Some(&damaged), &hash, &id)?, OnDisk::DamagedCopy);
-        assert!(matches!(
-            OnDisk::of(Some(&other_image_same_id), &hash, &id),
-            Err(BackupError::IdInUse { id: in_use }) if in_use == id
-        ));
+        let tables = "12".repeat(32);
+        let id = id_of(&tables);
+        assert_eq!(id.len(), ID_HEX_DIGITS);
+        let other_tables_with_this_id = format!("{id}{}", "cd".repeat(24));
+        let other_tables = "ef".repeat(32);
+        let another_file = "98".repeat(32);
+        let named_by_its_own_hash = format!("{id}{}", "77".repeat(24));
+        let found = |hash, tables_sha256| {
+            Some(FoundOnDisk {
+                hash,
+                tables_sha256,
+            })
+        };
+        let told = |found| OnDisk::of(found, &hash, &tables);
+
+        assert_eq!(told(None)?, OnDisk::Nothing);
+        assert_eq!(told(found(&hash, Some(&tables)))?, OnDisk::ThisImage);
+        assert_eq!(told(found(&hash, None))?, OnDisk::ThisImage);
+        let strays = [
+            ("it does not decode", found(&another_file, None)),
+            (
+                "other tables, under another id",
+                found(&another_file, Some(&other_tables)),
+            ),
+            (
+                "these tables in another file",
+                found(&another_file, Some(&tables)),
+            ),
+            (
+                "a file whose own hash starts with the id is not thereby another backup",
+                found(&named_by_its_own_hash, Some(&other_tables)),
+            ),
+            (
+                "nor is one that does not decode",
+                found(&named_by_its_own_hash, None),
+            ),
+        ];
+        for (which, stray) in strays {
+            assert_eq!(told(stray)?, OnDisk::Stray, "{which}");
+        }
+        let in_use = told(found(&another_file, Some(&other_tables_with_this_id)));
+        assert!(
+            matches!(&in_use, Err(BackupError::IdInUse { id: in_use }) if *in_use == id),
+            "{in_use:?}"
+        );
         Ok(())
     }
 
@@ -3281,12 +3638,14 @@ mod save_tests {
                 assert_eq!(on_prod.saves, [first_save]);
 
                 let again = save_as(&fx, &image, line, OperationalMode::Testing, again_under)?;
-                let hash = hex::encode(Sha256::digest(&image.bytes));
+                let of_its_tables = tables_sha256_in(&image.bytes, image.header)?;
                 assert_eq!(
                     Some(again.id.as_str()),
-                    hash.get(..ID_HEX_DIGITS),
-                    "the id is still the start of the image's hash"
+                    of_its_tables.get(..ID_HEX_DIGITS),
+                    "the id is still the start of the digest of the image's tables"
                 );
+                assert_eq!(again.tables_sha256, Some(of_its_tables));
+                assert_eq!(again.sha256, hex::encode(Sha256::digest(&image.bytes)));
                 assert_eq!(
                     again,
                     BackupMeta {
@@ -3887,6 +4246,26 @@ mod save_tests {
         Ok(digits.into_iter().collect())
     }
 
+    /// The digest the id of `meta` is cut from: that of its tables where it is
+    /// recorded, and the file's own hash in metadata written before it was.
+    fn the_digest_its_id_is_cut_from(meta: &BackupMeta) -> &str {
+        meta.tables_sha256.as_deref().unwrap_or(&meta.sha256)
+    }
+
+    /// `meta` with `digest` in the place of the digest its id is cut from.
+    fn with_the_digest_its_id_is_cut_from(meta: &BackupMeta, digest: String) -> BackupMeta {
+        match meta.tables_sha256 {
+            Some(_) => BackupMeta {
+                tables_sha256: Some(digest),
+                ..meta.clone()
+            },
+            None => BackupMeta {
+                sha256: digest,
+                ..meta.clone()
+            },
+        }
+    }
+
     /// What a look at the metadata file of `saved` finds, with files read as the store
     /// reads them.
     fn look_at(fx: &Fixture, saved: &BackupMeta) -> Found {
@@ -3907,12 +4286,28 @@ mod save_tests {
         let saved = save_for_production(&fx, &image)?;
         assert_eq!(
             look_at(&fx, &saved),
-            Found::ABackup(saved, image.bytes.clone()),
+            Found::ABackup(Box::new(saved), image.bytes.clone()),
             "a backup as it was saved"
         );
 
-        let found_wanting: [(NotCounted, Spoil); 6] = [
+        let found_wanting: [(NotCounted, Spoil); 8] = [
             (NotCounted::NotItsId, |fx, saved, _image| {
+                let spoilt = with_the_digest_its_id_is_cut_from(
+                    saved,
+                    with_the_digit_changed(the_digest_its_id_is_cut_from(saved), 0)?,
+                );
+                rewritten(fx, &spoilt)?;
+                Ok(spoilt)
+            }),
+            (NotCounted::NotItsTablesDigest, |fx, saved, _image| {
+                let spoilt = with_the_digest_its_id_is_cut_from(
+                    saved,
+                    with_the_digit_changed(the_digest_its_id_is_cut_from(saved), ID_HEX_DIGITS)?,
+                );
+                rewritten(fx, &spoilt)?;
+                Ok(spoilt)
+            }),
+            (NotCounted::ImageChanged, |fx, saved, _image| {
                 let spoilt = BackupMeta {
                     sha256: with_the_digit_changed(&saved.sha256, 0)?,
                     ..saved.clone()
@@ -4081,7 +4476,7 @@ mod save_tests {
     #[test]
     fn a_save_over_a_backup_that_does_not_count_takes_nothing_from_it() -> TestResult {
         type Spoil = fn(&Fixture, &BackupMeta, &BackupImage) -> TestResult;
-        let spoilt_in: [(&str, Spoil); 11] = [
+        let spoilt_in: [(&str, Spoil); 12] = [
             (
                 "its metadata is longer than any metadata",
                 |fx, saved, _image| {
@@ -4115,24 +4510,39 @@ mod save_tests {
                 )?)
             }),
             (
-                "its metadata records a hash that its id does not start",
+                "its metadata records a digest of its tables that its id does not start",
+                |fx, saved, _image| {
+                    rewritten(
+                        fx,
+                        &with_the_digest_its_id_is_cut_from(
+                            saved,
+                            with_the_digit_changed(the_digest_its_id_is_cut_from(saved), 0)?,
+                        ),
+                    )
+                },
+            ),
+            (
+                "its metadata records another digest of its tables that its id starts",
+                |fx, saved, _image| {
+                    rewritten(
+                        fx,
+                        &with_the_digest_its_id_is_cut_from(
+                            saved,
+                            with_the_digit_changed(
+                                the_digest_its_id_is_cut_from(saved),
+                                ID_HEX_DIGITS,
+                            )?,
+                        ),
+                    )
+                },
+            ),
+            (
+                "its metadata records another hash of its file",
                 |fx, saved, _image| {
                     rewritten(
                         fx,
                         &BackupMeta {
                             sha256: with_the_digit_changed(&saved.sha256, 0)?,
-                            ..saved.clone()
-                        },
-                    )
-                },
-            ),
-            (
-                "its metadata records another hash that its id starts",
-                |fx, saved, _image| {
-                    rewritten(
-                        fx,
-                        &BackupMeta {
-                            sha256: with_the_digit_changed(&saved.sha256, ID_HEX_DIGITS)?,
                             ..saved.clone()
                         },
                     )
@@ -4555,41 +4965,46 @@ mod save_tests {
     fn a_save_over_metadata_that_does_not_count_for_any_one_reason_begins_its_record_again(
     ) -> TestResult {
         type Spoil = fn(&BackupMeta) -> BackupMeta;
-        let in_the_metadata: [(&str, Spoil); 4] = [
+        let in_the_metadata: [(&str, Spoil); 5] = [
             ("its file is not named for its id", |saved| BackupMeta {
                 id: "0000000000000000".into(),
                 ..saved.clone()
             }),
-            ("its id does not start its own hash", |saved| BackupMeta {
-                sha256: {
-                    let mut changed = saved.sha256.clone();
-                    changed.replace_range(
-                        0..1,
-                        if saved.sha256.starts_with('f') {
-                            "0"
-                        } else {
-                            "f"
-                        },
-                    );
-                    changed
-                },
-                ..saved.clone()
+            ("its id does not start the digest it is cut from", |saved| {
+                let cut_from = the_digest_its_id_is_cut_from(saved);
+                let another = if cut_from.starts_with('f') { "0" } else { "f" };
+                let mut changed = cut_from.to_string();
+                changed.replace_range(0..1, another);
+                with_the_digest_its_id_is_cut_from(saved, changed)
             }),
-            ("its metadata records another hash", |saved| BackupMeta {
-                sha256: {
-                    let mut changed = saved.sha256.clone();
+            (
+                "its metadata records another digest of its tables",
+                |saved| {
+                    let cut_from = the_digest_its_id_is_cut_from(saved);
+                    let another = if cut_from.ends_with('f') { "0" } else { "f" };
+                    let mut changed = cut_from.to_string();
                     let last = changed.len() - 1;
-                    changed.replace_range(
-                        last..,
-                        if saved.sha256.ends_with('f') {
-                            "0"
-                        } else {
-                            "f"
-                        },
-                    );
-                    changed
+                    changed.replace_range(last.., another);
+                    with_the_digest_its_id_is_cut_from(saved, changed)
                 },
-                ..saved.clone()
+            ),
+            ("its metadata records another hash of its file", |saved| {
+                BackupMeta {
+                    sha256: {
+                        let mut changed = saved.sha256.clone();
+                        let last = changed.len() - 1;
+                        changed.replace_range(
+                            last..,
+                            if saved.sha256.ends_with('f') {
+                                "0"
+                            } else {
+                                "f"
+                            },
+                        );
+                        changed
+                    },
+                    ..saved.clone()
+                }
             }),
             ("its metadata lists other tables", |saved| {
                 let mut tables = saved.tables.clone();
@@ -4693,6 +5108,493 @@ mod save_tests {
                     "{how}: it did not count, so nothing is taken from it and the save is not refused"
                 );
             }
+        }
+        Ok(())
+    }
+
+    const SYNTHETIC_TABLES_SHA256: &str =
+        "22a228eee7bf55301a5351404087a2a1e1b911d9e1b4d78a4d7edcebecc85133";
+    const SYNTHETIC_TABLES_REASON: &str = "the tests of `kxprov backup verify` pin the same \
+        digest for the same tables, so the daemon and the command cannot come to cut ids from \
+        different digests. A change to the simulator's synthetic tables moves both";
+
+    #[test]
+    fn the_digest_of_the_synthetic_tables_is_the_one_backup_verify_gives() -> TestResult {
+        assert_eq!(
+            tables_sha256(&synthetic_db())?,
+            SYNTHETIC_TABLES_SHA256,
+            "{SYNTHETIC_TABLES_REASON}"
+        );
+        for image in every_kind_of_image()? {
+            assert_eq!(
+                tables_sha256_in(&image.bytes, image.header)?,
+                SYNTHETIC_TABLES_SHA256,
+                "{:?}: every kind of file gives the digest of the tables it holds",
+                image.header
+            );
+        }
+        let headerless = image_from_wire(&synthetic_db(), None)?;
+        assert_eq!(
+            hex::encode(Sha256::digest(&headerless.bytes)),
+            SYNTHETIC_TABLES_SHA256,
+            "the digest of the tables is the hash of their wire image"
+        );
+        Ok(())
+    }
+
+    /// The names of the files in the store, sorted.
+    fn files_in(fx: &Fixture) -> Result<Vec<String>, TestError> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(fx.store.dir())? {
+            names.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    #[test]
+    fn tables_already_saved_as_another_kind_of_file_are_the_same_backup_and_its_image_stands(
+    ) -> TestResult {
+        let of_these_tables = tables_sha256(&synthetic_db())?;
+        let [with_the_simulators_header, headerless] = images()?;
+        let under_another_header = image_from_wire(
+            &synthetic_db(),
+            Some(&HeaderTail {
+                bytes: [0xA5; HEADER_TAIL_LEN],
+                source: HeaderSource::Unit,
+            }),
+        )?;
+        let kinds = [with_the_simulators_header, headerless, under_another_header];
+        for first in &kinds {
+            for second in &kinds {
+                if first.header == second.header {
+                    continue;
+                }
+                let which = format!("{:?} and then {:?}", first.header, second.header);
+                assert!(
+                    first.bytes != second.bytes,
+                    "{which}: two files, of the same tables"
+                );
+                let fx = fixture_at_home_on(Profile::Test)?;
+                let (first_line, second_line) = (line_of(first), line_of(second));
+                let stored = as_if_saved_at(
+                    &fx,
+                    &save_as(
+                        &fx,
+                        first,
+                        first_line,
+                        OperationalMode::Production,
+                        Profile::Prod,
+                    )?,
+                    1_000,
+                )?;
+                let inode = std::fs::metadata(&stored.path)?.ino();
+
+                let again = save_as(
+                    &fx,
+                    second,
+                    second_line,
+                    OperationalMode::Testing,
+                    Profile::Test,
+                )?;
+
+                assert_eq!(again.id, stored.id, "{which}: one id");
+                assert_eq!(again.id, id_of(&of_these_tables), "{which}");
+                assert_eq!(
+                    again,
+                    BackupMeta {
+                        created_at_ms: again.created_at_ms,
+                        operational_mode: Some(OperationalMode::Testing),
+                        line: Some(second_line),
+                        profile: Some(Profile::Test),
+                        tables_sha256: Some(of_these_tables.clone()),
+                        saves: vec![
+                            way(
+                                1_000,
+                                first_line,
+                                OperationalMode::Production,
+                                Profile::Prod
+                            ),
+                            way(
+                                again.created_at_ms,
+                                second_line,
+                                OperationalMode::Testing,
+                                Profile::Test
+                            ),
+                        ],
+                        ..stored.clone()
+                    },
+                    "{which}: the record is the stored backup's with this save added. Its \
+                     length, its hash, its path and its kind are still the stored file's"
+                );
+                assert_eq!(
+                    (again.header, again.bytes),
+                    (first.header, first.bytes.len() as u64),
+                    "{which}"
+                );
+                assert_eq!(fx.store.list()?, vec![again.clone()], "{which}: one record");
+                assert_eq!(
+                    std::fs::metadata(&again.path)?.ino(),
+                    inode,
+                    "{which}: the stored image is not written again"
+                );
+                assert_eq!(std::fs::read(&again.path)?, first.bytes, "{which}");
+                let its_image = again
+                    .path
+                    .file_name()
+                    .ok_or("an image with no name")?
+                    .to_string_lossy()
+                    .into_owned();
+                let mut the_two_files = vec![its_image, format!("{}.meta", again.id)];
+                the_two_files.sort();
+                assert_eq!(files_in(&fx)?, the_two_files, "{which}: one image");
+                assert_eq!(
+                    fx.store.verified(&again.id)?.tables,
+                    synthetic_db(),
+                    "{which}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_backup_of_other_tables_under_the_id_is_another_backup() -> TestResult {
+        let read = &super::read_regular_file_not_a_link;
+        let of_these_tables = tables_sha256(&synthetic_db())?;
+        let of_other_tables = tables_sha256(&tables_changed_in(0x01)?)?;
+        assert_ne!(of_other_tables, of_these_tables);
+        let [image, _headerless] = images()?;
+
+        let fx = fixture()?;
+        let stored = save_for_production(&fx, &image)?;
+        let meta_path = meta_path_of(&fx, &stored);
+        let saving = Saving {
+            id: &stored.id,
+            path: &stored.path,
+            meta_path: &meta_path,
+        };
+        for before in [OnDisk::Nothing, OnDisk::ThisImage, OnDisk::Stray] {
+            assert_eq!(
+                fx.store
+                    .stored_under(&saving, &of_these_tables, before, read)?,
+                Some(stored.clone()),
+                "{before:?}: a backup of the same tables is the same backup"
+            );
+            let in_use = fx
+                .store
+                .stored_under(&saving, &of_other_tables, before, read);
+            assert!(
+                matches!(&in_use, Err(BackupError::IdInUse { id }) if *id == stored.id),
+                "{before:?}: other tables under the same id are another backup: {in_use:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_backup_whose_tables_cannot_be_made_out_refuses_the_save_and_says_why() -> TestResult
+    {
+        let read = &super::read_regular_file_not_a_link;
+        let of_these_tables = tables_sha256(&synthetic_db())?;
+        let [image, _headerless] = images()?;
+        let does_not_decode = last_byte_changed(&image.bytes)?;
+        let Err(why_not) = tables_sha256_in(&does_not_decode, BackupHeader::Simulator) else {
+            return Err("an image with its last byte changed decoded".into());
+        };
+
+        let fx = fixture()?;
+        let counts_on_its_length_alone =
+            placed_by_hand(&fx, &does_not_decode, BackupHeader::Simulator, &[])?;
+        assert_eq!(
+            fx.store.list()?,
+            vec![counts_on_its_length_alone.clone()],
+            "a .dbh from before tables were listed counts, though it does not decode"
+        );
+        let meta_path = meta_path_of(&fx, &counts_on_its_length_alone);
+        let saving = Saving {
+            id: &counts_on_its_length_alone.id,
+            path: &counts_on_its_length_alone.path,
+            meta_path: &meta_path,
+        };
+        for before in [OnDisk::Nothing, OnDisk::ThisImage, OnDisk::Stray] {
+            let refused = match fx
+                .store
+                .stored_under(&saving, &of_these_tables, before, read)
+            {
+                Err(refused) => refused,
+                Ok(taken_for) => {
+                    return Err(format!(
+                        "{before:?}: a backup whose tables cannot be made out was taken for \
+                         {taken_for:?}"
+                    )
+                    .into())
+                }
+            };
+            let BackupError::SavedBackupUndecodable { id, cause } = &refused else {
+                return Err(format!(
+                    "{before:?}: whether it is another backup is not known, and it is not \
+                     said to be one: {refused:?}"
+                )
+                .into());
+            };
+            assert_eq!(*id, counts_on_its_length_alone.id, "{before:?}");
+            assert_eq!(
+                cause.to_string(),
+                why_not.to_string(),
+                "{before:?}: the cause is why the image did not decode"
+            );
+            let walked = chain_walk(&refused);
+            assert_eq!(
+                walked.matches(&why_not.to_string()).count(),
+                1,
+                "{before:?}: the cause is said once when the sources are walked: {walked}"
+            );
+            assert!(
+                walked.contains(&counts_on_its_length_alone.id)
+                    && walked.contains("nothing was written"),
+                "{before:?}: the refusal names the backup and says what happened to the \
+                 save: {walked}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_refuses_the_save_whatever_is_at_the_image_path() -> TestResult {
+        type Spoil = fn(&BackupMeta) -> std::io::Result<()>;
+        let at_the_image_path: [(&str, Spoil); 2] = [
+            ("nothing", |saved| std::fs::remove_file(&saved.path)),
+            ("a stray", |saved| {
+                std::fs::write(&saved.path, b"not an image")
+            }),
+        ];
+        for (what, spoil) in at_the_image_path {
+            for image in every_kind_of_image()? {
+                let fx = fixture_at_home_on(Profile::Test)?;
+                let line = line_of(&image);
+                let on_prod = save_as(
+                    &fx,
+                    &image,
+                    line,
+                    OperationalMode::Production,
+                    Profile::Prod,
+                )?;
+                spoil(&on_prod)?;
+                let meta_path = meta_path_of(&fx, &on_prod);
+                let record_as_it_was = std::fs::read(&meta_path)?;
+                let at_the_path_as_it_was = std::fs::read(&on_prod.path).ok();
+                let all_but_the_record = |path: &Path, limit: usize| {
+                    if path == meta_path {
+                        Err(ReadRefused::Unreadable(ErrorKind::PermissionDenied.into()))
+                    } else {
+                        super::read_regular_file_not_a_link(path, limit)
+                    }
+                };
+                let again = Taken {
+                    line,
+                    operational_mode: OperationalMode::Testing,
+                    profile: Profile::Test,
+                };
+
+                let refused = fx.store.save_with(
+                    &image,
+                    &fx.goliath,
+                    again,
+                    &Files {
+                        read: &all_but_the_record,
+                        ..Files::committed()
+                    },
+                );
+
+                let Err(BackupError::SavedBackupUnread {
+                    id,
+                    cause: UnreadBackup::Metadata(how),
+                }) = &refused
+                else {
+                    return Err(format!("{what}: {refused:?}").into());
+                };
+                assert_eq!(*id, on_prod.id, "{what}");
+                assert_eq!(
+                    Refused::from(how),
+                    Refused::Unreadable(ErrorKind::PermissionDenied),
+                    "{what}"
+                );
+                assert_eq!(
+                    std::fs::read(&meta_path)?,
+                    record_as_it_was,
+                    "{what}: the record may name an image of another kind, and is not \
+                     written over unread"
+                );
+                assert_eq!(
+                    std::fs::read(&on_prod.path).ok(),
+                    at_the_path_as_it_was,
+                    "{what}: nothing is written at the image path"
+                );
+
+                let read_as_it_is = fx.store.save_verified(&image, &fx.goliath, again)?;
+                assert_eq!(
+                    read_as_it_is.saves,
+                    [way(
+                        read_as_it_is.created_at_ms,
+                        line,
+                        OperationalMode::Testing,
+                        Profile::Test
+                    )],
+                    "{what}: once the record is read, its image is not the one it names, \
+                     so it does not count and the save begins it again"
+                );
+                assert_eq!(std::fs::read(&read_as_it_is.path)?, image.bytes, "{what}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_image_of_another_kind_refuses_the_save_when_it_is_not_read_and_not_when_it_is_gone(
+    ) -> TestResult {
+        let [with_a_header, headerless] = images()?;
+        for (stored_as, saved_as) in [(&headerless, &with_a_header), (&with_a_header, &headerless)]
+        {
+            let which = format!("{:?} and then {:?}", stored_as.header, saved_as.header);
+            let fx = fixture_at_home_on(Profile::Test)?;
+            let on_prod = save_as(
+                &fx,
+                stored_as,
+                line_of(stored_as),
+                OperationalMode::Production,
+                Profile::Prod,
+            )?;
+            let meta_path = meta_path_of(&fx, &on_prod);
+            let record_as_it_was = std::fs::read(&meta_path)?;
+            let files_as_they_were = files_in(&fx)?;
+            let all_but_its_image = |path: &Path, limit: usize| {
+                if path == on_prod.path {
+                    Err(ReadRefused::Unreadable(ErrorKind::PermissionDenied.into()))
+                } else {
+                    super::read_regular_file_not_a_link(path, limit)
+                }
+            };
+            let again = Taken {
+                line: line_of(saved_as),
+                operational_mode: OperationalMode::Testing,
+                profile: Profile::Test,
+            };
+
+            let refused = fx.store.save_with(
+                saved_as,
+                &fx.goliath,
+                again,
+                &Files {
+                    read: &all_but_its_image,
+                    ..Files::committed()
+                },
+            );
+
+            let Err(BackupError::SavedBackupUnread {
+                id,
+                cause: UnreadBackup::Image(how),
+            }) = &refused
+            else {
+                return Err(format!("{which}: {refused:?}").into());
+            };
+            assert_eq!(*id, on_prod.id, "{which}");
+            assert_eq!(
+                Refused::from(how),
+                Refused::Unreadable(ErrorKind::PermissionDenied),
+                "{which}"
+            );
+            assert_eq!(std::fs::read(&meta_path)?, record_as_it_was, "{which}");
+            assert_eq!(
+                files_in(&fx)?,
+                files_as_they_were,
+                "{which}: no second image is written beside one that was not read"
+            );
+            assert_eq!(std::fs::read(&on_prod.path)?, stored_as.bytes, "{which}");
+
+            std::fs::remove_file(&on_prod.path)?;
+            let begun_again = fx.store.save_verified(saved_as, &fx.goliath, again)?;
+            assert_eq!(begun_again.id, on_prod.id, "{which}");
+            assert_eq!(begun_again.header, saved_as.header, "{which}");
+            assert_eq!(std::fs::read(&begun_again.path)?, saved_as.bytes, "{which}");
+            assert_eq!(
+                begun_again.saves,
+                [way(
+                    begun_again.created_at_ms,
+                    line_of(saved_as),
+                    OperationalMode::Testing,
+                    Profile::Test
+                )],
+                "{which}: nothing is taken from a record whose image is gone"
+            );
+            assert_eq!(fx.store.list()?, vec![begun_again], "{which}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_dbh_whose_header_was_changed_counts_for_nothing_though_its_tables_are_as_they_were(
+    ) -> TestResult {
+        let fx = fixture()?;
+        let [image, _headerless] = images()?;
+        let saved = save_for_production(&fx, &image)?;
+        let (first_of_the_header, rest) = image.bytes.split_first().ok_or("an empty image")?;
+        let under_a_changed_header = [[!first_of_the_header].as_slice(), rest].concat();
+        assert_eq!(
+            tables_sha256_in(&under_a_changed_header, image.header)?,
+            tables_sha256_in(&image.bytes, image.header)?,
+            "the header is no part of the digest of the tables"
+        );
+        std::fs::write(&saved.path, &under_a_changed_header)?;
+
+        assert_eq!(
+            fx.store.image_of(&saved)?,
+            Err(NotCounted::ImageChanged),
+            "the file no longer hashes to what its metadata records, which is checked \
+             beside the digest of its tables"
+        );
+        assert!(fx.store.list()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_save_of_tables_stored_as_another_kind_of_file_leaves_the_stored_backup_as_it_was(
+    ) -> TestResult {
+        let [with_a_header, headerless] = images()?;
+        for (stored_as, saved_as) in [(&headerless, &with_a_header), (&with_a_header, &headerless)]
+        {
+            let which = format!("{:?} and then {:?}", stored_as.header, saved_as.header);
+            let fx = fixture()?;
+            let stored = save(&fx, stored_as)?;
+            let files_as_they_were = files_in(&fx)?;
+
+            assert!(
+                save_with_no_room_for_the_metadata(&fx, saved_as).is_err(),
+                "{which}"
+            );
+            assert_eq!(
+                fx.store.list()?,
+                vec![stored.clone()],
+                "{which}: the record is as it was, and nothing of it was taken back"
+            );
+            assert_eq!(files_in(&fx)?, files_as_they_were, "{which}");
+            assert_eq!(std::fs::read(&stored.path)?, stored_as.bytes, "{which}");
+
+            assert!(
+                save_through(&fx, saved_as, &the_metadata_lands_but_is_not_durable).is_err(),
+                "{which}"
+            );
+            let listed = fx.store.list()?;
+            let [still_counts] = listed.as_slice() else {
+                return Err(format!("{which}: not one backup but {}", listed.len()).into());
+            };
+            assert_eq!(
+                (still_counts.id.as_str(), still_counts.path.as_path()),
+                (stored.id.as_str(), stored.path.as_path()),
+                "{which}: the metadata that landed describes the stored image"
+            );
+            assert_eq!(files_in(&fx)?, files_as_they_were, "{which}");
+            assert_eq!(std::fs::read(&stored.path)?, stored_as.bytes, "{which}");
         }
         Ok(())
     }

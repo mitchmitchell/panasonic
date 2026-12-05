@@ -53,6 +53,29 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// The digest the daemon cuts a backup's id from: the SHA-256 of the canonical wire
+/// image of the tables, whatever kind of file holds them.
+fn tables_sha256(tables: &Tables) -> Result<String, TestError> {
+    Ok(sha256(&wire_file(tables)?))
+}
+
+/// The id the daemon gives a backup of `tables`.
+fn id_of(tables: &Tables) -> Result<String, TestError> {
+    Ok(tables_sha256(tables)?
+        .get(..16)
+        .ok_or("a short digest")?
+        .to_string())
+}
+
+/// A `.DBH` file of `tables` under a header filled with `fill`.
+fn dbh_file_under(tables: &Tables, fill: u8) -> Result<Vec<u8>, TestError> {
+    let mut file = dbh_file(tables)?;
+    file.get_mut(..HEADER_LEN)
+        .ok_or("a file shorter than its header")?
+        .fill(fill);
+    Ok(file)
+}
+
 fn manifest(tables: &Tables) -> Vec<String> {
     tables
         .iter()
@@ -138,10 +161,87 @@ fn both_kinds_of_backup_list_every_table_by_length_and_hash() -> TestResult {
         let mut expected = manifest(&tables);
         assert_eq!(expected.len(), 75);
         expected.push(format!("file {kind} {} {}", bytes.len(), sha256(&bytes)));
+        expected.push(format!(
+            "id {} {}",
+            id_of(&tables)?,
+            tables_sha256(&tables)?
+        ));
         expected.push("meta absent".to_string());
         let printed = stdout(&output);
         let lines: Vec<&str> = printed.lines().collect();
         assert_eq!(lines, expected);
+    }
+    Ok(())
+}
+
+/// The `id` line of what `backup verify` prints for `path`.
+fn id_line_for(path: &Path) -> Result<String, TestError> {
+    let output = verify(path)?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let printed = stdout(&output);
+    let mut id_lines = printed.lines().filter(|line| line.starts_with("id "));
+    let only = id_lines.next().ok_or("no id line")?.to_string();
+    assert_eq!(id_lines.next(), None, "one id line: {printed}");
+    Ok(only)
+}
+
+#[test]
+fn a_dbh_and_a_wire_of_the_same_tables_verify_to_one_id() -> TestResult {
+    let files = Files::new()?;
+    let tables = filled_tables();
+    let as_wire = wire_file(&tables)?;
+    let as_dbh = dbh_file(&tables)?;
+    let under_another_header = dbh_file_under(&tables, !HEADER_FILL)?;
+    assert_ne!(sha256(&as_wire), sha256(&as_dbh));
+    assert_ne!(sha256(&as_dbh), sha256(&under_another_header));
+
+    let of_the_wire = id_line_for(&files.put("a.wire", &as_wire)?)?;
+    assert_eq!(
+        of_the_wire,
+        format!("id {} {}", id_of(&tables)?, sha256(&as_wire)),
+        "for a wire image the digest of the tables is the file's own hash"
+    );
+    assert_eq!(id_line_for(&files.put("a.dbh", &as_dbh)?)?, of_the_wire);
+    assert_eq!(
+        id_line_for(&files.put("b.dbh", &under_another_header)?)?,
+        of_the_wire,
+        "the header is no part of the id"
+    );
+
+    let other_tables = with_the_sentinel()?;
+    let of_other_tables = id_line_for(&files.put("c.dbh", &dbh_file(&other_tables)?)?)?;
+    assert_ne!(of_other_tables, of_the_wire);
+    assert_eq!(
+        of_other_tables,
+        format!(
+            "id {} {}",
+            id_of(&other_tables)?,
+            tables_sha256(&other_tables)?
+        )
+    );
+    Ok(())
+}
+
+const SYNTHETIC_TABLES_SHA256: &str =
+    "22a228eee7bf55301a5351404087a2a1e1b911d9e1b4d78a4d7edcebecc85133";
+const SYNTHETIC_TABLES_REASON: &str = "the daemon's tests pin the same digest for the same \
+    tables (kxprovd, backup.rs), so the daemon and this command cannot come to cut ids from \
+    different digests. A change to the simulator's synthetic tables moves both";
+
+#[test]
+fn the_id_of_the_simulator_database_is_cut_from_the_digest_the_daemon_gives() -> TestResult {
+    let files = Files::new()?;
+    let database: Tables = kxtd1232_sim::synthetic_db().into_iter().collect();
+    let its_id = SYNTHETIC_TABLES_SHA256.get(..16).ok_or("a short digest")?;
+    for (name, file) in [
+        ("sim.wire", wire_file(&database)?),
+        ("sim.dbh", dbh_file(&database)?),
+    ] {
+        assert_eq!(
+            id_line_for(&files.put(name, &file)?)?,
+            format!("id {its_id} {SYNTHETIC_TABLES_SHA256}"),
+            "{name}: {SYNTHETIC_TABLES_REASON}"
+        );
     }
     Ok(())
 }
@@ -672,8 +772,8 @@ fn a_file_named_as_a_backup_must_hash_to_its_name() -> TestResult {
         rejected(
             output,
             &format!(
-                "the file is named as backup {id}, and its sha256 does not start with that: \
-                 it has been changed or renamed"
+                "the file is named as backup {id}, and that starts neither the digest of its \
+                 tables nor its sha256: it has been changed or renamed"
             ),
         );
     };
@@ -707,6 +807,40 @@ fn a_file_named_as_a_backup_must_hash_to_its_name() -> TestResult {
         "the second file's name is checked too"
     );
 
+    let as_dbh = dbh_file(&tables)?;
+    let by_its_tables = files.put(&format!("{id}.dbh"), &as_dbh)?;
+    assert_eq!(
+        verify(&by_its_tables)?.status.code(),
+        Some(0),
+        "a .dbh is named by the digest of its tables, which is the wire image's hash"
+    );
+    let under_another_header = dbh_file_under(&tables, !HEADER_FILL)?;
+    assert_eq!(
+        verify(&files.put(&format!("{id}.dbh"), &under_another_header)?)?
+            .status
+            .code(),
+        Some(0),
+        "and stays so named whatever its header holds"
+    );
+    not_its_name(
+        &verify(&files.put(&format!("{id}.dbh"), &dbh_file(&changed)?)?)?,
+        id,
+    );
+    let own_hash = sha256(&as_dbh);
+    let by_its_own_hash = own_hash.get(..16).ok_or("short hash")?;
+    assert_ne!(by_its_own_hash, id);
+    assert_eq!(
+        verify(&files.put(&format!("{by_its_own_hash}.dbh"), &as_dbh)?)?
+            .status
+            .code(),
+        Some(0),
+        "a .dbh from before ids were cut from the tables is named by its own hash"
+    );
+    not_its_name(
+        &verify(&files.put(&format!("{by_its_own_hash}.dbh"), &under_another_header)?)?,
+        by_its_own_hash,
+    );
+
     let fifteen = another_id.get(1..).ok_or("short id")?.to_string();
     for not_an_id in [
         "backup".to_string(),
@@ -721,6 +855,88 @@ fn a_file_named_as_a_backup_must_hash_to_its_name() -> TestResult {
             Some(0),
             "{not_an_id} is not a backup id, so it is not held to the hash: {}",
             stderr(&output)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_id_in_the_metadata_is_held_to_the_digest_the_metadata_says_it_is_cut_from() -> TestResult {
+    let tables = filled_tables();
+    let image = dbh_file(&tables)?;
+    let digest = tables_sha256(&tables)?;
+    let by_its_tables = id_of(&tables)?;
+    let own_hash = sha256(&image);
+    let by_its_own_hash = own_hash.get(..16).ok_or("short hash")?.to_string();
+    assert_ne!(by_its_tables, by_its_own_hash);
+    let of_other_tables = tables_sha256(&with_the_sentinel()?)?;
+
+    for (extension, key) in [("meta", "id"), ("meta.json", "backup_id")] {
+        let files = Files::new()?;
+        let beside =
+            |name: &str, recorded: Option<serde_json::Value>| -> std::io::Result<PathBuf> {
+                let mut meta = serde_json::json!({"sha256": own_hash, key: name});
+                if let (Some(recorded), Some(fields)) = (recorded, meta.as_object_mut()) {
+                    fields.insert("tables_sha256".to_string(), recorded);
+                }
+                files.put(&format!("{name}.{extension}"), meta.to_string().as_bytes())?;
+                files.put(&format!("{name}.dbh"), &image)
+            };
+        let passes = |path: &Path, which: &str| -> TestResult {
+            let output = verify(path)?;
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{which} ({key}): {}",
+                stderr(&output)
+            );
+            assert!(
+                stdout(&output).contains("meta file-hash-only\n"),
+                "{which} ({key}): {}",
+                stdout(&output)
+            );
+            Ok(())
+        };
+
+        passes(
+            &beside(&by_its_tables, Some(digest.clone().into()))?,
+            "as the daemon writes it now: the id starts the digest of the tables",
+        )?;
+        passes(
+            &beside(&by_its_own_hash, None)?,
+            "as a daemon wrote it before: the id starts the file's own hash",
+        )?;
+        passes(
+            &beside(&by_its_own_hash, Some(serde_json::Value::Null))?,
+            "null records no digest of the tables, as the daemon reads it",
+        )?;
+
+        rejected(
+            &verify(&beside(
+                &by_its_tables,
+                Some(of_other_tables.clone().into()),
+            )?)?,
+            "it has a different tables_sha256",
+        );
+        rejected(
+            &verify(&beside(&by_its_tables, Some(7.into()))?)?,
+            "its tables_sha256 is not text",
+        );
+        rejected(
+            &verify(&beside(&by_its_tables, Some("abc".into()))?)?,
+            "its tables_sha256 is not 64 hex digits",
+        );
+        rejected(
+            &verify(&beside(&by_its_own_hash, Some(digest.clone().into()))?)?,
+            "the id it gives is not the start of its tables_sha256, which that id is cut from",
+        );
+        rejected(
+            &verify(&beside(&by_its_tables, None)?)?,
+            "the id it gives is not the start of its sha256, which that id is cut from",
+        );
+        rejected(
+            &verify(&beside(&by_its_tables, Some(serde_json::Value::Null))?)?,
+            "the id it gives is not the start of its sha256, which that id is cut from",
         );
     }
     Ok(())

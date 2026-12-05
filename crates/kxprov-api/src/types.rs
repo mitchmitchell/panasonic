@@ -161,10 +161,19 @@ pub enum BackupLine {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupInfo {
+    /// The first [`BACKUP_ID_HEX_DIGITS`] digits of [`BackupInfo::tables_sha256`], or
+    /// of `sha256` for a backup saved before the digest of the tables was recorded.
     pub id: String,
     pub created_at_ms: u64,
     pub bytes: u64,
+    /// The SHA-256 of the backup's file, whole.
     pub sha256: String,
+    /// The SHA-256 of the canonical wire image of the backup's tables. Two backups of
+    /// the same tables have the same one, whatever kind of file each is. Absent for a
+    /// backup saved before it was recorded, and in replies from a daemon that does not
+    /// say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables_sha256: Option<String>,
     pub goliath: GoliathCopyStatus,
     /// False for a headerless backup: raw tables with no `.DBH` header. Whether a backup
     /// stands for a write does not depend on it. Absent in older replies, where every

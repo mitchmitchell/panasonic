@@ -836,6 +836,7 @@ pub fn backup_info(
         created_at_ms: meta.created_at_ms,
         bytes: meta.bytes,
         sha256: meta.sha256.clone(),
+        tables_sha256: meta.tables_sha256.clone(),
         goliath: crate::backup::goliath_status(meta, goliath),
         has_header: meta.header.is_present(),
         line: Some(meta.taken_on()),
@@ -1138,6 +1139,21 @@ mod apply_outcome_tests {
 
     fn writer() -> TokenId {
         TokenId("writer".into())
+    }
+
+    /// An image of a unit that is not the simulator's, as a backup taken on `line` holds
+    /// it: with a simulator's header from the simulator, and with none from the serial
+    /// line. The first byte of `table` is another, so a backup of it is another backup,
+    /// under another id, and units changed in different tables differ from each other.
+    fn an_image_of_another_unit(table: u8, line: BackupLine) -> Result<BackupImage, TestError> {
+        let mut wire = synthetic_db();
+        let changed = wire.get_mut(&table).ok_or("no such table")?;
+        *changed.first_mut().ok_or("an empty table")? ^= 0xFF;
+        let header = match line {
+            BackupLine::Simulator => Some(&NOT_THE_SIMULATORS_OWN),
+            BackupLine::Serial => None,
+        };
+        Ok(image_from_wire(&wire, header)?)
     }
 
     /// An unlocked worker on `profile` with the simulator behind it. With `with_backup`,
@@ -1615,13 +1631,13 @@ mod apply_outcome_tests {
             .map_err(|listed| format!("not one backup: {listed:?}"))?;
         let of_the_other_line = a_newer_backup(
             &ctx,
-            &image_from_wire(&synthetic_db(), None)?,
+            &an_image_of_another_unit(0x01, BackupLine::Serial)?,
             BackupLine::Serial,
             Profile::Prod,
         )?;
         let of_another_profile = a_newer_backup(
             &ctx,
-            &image_from_wire(&synthetic_db(), Some(&NOT_THE_SIMULATORS_OWN))?,
+            &an_image_of_another_unit(0x02, BackupLine::Simulator)?,
             BackupLine::Simulator,
             Profile::Test,
         )?;
@@ -1815,7 +1831,7 @@ mod apply_outcome_tests {
                 let behind_the_write = ctx.backups.list()?.first().map(|meta| meta.id.clone());
                 a_newer_backup(
                     &ctx,
-                    &image_from_wire(&synthetic_db(), Some(&NOT_THE_SIMULATORS_OWN))?,
+                    &an_image_of_another_unit(0x01, BackupLine::Simulator)?,
                     BackupLine::Simulator,
                     Profile::Prod,
                 )?;
@@ -1964,7 +1980,7 @@ mod apply_outcome_tests {
             };
             a_newer_backup(
                 &ctx,
-                &image_from_wire(&synthetic_db(), Some(&NOT_THE_SIMULATORS_OWN))?,
+                &an_image_of_another_unit(0x01, BackupLine::Simulator)?,
                 BackupLine::Simulator,
                 of_another_profile,
             )?;
@@ -2714,7 +2730,7 @@ mod apply_outcome_tests {
         let (ctx, _b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
         let other = a_newer_backup(
             &ctx,
-            &image_from_wire(&synthetic_db(), Some(&NOT_THE_SIMULATORS_OWN))?,
+            &an_image_of_another_unit(0x01, BackupLine::Serial)?,
             BackupLine::Serial,
             Profile::Prod,
         )?;
@@ -3469,7 +3485,7 @@ mod apply_outcome_tests {
         let (ctx, _b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
         let other = a_newer_backup(
             &ctx,
-            &image_from_wire(&synthetic_db(), Some(&NOT_THE_SIMULATORS_OWN))?,
+            &an_image_of_another_unit(0x01, BackupLine::Simulator)?,
             BackupLine::Simulator,
             Profile::Test,
         )?;
@@ -4051,6 +4067,15 @@ mod backup_job_tests {
         Ok(ctx)
     }
 
+    /// The tables of a unit that is not the synthetic one: the first byte of its first
+    /// table is another. A backup of them is another backup, under another id.
+    fn tables_of_another_unit() -> Result<std::collections::HashMap<u8, Vec<u8>>, TestError> {
+        let mut wire = synthetic_db();
+        let changed = wire.get_mut(&0x01).ok_or("no table 0x01")?;
+        *changed.first_mut().ok_or("an empty table")? ^= 0xFF;
+        Ok(wire)
+    }
+
     fn simulator<R>(ctx: &WorkerCtx, f: impl FnOnce(&mut SimPbx) -> R) -> Result<R, TestError> {
         let pbx = ctx.config.sim_pbx.as_ref().ok_or("no simulator")?;
         let mut pbx = pbx.lock().map_err(|_| "simulator lock")?;
@@ -4232,7 +4257,7 @@ mod backup_job_tests {
             source: HeaderSource::Unit,
         };
         let from_the_unit = ctx.backups.save_verified(
-            &image_from_wire(&synthetic_db(), Some(&units_own))?,
+            &image_from_wire(&tables_of_another_unit()?, Some(&units_own))?,
             &ctx.goliath,
             Taken {
                 line: crate::backup::BackupLine::Serial,
@@ -4461,7 +4486,9 @@ mod backup_job_tests {
 
     #[cfg(target_os = "linux")]
     mod on_the_serial_transport {
-        use super::{ctx, files, only_backup, partials, TestError, TestResult};
+        use super::{
+            ctx, files, only_backup, partials, tables_of_another_unit, TestError, TestResult,
+        };
         use crate::backup::{table_manifest, BackupHeader, BackupLine, BackupMeta, WIRE_EXTENSION};
         use crate::config::TransportKind;
         use crate::worker::{run_backup, JobOutcome, WorkerCtx};
@@ -4553,6 +4580,14 @@ mod backup_job_tests {
         ) -> TestResult {
             let tmp = tempfile::tempdir()?;
             let mut ctx = ctx(&tmp)?;
+            let not_the_unit_on_the_serial_line = SimPbx::new(
+                tables_of_another_unit()?,
+                kxtd1232_sim::PLACEHOLDER_PASSWORD,
+            );
+            ctx.config.sim_pbx = Some(Arc::new(std::sync::Mutex::new(
+                not_the_unit_on_the_serial_line,
+            )));
+            ctx.port = crate::transport::device_arbiter(&ctx.config);
             let on_the_simulator = run_backup(&ctx, "job-sim", OperationalMode::Testing).await;
             let JobOutcome::BackupNow(first) = on_the_simulator else {
                 return Err(format!("backup failed: {on_the_simulator:?}").into());

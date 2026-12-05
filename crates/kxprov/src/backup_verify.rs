@@ -99,10 +99,35 @@ pub struct Verified {
     pub kind: Kind,
     pub file_bytes: usize,
     pub file_sha256: Sha256Sum,
+    /// The SHA-256 of the canonical wire image of the tables. A `.wire` file and a
+    /// `.DBH` file of the same tables have the same one, and the daemon cuts a backup's
+    /// id from it.
+    pub tables_sha256: Sha256Sum,
     /// Every table, in table order.
     pub tables: Vec<TableDigest>,
     /// Tables whose every byte is zero.
     pub all_zero: Vec<u8>,
+}
+
+impl Verified {
+    /// The id the daemon gives a backup of these tables: the first
+    /// [`kxprov_api::BACKUP_ID_HEX_DIGITS`] hex digits of [`Verified::tables_sha256`].
+    pub fn id(&self) -> String {
+        self.tables_sha256
+            .to_string()
+            .chars()
+            .take(kxprov_api::BACKUP_ID_HEX_DIGITS)
+            .collect()
+    }
+
+    /// Whether a file named `id` can be this backup: the id starts the digest of its
+    /// tables, as the daemon names a backup, or the file's own SHA-256, as a daemon
+    /// named one before ids were cut from the tables. Either way the name holds the
+    /// file to what it contains.
+    fn can_be_named(&self, id: &str) -> bool {
+        self.tables_sha256.to_string().starts_with(id)
+            || self.file_sha256.to_string().starts_with(id)
+    }
 }
 
 /// Why a file is not a backup this command accepts.
@@ -140,8 +165,9 @@ pub enum VerifyError {
         got: usize,
         dbh: usize,
     },
-    /// The file is named as the backup `id`, and its SHA-256 does not start with that:
-    /// it is not the image that was saved under that name.
+    /// The file is named as the backup `id`, and neither the digest of its tables nor
+    /// its own SHA-256 starts with that: it is not the image that was saved under that
+    /// name.
     NotItsName {
         id: String,
     },
@@ -200,8 +226,8 @@ impl fmt::Display for VerifyError {
             ),
             Self::NotItsName { id } => write!(
                 f,
-                "the file is named as backup {id}, and its sha256 does not start with that: \
-                 it has been changed or renamed"
+                "the file is named as backup {id}, and that starts neither the digest of \
+                 its tables nor its sha256: it has been changed or renamed"
             ),
             Self::Table(e) => write!(f, "{e}"),
             Self::Meta { path, why } => write!(f, "the metadata in {}: {why}", path.display()),
@@ -225,6 +251,12 @@ pub enum MetaMismatch {
     Unreadable(String),
     /// It describes a different whole-file hash.
     FileHash,
+    /// It records a different digest of the tables.
+    TablesHash,
+    /// The id it gives is not the start of the digest that id is cut from: the digest
+    /// of the tables where the metadata records one, and the whole-file hash where it
+    /// does not.
+    IdNotCutFrom(IdCutFrom),
     /// It describes these tables differently.
     Tables(Vec<u8>),
     /// It gives the backup an id that is not the name of the file it sits beside.
@@ -245,6 +277,12 @@ impl fmt::Display for MetaMismatch {
         match self {
             Self::Unreadable(why) => write!(f, "{why}"),
             Self::FileHash => write!(f, "it has a different whole-file sha256"),
+            Self::TablesHash => write!(f, "it has a different tables_sha256"),
+            Self::IdNotCutFrom(digest) => write!(
+                f,
+                "the id it gives is not the start of its {}, which that id is cut from",
+                digest.name()
+            ),
             Self::Tables(tables) => write!(f, "it differs for tables {}", table_ids(tables)),
             Self::Id => write!(
                 f,
@@ -321,6 +359,8 @@ pub fn verify(file: &[u8]) -> Result<Verified, VerifyError> {
     } else {
         (Kind::Dbh, dbh_image::tables(file).map_err(not_a_dbh)?)
     };
+    let canonical =
+        wire_image::encode(|id| found.get(&id).map(Vec::as_slice)).map_err(VerifyError::Table)?;
     let mut tables = Vec::with_capacity(TABLES.len());
     let mut all_zero = Vec::new();
     for spec in TABLES.iter() {
@@ -339,6 +379,7 @@ pub fn verify(file: &[u8]) -> Result<Verified, VerifyError> {
         kind,
         file_bytes: file.len(),
         file_sha256: Sha256Sum::of(file),
+        tables_sha256: Sha256Sum::of(&canonical),
         tables,
         all_zero,
     })
@@ -420,13 +461,14 @@ fn read_meta(path: &Path) -> Result<Option<String>, VerifyError> {
 /// - [`VerifyError::Read`]: the file is not there or cannot be read.
 /// - [`VerifyError::NotAFile`]: the path is not a regular file.
 /// - [`VerifyError::TooLong`]: the file is longer than any backup.
-/// - [`VerifyError::NotItsName`]: the file is named as a backup id, and its SHA-256
-///   does not start with that id. A file with any other name is not checked this way.
+/// - [`VerifyError::NotItsName`]: the file is named as a backup id, and that id starts
+///   neither the digest of its tables nor its own SHA-256. A file with any other name
+///   is not checked this way.
 pub fn verify_file(path: &Path) -> Result<Verified, VerifyError> {
     let file = read_at_most(path, longest_backup())?;
     let verified = verify(&file)?;
     let named = name_of(path);
-    if kxprov_api::is_backup_id(&named) && !verified.file_sha256.to_string().starts_with(&named) {
+    if kxprov_api::is_backup_id(&named) && !verified.can_be_named(&named) {
         return Err(VerifyError::NotItsName { id: named });
     }
     Ok(verified)
@@ -464,6 +506,26 @@ fn differing(one: &[TableDigest], other: &[TableDigest]) -> Vec<u8> {
 /// only one of the two has, or that either has twice, counts as differing.
 pub fn differing_tables(one: &Verified, other: &Verified) -> Vec<u8> {
     differing(&one.tables, &other.tables)
+}
+
+/// The digest a backup's id is the start of, by what its metadata records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdCutFrom {
+    /// The digest of the tables: the metadata records `tables_sha256`.
+    Tables,
+    /// The whole-file hash: the metadata was written before the digest of the tables
+    /// was recorded.
+    File,
+}
+
+impl IdCutFrom {
+    /// The metadata's own name for the digest.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tables => "tables_sha256",
+            Self::File => "sha256",
+        }
+    }
 }
 
 /// What the metadata beside a backup file said, from least confirmed to most.
@@ -622,6 +684,58 @@ fn stated_id_is(meta: &serde_json::Value, named: &str) -> Result<(), MetaMismatc
     Ok(())
 }
 
+/// Which digest the metadata says the backup's id is cut from. Metadata that records
+/// `tables_sha256` says the digest of the tables, and what it records has to be that
+/// digest. Metadata that records none was written before ids were cut from the tables,
+/// and says the whole-file hash. `null` records none, as the daemon reads it.
+fn stated_cut_from(
+    meta: &serde_json::Value,
+    verified: &Verified,
+) -> Result<IdCutFrom, MetaMismatch> {
+    let unreadable = |why: String| MetaMismatch::Unreadable(why);
+    let stated = match meta.get("tables_sha256") {
+        None | Some(serde_json::Value::Null) => return Ok(IdCutFrom::File),
+        Some(stated) => stated,
+    };
+    let stated = stated
+        .as_str()
+        .ok_or_else(|| unreadable("its tables_sha256 is not text".to_string()))?;
+    let stated = Sha256Sum::from_hex(stated)
+        .map_err(|why| unreadable(format!("its tables_sha256 is not 64 hex digits: {why}")))?;
+    if stated == verified.tables_sha256 {
+        Ok(IdCutFrom::Tables)
+    } else {
+        Err(MetaMismatch::TablesHash)
+    }
+}
+
+/// A backup id the metadata gives, under either key, has to be the start of the digest
+/// it is cut from. The two digests are never mixed: metadata that records the digest
+/// of the tables is not let off because its id starts the whole-file hash, nor the
+/// reverse. An id that does not have the form of a backup id is not one the daemon
+/// gave, and is held only to the file's name.
+fn stated_id_starts(
+    meta: &serde_json::Value,
+    verified: &Verified,
+    cut_from: IdCutFrom,
+) -> Result<(), MetaMismatch> {
+    let digest = match cut_from {
+        IdCutFrom::Tables => verified.tables_sha256,
+        IdCutFrom::File => verified.file_sha256,
+    }
+    .to_string();
+    let ids = ID_KEYS
+        .iter()
+        .filter_map(|key| meta.get(key).and_then(serde_json::Value::as_str))
+        .filter(|stated| kxprov_api::is_backup_id(stated));
+    for stated in ids {
+        if !digest.starts_with(stated) {
+            return Err(MetaMismatch::IdNotCutFrom(cut_from));
+        }
+    }
+    Ok(())
+}
+
 /// Compares a checked backup with the text of the metadata the daemon wrote for it.
 /// `named` is the backup file's name without its extension.
 ///
@@ -630,6 +744,9 @@ fn stated_id_is(meta: &serde_json::Value, named: &str) -> Result<(), MetaMismatc
 /// - [`MetaMismatch::Unreadable`]: the text is not that metadata.
 /// - [`MetaMismatch::FileHash`]: a different whole-file hash.
 /// - [`MetaMismatch::Id`]: an id that is not `named`.
+/// - [`MetaMismatch::TablesHash`]: a different digest of the tables.
+/// - [`MetaMismatch::IdNotCutFrom`]: a backup id that is not the start of the digest
+///   the metadata says it is cut from.
 /// - [`MetaMismatch::Header`]: a stated header that a file of this kind cannot carry.
 /// - [`MetaMismatch::Tables`]: names each table whose length or hash differs, which
 ///   only one of the two lists has, or which the metadata lists twice.
@@ -652,6 +769,8 @@ pub fn check_meta(verified: &Verified, named: &str, meta: &str) -> Result<MetaFo
         return Err(MetaMismatch::FileHash);
     }
     stated_id_is(&meta, named)?;
+    let cut_from = stated_cut_from(&meta, verified)?;
+    stated_id_starts(&meta, verified, cut_from)?;
     let header = stated_header(&meta, verified.kind)?;
     let found = |check: MetaCheck| MetaFound { check, header };
     let listed = match meta.get("tables") {
@@ -728,7 +847,8 @@ pub fn require_every_table_confirmed(found: MetaFound) -> Result<(), VerifyError
     }
 }
 
-/// The lines `backup verify` prints for one file: a line per table, then the file.
+/// The lines `backup verify` prints for one file: a line per table, then the file, then
+/// the id the daemon gives a backup of these tables with the digest it is cut from.
 pub fn manifest_lines(verified: &Verified) -> Vec<String> {
     let mut lines: Vec<String> = verified
         .tables
@@ -741,6 +861,7 @@ pub fn manifest_lines(verified: &Verified) -> Vec<String> {
         verified.file_bytes,
         verified.file_sha256
     ));
+    lines.push(format!("id {} {}", verified.id(), verified.tables_sha256));
     lines
 }
 
