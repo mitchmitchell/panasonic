@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kxprov_api::{
-    ApiClient, ApiError, ApplyApprovalRequiredResult, ApplyPlanAwaitingStatus, Approval,
-    BackupNowParams, DiffHash, FieldKindWire, JobRef, PlanId, Profile, RequestAuth, RequestBody,
-    ResponseResult, StatusResponse,
+    ApiClient, ApiError, ApplyApprovalRequiredResult, ApplyPlanAwaitingStatus, ApplyStatusParams,
+    ApplyStatusResult, Approval, BackupNowParams, DiffHash, FieldKindWire, JobRef, PlanId, Profile,
+    RequestAuth, RequestBody, ResponseResult, StatusResponse,
 };
 use kxprov_mock::{
     ApplyJob, BackendError, BackupInfo, BackupList, BackupNowRequest, CallerIdentity,
@@ -119,6 +119,8 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
             status: ApplyPlanAwaitingStatus::ApprovalRequired,
         }),
         "not_found" if lower.contains("plan") => BackendError::PlanNotFound,
+        "plan" if lower == "plan not found" => BackendError::PlanNotFound,
+        "invalid_plan_id" => BackendError::BadRequest("plan_id"),
         "not_found" if lower.contains("job") => BackendError::JobNotFound,
         "expired" => BackendError::PlanExpired,
         "rate_limited" => BackendError::ApprovalRateLimited,
@@ -361,6 +363,25 @@ impl DaemonBackend for DaemonClient {
                 message: String::new(),
             }),
             ResponseResult::ApplyApprovalRequired(r) => Err(BackendError::ApprovalRequired(r)),
+            _ => Err(unexpected_daemon_reply()),
+        }
+    }
+
+    async fn apply_status(
+        &self,
+        caller: &CallerIdentity,
+        plan_id: PlanId,
+    ) -> Result<ApplyStatusResult, BackendError> {
+        match self
+            .call(
+                caller,
+                RequestBody::ApplyStatus {
+                    params: ApplyStatusParams { plan_id },
+                },
+            )
+            .await?
+        {
+            ResponseResult::ApplyStatus(status) => Ok(status),
             _ => Err(unexpected_daemon_reply()),
         }
     }

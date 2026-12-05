@@ -295,6 +295,14 @@ async fn dispatch(
             };
             apply_plan(state, params, token, locked).await
         }
+        RequestBody::ApplyStatus { params } => {
+            if let Err(e) = require_access(state, cred, role, &env.auth, Scope::Read) {
+                return err_response(id, e);
+            }
+            crate::apply_status::apply_status(state, params, locked)
+                .await
+                .map(ResponseResult::ApplyStatus)
+        }
         RequestBody::Unlock { params } => unlock(state, cred, params.clone()).await,
         RequestBody::Whoami => whoami(state, role, &env.auth).await,
         RequestBody::SmdrQuery { params } => {

@@ -151,27 +151,9 @@ impl TryFrom<&ChunkWrite> for WriteTarget {
     }
 }
 
-/// How an apply ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApplyEnd {
-    /// Every write was sent and read back as planned.
-    Applied,
-    /// It stopped before its first write frame. The unit is as it was.
-    NothingSent,
-    /// It stopped at a write frame or after one. What the unit holds is not known.
-    MayHaveSent,
-    /// It stopped at a write frame or after one, and every frame it had logged an intent
-    /// for was written back and read back as the plan's base bytes. The unit is as it
-    /// was.
-    RolledBack,
-    /// Its intent and at least one write intent were found with no end, at a start or
-    /// before a later apply. What the unit holds is not known.
-    CutShort,
-    /// Its intent was found with no end and no write intent, so no frame of it can have
-    /// been sent.
-    Unterminated,
-}
+/// How an apply ended. The type is the API's, so that what the write log records of an
+/// end and what a caller is told of it are one thing.
+pub use kxprov_api::ApplyEnd;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -259,12 +241,18 @@ impl OpenApply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoggedApply {
     pub owner: ApplyOwner,
+    /// The plan it applies, as its intent names it.
+    pub plan_id: String,
+    /// When its intent was logged.
+    pub at_ms: u64,
     /// The backup recorded as B0 for it, if it had one.
     pub b0: Option<RestorePoint>,
     /// Every frame it logged a write intent for, once each, in the order first logged.
     pub frames: Vec<WriteTarget>,
     /// Its end, if it has one.
     pub end: Option<ApplyEnd>,
+    /// The code logged with its end, for one that did not simply apply.
+    pub code: Option<String>,
 }
 
 pub struct WriteLog {
@@ -387,7 +375,7 @@ impl WriteLog {
         for entry in self.load()? {
             let id = entry.owner.apply_id.clone();
             match entry.event {
-                WriteEvent::ApplyIntent { b0, .. } => {
+                WriteEvent::ApplyIntent { plan_id, b0, .. } => {
                     if !found.contains_key(&id) {
                         order.push(id.clone());
                     }
@@ -395,9 +383,12 @@ impl WriteLog {
                         id,
                         LoggedApply {
                             owner: entry.owner,
+                            plan_id,
+                            at_ms: entry.at_ms,
                             b0,
                             frames: Vec::new(),
                             end: None,
+                            code: None,
                         },
                     );
                 }
@@ -408,9 +399,10 @@ impl WriteLog {
                         }
                     }
                 }
-                WriteEvent::ApplyOutcome { end, .. } => {
+                WriteEvent::ApplyOutcome { end, code } => {
                     if let Some(apply) = found.get_mut(&id) {
                         apply.end = Some(end);
+                        apply.code = code;
                     }
                 }
                 WriteEvent::WriteVerified { .. }
@@ -1121,6 +1113,81 @@ mod tests {
         third.ended(ApplyEnd::Applied, None)?;
         let jobs: Vec<String> = log.load()?.into_iter().map(|e| e.owner.job_id).collect();
         assert_eq!(jobs, ["job-1", "job-3"]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_apply_is_told_with_the_plan_of_its_intent_when_that_was_logged_and_how_it_ended(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        let of = |plan: &str| WriteEvent::ApplyIntent {
+            plan_id: plan.into(),
+            diff_hash: "hash".into(),
+            b0: Some(point("b0")),
+        };
+        let rolled_back = log.start_apply("j1", Profile::Prod, BackupLine::Simulator)?;
+        rolled_back.record(of("first"))?;
+        rolled_back.record(WriteEvent::WriteIntent { target: target() })?;
+        rolled_back.ended(ApplyEnd::RolledBack, Some("apply"))?;
+        let applied = log.start_apply("j2", Profile::Prod, BackupLine::Simulator)?;
+        applied.record(of("second"))?;
+        applied.ended(ApplyEnd::Applied, None)?;
+        let open = log.start_apply("j3", Profile::Prod, BackupLine::Simulator)?;
+        open.record(of("first"))?;
+
+        let stamps: Vec<u64> = log
+            .load()?
+            .into_iter()
+            .filter(|entry| matches!(entry.event, WriteEvent::ApplyIntent { .. }))
+            .map(|entry| entry.at_ms)
+            .collect();
+        let told: Vec<_> = log
+            .logged_applies()?
+            .into_iter()
+            .map(|apply| {
+                (
+                    apply.owner.job_id,
+                    apply.plan_id,
+                    apply.at_ms,
+                    apply.b0.map(|b0| b0.backup_id),
+                    apply.end,
+                    apply.code,
+                )
+            })
+            .collect();
+        let b0 = || Some("b0".to_owned());
+        let stamp = |nth: usize| stamps.get(nth).copied().ok_or("an intent has no stamp");
+        assert!(stamp(0)? > 0, "{stamps:?}");
+        assert_eq!(
+            told,
+            [
+                (
+                    "j1".to_owned(),
+                    "first".to_owned(),
+                    stamp(0)?,
+                    b0(),
+                    Some(ApplyEnd::RolledBack),
+                    Some("apply".to_owned())
+                ),
+                (
+                    "j2".to_owned(),
+                    "second".to_owned(),
+                    stamp(1)?,
+                    b0(),
+                    Some(ApplyEnd::Applied),
+                    None
+                ),
+                (
+                    "j3".to_owned(),
+                    "first".to_owned(),
+                    stamp(2)?,
+                    b0(),
+                    None,
+                    None
+                ),
+            ]
+        );
         Ok(())
     }
 
