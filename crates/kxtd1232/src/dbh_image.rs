@@ -3,7 +3,8 @@
 //! A `.DBH` file is a header of [`HEADER_LEN`] bytes followed by every table in
 //! [`file_order`]. A table is stored with the two bytes of each word swapped. A table
 //! from [`HALF_TABLE_THRESHOLD`] up is followed by as many `0xFF` bytes again: the half
-//! that never goes over the wire. Nothing here reads, writes or interprets the header.
+//! that never goes over the wire. Nothing here reads, writes or interprets the header:
+//! [`crate::dbh_header`] makes the one this tool writes, from the layout here.
 
 use crate::tables::{TableSpec, HALF_TABLE_THRESHOLD, NEVER_WRITTEN, TABLES};
 use crate::wire_image::{full_table, TableImageError};
@@ -59,11 +60,13 @@ pub fn file_order() -> impl Iterator<Item = &'static TableSpec> {
         .chain(TABLES.iter().filter(after_directory))
 }
 
-fn has_second_half(spec: &TableSpec) -> bool {
+const fn has_second_half(spec: &TableSpec) -> bool {
     spec.id >= HALF_TABLE_THRESHOLD
 }
 
-fn bytes_in_file(spec: &TableSpec) -> usize {
+/// The bytes a table takes in a `.DBH` file: its wire bytes, and as many again for a
+/// table that has a second half.
+pub(crate) const fn bytes_in_file(spec: &TableSpec) -> usize {
     if has_second_half(spec) {
         2 * spec.wire_bytes()
     } else {
