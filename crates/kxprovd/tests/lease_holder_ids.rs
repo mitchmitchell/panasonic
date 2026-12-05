@@ -109,7 +109,9 @@ async fn repeated_enter_production_and_apply_preflight_use_distinct_lease_holder
     let mut gw = ApiClient::connect(&sock).await.unwrap();
     let ResponseResult::BackupNow(first) = gw
         .call_auth(
-            RequestBody::BackupNow,
+            RequestBody::BackupNow {
+                params: Default::default(),
+            },
             Some(common::bearer_auth(common::WRITER_SECRET)),
         )
         .await

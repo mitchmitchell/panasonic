@@ -7,8 +7,8 @@ use kxprov_api::{
 };
 use kxprov_mock::{diff_hash_from_hex, plan_id_from_hex};
 use kxprov_mock::{
-    BackendError, CallerIdentity, DaemonBackend, JobId, McpTokenIdentity, PlanChangeRequest,
-    ReadFieldsRequest, ScopeSet,
+    BackendError, BackupNowRequest, CallerIdentity, DaemonBackend, JobId, McpTokenIdentity,
+    PlanChangeRequest, ReadFieldsRequest, ScopeSet,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -78,6 +78,14 @@ impl KxMcpServer {
             .filter(|t| Self::tool_visible_for_scopes(t.name.as_ref(), scopes))
             .collect()
     }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct BackupNowToolParams {
+    /// A label for the backup file: at most 30 bytes of printable ASCII.
+    /// Not for secrets. Leave it out for the default label.
+    #[serde(default)]
+    note: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -176,10 +184,19 @@ impl KxMcpServer {
         Ok(text_json(list))
     }
 
-    #[tool(description = "Schedule a backup (plan scope)")]
-    async fn backup_now(&self) -> Result<CallToolResult, ErrorData> {
+    #[tool(
+        description = "Take a backup (plan scope). An optional note is written into the backup file as its label. A note is stored in the clear, in the file and in its off-site copy: never put a password or any other secret in it. A note that is not a label is refused, and no backup is taken. If a backup of the same tables is already stored, that file is kept with the label it has and the note is not applied. `label` in the reply is the label the stored file holds: compare it with the note to see whether the note was applied."
+    )]
+    async fn backup_now(
+        &self,
+        Parameters(params): Parameters<BackupNowToolParams>,
+    ) -> Result<CallToolResult, ErrorData> {
         let caller = Self::caller()?;
-        let info = self.backend.backup_now(&caller).await.map_err(api_err)?;
+        let info = self
+            .backend
+            .backup_now(&caller, BackupNowRequest { note: params.note })
+            .await
+            .map_err(api_err)?;
         Ok(text_json(info))
     }
 
@@ -400,8 +417,9 @@ mod smdr_tool_tests {
         async fn backup_now(
             &self,
             caller: &CallerIdentity,
+            req: kxprov_mock::BackupNowRequest,
         ) -> Result<kxprov_mock::BackupInfo, BackendError> {
-            self.0.backup_now(caller).await
+            self.0.backup_now(caller, req).await
         }
 
         async fn read_fields(
@@ -678,5 +696,157 @@ mod smdr_tool_tests {
         for absent in ["answered", "cd", "disposition"] {
             assert!(call.get(absent).is_none(), "{absent}");
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_tool_tests {
+    use super::*;
+    use kxprov_api::Scope;
+    use kxprov_mock::MockDaemon;
+
+    type TestError = Box<dyn std::error::Error>;
+    type TestResult = Result<(), TestError>;
+
+    /// `kxtd1232::dbh_header::DEFAULT_LABEL`, written out because this crate does not
+    /// depend on that one.
+    const THE_DEFAULT_LABEL: &str = "KX-PROVISION BACKUP";
+
+    fn a_planner() -> CallerIdentity {
+        CallerIdentity::Mcp(McpTokenIdentity {
+            token_id: TokenId("bots".into()),
+            agent_name: "bots".into(),
+            scopes: ScopeSet::empty().with(Scope::Read).with(Scope::Plan),
+            bearer: String::new(),
+        })
+    }
+
+    fn server() -> KxMcpServer {
+        KxMcpServer::new(Arc::new(MockDaemon::new()))
+    }
+
+    fn arguments(sent: serde_json::Value) -> Result<BackupNowToolParams, serde_json::Error> {
+        serde_json::from_value(sent)
+    }
+
+    async fn backup_now(
+        server: &KxMcpServer,
+        params: BackupNowToolParams,
+    ) -> Result<serde_json::Value, TestError> {
+        let done = MCP_CALLER
+            .scope(a_planner(), server.backup_now(Parameters(params)))
+            .await
+            .map_err(|refused| refused.message.into_owned())?;
+        let content = serde_json::to_value(&done.content)?;
+        let text = content
+            .get(0)
+            .and_then(|block| block.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or("the tool gave no text")?;
+        Ok(serde_json::from_str(text)?)
+    }
+
+    #[tokio::test]
+    async fn the_tool_sends_the_note_and_gives_back_the_label_the_backend_tells() -> TestResult {
+        let told = backup_now(
+            &server(),
+            arguments(serde_json::json!({ "note": "BEFORE THE MOVE" }))?,
+        )
+        .await?;
+        assert_eq!(told.get("label"), Some(&"BEFORE THE MOVE".into()));
+        assert!(told.get("id").is_some(), "{told}");
+        Ok(())
+    }
+
+    /// What the tool makes of parameters that hold no note. That a client which sends
+    /// no `arguments` at all reaches the tool with such parameters is the router's
+    /// doing, and `tests/backup_now_arguments.rs` holds it through the router.
+    #[tokio::test]
+    async fn parameters_with_no_note_in_them_ask_for_a_backup_with_no_note() -> TestResult {
+        let none_sent = serde_json::json!({});
+        assert_eq!(
+            arguments(none_sent.clone())?.note,
+            None,
+            "parameters with nothing in them hold no note"
+        );
+        assert_eq!(arguments(serde_json::json!({ "note": null }))?.note, None);
+        let told = backup_now(&server(), arguments(none_sent)?).await?;
+        assert_eq!(told.get("label"), Some(&THE_DEFAULT_LABEL.into()), "{told}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_note_that_is_not_a_label_is_an_error_that_says_no_backup_was_taken() -> TestResult {
+        let server = server();
+        for not_a_label in ["1234567890123456789012345678901", "TWO\nLINES"] {
+            let refused = backup_now(
+                &server,
+                arguments(serde_json::json!({ "note": not_a_label }))?,
+            )
+            .await;
+            let Err(said) = refused else {
+                return Err(format!("{not_a_label:?} was taken: {refused:?}").into());
+            };
+            let said = said.to_string();
+            assert!(said.contains("no backup was taken"), "{said}");
+            assert!(!said.contains(not_a_label), "{said}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_that_is_not_a_string_is_not_taken_for_one() {
+        for not_a_note in [
+            serde_json::json!({ "note": 7 }),
+            serde_json::json!({ "note": ["A"] }),
+        ] {
+            assert!(arguments(not_a_note.clone()).is_err(), "{not_a_note}");
+        }
+    }
+
+    #[test]
+    fn the_tool_says_a_note_is_not_for_secrets_and_asks_for_none() -> TestResult {
+        let tools = server().tool_router.list_all();
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == "backup_now")
+            .ok_or("no backup_now tool")?;
+        let description = tool.description.as_deref().ok_or("no description")?;
+        for says in [
+            "never put a password or any other secret in it",
+            "stored in the clear",
+            "no backup is taken",
+            "the note is not applied",
+            "`label` in the reply is the label the stored file holds",
+        ] {
+            assert!(
+                description.contains(says),
+                "{says:?} is not in: {description}"
+            );
+        }
+
+        let schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
+        let note = schema
+            .get("properties")
+            .and_then(|properties| properties.get("note"))
+            .ok_or_else(|| format!("no note in the schema: {schema}"))?;
+        let says_of_the_note = note
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("the note is not described: {note}"))?;
+        assert!(
+            says_of_the_note.contains("Not for secrets"),
+            "{says_of_the_note}"
+        );
+        let required = schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !required.contains(&"note".into()),
+            "a backup is asked for with no note by leaving it out: {schema}"
+        );
+        Ok(())
     }
 }

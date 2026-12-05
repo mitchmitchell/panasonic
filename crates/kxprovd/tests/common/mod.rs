@@ -100,10 +100,10 @@ fn write_stand_in_backup(
     operational_mode: OperationalMode,
 ) {
     use kxprovd::backup::{image_from_wire, BackupHeader, BackupLine, BackupMeta};
-    use kxtd1232::dbh_header::LABEL_LEN;
+    use kxtd1232::dbh_header::{Label, LABEL_LEN};
     use kxtd1232::dbh_image::HEADER_LEN;
     use sha2::{Digest, Sha256};
-    let image = image_from_wire(&kxtd1232_sim::synthetic_db()).unwrap();
+    let image = image_from_wire(&kxtd1232_sim::synthetic_db(), &Label::default()).unwrap();
     let mut bytes = image.bytes().to_vec();
     bytes[LABEL_LEN..HEADER_LEN].fill(header_fill);
     let sha256 = hex::encode(Sha256::digest(&bytes));

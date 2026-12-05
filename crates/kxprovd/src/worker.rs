@@ -2,7 +2,7 @@ use crate::apply::{
     lock_on_apply_failure, refuse_off_the_simulator, run_apply, ApplyError, ApplyFailure,
 };
 use crate::approval::{ApprovalBook, ConsumedApproval};
-use crate::backup::{image_from_wire, BackupForWrite, BackupMeta, BackupStore, Taken};
+use crate::backup::{image_from_wire, BackupForWrite, BackupStore, Saved, Taken};
 use crate::config::Config;
 use crate::gates::{prod_write_gate, restore_write_gate, GateState, ProdWriteGate};
 use crate::journal::{Journal, JournalEntry};
@@ -18,6 +18,7 @@ use crate::transport::{open, AnyTransport};
 use crate::write_back::{write_back, WriteBackKind};
 use crate::write_log::{ApplyEnd, JobWriteLog, RestorePoint, WriteEvent, WriteLog};
 use kxprov_api::{BackupInfo, FieldRow, OperationalMode, PlanChangeResult, Profile, TokenId};
+use kxtd1232::dbh_header::Label;
 use kxtd1232::frame::Access;
 use kxtd1232::{build_plan, field_patch, Client, Granularity};
 use std::sync::Arc;
@@ -138,7 +139,10 @@ async fn execute_job_inner(ctx: &WorkerCtx, job_id: &str, kind: JobKind) -> JobO
     match kind {
         JobKind::ReadFields { params } => run_read(ctx, job_id, params).await,
         JobKind::PlanChange { params, token_id } => run_plan(ctx, job_id, params, token_id).await,
-        JobKind::BackupNow { operational_mode } => run_backup(ctx, job_id, operational_mode).await,
+        JobKind::BackupNow {
+            operational_mode,
+            label,
+        } => run_backup(ctx, job_id, operational_mode, &label).await,
         JobKind::ApplyPlan(request) => run_apply_job(ctx, job_id, request).await,
         JobKind::Restore(request) => run_restore_job(ctx, job_id, &request).await,
     }
@@ -281,8 +285,9 @@ async fn run_backup(
     ctx: &WorkerCtx,
     job_id: &str,
     operational_mode: OperationalMode,
+    label: &Label,
 ) -> JobOutcome {
-    let outcome = backup_job(ctx, job_id, operational_mode).await;
+    let outcome = backup_job(ctx, job_id, operational_mode, label).await;
     if matches!(outcome, JobOutcome::Err { .. }) {
         crate::discard::journal_append_best_effort(
             &ctx.journal,
@@ -301,6 +306,7 @@ async fn backup_job(
     ctx: &WorkerCtx,
     job_id: &str,
     operational_mode: OperationalMode,
+    label: &Label,
 ) -> JobOutcome {
     let profile = *ctx.profile.read().await;
     let temp = ctx
@@ -332,11 +338,15 @@ async fn backup_job(
     let commit = BackupCommit {
         temp: &temp,
         wire: &wire,
+        label,
         operational_mode,
         profile,
     };
-    let meta = match commit_backup(ctx, commit) {
-        Ok(meta) => meta,
+    let Saved {
+        meta,
+        label: stored_label,
+    } = match commit_backup(ctx, commit) {
+        Ok(saved) => saved,
         Err((code, message)) => return failed(code, message),
     };
     crate::discard::journal_append_best_effort(
@@ -347,14 +357,16 @@ async fn backup_job(
         },
     );
     crate::discard::journal_truncate_best_effort(&ctx.journal);
-    JobOutcome::BackupNow(kxprov_api::BackupNowResult {
-        backup: backup_info(&meta, &ctx.backups, &ctx.goliath),
-    })
+    JobOutcome::BackupNow(Box::new(kxprov_api::BackupNowResult {
+        backup: backup_info(&meta, stored_label, &ctx.backups, &ctx.goliath),
+    }))
 }
 
 struct BackupCommit<'a> {
     temp: &'a std::path::Path,
     wire: &'a std::collections::HashMap<u8, Vec<u8>>,
+    /// The label the file is made under.
+    label: &'a Label,
     operational_mode: OperationalMode,
     /// The profile the daemon is on as the backup is saved.
     profile: Profile,
@@ -368,14 +380,15 @@ struct BackupCommit<'a> {
 fn commit_backup(
     ctx: &WorkerCtx,
     commit: BackupCommit<'_>,
-) -> Result<BackupMeta, (&'static str, String)> {
+) -> Result<Saved, (&'static str, String)> {
     let BackupCommit {
         temp,
         wire,
+        label,
         operational_mode,
         profile,
     } = commit;
-    let image = image_from_wire(wire).map_err(|e| ("backup", e.to_string()))?;
+    let image = image_from_wire(wire, label).map_err(|e| ("backup", e.to_string()))?;
     let in_use = ctx
         .write_log
         .backups_in_use(ctx.locked.in_force().locked)
@@ -818,9 +831,12 @@ fn journal_apply_abort(ctx: &WorkerCtx, job_id: &str) -> Option<Refusal> {
         .map(|e| Refusal::because("journal", format!("ApplyAbort not persisted: {e}")))
 }
 
-/// What a reply says of the backup `meta`, which is in `store`.
+/// What a reply says of the backup `meta`, which is in `store`. `label` is the label
+/// its image holds, as the store read it from the image ([`crate::backup::Saved`],
+/// [`crate::backup::BackupStore::list_with_labels`]), and never the note of a request.
 pub fn backup_info(
     meta: &crate::backup::BackupMeta,
+    label: Option<String>,
     store: &crate::backup::BackupStore,
     goliath: &crate::goliath::GoliathQueue,
 ) -> BackupInfo {
@@ -832,6 +848,7 @@ pub fn backup_info(
         tables_sha256: meta.tables_sha256.clone(),
         goliath: crate::backup::goliath_status(meta, goliath),
         has_header: meta.header.is_present(),
+        label,
         line: meta.taken_on(),
         profiles: store.profiles_of(meta),
     }
@@ -888,7 +905,13 @@ mod prod_gate_tests {
         let mut ctx = test_worker_ctx(&tmp, false);
         ctx.config.password = "not-the-sim-password".into();
         let (cap, guard) = super::log_redaction_tests::capture();
-        let outcome = run_backup(&ctx, "job-test", OperationalMode::Testing).await;
+        let outcome = run_backup(
+            &ctx,
+            "job-test",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await;
         drop(guard);
         let out = cap.text();
         assert!(
@@ -905,7 +928,13 @@ mod prod_gate_tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut ctx = test_worker_ctx(&tmp, false);
         ctx.config.password = "not-the-sim-password".into();
-        let outcome = run_backup(&ctx, "job-worker-75", OperationalMode::Testing).await;
+        let outcome = run_backup(
+            &ctx,
+            "job-worker-75",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await;
         assert!(
             matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"),
             "{outcome:?}"
@@ -928,7 +957,13 @@ mod prod_gate_tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut ctx = test_worker_ctx(&tmp, false);
         ctx.config.password = "not-the-sim-password".into();
-        let outcome = run_backup(&ctx, "job-worker-130", OperationalMode::Testing).await;
+        let outcome = run_backup(
+            &ctx,
+            "job-worker-130",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await;
         assert!(
             matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"),
             "{outcome:?}"
@@ -1113,6 +1148,7 @@ mod apply_outcome_tests {
         DiffHash, FieldKindWire, OperationalMode, PlanChangeParams, PlanId, Profile, TokenId,
         DEFAULT_BACKUP_KEEP,
     };
+    use kxtd1232::dbh_header::Label;
     use kxtd1232::frame::Cmd;
     use kxtd1232_sim::{synthetic_db, Fault};
 
@@ -1139,7 +1175,7 @@ mod apply_outcome_tests {
         let mut wire = synthetic_db();
         let changed = wire.get_mut(&table).ok_or("no such table")?;
         *changed.first_mut().ok_or("an empty table")? ^= 0xFF;
-        Ok(image_from_wire(&wire)?)
+        Ok(image_from_wire(&wire, &Label::default())?)
     }
 
     /// An unlocked worker on `profile` with the simulator behind it. With `with_backup`,
@@ -1160,7 +1196,14 @@ mod apply_outcome_tests {
 
     /// A backup from a job before the apply's, taken on the profile the worker is on.
     async fn backup_from_an_earlier_job(ctx: &WorkerCtx) -> Result<String, TestError> {
-        match run_backup(ctx, "job-earlier", OperationalMode::Production).await {
+        match run_backup(
+            ctx,
+            "job-earlier",
+            OperationalMode::Production,
+            &Label::default(),
+        )
+        .await
+        {
             JobOutcome::BackupNow(done) => Ok(done.backup.id),
             other => Err(format!("no backup: {other:?}").into()),
         }
@@ -1707,7 +1750,14 @@ mod apply_outcome_tests {
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, Profile::Prod, true).await?;
         *ctx.profile.write().await = Profile::Test;
-        let again = match run_backup(&ctx, "job-again-on-test", OperationalMode::Testing).await {
+        let again = match run_backup(
+            &ctx,
+            "job-again-on-test",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await
+        {
             JobOutcome::BackupNow(done) => done.backup,
             other => return Err(format!("no backup: {other:?}").into()),
         };
@@ -1764,7 +1814,10 @@ mod apply_outcome_tests {
         let [on_prod] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
             .map_err(|listed| format!("not one backup: {listed:?}"))?;
         assert_eq!(on_prod.taken_on(), Some(BackupLine::Simulator));
-        let its_image = image_from_wire(&ctx.backups.verified(&on_prod.id)?.tables)?;
+        let its_image = image_from_wire(
+            &ctx.backups.verified(&on_prod.id)?.tables,
+            &Label::default(),
+        )?;
         let on_the_other_line = ctx.backups.save_verified(
             &its_image,
             &ctx.goliath,
@@ -3147,11 +3200,17 @@ mod apply_outcome_tests {
             let b1_job = ctx
                 .write_log
                 .start_apply("job-b1", profile, BackupLine::Simulator)?;
-            let b1_before =
-                match run_backup(&ctx, "job-b1-before", OperationalMode::Production).await {
-                    JobOutcome::BackupNow(done) => done.backup.id,
-                    other => return Err(format!("no backup: {other:?}").into()),
-                };
+            let b1_before = match run_backup(
+                &ctx,
+                "job-b1-before",
+                OperationalMode::Production,
+                &Label::default(),
+            )
+            .await
+            {
+                JobOutcome::BackupNow(done) => done.backup.id,
+                other => return Err(format!("no backup: {other:?}").into()),
+            };
             assert_eq!(
                 report_b1(&ctx.backups, &b1_job, &b0_point, &b1_before)?,
                 Comparison::Different,
@@ -3172,7 +3231,14 @@ mod apply_outcome_tests {
             };
             assert_eq!((done.backup_id.as_str(), done.frames), (b0_id.as_str(), 1));
             assert_eq!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
-            let b1 = match run_backup(&ctx, "job-b1-after", OperationalMode::Production).await {
+            let b1 = match run_backup(
+                &ctx,
+                "job-b1-after",
+                OperationalMode::Production,
+                &Label::default(),
+            )
+            .await
+            {
                 JobOutcome::BackupNow(done) => done.backup.id,
                 other => return Err(format!("no backup: {other:?}").into()),
             };
@@ -3498,7 +3564,14 @@ mod apply_outcome_tests {
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, Profile::Prod, true).await?;
         *ctx.profile.write().await = Profile::Test;
-        let again = match run_backup(&ctx, "job-again-on-test", OperationalMode::Testing).await {
+        let again = match run_backup(
+            &ctx,
+            "job-again-on-test",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await
+        {
             JobOutcome::BackupNow(done) => done.backup,
             other => return Err(format!("no backup: {other:?}").into()),
         };
@@ -3629,7 +3702,13 @@ mod apply_outcome_tests {
             .last()
             .map(|apply| apply.owner.apply_id.clone())
             .ok_or("no apply")?;
-        let after_the_write = match run_backup(&ctx, "job-after", OperationalMode::Production).await
+        let after_the_write = match run_backup(
+            &ctx,
+            "job-after",
+            OperationalMode::Production,
+            &Label::default(),
+        )
+        .await
         {
             JobOutcome::BackupNow(done) => done.backup.id,
             other => return Err(format!("no backup: {other:?}").into()),
@@ -3839,7 +3918,14 @@ mod apply_outcome_tests {
                     .db
                     .get_mut(&0x25)
                     .ok_or("no table")?[0] = u8::try_from(i + 1)?;
-                match run_backup(&ctx, &format!("job-{i}"), OperationalMode::Production).await {
+                match run_backup(
+                    &ctx,
+                    &format!("job-{i}"),
+                    OperationalMode::Production,
+                    &Label::default(),
+                )
+                .await
+                {
                     JobOutcome::BackupNow(_) => {}
                     other => return Err(format!("no backup: {other:?}").into()),
                 }
@@ -4015,7 +4101,14 @@ mod apply_outcome_tests {
                 .db
                 .get_mut(&0x25)
                 .ok_or("no table")?[0] = u8::try_from(i + 100)?;
-            match run_backup(&ctx, &format!("job-{i}"), OperationalMode::Production).await {
+            match run_backup(
+                &ctx,
+                &format!("job-{i}"),
+                OperationalMode::Production,
+                &Label::default(),
+            )
+            .await
+            {
                 JobOutcome::BackupNow(_) => {}
                 other => return Err(format!("no backup: {other:?}").into()),
             }
@@ -4035,6 +4128,7 @@ mod backup_job_tests {
     use crate::transition::caller_id_wire_digest;
     use kxprov_api::{OperationalMode, Profile};
     use kxtd1232::attempts::MAX_ATTEMPTS;
+    use kxtd1232::dbh_header::Label;
     use kxtd1232::tables::TABLES;
     use kxtd1232_sim::{synthetic_db, Fault, SimPbx};
     use std::path::{Path, PathBuf};
@@ -4141,7 +4235,13 @@ mod backup_job_tests {
             let ctx = ctx(&tmp)?;
             *ctx.profile.write().await = profile;
 
-            let outcome = run_backup(&ctx, "job-backup", OperationalMode::Production).await;
+            let outcome = run_backup(
+                &ctx,
+                "job-backup",
+                OperationalMode::Production,
+                &Label::default(),
+            )
+            .await;
 
             let JobOutcome::BackupNow(done) = outcome else {
                 return Err(format!("{profile:?}: {outcome:?}").into());
@@ -4202,7 +4302,13 @@ mod backup_job_tests {
         let _until_the_test_ends = TheDaemonThatIsSwitched::is(ctx.profile.clone());
         simulator(&ctx, |pbx| pbx.inject(Fault::Nak))?;
 
-        let outcome = run_backup(&ctx, "job-switched", OperationalMode::Testing).await;
+        let outcome = run_backup(
+            &ctx,
+            "job-switched",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await;
 
         let JobOutcome::BackupNow(done) = outcome else {
             return Err(format!("backup failed: {outcome:?}").into());
@@ -4229,6 +4335,89 @@ mod backup_job_tests {
         Ok(())
     }
 
+    async fn backed_up_with(
+        ctx: &WorkerCtx,
+        job: &str,
+        label: &Label,
+    ) -> Result<kxprov_api::BackupInfo, TestError> {
+        match run_backup(ctx, job, OperationalMode::Testing, label).await {
+            JobOutcome::BackupNow(done) => Ok(done.backup),
+            failed => Err(format!("no backup: {failed:?}").into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backup_is_told_with_the_label_its_stored_file_holds() -> TestResult {
+        use kxtd1232::dbh_header::{DEFAULT_LABEL, LABEL_LEN};
+
+        let elsewhere = tempfile::tempdir()?;
+        let with_no_note =
+            backed_up_with(&ctx(&elsewhere)?, "job-plain", &Label::default()).await?;
+        assert_eq!(with_no_note.label.as_deref(), Some(DEFAULT_LABEL));
+
+        let tmp = tempfile::tempdir()?;
+        let ctx = ctx(&tmp)?;
+        let noted = Label::new("BEFORE THE MOVE")?;
+        let with_a_note = backed_up_with(&ctx, "job-noted", &noted).await?;
+        assert_eq!(with_a_note.label.as_deref(), Some("BEFORE THE MOVE"));
+        assert_eq!(
+            (&with_a_note.id, &with_a_note.tables_sha256),
+            (&with_no_note.id, &with_no_note.tables_sha256),
+            "a note never changes which backup it is"
+        );
+        assert_ne!(with_a_note.sha256, with_no_note.sha256);
+        let [stored] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
+            .map_err(|listed| format!("one backup was taken: {listed:?}"))?;
+        let its_file = std::fs::read(&stored.path)?;
+        assert_eq!(
+            its_file.get(..LABEL_LEN),
+            Some(noted.as_bytes().as_slice()),
+            "the label told is the one in the file"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_note_is_not_told_as_the_label_where_the_stored_file_stood() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = ctx(&tmp)?;
+        let first = backed_up_with(&ctx, "job-first", &Label::new("FIRST")?).await?;
+        let [stored] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
+            .map_err(|listed| format!("one backup was taken: {listed:?}"))?;
+        let as_stored = std::fs::read(&stored.path)?;
+
+        let again = backed_up_with(&ctx, "job-again", &Label::new("SECOND")?).await?;
+        assert_eq!(again.id, first.id, "the same tables are the same backup");
+        assert_eq!(
+            again.label.as_deref(),
+            Some("FIRST"),
+            "the stored file stood, and the reply does not say the second note was applied"
+        );
+        assert_eq!(again.sha256, first.sha256);
+        assert_eq!(std::fs::read(&stored.path)?, as_stored);
+
+        let with_no_note = backed_up_with(&ctx, "job-plain", &Label::default()).await?;
+        assert_eq!(
+            with_no_note.label.as_deref(),
+            Some("FIRST"),
+            "nor is the default label told of a file that has another"
+        );
+
+        simulator(&ctx, |pbx| -> TestResult {
+            let changed = pbx.db.get_mut(&0x01).ok_or("no table 0x01")?;
+            *changed.first_mut().ok_or("an empty table")? ^= 0xFF;
+            Ok(())
+        })??;
+        let of_other_tables = backed_up_with(&ctx, "job-other", &Label::new("SECOND")?).await?;
+        assert_ne!(of_other_tables.id, first.id);
+        assert_eq!(
+            of_other_tables.label.as_deref(),
+            Some("SECOND"),
+            "a backup of other tables is another file, and gets the note it was asked for with"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_backup_taken_on_the_simulator_has_the_generated_header_whatever_is_in_the_store(
     ) -> TestResult {
@@ -4241,7 +4430,7 @@ mod backup_job_tests {
         let tmp = tempfile::tempdir()?;
         let ctx = ctx(&tmp)?;
         let saved_now = ctx.backups.save_verified(
-            &image_from_wire(&tables_of_another_unit()?)?,
+            &image_from_wire(&tables_of_another_unit()?, &Label::default())?,
             &ctx.goliath,
             Taken {
                 line: BackupLine::Serial,
@@ -4272,7 +4461,8 @@ mod backup_job_tests {
              generated, still counts"
         );
 
-        let outcome = run_backup(&ctx, "job-sim", OperationalMode::Testing).await;
+        let outcome =
+            run_backup(&ctx, "job-sim", OperationalMode::Testing, &Label::default()).await;
         assert!(matches!(outcome, JobOutcome::BackupNow(_)), "{outcome:?}");
         let listed = ctx.backups.list()?;
         let taken_on_the_simulator = listed
@@ -4305,7 +4495,13 @@ mod backup_job_tests {
         let (table, frames_before) = the_middle_of_a_table()?;
         simulator(&ctx, |pbx| pbx.inject_after(frames_before, Fault::Nak))?;
         let (logs, guard) = super::log_redaction_tests::capture();
-        let outcome = run_backup(&ctx, "job-retry", OperationalMode::Testing).await;
+        let outcome = run_backup(
+            &ctx,
+            "job-retry",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await;
         drop(guard);
         let logs = logs.text();
         let JobOutcome::BackupNow(done) = outcome else {
@@ -4352,7 +4548,13 @@ mod backup_job_tests {
             }
         })?;
         let (logs, guard) = super::log_redaction_tests::capture();
-        let outcome = run_backup(&ctx, "job-exhausted", OperationalMode::Testing).await;
+        let outcome = run_backup(
+            &ctx,
+            "job-exhausted",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await;
         drop(guard);
         let logs = logs.text();
         let JobOutcome::Err { code, message } = outcome else {
@@ -4388,7 +4590,13 @@ mod backup_job_tests {
         let mut ctx = ctx(&tmp)?;
         ctx.config.password = "not-the-sim-password".into();
         let (logs, guard) = super::log_redaction_tests::capture();
-        let outcome = run_backup(&ctx, "job-definitive", OperationalMode::Testing).await;
+        let outcome = run_backup(
+            &ctx,
+            "job-definitive",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await;
         drop(guard);
         let logs = logs.text();
         let JobOutcome::Err { code, message } = outcome else {
@@ -4418,7 +4626,13 @@ mod backup_job_tests {
         let tmp = tempfile::tempdir()?;
         let ctx = ctx(&tmp)?;
         let umask = PermissiveUmask::set();
-        let outcome = run_backup(&ctx, "job-private", OperationalMode::Testing).await;
+        let outcome = run_backup(
+            &ctx,
+            "job-private",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await;
         drop(umask);
         assert!(matches!(outcome, JobOutcome::BackupNow(_)), "{outcome:?}");
         let meta = only_backup(&ctx)?;
@@ -4450,6 +4664,7 @@ mod backup_job_tests {
             let commit = BackupCommit {
                 temp: &temp,
                 wire,
+                label: &Label::default(),
                 operational_mode: OperationalMode::Testing,
                 profile: Profile::Test,
             };
@@ -4473,7 +4688,13 @@ mod backup_job_tests {
         let ctx = ctx(&tmp)?;
         std::fs::remove_dir_all(ctx.backups.dir())?;
         std::fs::write(ctx.backups.dir(), b"not a directory")?;
-        let outcome = run_backup(&ctx, "job-unsaved", OperationalMode::Testing).await;
+        let outcome = run_backup(
+            &ctx,
+            "job-unsaved",
+            OperationalMode::Testing,
+            &Label::default(),
+        )
+        .await;
         assert!(matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"));
         assert!(partials(&ctx)?.is_empty());
         let partial = ctx.config.profile_data_dir().join("job-unsaved.partial");
@@ -4565,7 +4786,8 @@ mod backup_job_tests {
             );
 
             let umask = super::PermissiveUmask::set();
-            let outcome = run_backup(ctx, job_id, OperationalMode::Production).await;
+            let outcome =
+                run_backup(ctx, job_id, OperationalMode::Production, &Label::default()).await;
             drop(umask);
             stop.store(true, Ordering::SeqCst);
             match simulator.join() {
@@ -4573,7 +4795,7 @@ mod backup_job_tests {
                 Err(_) => return Err("the simulator thread panicked".into()),
             }
             match outcome {
-                JobOutcome::BackupNow(done) => Ok(done),
+                JobOutcome::BackupNow(done) => Ok(*done),
                 failed => Err(format!("backup failed: {failed:?}").into()),
             }
         }
@@ -4591,7 +4813,8 @@ mod backup_job_tests {
                 not_the_unit_on_the_serial_line,
             )));
             ctx.port = crate::transport::device_arbiter(&ctx.config);
-            let on_the_simulator = run_backup(&ctx, "job-sim", OperationalMode::Testing).await;
+            let on_the_simulator =
+                run_backup(&ctx, "job-sim", OperationalMode::Testing, &Label::default()).await;
             let JobOutcome::BackupNow(first) = on_the_simulator else {
                 return Err(format!("backup failed: {on_the_simulator:?}").into());
             };
@@ -4667,7 +4890,7 @@ mod backup_job_tests {
             assert_eq!(image.len(), kxtd1232::dbh_image::file_len());
             assert_eq!(
                 image,
-                image_from_wire(&synthetic_db())?.bytes(),
+                image_from_wire(&synthetic_db(), &Label::default())?.bytes(),
                 "the file the same tables make on the simulator"
             );
             let saved: Vec<String> = files(ctx.backups.dir())?

@@ -189,7 +189,9 @@ fn an_older_backup_in(backups: &Path) -> TestResult {
 async fn taken_now(api: &mut ApiClient) -> Result<BackupInfo, TestError> {
     let taken = api
         .call_auth(
-            RequestBody::BackupNow,
+            RequestBody::BackupNow {
+                params: Default::default(),
+            },
             Some(common::bearer_auth(common::WRITER_SECRET)),
         )
         .await?;

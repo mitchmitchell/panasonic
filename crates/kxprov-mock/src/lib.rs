@@ -24,7 +24,7 @@ pub use route_table::{
 };
 pub use scope::{scopes_for_role, scopes_for_role_on, validate_scopes_for_profile, ScopeSet};
 pub use types::{
-    ApplyJob, BackupInfo, BackupList, DaemonStatus, FieldValue, JobId, JobState, PlanChangeRequest,
-    PlanSummary, ReadFieldsRequest, ReadFieldsResponse,
+    ApplyJob, BackupInfo, BackupList, BackupNowRequest, DaemonStatus, FieldValue, JobId, JobState,
+    PlanChangeRequest, PlanSummary, ReadFieldsRequest, ReadFieldsResponse,
 };
 pub use write_gates::prod_profile_write_gates_active;

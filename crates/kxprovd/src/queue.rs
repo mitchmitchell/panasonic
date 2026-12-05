@@ -31,6 +31,8 @@ pub enum JobKind {
     },
     BackupNow {
         operational_mode: kxprov_api::OperationalMode,
+        /// The label the backup's file is to be made under.
+        label: kxtd1232::dbh_header::Label,
     },
     ApplyPlan(ApplyRequest),
     Restore(crate::restore::RestoreRequest),
@@ -72,7 +74,8 @@ pub struct JobRequest {
 pub enum JobOutcome {
     ReadFields(kxprov_api::ReadFieldsResult),
     PlanChange(kxprov_api::PlanChangeResult),
-    BackupNow(kxprov_api::BackupNowResult),
+    /// Boxed, so that a job's outcome stays small where it is the error of a `Result`.
+    BackupNow(Box<kxprov_api::BackupNowResult>),
     ApplyPlan {
         plan_id: PlanId,
         diff_hash: DiffHash,

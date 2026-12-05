@@ -148,7 +148,9 @@ async fn daemon_apply_on_prod_profile_readback_via_read_fields() {
     .await;
     let ResponseResult::BackupNow(_) = gw
         .call_auth(
-            RequestBody::BackupNow,
+            RequestBody::BackupNow {
+                params: Default::default(),
+            },
             Some(common::bearer_auth(common::WRITER_SECRET)),
         )
         .await

@@ -3,13 +3,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kxprov_api::{
-    ApiClient, ApiError, ApplyApprovalRequiredResult, ApplyPlanAwaitingStatus, Approval, DiffHash,
-    FieldKindWire, JobRef, PlanId, Profile, RequestAuth, RequestBody, ResponseResult,
-    StatusResponse,
+    ApiClient, ApiError, ApplyApprovalRequiredResult, ApplyPlanAwaitingStatus, Approval,
+    BackupNowParams, DiffHash, FieldKindWire, JobRef, PlanId, Profile, RequestAuth, RequestBody,
+    ResponseResult, StatusResponse,
 };
 use kxprov_mock::{
-    ApplyJob, BackendError, BackupInfo, BackupList, CallerIdentity, DaemonBackend, DaemonStatus,
-    JobId, JobState, PlanChangeRequest, PlanSummary, ReadFieldsRequest, ReadFieldsResponse,
+    ApplyJob, BackendError, BackupInfo, BackupList, BackupNowRequest, CallerIdentity,
+    DaemonBackend, DaemonStatus, JobId, JobState, PlanChangeRequest, PlanSummary,
+    ReadFieldsRequest, ReadFieldsResponse,
 };
 use kxtd1232::FieldKind;
 use time::OffsetDateTime;
@@ -111,6 +112,7 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
     let lower = message.to_ascii_lowercase();
     match code {
         "forbidden" | "scope" => BackendError::ForbiddenScope,
+        kxprov_api::BAD_NOTE => BackendError::BadNote,
         "approval_required" => BackendError::ApprovalRequired(ApplyApprovalRequiredResult {
             plan_id: PlanId(String::new()),
             diff_hash: DiffHash(String::new()),
@@ -165,6 +167,7 @@ fn backup_from_api(b: kxprov_api::BackupInfo) -> BackupInfo {
     BackupInfo {
         id: b.id,
         created_at: expires_at_rfc3339(b.created_at_ms),
+        label: b.label,
     }
 }
 
@@ -186,8 +189,20 @@ impl DaemonBackend for DaemonClient {
         }
     }
 
-    async fn backup_now(&self, caller: &CallerIdentity) -> Result<BackupInfo, BackendError> {
-        match self.call(caller, RequestBody::BackupNow).await? {
+    async fn backup_now(
+        &self,
+        caller: &CallerIdentity,
+        req: BackupNowRequest,
+    ) -> Result<BackupInfo, BackendError> {
+        match self
+            .call(
+                caller,
+                RequestBody::BackupNow {
+                    params: BackupNowParams { note: req.note },
+                },
+            )
+            .await?
+        {
             ResponseResult::BackupNow(r) => Ok(backup_from_api(r.backup)),
             _ => Err(unexpected_daemon_reply()),
         }
@@ -446,7 +461,10 @@ mod tests {
         assert!(!RequestBody::Status.is_mutating());
         assert!(!RequestBody::ListBackups.is_mutating());
         assert!(!RequestBody::Whoami.is_mutating());
-        assert!(RequestBody::BackupNow.is_mutating());
+        assert!(RequestBody::BackupNow {
+            params: Default::default(),
+        }
+        .is_mutating());
         assert!(RequestBody::PlanChange {
             params: kxprov_api::PlanChangeParams {
                 kind: FieldKindWire::CidName,

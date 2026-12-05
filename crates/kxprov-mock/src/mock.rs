@@ -8,6 +8,7 @@ use kxprov_api::{
     PlanId, PortModeView, Profile, Scope, SmdrCallView, SmdrCounters, SmdrCursor, SmdrPage,
     SmdrQueryParams, SmdrStatus,
 };
+use kxtd1232::dbh_header::Label;
 use kxtd1232::FieldKind;
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
@@ -17,8 +18,8 @@ use crate::error::BackendError;
 use crate::identity::CallerIdentity;
 use crate::plan::{approval_ttl, plan_id_from_hex, plan_storage_ttl, ImmutablePlan};
 use crate::types::{
-    ApplyJob, BackupInfo, BackupList, DaemonStatus, FieldValue, JobId, JobState, PlanChangeRequest,
-    PlanSummary, ReadFieldsRequest, ReadFieldsResponse,
+    ApplyJob, BackupInfo, BackupList, BackupNowRequest, DaemonStatus, FieldValue, JobId, JobState,
+    PlanChangeRequest, PlanSummary, ReadFieldsRequest, ReadFieldsResponse,
 };
 use crate::write_gates::prod_profile_write_gates_active;
 
@@ -108,6 +109,7 @@ impl MockDaemon {
                 backups: vec![BackupInfo {
                     id: "sim-initial".into(),
                     created_at: "2026-01-01T00:00:00Z".into(),
+                    label: Some(Label::default().text()),
                 }],
                 next_job: 0,
                 live_writes_approved: false,
@@ -257,8 +259,16 @@ impl DaemonBackend for MockDaemon {
         })
     }
 
-    async fn backup_now(&self, caller: &CallerIdentity) -> Result<BackupInfo, BackendError> {
+    /// Every backup the mock takes is a new one, so its label is always the note's.
+    /// The mock has no stored file that could stand under another label: what a real
+    /// daemon tells then is held by the tests that run against one.
+    async fn backup_now(
+        &self,
+        caller: &CallerIdentity,
+        req: BackupNowRequest,
+    ) -> Result<BackupInfo, BackendError> {
         Self::require_scope(caller, Scope::Plan)?;
+        let label = Label::for_note(req.note.as_deref()).map_err(|_| BackendError::BadNote)?;
         let mut inner = self.inner.write().await;
         inner.next_job += 1;
         let info = BackupInfo {
@@ -266,6 +276,7 @@ impl DaemonBackend for MockDaemon {
             created_at: OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap_or_else(|_| "unknown".into()),
+            label: Some(label.text()),
         };
         inner.backups.push(info.clone());
         Ok(info)

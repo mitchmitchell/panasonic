@@ -14,6 +14,21 @@ pub struct DaemonStatus {
 pub struct BackupInfo {
     pub id: String,
     pub created_at: String,
+    /// The label in the header of the stored file, as the daemon read it from the
+    /// file. It is not the note of the request that is being answered: where the same
+    /// tables were already stored, the stored file is kept with the label it has.
+    /// Absent where the daemon gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// What a caller may say of the backup it asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupNowRequest {
+    /// A note to be the label of the backup's file: at most 30 bytes of printable
+    /// ASCII, stored in the clear. `None`, an empty note and a note of spaces all ask
+    /// for the default label.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

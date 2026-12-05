@@ -194,7 +194,11 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
   - *The next backup of an unchanged unit moves its record to a `.dbh`.* The id stays
     the same, and every save on record is kept, so a backup that was taken on prod
     still stands for a write on prod. The `.wire` file stays beside the new `.dbh`
-    until that backup is pruned, and is removed with it.
+    until that backup is pruned, and is removed with it. From then on the metadata
+    describes the `.dbh`, so check the `.dbh`: `kxprov backup verify` on the `.wire`
+    that was left fails with "different whole-file sha256". The off-site copy keeps
+    the `.wire` too, beside the copy of the `.dbh`, and its `<id>.meta.json` describes
+    the `.dbh`. Nothing prunes the off-site copies, so that `.wire` stays there.
   - *An earlier daemon does not count a backup this one saved.* It does not know the
     word `generated`, so it skips that backup's metadata as metadata that does not
     parse, and logs that each time it lists. That only makes it refuse more: after
@@ -213,6 +217,25 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
     simulator.
   In `list_backups` and `backup_now`, `has_header` is true for every backup saved by
   this version.
+- **`backup_now` takes a note, and a backup is told with its label.** A caller may
+  send `note` in the `params` of `backup_now`, or as the `note` of the MCP tool: at
+  most 30 bytes of printable ASCII, written into the file's header as its label. It is
+  stored in the clear, in the file and in the off-site copy, so it is not for secrets.
+  Three things follow.
+  - *A request with no note is what it was.* It is sent as before, and the backup gets
+    the label every backup had: `KX-PROVISION BACKUP`. Nothing has to change in a
+    client that sends none.
+  - *`list_backups` and `backup_now` give `label`.* It is the label the stored file
+    holds, read from the file. It is absent for a backup saved before headers were
+    generated. A backup of tables that are stored already keeps the file and the label
+    it has, so a caller that sent a note compares it with `label` in the reply. An
+    older client ignores the field.
+  - *A note that is not a label is refused with the error code `bad_note`*, before
+    anything is read from the unit. Through the gateway and the MCP tool the refusal
+    says that no backup was taken.
+  The gateway and the daemon are upgraded together. A gateway of this version in front
+  of an earlier daemon would send a note the daemon ignores, and the reply would have
+  no `label`, so nothing would say the note was applied.
 - **Each profile needs a backups directory of its own.** `backups` in a profile's data
   directory may be a link. The daemon does not start, and `kxprovd --check-config`
   fails, if two profiles' `backups` lead to the same directory, or if one is a link

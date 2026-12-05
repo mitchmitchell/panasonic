@@ -11,7 +11,8 @@ every table. `kxtd1232::dbh_header` generates the header from a label and the ta
 layout (#155). No byte of it comes from the unit, from the line, from the simulator or
 from an earlier backup. So the same tables make the same file wherever they were read,
 and the first backup of a unit is a `.dbh` like any other: nothing has to be there
-before it. Every backup is saved under the same label for now.
+before it. The label is the caller's note, or a default one where there is none (see
+"The note and the label" below).
 
 The metadata records the kind of file as `header`:
 
@@ -36,6 +37,54 @@ The metadata records the kind of file as `header`:
 The daemon copies no header. The copying that an older daemon did, from an earlier
 backup or from the simulator, is gone, and `crates/kxprovd/tests/no_embedded_header.rs`
 holds the sources to that.
+
+## The note and the label
+
+The first 30 bytes of a generated header are the file's label. A caller of `backup_now`
+may send a `note` to be that label: `params.note` on the daemon's socket, and `note` on
+the MCP tool. No command of `kxprov` and no page of the web UI takes a backup, so none
+takes a note.
+
+- **A note is not for secrets.** It is stored in the clear, in the file and in the
+  off-site copy of the file, and anyone who may list backups is told it. The MCP tool
+  says so where a caller reads what the tool does.
+- **A note is at most 30 bytes of printable ASCII**, `0x20` to `0x7E`. In the file it
+  is padded with spaces to 30 bytes, so spaces at its end are not kept. Spaces at its
+  start are.
+- **No note gives the default label**, `KX-PROVISION BACKUP`. A note that is left out,
+  empty or all spaces is no note. A file never gets a blank label because a field was
+  sent empty.
+- **A note that is not a label is refused, and no backup is taken.** The error code is
+  `bad_note`. The note is checked before a job is queued, so nothing is read from the
+  unit and nothing is written. It is refused whole: it is never cut short, and no byte
+  of it is dropped or replaced. A note longer than 30 bytes is refused for its length
+  even where it is all spaces. The message says which rule was broken and never
+  repeats the note.
+- **The note is looked at only once the caller may take a backup.** A caller that may
+  not is refused as it was before, whatever its note.
+- **A note never changes a backup's id.** The id is cut from the tables alone, so the
+  same tables under two notes are one backup. The hash of the file, `sha256`, is of
+  the label too, and differs.
+- **A stored file is not written again for a note.** A save does not write over a
+  generated file that is already stored (see "One id names one image" below), so a
+  backup of tables that are stored already keeps the label it has. The later note is
+  dropped. It is recorded nowhere.
+- **What is told of a backup is the label its stored file holds.** `backup_now` and
+  `list_backups` give `label`, with the padding taken off. It is always read from the
+  bytes of the file, and never taken from a request. `list_backups` reads it from each
+  file as it reads and checks the file to count the backup. `backup_now` gives the
+  label of the file the save wrote or, where a stored file stood, of that file as the
+  save read and checked it. No record of a label is kept beside the file. So a caller
+  that sent a note compares it with `label` in the reply: where they differ, the
+  stored file stood and the note was not applied.
+- **No label is told of a file whose header the daemon did not generate.** `label` is
+  absent for a `simulator`, `unit` or `none` backup: nothing is said of what another
+  header starts with. When such a record moves to a generated `.dbh`, the new file
+  has the label of the save that moved it.
+
+A request with no note is sent as it was before there were notes. A daemon from before
+there were notes ignores a note it is sent, takes the backup under the label it always
+used, and gives no `label` in its reply, so nothing says the note was applied.
 
 ## The wire image
 
@@ -117,6 +166,9 @@ stored file depends on its kind:
   `.wire`: it stays beside the `.dbh` until the backup is pruned. A save that is cut
   short between the two writes leaves the backup counting by its `.wire`, and the next
   save of the same tables finishes the move without writing the `.dbh` a second time.
+  Once the record has moved, it describes the `.dbh`, so the `.dbh` is the file to
+  check: `kxprov backup verify` on the `.wire` that was left then fails, because the
+  metadata beside it is no longer its own (see "Checking a backup" below).
 - **A stored `.dbh` of an older kind is replaced by the generated one**, which has the
   same name. If that save is cut short after the file is in place and before the
   metadata is, the record describes a file that is no longer there. It does not count,
@@ -456,6 +508,12 @@ backup offline. It reads files only: it opens no transport and no socket.
   `tables_sha256` when the backup records one.
 - An id the metadata gives the backup (`id`, or `backup_id` beside a copy) has to be
   the file's name without its extension. Metadata for another backup is refused.
+- After a backup has moved from a `.wire` to a generated `.dbh`, check the `.dbh`. The
+  `.wire` stays beside it until the backup is pruned, under the same name, and the
+  metadata now describes the `.dbh`. So `verify` on that `.wire` fails with "different
+  whole-file sha256", though nothing is wrong with either file. The same goes for an
+  off-site copy: the copy of the `.wire` stays beside the copy of the `.dbh`, and
+  `<id>.meta.json` describes the `.dbh`.
 - The outcome is one line: `meta absent`, `meta file-hash-only` (the hash matched and
   the metadata lists no tables) or `meta matches` (the hash and every table matched).
   With `--require-meta`, anything but `meta matches` is an error.
@@ -503,7 +561,8 @@ daemon saved it.
    as that line. The daemon works the digest out from every read in full, so equal
    digests mean two separate full reads of the unit hold the same tables, byte for
    byte. It returns the same `id` and the same `sha256` too: it is the same backup,
-   and the file saved first stands.
+   and the file saved first stands, with the label it was saved under whatever note
+   the second one is asked for with.
 3. `kxprov backup verify --require-meta` on A, run again after step 2, prints the same
    `file` and `id` lines and `meta matches`. The second save writes A's metadata again,
    so this checks the record that is kept.

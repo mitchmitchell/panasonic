@@ -6,8 +6,8 @@ use kxprov_api::{
 use crate::error::BackendError;
 use crate::identity::CallerIdentity;
 use crate::types::{
-    ApplyJob, BackupInfo, BackupList, DaemonStatus, JobId, PlanChangeRequest, PlanSummary,
-    ReadFieldsRequest, ReadFieldsResponse,
+    ApplyJob, BackupInfo, BackupList, BackupNowRequest, DaemonStatus, JobId, PlanChangeRequest,
+    PlanSummary, ReadFieldsRequest, ReadFieldsResponse,
 };
 
 #[async_trait]
@@ -16,7 +16,15 @@ pub trait DaemonBackend: Send + Sync {
 
     async fn list_backups(&self, caller: &CallerIdentity) -> Result<BackupList, BackendError>;
 
-    async fn backup_now(&self, caller: &CallerIdentity) -> Result<BackupInfo, BackendError>;
+    /// Takes a backup. A note in `req` that is not a label is refused with
+    /// [`BackendError::BadNote`], and no backup is taken. The label in the reply is
+    /// the one the stored file holds, which is the note's only where this call wrote
+    /// the file.
+    async fn backup_now(
+        &self,
+        caller: &CallerIdentity,
+        req: BackupNowRequest,
+    ) -> Result<BackupInfo, BackendError>;
 
     async fn read_fields(
         &self,
