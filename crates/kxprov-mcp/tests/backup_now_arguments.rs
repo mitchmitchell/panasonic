@@ -5,7 +5,8 @@
 //! So a call that reaches the tool is refused there, with [`NO_IDENTITY`], and a call
 //! whose arguments the router does not take never gets that far. That is how these
 //! tests tell the two apart: the refusal for want of an identity is the mark that the
-//! router took the arguments and called the tool.
+//! router took the arguments and called the tool. That message is this crate's own.
+//! Nothing here goes by the wording of a message of the router's.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,8 +23,18 @@ type TestError = Box<dyn std::error::Error>;
 type TestResult = Result<(), TestError>;
 
 const NO_IDENTITY: &str = "missing MCP identity";
-const NOT_ITS_PARAMETERS: &str = "failed to deserialize parameters";
 const REPLY_WAIT: Duration = Duration::from_secs(10);
+
+/// Whether `reply` is the tool's own refusal of a caller with no identity, which only
+/// the tool gives, and only once it has been called.
+fn reached_the_tool(reply: &Value) -> bool {
+    reply.pointer("/error/message").and_then(Value::as_str) == Some(NO_IDENTITY)
+}
+
+/// Whether `reply` says the call failed, as an error or as a tool result that is one.
+fn was_refused(reply: &Value) -> bool {
+    reply.get("error").is_some() || reply.pointer("/result/isError") == Some(&json!(true))
+}
 
 type Served = tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>;
 
@@ -60,13 +71,13 @@ impl Client {
     }
 
     /// Calls `backup_now` with `arguments`, or with none where `arguments` is `None`,
-    /// and gives everything the reply says as one text.
-    async fn backup_now(&mut self, arguments: Option<Value>) -> Result<String, TestError> {
+    /// and gives the reply.
+    async fn backup_now(&mut self, arguments: Option<Value>) -> Result<Value, TestError> {
         let mut params = json!({"name": "backup_now"});
         if let (Some(arguments), Some(params)) = (arguments, params.as_object_mut()) {
             params.insert("arguments".to_owned(), arguments);
         }
-        Ok(self.ask("tools/call", params).await?.to_string())
+        self.ask("tools/call", params).await
     }
 }
 
@@ -113,7 +124,7 @@ async fn a_call_with_no_arguments_reaches_the_tool_as_a_call_with_a_note_does() 
     let with_a_note = client
         .backup_now(Some(json!({"note": "BEFORE THE MOVE"})))
         .await?;
-    assert!(with_a_note.contains(NO_IDENTITY), "{with_a_note}");
+    assert!(reached_the_tool(&with_a_note), "{with_a_note}");
 
     for (sent, arguments) in [
         ("no arguments at all", None),
@@ -122,10 +133,9 @@ async fn a_call_with_no_arguments_reaches_the_tool_as_a_call_with_a_note_does() 
     ] {
         let reply = client.backup_now(arguments).await?;
         assert!(
-            reply.contains(NO_IDENTITY),
+            reached_the_tool(&reply),
             "{sent}: the router did not call the tool: {reply}"
         );
-        assert!(!reply.contains(NOT_ITS_PARAMETERS), "{sent}: {reply}");
     }
     Ok(())
 }
@@ -135,9 +145,9 @@ async fn arguments_that_are_not_the_tools_parameters_never_reach_it() -> TestRes
     let mut client = connected().await?;
     for not_a_note in [json!({"note": 7}), json!({"note": ["A"]})] {
         let reply = client.backup_now(Some(not_a_note.clone())).await?;
-        assert!(reply.contains(NOT_ITS_PARAMETERS), "{not_a_note}: {reply}");
+        assert!(was_refused(&reply), "{not_a_note}: {reply}");
         assert!(
-            !reply.contains(NO_IDENTITY),
+            !reached_the_tool(&reply) && !reply.to_string().contains(NO_IDENTITY),
             "{not_a_note}: the tool was called: {reply}"
         );
     }
