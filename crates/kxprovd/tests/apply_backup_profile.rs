@@ -316,10 +316,17 @@ async fn after_a_switch_to_prod_no_backup_in_the_test_directory_stands_until_one
     assert_ne!(name_on_the_unit(&mut api).await?, CHANGED);
 
     let taken_on_prod = taken_now(&mut api).await?;
-    assert_eq!(
+    assert_ne!(
         taken_on_prod.id, older,
-        "the unit has not changed, so it is the same image, now a backup taken on prod"
+        "the unit has not changed, and still this is a backup of its own: the older one is \
+         named by the hash of its file, as a daemon named a backup before ids were cut from \
+         the tables, and this one by the digest of its tables"
     );
+    let mut listed = ids_listed(&mut api).await?;
+    listed.sort();
+    let mut both = [taken_on_prod.id.clone(), older];
+    both.sort();
+    assert_eq!(listed, both, "the older one is kept and still counts");
     queued_on_the_one_approval(&mut api, &plan).await?;
     written(&mut api).await?;
     Ok(())

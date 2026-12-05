@@ -113,22 +113,32 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
         Some(0),
         "{after_the_first:?}"
     );
-    let file_line = format!(
-        "\nfile dbh {} {}\nmeta matches\n",
-        first.bytes, first.sha256
+    let of_its_tables = first
+        .tables_sha256
+        .clone()
+        .ok_or("the daemon did not say the digest of the tables")?;
+    let file_and_id_lines = format!(
+        "\nfile dbh {} {}\nid {} {of_its_tables}\nmeta matches\n",
+        first.bytes, first.sha256, first.id
     );
     assert!(
-        stdout(&after_the_first).contains(&file_line),
-        "step 1 prints the hash the daemon returned: {after_the_first:?}"
+        stdout(&after_the_first).contains(&file_and_id_lines),
+        "step 1 prints the hash, the id and the digest the daemon returned: {after_the_first:?}"
     );
 
     let second = backup_now(&mut client).await?;
     assert!(first.has_header && second.has_header);
     assert_eq!(
-        second.sha256, first.sha256,
-        "step 2: a second full read of an unchanged unit hashes the same, byte for byte"
+        second.tables_sha256,
+        Some(of_its_tables.clone()),
+        "step 2: a second full read of an unchanged unit holds the same tables, by their \
+         full digest"
     );
     assert_eq!(second.id, first.id);
+    assert_eq!(
+        second.sha256, first.sha256,
+        "and it is the same backup: the file saved first stands"
+    );
     let rewritten = saved_meta(&backups, &first.id)?;
     assert!(
         rewritten.created_at_ms >= meta.created_at_ms && rewritten.sha256 == meta.sha256,
@@ -154,6 +164,7 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
         after_the_tables,
         [
             format!("file dbh {} {}", meta.bytes, meta.sha256).as_str(),
+            format!("id {} {of_its_tables}", meta.id).as_str(),
             "meta matches",
             "meta header simulator"
         ]
@@ -174,7 +185,12 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
         Some(meta.id.as_str()),
         "the daemon names a backup by its id, which is what `verify` holds the hash to"
     );
-    assert!(meta.sha256.starts_with(&meta.id) && meta.id.len() == 16);
+    assert_eq!(meta.tables_sha256, Some(of_its_tables.clone()));
+    assert!(of_its_tables.starts_with(&meta.id) && meta.id.len() == 16);
+    assert!(
+        !meta.sha256.starts_with(&meta.id),
+        "the id of a .dbh is cut from the digest of its tables and not from its own hash"
+    );
 
     let again = verify(&meta.path, Some(&meta.path))?;
     assert_eq!(again.status.code(), Some(0), "{again:?}");
@@ -182,6 +198,15 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
         .ends_with("against meta matches\nagainst meta header simulator\nagainst identical\n"));
 
     let (headerless, copies) = headerless_backup_of_the_serial_line(tmp.path())?;
+    assert_eq!(
+        headerless.id, meta.id,
+        "a .wire and a .dbh of the same tables are given one id"
+    );
+    assert_eq!(headerless.tables_sha256, Some(of_its_tables.clone()));
+    assert_eq!(
+        headerless.sha256, of_its_tables,
+        "for a wire image the digest of the tables is the file's own hash"
+    );
     let across_kinds = verify(&meta.path, Some(&headerless.path))?;
     assert_eq!(across_kinds.status.code(), Some(0), "{across_kinds:?}");
     let headerless_and_identical =

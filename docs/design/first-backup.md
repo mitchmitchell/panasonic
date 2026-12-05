@@ -96,12 +96,40 @@ whichever step failed:
   it, the image is kept and a warning names the backup: metadata that may come back
   after a crash must find its image.
 
-A backup's id is the start of its image's SHA-256, so a second backup of an unchanged
-unit has the same id and the same file name. The image already saved is then left as
-it is, and only the metadata is replaced. If that metadata cannot be written, nothing
-is removed: the earlier image is still there, with its earlier metadata, or with the
-new metadata if the failure came after that was in place. A file under that name whose
-content does not hash to the name is a damaged copy and is replaced.
+A backup's id is cut from its tables alone. It is the first 16 hex digits of the
+digest of the tables: the SHA-256 of their canonical wire image, which the metadata
+records as `tables_sha256`. The kind of file that holds the tables plays no part, and
+neither does anything in a header. The whole-file SHA-256 is recorded beside it, as
+`sha256`, and both are checked.
+
+One id names one image. A second backup of an unchanged unit has the same id, and when
+a backup of those tables is already stored and counts, it is the same backup: its image
+stands as it is, whatever kind of file it is, and the save only writes the metadata
+again with its own save added to the record. If that metadata cannot be written,
+nothing is removed: the earlier image is still there, with its earlier metadata, or
+with the new metadata if the failure came after that was in place.
+
+A save looks at what is already under its id before it writes:
+
+- If the backup that counts under the id holds other tables, the first 16 digits are
+  the same and the backups are not. The save is refused (`IdInUse`). So is a save that
+  finds, at its image's path, a file of other tables whose digest starts with that id.
+- If the record, or the image it names, cannot be read for a reason that says nothing
+  of what they hold, the save is refused and nothing is written
+  (`SavedBackupUnread`). The record may name an image of another kind, so this holds
+  whether or not anything is at the save's own image path. An image that is simply not
+  there is no such reason: the record then does not count.
+- A record that does not count gives nothing to the save, which begins the record
+  again. A file at the image's path that is neither this image nor another backup's (a
+  damaged copy, or other bytes that hold the same tables with no record that counts
+  behind them) is replaced.
+
+Metadata written before `tables_sha256` was recorded has none. Its id is the start of
+`sha256`, the file's own hash, and it is read by that rule and keeps counting. The two
+rules are never mixed for one backup. For a `.wire` the two digests are the same
+number, so no `.wire` backup changed its id. A `.dbh` from before was named by its
+file's hash, so a new backup of the same tables gets the id cut from the tables and is
+a second backup beside it. Only the simulator ever saved such a `.dbh`.
 
 The off-site copy keeps the backup's file name, so a `.wire` backup is copied as
 `.wire`.
@@ -113,12 +141,14 @@ Metadata alone is not a backup. The daemon counts one only while all of this hol
 - Its metadata file is a regular file of at most 1 MiB, it parses, and it is named
   `<id>.meta` for the id it records.
 - The id in the metadata is 16 hex digits, in lower case, and is the start of the
-  SHA-256 the metadata records.
+  digest it is cut from: `tables_sha256` where the metadata records one, and `sha256`
+  in metadata written before it did.
 - Its image is in this directory under the name the store gives it, `<id>.dbh` or
   `<id>.wire` by its kind, and the path the metadata records is that same place.
 - The image is a regular file exactly as long as a backup of its kind, and hashes to
   that SHA-256. A `.wire` is shorter than a `.dbh`, so wire bytes under a `.dbh` name,
   or the reverse, do not count, whatever metadata is written to match them.
+- Where the metadata records `tables_sha256`, the tables in the image hash to it.
 - Its image holds the tables the metadata lists (the manifest check that a save makes).
   One kind of backup is let off: a `.dbh` with the simulator's header that was saved
   before tables were listed, which is checked for its length alone. Its metadata lists
@@ -202,7 +232,7 @@ gate before it opens the apply in the journal. It takes no backup itself.
   not with the data directories: a `backups` that leads somewhere that is no profile's
   backups directory shares no store and is not refused.
 - **Every save of an image is on record.** A second backup of an unchanged unit has the
-  same id, because the id is the start of the image's hash, and its save writes the
+  same id, because the id is cut from the digest of its tables, and its save writes the
   metadata again. The line, the mode, the profile and the time are facts about a save,
   not about the image, and one field of each cannot say what the image was saved as
   before its latest save. So the metadata keeps `saves`: each way the image was saved
@@ -297,7 +327,8 @@ table that is missing or short is an error, not a digest of what is left.
 The digest has one source: the tables in the image (#162). A save works it out from the
 image it is about to write and records it. A listing works it out again from the image
 it has just checked, and a backup whose metadata records another digest does not count
-(`DigestNotItsImage`), like one whose image no longer hashes to its id. The switch to
+(`DigestNotItsImage`), like one whose image no longer hashes to what its metadata
+records. The switch to
 Production asks for the digest of the latest Production backup taken on the daemon's own
 line and gets the one worked out from that backup's image, never the recorded one. A
 save on the other line is passed over, however new it is: its tables were not read
@@ -348,12 +379,17 @@ backup offline. It reads files only: it opens no transport and no socket.
   might hold something there. Such a file is refused, and the message says it lacks
   the blank second half this tool writes, not that it is damaged.
 - It requires all 75 tables, each at its full wire length, and nothing after the last.
-- The daemon names a backup by its id, the first 16 hex digits of the image's SHA-256.
-  A file with such a name must hash to it. One that does not has been changed or
+- The daemon names a backup by its id, the first 16 hex digits of the digest of its
+  tables. A file with such a name must be that backup: the name has to start the
+  digest of the tables it holds or, for a `.dbh` saved before ids were cut from the
+  tables, its own SHA-256. A file whose name starts neither has been changed or
   renamed and is refused, with or without metadata beside it. A file with any other
   name is not held to its name.
 - It prints one line per table (`0x24 <length> <sha256>`), then the file's kind,
-  length and SHA-256. It never prints a byte of a table's content.
+  length and SHA-256, then `id <id> <digest>`: the id the daemon gives a backup of
+  these tables, and the digest of the tables it is cut from. A `.wire` and a `.dbh` of
+  the same tables print the same `id` line. It never prints a byte of a table's
+  content.
 - If a `.meta` file sits beside the backup, the whole-file hash and every listed table
   must match it. Beside an off-site copy the daemon writes `<id>.meta.json`, which
   holds the whole-file hash only; that is checked too. If both are there, both must
@@ -362,6 +398,11 @@ backup offline. It reads files only: it opens no transport and no socket.
   long, or a link whose target is gone) is an error as well. It is never taken for
   an absent one. A hash in the metadata is 64 hex digits in either case; anything
   else is an error that says which hash.
+- If the metadata records `tables_sha256`, that has to be the digest of the tables in
+  the file. A backup id the metadata gives has to start the digest the metadata says
+  it is cut from: `tables_sha256` where it records one, and `sha256` where it does
+  not. The two are never mixed. The `<id>.meta.json` beside an off-site copy carries
+  `tables_sha256` when the backup records one.
 - An id the metadata gives the backup (`id`, or `backup_id` beside a copy) has to be
   the file's name without its extension. Metadata for another backup is refused.
 - The outcome is one line: `meta absent`, `meta file-hash-only` (the hash matched and
@@ -396,21 +437,24 @@ daemon saved it.
 1. `kxprov backup verify --require-meta` passes on A. `--require-meta` is what makes
    the per-table list the daemon recorded at the time of the read count: without
    it, a backup with no metadata beside it passes on what the file itself holds.
-   Keep the `file` line it prints: the kind, the length and the whole-file SHA-256.
-2. A second `backup_now`, taken straight afterwards, returns the same `sha256` as
-   that line. The daemon hashes every read in full and returns the hash, so equal
-   hashes mean two separate full reads of the unit agree byte for byte.
+   Keep the `id` line it prints: the id, and the digest of the tables it is cut from.
+2. A second `backup_now`, taken straight afterwards, returns the same `tables_sha256`
+   as that line. The daemon works the digest out from every read in full, so equal
+   digests mean two separate full reads of the unit hold the same tables, byte for
+   byte. It returns the same `id` and the same `sha256` too: it is the same backup,
+   and the file saved first stands.
 3. `kxprov backup verify --require-meta` on A, run again after step 2, prints the same
-   `file` line and `meta matches`. The second save writes A's metadata again, so this
-   checks the record that is kept.
+   `file` and `id` lines and `meta matches`. The second save writes A's metadata again,
+   so this checks the record that is kept.
 
-Compare the full hash, not the id. The id is only the first 16 hex digits of the
-hash. The daemon also returns the same id when the file already at that path no
-longer hashes to its name: it replaces that file and writes the metadata again, and
-the first read's record is gone.
+Compare the full digest, which the reply gives. The id is only its first 16 hex
+digits. The daemon also returns the same id and digest when the backup stored under
+that id no longer counted, because its image was gone or was not the one saved: it
+then saves the image again and begins the record anew, and the first read's record is
+gone.
 
-If the second `sha256` differs, the second backup is a different file, B, and
-`kxprov backup verify A --against B` names the tables that differ. Any differing
+If the second `tables_sha256` differs, the second backup is another backup, B, under
+another id, and `kxprov backup verify A --against B` names the tables that differ. Any differing
 table must be explained and accepted by Architect before the backup counts as
 verified.
 

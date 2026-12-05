@@ -168,6 +168,22 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
   Other backups from earlier versions need nothing done to them. An earlier daemon
   that reads the new metadata ignores `saves` and goes by the latest save alone, which
   only makes it refuse more.
+- **A backup's id is cut from its tables.** The id is the first 16 hex digits of the
+  digest of the backup's tables, which new metadata records as `tables_sha256`. The
+  whole-file hash stays in `sha256`. Three things follow.
+  - *Backups already saved keep counting, under the ids they have.* Their metadata
+    records no `tables_sha256`, and they are read as they were written. Nothing has to
+    be done to them.
+  - *A `.wire` backup keeps its id.* For a `.wire` the two digests are the same number,
+    so a new backup of an unchanged unit adds to the record that is there.
+  - *A new simulator backup gets a new id.* A simulator `.dbh` from an earlier version
+    was named by its file's hash. The first backup of the same tables after the
+    upgrade is saved beside it, under the id cut from the tables. Both count.
+  An earlier daemon that reads new metadata goes by `sha256` alone. It still counts a
+  new `.wire` backup and refuses a new `.dbh` one, which only makes it refuse more.
+  `list_backups` and `backup_now` give `tables_sha256` beside `sha256`, and
+  `kxprov backup verify` prints the id and the digest on a line of their own. An older
+  client ignores the new field.
 - **Each profile needs a backups directory of its own.** `backups` in a profile's data
   directory may be a link. The daemon does not start, and `kxprovd --check-config`
   fails, if two profiles' `backups` lead to the same directory, or if one is a link

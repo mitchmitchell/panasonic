@@ -1,5 +1,5 @@
-//! `BackupInfo::has_header`, `BackupInfo::line` and `BackupInfo::profiles` across daemon
-//! versions.
+//! `BackupInfo::has_header`, `BackupInfo::line`, `BackupInfo::profiles` and
+//! `BackupInfo::tables_sha256` across daemon versions.
 
 use kxprov_api::{BackupInfo, BackupLine, GoliathCopyStatus, Profile};
 
@@ -25,6 +25,36 @@ fn a_headerless_backup_says_so_on_the_wire() -> TestResult {
     let text = serde_json::to_string(&headerless)?;
     assert!(text.contains(r#""has_header":false"#), "{text}");
     assert_eq!(serde_json::from_str::<BackupInfo>(&text)?, headerless);
+    Ok(())
+}
+
+#[test]
+fn a_reply_that_does_not_say_the_digest_of_the_tables_reads_as_not_saying() -> TestResult {
+    let info: BackupInfo = serde_json::from_str(REPLY_WITHOUT_THE_FIELD)?;
+    assert_eq!(info.tables_sha256, None);
+    let text = serde_json::to_string(&info)?;
+    assert!(!text.contains("tables_sha256"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn the_digest_of_the_tables_is_on_the_wire_beside_the_hash_of_the_file() -> TestResult {
+    let of_the_tables = "ab".repeat(32);
+    let info = BackupInfo {
+        tables_sha256: Some(of_the_tables.clone()),
+        ..serde_json::from_str(REPLY_WITHOUT_THE_FIELD)?
+    };
+    assert_ne!(info.sha256, of_the_tables);
+    let text = serde_json::to_string(&info)?;
+    assert!(
+        text.contains(&format!(r#""tables_sha256":"{of_the_tables}""#)),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(r#""sha256":"{}""#, info.sha256)),
+        "the hash of the file is still said, under its own name: {text}"
+    );
+    assert_eq!(serde_json::from_str::<BackupInfo>(&text)?, info);
     Ok(())
 }
 

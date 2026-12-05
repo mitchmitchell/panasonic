@@ -683,6 +683,7 @@ fn the_switch_to_production_says_so_when_the_latest_image_does_not_decode() -> T
         created_at_ms: older.created_at_ms + 1,
         bytes: u64::try_from(written_on.len())?,
         sha256,
+        tables_sha256: None,
         path: path.clone(),
         caller_id_digest: None,
         operational_mode: Some(OperationalMode::Production),
@@ -897,6 +898,60 @@ fn pruning_removes_the_oldest_wire_files_with_their_metadata() -> TestResult {
     Ok(())
 }
 
+/// Waits for the off-site copy of `meta` to end, and gives how it ended.
+fn copy_ended(fx: &Fixture, meta: &BackupMeta) -> Result<kxprov_api::GoliathCopyStatus, TestError> {
+    let deadline = Instant::now() + COPY_DEADLINE;
+    loop {
+        match fx.goliath.status(&meta.id) {
+            kxprov_api::GoliathCopyStatus::Pending if Instant::now() < deadline => {
+                std::thread::sleep(BETWEEN_LOOKS_AT_THE_COPY);
+            }
+            kxprov_api::GoliathCopyStatus::Pending => {
+                return Err("the off-site copy did not finish".into());
+            }
+            ended => return Ok(ended),
+        }
+    }
+}
+
+#[test]
+fn a_save_of_tables_stored_as_another_kind_of_file_copies_the_stored_file_off_site() -> TestResult {
+    let fx = fixture()?;
+    let tail = simulator_header_tail()?;
+    let stored = save_headerless(&fx, 7)?;
+    assert_eq!(copy_ended(&fx, &stored)?, kxprov_api::GoliathCopyStatus::Ok);
+
+    let again = save(&fx, &db_marked(7)?, Some(&tail), OperationalMode::Testing)?;
+    assert_eq!(
+        (again.id.as_str(), again.path.as_path()),
+        (stored.id.as_str(), stored.path.as_path()),
+        "the stored .wire stands for the same tables saved as a .dbh"
+    );
+    assert_eq!(
+        copy_ended(&fx, &again)?,
+        kxprov_api::GoliathCopyStatus::Ok,
+        "what is copied is the stored image, from its own place"
+    );
+    let copy = fx.goliath.target().join(format!("{}.wire", again.id));
+    assert_eq!(std::fs::read(&copy)?, std::fs::read(&stored.path)?);
+    assert!(
+        with_extension(fx.goliath.target(), DBH_EXTENSION)?.is_empty(),
+        "no .dbh is copied, for none was saved"
+    );
+    let beside: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        fx.goliath.target().join(format!("{}.meta.json", again.id)),
+    )?)?;
+    assert_eq!(beside["backup_id"], serde_json::json!(again.id));
+    assert_eq!(beside["sha256"], serde_json::json!(again.sha256));
+    assert_eq!(
+        beside["tables_sha256"],
+        serde_json::json!(again.tables_sha256),
+        "the metadata beside the copy says which digest its id is cut from"
+    );
+    assert!(again.tables_sha256.is_some());
+    Ok(())
+}
+
 #[test]
 fn the_off_site_copy_of_a_headerless_backup_keeps_its_wire_name() -> TestResult {
     let fx = fixture()?;
@@ -1039,7 +1094,8 @@ fn a_failed_save_keeps_its_image_when_the_metadata_path_cannot_be_cleared() -> T
     for (header_tail, extension) in [(None, WIRE_EXTENSION), (Some(&tail), DBH_EXTENSION)] {
         let fx = fixture()?;
         let image = image_from_wire(&db_marked(9)?, header_tail)?;
-        let id = hex::encode(Sha256::digest(&image.bytes))[..16].to_string();
+        let id =
+            kxprovd::backup::tables_sha256(&db_marked(9)?)?[..BACKUP_ID_HEX_DIGITS].to_string();
         let cannot_be_replaced_or_removed = fx.store.dir().join(format!("{id}.meta"));
         std::fs::create_dir(&cannot_be_replaced_or_removed)?;
 
