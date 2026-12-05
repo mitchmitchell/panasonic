@@ -561,10 +561,13 @@ pub enum HeaderKind {
     Unit,
     /// A wire image: no header.
     None,
+    /// A `.DBH` file whose header the daemon generated. Every backup it saves now is
+    /// one, on the simulator and on the serial line alike.
+    Generated,
 }
 
 impl HeaderKind {
-    const ALL: [Self; 3] = [Self::Simulator, Self::Unit, Self::None];
+    const ALL: [Self; 4] = [Self::Simulator, Self::Unit, Self::None, Self::Generated];
 
     /// The word the daemon writes for this in a backup's metadata, which is also the
     /// word in the command's output. It is part of both formats, so it does not change.
@@ -573,6 +576,7 @@ impl HeaderKind {
             Self::Simulator => "simulator",
             Self::Unit => "unit",
             Self::None => "none",
+            Self::Generated => "generated",
         }
     }
 
@@ -585,7 +589,7 @@ impl HeaderKind {
     pub fn goes_with(self, kind: Kind) -> bool {
         matches!(
             (self, kind),
-            (Self::None, Kind::Wire) | (Self::Simulator | Self::Unit, Kind::Dbh)
+            (Self::None, Kind::Wire) | (Self::Simulator | Self::Unit | Self::Generated, Kind::Dbh)
         )
     }
 }
@@ -659,7 +663,9 @@ fn stated_header(meta: &serde_json::Value, kind: Kind) -> Result<Option<HeaderKi
         return Ok(None);
     };
     let stated = stated.as_str().and_then(HeaderKind::named).ok_or_else(|| {
-        MetaMismatch::Unreadable("its header is not one of simulator, unit, none".to_string())
+        MetaMismatch::Unreadable(
+            "its header is not one of simulator, unit, none, generated".to_string(),
+        )
     })?;
     if stated.goes_with(kind) {
         Ok(Some(stated))

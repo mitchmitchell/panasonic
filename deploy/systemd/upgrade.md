@@ -176,14 +176,43 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
     be done to them.
   - *A `.wire` backup keeps its id.* For a `.wire` the two digests are the same number,
     so a new backup of an unchanged unit adds to the record that is there.
-  - *A new simulator backup gets a new id.* A simulator `.dbh` from an earlier version
-    was named by its file's hash. The first backup of the same tables after the
-    upgrade is saved beside it, under the id cut from the tables. Both count.
-  An earlier daemon that reads new metadata goes by `sha256` alone. It still counts a
-  new `.wire` backup and refuses a new `.dbh` one, which only makes it refuse more.
+  - *A new backup of tables that are stored as a `.dbh` gets a new id.* A `.dbh` from
+    an earlier version was named by its file's hash, whatever header its metadata
+    records. The first backup of the same tables after the upgrade is saved beside it,
+    under the id cut from the tables. Both count. Only the simulator ever saved such a
+    `.dbh`.
   `list_backups` and `backup_now` give `tables_sha256` beside `sha256`, and
   `kxprov backup verify` prints the id and the digest on a line of their own. An older
   client ignores the new field.
+- **Every backup is saved as a `.dbh`, under a header the daemon generates.** Earlier
+  versions saved a `.wire` on the serial line, because they had no header to give, and
+  a `.dbh` with a copied header on the simulator. This one generates the header, so
+  the first backup of a unit is a `.dbh` too. Its metadata says `"header": "generated"`
+  and, in `generator`, which version of the generator made it. Four things follow.
+  - *Backups already saved keep counting.* A `.wire` and a `.dbh` from an earlier
+    version are read as they were written. Nothing has to be done to them.
+  - *The next backup of an unchanged unit moves its record to a `.dbh`.* The id stays
+    the same, and every save on record is kept, so a backup that was taken on prod
+    still stands for a write on prod. The `.wire` file stays beside the new `.dbh`
+    until that backup is pruned, and is removed with it.
+  - *An earlier daemon does not count a backup this one saved.* It does not know the
+    word `generated`, so it skips that backup's metadata as metadata that does not
+    parse, and logs that each time it lists. That only makes it refuse more: after
+    going back to an earlier version, take a backup again before a write on prod. A
+    record that moved from a `.wire` is among those it skips, though the `.wire` is
+    still there. The `kxprov` of an earlier version refuses such metadata as well, so
+    check a backup with the `kxprov` of this version.
+  - *The write log records the digest of a restore point's tables.* A restore, and the
+    backup taken after one, are compared with the backup an apply recorded by that
+    digest, which does not change when the record moves to a `.dbh`. An apply logged
+    by an earlier version recorded the hash of its backup's file alone. For a `.wire`
+    that hash is the digest of its tables, so such an apply can still be restored from
+    its backup after the move. For a `.dbh` it is not, and once such a record has
+    moved, a restore that names the apply is refused. Only a build from between the
+    change above and this one saved a `.dbh` whose record can move, and only on the
+    simulator.
+  In `list_backups` and `backup_now`, `has_header` is true for every backup saved by
+  this version.
 - **Each profile needs a backups directory of its own.** `backups` in a profile's data
   directory may be a link. The daemon does not start, and `kxprovd --check-config`
   fails, if two profiles' `backups` lead to the same directory, or if one is a link

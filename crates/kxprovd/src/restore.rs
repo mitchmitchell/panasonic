@@ -6,7 +6,7 @@
 //! count (its image is there, hashes to its id and holds the tables its metadata lists),
 //! be one taken under the profile and on the line the daemon is on, and, when the scope
 //! is the writes of named applies, be the B0 each of them recorded, compared by the full
-//! sha256.
+//! digest of their tables where both record it ([`compare_with_b0`]).
 
 use crate::backup::{BackupStore, VerifiedBackup};
 use crate::write_back::Frame;
@@ -202,7 +202,7 @@ fn frames_of_applies(
             .b0
             .as_ref()
             .ok_or_else(|| RestoreRefused::NoB0(id.clone()))?;
-        match compare_with_b0(&recorded.sha256, &named.meta.sha256) {
+        match compare_with_b0(recorded.digests(), named.meta.digests()) {
             Ok(Comparison::Equal) => {}
             Ok(Comparison::Different) => {
                 return Err(RestoreRefused::OtherB0 {
@@ -230,15 +230,15 @@ pub enum B1Refused {
     WriteLog(String),
 }
 
-/// Compares B1, a backup taken after a restore, with B0 by their full sha256, records
-/// the comparison in the write log, and says whether they are equal, which is the proof
-/// that the unit is back to B0. B0's hash is the one the write log recorded for it, and
-/// is compared whole.
+/// Compares B1, a backup taken after a restore, with B0 ([`compare_with_b0`]), records
+/// the comparison in the write log, and says whether they hold the same tables, which
+/// is the proof that the unit is back to B0. B0's digests are the ones the write log
+/// recorded for it, and are compared whole.
 ///
 /// # Errors
 ///
-/// [`B1Refused::NotComparable`] when B0's hash is empty or not 64 lowercase hex digits,
-/// which is no B0 at all; nothing is recorded then. [`B1Refused::Backup`] when B1 does
+/// [`B1Refused::NotComparable`] when a digest of B0 is empty or not 64 lowercase hex
+/// digits, which is no B0 at all; nothing is recorded then. [`B1Refused::Backup`] when B1 does
 /// not count. [`B1Refused::WriteLog`] when the comparison cannot be recorded.
 pub fn report_b1(
     backups: &BackupStore,
@@ -250,12 +250,15 @@ pub fn report_b1(
         .verified(b1_id)
         .map_err(|e| B1Refused::Backup(e.to_string()))?
         .meta;
-    let comparison = compare_with_b0(&b0.sha256, &b1.sha256).map_err(B1Refused::NotComparable)?;
+    let comparison =
+        compare_with_b0(b0.digests(), b1.digests()).map_err(B1Refused::NotComparable)?;
     log.record(WriteEvent::B1Digest {
         b0_id: b0.backup_id.clone(),
         b1_id: b1.id,
         b0_sha256: b0.sha256.clone(),
         b1_sha256: b1.sha256,
+        b0_tables_sha256: b0.tables_sha256.clone(),
+        b1_tables_sha256: b1.tables_sha256,
         equal: comparison == Comparison::Equal,
     })
     .map_err(|e| B1Refused::WriteLog(e.to_string()))?;

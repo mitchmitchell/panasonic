@@ -175,9 +175,10 @@ pub struct BackupInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tables_sha256: Option<String>,
     pub goliath: GoliathCopyStatus,
-    /// False for a headerless backup: raw tables with no `.DBH` header. Whether a backup
-    /// stands for a write does not depend on it. Absent in older replies, where every
-    /// backup had a header.
+    /// False for a headerless backup: raw tables with no `.DBH` header, as an older
+    /// daemon saved on the serial line. Every backup saved since headers were generated
+    /// has one. Whether a backup stands for a write does not depend on it. Absent in
+    /// older replies, where every backup had a header.
     #[serde(default = "backup_has_header")]
     pub has_header: bool,
     /// The line the backup's tables were read from. A backup stands for a write only on

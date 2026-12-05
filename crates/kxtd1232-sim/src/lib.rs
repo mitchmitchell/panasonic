@@ -16,8 +16,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const PLACEHOLDER_PASSWORD: &str = "0000";
 pub const PLACEHOLDER_ROM_ID: &str = "-----PXXXXXXXXXX";
-/// `.DBH` bytes 0x1E–0xFF (226); filled at sim init as runtime upload metadata, not embedded in kxprovd.
-pub const DBH_HEADER_TAIL_LEN: usize = 0x100 - 0x1E;
 /// Sign-on text the simulator plays: the placeholders from [`SignOn::default`].
 fn text_line(s: &str) -> Vec<u8> {
     format!("{s}\r\n").into_bytes()
@@ -171,8 +169,6 @@ pub type WriteRecord = (u8, u16, u16, Vec<u8>);
 pub struct SimPbx {
     pub config: SimConfig,
     pub db: HashMap<u8, Vec<u8>>,
-    /// Vendor header tail bytes (0x1E–0xFF) as if captured from a full upload session.
-    dbh_header_tail: [u8; DBH_HEADER_TAIL_LEN],
     password: Vec<u8>,
     rom_id: [u8; 16],
     mode: Mode,
@@ -213,12 +209,6 @@ impl Default for SimPbx {
 /// Bytes the simulator emits, each after a delay relative to the triggering input.
 pub type Emits = Vec<(u64, Vec<u8>)>;
 
-fn fresh_dbh_header_tail() -> [u8; DBH_HEADER_TAIL_LEN] {
-    let mut tail = [0u8; DBH_HEADER_TAIL_LEN];
-    getrandom::fill(&mut tail).expect("getrandom");
-    tail
-}
-
 impl SimPbx {
     pub fn new(db: HashMap<u8, Vec<u8>>, password: &str) -> Self {
         Self::with_config(db, password, SimConfig::default())
@@ -232,7 +222,6 @@ impl SimPbx {
         Self {
             config,
             db,
-            dbh_header_tail: fresh_dbh_header_tail(),
             password: password.as_bytes().to_vec(),
             rom_id,
             mode: Mode::Idle,
@@ -283,11 +272,6 @@ impl SimPbx {
             .partition(|(at, _)| *at <= received);
         self.delayed = waiting;
         self.faults.extend(due.into_iter().map(|(_, fault)| fault));
-    }
-
-    /// Header bytes 0x1E–0xFF for `.DBH` assembly (runtime upload image in the sim).
-    pub fn dbh_header_tail(&self) -> &[u8; DBH_HEADER_TAIL_LEN] {
-        &self.dbh_header_tail
     }
 
     /// Clear line/session state before a new client attaches (shared PBX, new transport).

@@ -2,7 +2,7 @@ use crate::apply::{
     lock_on_apply_failure, refuse_off_the_simulator, run_apply, ApplyError, ApplyFailure,
 };
 use crate::approval::{ApprovalBook, ConsumedApproval};
-use crate::backup::{image_from_wire, BackupForWrite, BackupMeta, BackupStore, HeaderTail, Taken};
+use crate::backup::{image_from_wire, BackupForWrite, BackupMeta, BackupStore, Taken};
 use crate::config::Config;
 use crate::gates::{prod_write_gate, restore_write_gate, GateState, ProdWriteGate};
 use crate::journal::{Journal, JournalEntry};
@@ -323,10 +323,6 @@ async fn backup_job(
         Ok(t) => t,
         Err(e) => return failed("transport", e),
     };
-    let header_tail = match ctx.backups.backup_header_tail(&transport) {
-        Ok(t) => t,
-        Err(e) => return failed("backup", e.to_string()),
-    };
     let mut client = crate::transport::client(&ctx.config, transport, Access::ReadOnly);
     let wait = ctx.read_backoff;
     let wire = match BackupStore::read_full_backup(&mut client, &pwd, &mut |ms| wait(ms)) {
@@ -336,7 +332,6 @@ async fn backup_job(
     let commit = BackupCommit {
         temp: &temp,
         wire: &wire,
-        header_tail: header_tail.as_ref(),
         operational_mode,
         profile,
     };
@@ -360,7 +355,6 @@ async fn backup_job(
 struct BackupCommit<'a> {
     temp: &'a std::path::Path,
     wire: &'a std::collections::HashMap<u8, Vec<u8>>,
-    header_tail: Option<&'a HeaderTail>,
     operational_mode: OperationalMode,
     /// The profile the daemon is on as the backup is saved.
     profile: Profile,
@@ -378,16 +372,15 @@ fn commit_backup(
     let BackupCommit {
         temp,
         wire,
-        header_tail,
         operational_mode,
         profile,
     } = commit;
-    let image = image_from_wire(wire, header_tail).map_err(|e| ("backup", e.to_string()))?;
+    let image = image_from_wire(wire).map_err(|e| ("backup", e.to_string()))?;
     let in_use = ctx
         .write_log
         .backups_in_use(ctx.locked.in_force().locked)
         .map_err(|e| ("write_log", format!("backups in use not read: {e}")))?;
-    crate::atomic_write::create_private(temp, &image.bytes)
+    crate::atomic_write::create_private(temp, image.bytes())
         .map_err(|e| ("io", format!("temp backup write failed: {:?}", e.kind())))?;
     let saved = ctx.backups.save_verified_keeping(
         &image,
@@ -1105,11 +1098,8 @@ mod apply_outcome_tests {
         run_plan, run_restore_job, Granularity, JobOutcome, Refusal, WorkerCtx,
     };
     use crate::approval::ConsumedApproval;
-    use crate::backup::{
-        image_from_wire, BackupImage, BackupLine, BackupMeta, HeaderSource, HeaderTail, Taken,
-    };
+    use crate::backup::{image_from_wire, BackupImage, BackupLine, BackupMeta, Taken};
     use crate::config::TransportKind;
-    use crate::dbh::HEADER_TAIL_LEN;
     use crate::journal::JournalEntry;
     use crate::plan_store::{PlanSnapshot, StoredWrite};
     use crate::queue::ApplyRequest;
@@ -1132,28 +1122,19 @@ mod apply_outcome_tests {
 
     const EVERY_PROFILE: [Profile; 3] = [Profile::Sim, Profile::Test, Profile::Prod];
     const APPLY_JOB: &str = "job-apply";
-    const NOT_THE_SIMULATORS_OWN: HeaderTail = HeaderTail {
-        bytes: [0x3C; HEADER_TAIL_LEN],
-        source: HeaderSource::Simulator,
-    };
-
     fn writer() -> TokenId {
         TokenId("writer".into())
     }
 
-    /// An image of a unit that is not the simulator's, as a backup taken on `line` holds
-    /// it: with a simulator's header from the simulator, and with none from the serial
-    /// line. The first byte of `table` is another, so a backup of it is another backup,
-    /// under another id, and units changed in different tables differ from each other.
-    fn an_image_of_another_unit(table: u8, line: BackupLine) -> Result<BackupImage, TestError> {
+    /// An image of a unit that is not the simulator's, as a backup of it holds it on
+    /// either line. The first byte of `table` is another, so a backup of it is another
+    /// backup, under another id, and units changed in different tables differ from each
+    /// other.
+    fn an_image_of_another_unit(table: u8) -> Result<BackupImage, TestError> {
         let mut wire = synthetic_db();
         let changed = wire.get_mut(&table).ok_or("no such table")?;
         *changed.first_mut().ok_or("an empty table")? ^= 0xFF;
-        let header = match line {
-            BackupLine::Simulator => Some(&NOT_THE_SIMULATORS_OWN),
-            BackupLine::Serial => None,
-        };
-        Ok(image_from_wire(&wire, header)?)
+        Ok(image_from_wire(&wire)?)
     }
 
     /// An unlocked worker on `profile` with the simulator behind it. With `with_backup`,
@@ -1631,13 +1612,13 @@ mod apply_outcome_tests {
             .map_err(|listed| format!("not one backup: {listed:?}"))?;
         let of_the_other_line = a_newer_backup(
             &ctx,
-            &an_image_of_another_unit(0x01, BackupLine::Serial)?,
+            &an_image_of_another_unit(0x01)?,
             BackupLine::Serial,
             Profile::Prod,
         )?;
         let of_another_profile = a_newer_backup(
             &ctx,
-            &an_image_of_another_unit(0x02, BackupLine::Simulator)?,
+            &an_image_of_another_unit(0x02)?,
             BackupLine::Simulator,
             Profile::Test,
         )?;
@@ -1778,11 +1759,7 @@ mod apply_outcome_tests {
         let [on_prod] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
             .map_err(|listed| format!("not one backup: {listed:?}"))?;
         assert_eq!(on_prod.taken_on(), BackupLine::Simulator);
-        let its_image = BackupImage {
-            bytes: std::fs::read(&on_prod.path)?,
-            header: on_prod.header,
-            tables: on_prod.tables.clone(),
-        };
+        let its_image = image_from_wire(&ctx.backups.verified(&on_prod.id)?.tables)?;
         let on_the_other_line = ctx.backups.save_verified(
             &its_image,
             &ctx.goliath,
@@ -1831,7 +1808,7 @@ mod apply_outcome_tests {
                 let behind_the_write = ctx.backups.list()?.first().map(|meta| meta.id.clone());
                 a_newer_backup(
                     &ctx,
-                    &an_image_of_another_unit(0x01, BackupLine::Simulator)?,
+                    &an_image_of_another_unit(0x01)?,
                     BackupLine::Simulator,
                     Profile::Prod,
                 )?;
@@ -1980,7 +1957,7 @@ mod apply_outcome_tests {
             };
             a_newer_backup(
                 &ctx,
-                &an_image_of_another_unit(0x01, BackupLine::Simulator)?,
+                &an_image_of_another_unit(0x01)?,
                 BackupLine::Simulator,
                 of_another_profile,
             )?;
@@ -1998,6 +1975,7 @@ mod apply_outcome_tests {
             let b0 = RestorePoint {
                 backup_id: accepted.id.clone(),
                 sha256: accepted.sha256.clone(),
+                tables_sha256: accepted.tables_sha256.clone(),
                 profile,
                 line: BackupLine::Simulator,
             };
@@ -2266,6 +2244,7 @@ mod apply_outcome_tests {
             let b0 = ctx.backups.list()?.first().map(|meta| RestorePoint {
                 backup_id: meta.id.clone(),
                 sha256: meta.sha256.clone(),
+                tables_sha256: meta.tables_sha256.clone(),
                 profile,
                 line: BackupLine::Simulator,
             });
@@ -2730,7 +2709,7 @@ mod apply_outcome_tests {
         let (ctx, _b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
         let other = a_newer_backup(
             &ctx,
-            &an_image_of_another_unit(0x01, BackupLine::Serial)?,
+            &an_image_of_another_unit(0x01)?,
             BackupLine::Serial,
             Profile::Prod,
         )?;
@@ -3485,7 +3464,7 @@ mod apply_outcome_tests {
         let (ctx, _b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
         let other = a_newer_backup(
             &ctx,
-            &an_image_of_another_unit(0x01, BackupLine::Simulator)?,
+            &an_image_of_another_unit(0x01)?,
             BackupLine::Simulator,
             Profile::Test,
         )?;
@@ -3587,6 +3566,7 @@ mod apply_outcome_tests {
         let recorded = |sha256: String| RestorePoint {
             backup_id: b0_id.clone(),
             sha256,
+            tables_sha256: None,
             profile: Profile::Prod,
             line: BackupLine::Simulator,
         };
@@ -3888,6 +3868,7 @@ mod apply_outcome_tests {
             let b0_point = RestorePoint {
                 backup_id: b0_id.clone(),
                 sha256,
+                tables_sha256: None,
                 profile: Profile::Prod,
                 line: BackupLine::Simulator,
             };
@@ -4244,28 +4225,47 @@ mod backup_job_tests {
     }
 
     #[tokio::test]
-    async fn a_backup_taken_on_the_simulator_is_the_simulators_whatever_header_is_in_the_store(
+    async fn a_backup_taken_on_the_simulator_has_the_generated_header_whatever_is_in_the_store(
     ) -> TestResult {
-        use crate::backup::{image_from_wire, HeaderSource, HeaderTail, Taken};
-        use crate::config::TransportKind;
-        use crate::dbh::{copy_header_tail_from_dbh, HEADER_TAIL_LEN};
+        use crate::backup::{image_from_wire, BackupLine, Taken};
+        use kxtd1232::dbh_header::{self, Label, LABEL_LEN};
+        use kxtd1232::dbh_image::HEADER_LEN;
+        use sha2::{Digest, Sha256};
 
+        const A_UNITS_HEADER_BYTE: u8 = 0xA5;
         let tmp = tempfile::tempdir()?;
         let ctx = ctx(&tmp)?;
-        let units_own = HeaderTail {
-            bytes: [0xA5; HEADER_TAIL_LEN],
-            source: HeaderSource::Unit,
-        };
-        let from_the_unit = ctx.backups.save_verified(
-            &image_from_wire(&tables_of_another_unit()?, Some(&units_own))?,
+        let saved_now = ctx.backups.save_verified(
+            &image_from_wire(&tables_of_another_unit()?)?,
             &ctx.goliath,
             Taken {
-                line: crate::backup::BackupLine::Serial,
+                line: BackupLine::Serial,
                 operational_mode: OperationalMode::Testing,
                 profile: Profile::Test,
             },
         )?;
-        assert_eq!(from_the_unit.header, BackupHeader::Unit);
+        let mut under_a_units_header = std::fs::read(&saved_now.path)?;
+        under_a_units_header
+            .get_mut(LABEL_LEN..HEADER_LEN)
+            .ok_or("a file shorter than its header")?
+            .fill(A_UNITS_HEADER_BYTE);
+        let from_the_unit = BackupMeta {
+            header: BackupHeader::Unit,
+            generator: None,
+            sha256: hex::encode(Sha256::digest(&under_a_units_header)),
+            ..saved_now
+        };
+        std::fs::write(&from_the_unit.path, &under_a_units_header)?;
+        std::fs::write(
+            ctx.backups.dir().join(format!("{}.meta", from_the_unit.id)),
+            serde_json::to_vec_pretty(&from_the_unit)?,
+        )?;
+        assert_eq!(
+            ctx.backups.list()?,
+            vec![from_the_unit.clone()],
+            "a .dbh under a unit's own header, as a daemon stored one before headers were \
+             generated, still counts"
+        );
 
         let outcome = run_backup(&ctx, "job-sim", OperationalMode::Testing).await;
         assert!(matches!(outcome, JobOutcome::BackupNow(_)), "{outcome:?}");
@@ -4275,18 +4275,19 @@ mod backup_job_tests {
             .find(|meta| meta.id != from_the_unit.id)
             .ok_or("the simulator backup is not listed")?;
         assert_eq!(listed.len(), 2);
-        assert_eq!(taken_on_the_simulator.header, BackupHeader::Simulator);
-        let its_header = copy_header_tail_from_dbh(&std::fs::read(&taken_on_the_simulator.path)?)?;
-        assert_ne!(its_header, units_own.bytes);
+        assert_eq!(taken_on_the_simulator.header, BackupHeader::Generated);
+        assert_eq!(taken_on_the_simulator.line, Some(BackupLine::Simulator));
+        let its_file = std::fs::read(&taken_on_the_simulator.path)?;
         assert_eq!(
-            ctx.backups.header_tail_from_backup(TransportKind::Serial)?,
-            units_own
+            its_file.get(..HEADER_LEN),
+            Some(dbh_header::header(&Label::default()).as_slice()),
+            "its header is the one this tool generates, and no byte of it is the stored \
+             backup's"
         );
         assert_eq!(
-            ctx.backups
-                .header_tail_from_backup(TransportKind::Sim)?
-                .bytes,
-            its_header
+            std::fs::read(&from_the_unit.path)?,
+            under_a_units_header,
+            "the stored backup of another unit is as it was"
         );
         Ok(())
     }
@@ -4314,7 +4315,7 @@ mod backup_job_tests {
             "{logs}"
         );
         let meta = only_backup(&ctx)?;
-        assert_eq!(meta.header, BackupHeader::Simulator);
+        assert_eq!(meta.header, BackupHeader::Generated);
         assert_eq!(meta.tables, table_manifest(&synthetic_db())?);
         assert_eq!(meta.tables.len(), TABLES.len());
         assert_eq!(
@@ -4429,10 +4430,6 @@ mod backup_job_tests {
 
     #[test]
     fn a_short_or_missing_table_fails_the_job_and_commits_nothing() -> TestResult {
-        const TAIL: crate::backup::HeaderTail = crate::backup::HeaderTail {
-            bytes: [0x5A; crate::dbh::HEADER_TAIL_LEN],
-            source: crate::backup::HeaderSource::Simulator,
-        };
         let spec = TABLES.get(TABLES.len() / 2).ok_or("no middle table")?;
         let mut short = synthetic_db();
         short.entry(spec.id).and_modify(|bytes| {
@@ -4441,29 +4438,26 @@ mod backup_job_tests {
         let mut missing = synthetic_db();
         missing.remove(&spec.id);
 
-        for header_tail in [None, Some(&TAIL)] {
-            for wire in [&short, &missing] {
-                let tmp = tempfile::tempdir()?;
-                let ctx = ctx(&tmp)?;
-                let temp = ctx.config.profile_data_dir().join("job-short.partial");
-                let commit = BackupCommit {
-                    temp: &temp,
-                    wire,
-                    header_tail,
-                    operational_mode: OperationalMode::Testing,
-                    profile: Profile::Test,
-                };
-                let Err((code, message)) = commit_backup(&ctx, commit) else {
-                    return Err("a backup with a wrong-length table was saved".into());
-                };
-                assert_eq!(code, "backup");
-                assert!(
-                    message.starts_with(&format!("table {:#04x} is ", spec.id)),
-                    "{message}"
-                );
-                assert!(files(ctx.backups.dir())?.is_empty());
-                assert!(partials(&ctx)?.is_empty());
-            }
+        for wire in [&short, &missing] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = ctx(&tmp)?;
+            let temp = ctx.config.profile_data_dir().join("job-short.partial");
+            let commit = BackupCommit {
+                temp: &temp,
+                wire,
+                operational_mode: OperationalMode::Testing,
+                profile: Profile::Test,
+            };
+            let Err((code, message)) = commit_backup(&ctx, commit) else {
+                return Err("a backup with a wrong-length table was saved".into());
+            };
+            assert_eq!(code, "backup");
+            assert!(
+                message.starts_with(&format!("table {:#04x} is ", spec.id)),
+                "{message}"
+            );
+            assert!(files(ctx.backups.dir())?.is_empty());
+            assert!(partials(&ctx)?.is_empty());
         }
         Ok(())
     }
@@ -4489,10 +4483,14 @@ mod backup_job_tests {
         use super::{
             ctx, files, only_backup, partials, tables_of_another_unit, TestError, TestResult,
         };
-        use crate::backup::{table_manifest, BackupHeader, BackupLine, BackupMeta, WIRE_EXTENSION};
+        use crate::backup::{
+            image_from_wire, table_manifest, BackupHeader, BackupLine, BackupMeta, DBH_EXTENSION,
+        };
         use crate::config::TransportKind;
         use crate::worker::{run_backup, JobOutcome, WorkerCtx};
         use kxprov_api::{OperationalMode, Profile};
+        use kxtd1232::dbh_header::{self, Label, GENERATOR_VERSION};
+        use kxtd1232::dbh_image::HEADER_LEN;
         use kxtd1232_sim::{synthetic_db, SimPbx};
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
@@ -4576,7 +4574,7 @@ mod backup_job_tests {
         }
 
         #[tokio::test]
-        async fn a_backup_made_on_the_simulator_does_not_lend_its_header_to_a_serial_backup(
+        async fn a_backup_on_the_simulator_and_one_over_a_serial_line_are_the_same_kind_of_file(
         ) -> TestResult {
             let tmp = tempfile::tempdir()?;
             let mut ctx = ctx(&tmp)?;
@@ -4594,19 +4592,28 @@ mod backup_job_tests {
             };
             assert!(first.backup.has_header);
             assert_eq!(first.backup.line, Some(BackupLine::Simulator));
-            assert_eq!(only_backup(&ctx)?.header, BackupHeader::Simulator);
+            assert_eq!(only_backup(&ctx)?.header, BackupHeader::Generated);
 
             let second = backup_over_a_serial_line(&mut ctx, "job-serial").await?;
-            assert!(!second.backup.has_header);
+            assert!(second.backup.has_header);
             assert_eq!(second.backup.line, Some(BackupLine::Serial));
             let listed = ctx.backups.list()?;
             let headers: Vec<BackupHeader> = listed.iter().map(|meta| meta.header).collect();
-            assert_eq!(headers, [BackupHeader::None, BackupHeader::Simulator]);
+            assert_eq!(headers, [BackupHeader::Generated, BackupHeader::Generated]);
+            let the_generated_header = dbh_header::header(&Label::default());
+            for meta in &listed {
+                assert_eq!(
+                    meta.path.extension().and_then(|e| e.to_str()),
+                    Some(DBH_EXTENSION)
+                );
+                assert_eq!(
+                    std::fs::read(&meta.path)?.get(..HEADER_LEN),
+                    Some(the_generated_header.as_slice()),
+                    "{:?}: the header is the same wherever the tables were read",
+                    meta.line
+                );
+            }
             let newest = listed.first().ok_or("no backup listed")?;
-            assert_eq!(
-                newest.path.extension().and_then(|e| e.to_str()),
-                Some(WIRE_EXTENSION)
-            );
             assert_eq!(newest.tables, table_manifest(&synthetic_db())?);
             let lines: Vec<BackupLine> = listed.iter().map(BackupMeta::taken_on).collect();
             assert_eq!(lines, [BackupLine::Serial, BackupLine::Simulator]);
@@ -4618,24 +4625,25 @@ mod backup_job_tests {
                 let gate = ctx.backups.require_backup_for_write(Profile::Prod, line)?;
                 assert_eq!(gate.backup(), Some(taken), "{line:?}");
             }
-            assert!(matches!(
-                ctx.backups.header_tail_from_backup(TransportKind::Serial),
-                Err(crate::backup::BackupError::NoUnitHeader)
-            ));
             Ok(())
         }
 
         #[tokio::test]
-        async fn the_first_backup_is_a_headerless_wire_image_with_all_75_tables() -> TestResult {
+        async fn the_first_backup_over_a_serial_line_is_a_generated_dbh_with_all_75_tables(
+        ) -> TestResult {
             let tmp = tempfile::tempdir()?;
             let mut ctx = ctx(&tmp)?;
             let done = backup_over_a_serial_line(&mut ctx, "job-first").await?;
-            assert!(!done.backup.has_header);
+            assert!(done.backup.has_header);
             let meta = only_backup(&ctx)?;
-            assert_eq!(meta.header, BackupHeader::None);
+            assert_eq!(
+                (meta.header, meta.generator),
+                (BackupHeader::Generated, Some(GENERATOR_VERSION)),
+                "no earlier backup is needed for a .dbh: nothing of its header is copied"
+            );
             assert_eq!(
                 meta.path.extension().and_then(|e| e.to_str()),
-                Some(WIRE_EXTENSION)
+                Some(DBH_EXTENSION)
             );
             assert_eq!(meta.tables, table_manifest(&synthetic_db())?);
             assert_eq!(meta.tables.len(), 75);
@@ -4648,12 +4656,17 @@ mod backup_job_tests {
                 &[&partial, &meta.path, &meta_path],
             )?;
             let image = std::fs::read(&meta.path)?;
-            assert_eq!(image.len(), kxtd1232::wire_image::encoded_len());
+            assert_eq!(image.len(), kxtd1232::dbh_image::file_len());
+            assert_eq!(
+                image,
+                image_from_wire(&synthetic_db())?.bytes(),
+                "the file the same tables make on the simulator"
+            );
             let saved: Vec<String> = files(ctx.backups.dir())?
                 .iter()
                 .filter_map(|p| p.extension().and_then(|e| e.to_str()).map(str::to_string))
                 .collect();
-            assert_eq!(saved, ["meta", "wire"]);
+            assert_eq!(saved, ["dbh", "meta"]);
             assert!(partials(&ctx)?.is_empty());
             assert_eq!(
                 ctx.backups

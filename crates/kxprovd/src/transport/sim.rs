@@ -26,16 +26,6 @@ impl SimTransportBridge {
     pub fn with_shared_transport(inner: Arc<Mutex<SimTransport>>) -> Self {
         Self { inner }
     }
-
-    /// Vendor `.DBH` header tail (0x1E–0xFF) from the in-process sim upload image.
-    pub fn dbh_upload_header_tail(&self) -> [u8; crate::dbh::HEADER_TAIL_LEN] {
-        let guard = self.inner.lock().expect("sim transport lock");
-        let sim_guard = guard.sim();
-        let src = sim_guard.dbh_header_tail();
-        let mut out = [0u8; crate::dbh::HEADER_TAIL_LEN];
-        out.copy_from_slice(src);
-        out
-    }
 }
 
 impl Transport for SimTransportBridge {

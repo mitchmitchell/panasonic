@@ -1175,6 +1175,7 @@ fn the_header_the_metadata_states_is_printed_and_must_go_with_the_file() -> Test
     for (meta, file, path, header) in [
         ("a.meta", &wire, &wire_path, "none"),
         ("b.meta", &dbh, &dbh_path, "simulator"),
+        ("b.meta", &dbh, &dbh_path, "generated"),
         ("b.meta", &dbh, &dbh_path, "unit"),
     ] {
         states(meta, file, serde_json::json!(header))?;
@@ -1206,23 +1207,26 @@ fn the_header_the_metadata_states_is_printed_and_must_go_with_the_file() -> Test
     );
     states("b.meta.json", &dbh, serde_json::json!("unit"))?;
     assert_eq!(verify(&dbh_path)?.status.code(), Some(0), "both say unit");
-    states("b.meta.json", &dbh, serde_json::json!("simulator"))?;
-    let two_headers = verify(&dbh_path)?;
-    assert_eq!(two_headers.status.code(), Some(1));
-    assert!(
-        stderr(&two_headers).ends_with(&format!(
-            "the metadata in {}: it states header simulator, and the other metadata beside \
-             the file states unit\n",
-            beside_a_copy.display()
-        )),
-        "{}",
-        stderr(&two_headers)
-    );
+    for another in ["simulator", "generated"] {
+        states("b.meta.json", &dbh, serde_json::json!(another))?;
+        let two_headers = verify(&dbh_path)?;
+        assert_eq!(two_headers.status.code(), Some(1), "{another}");
+        assert!(
+            stderr(&two_headers).ends_with(&format!(
+                "the metadata in {}: it states header {another}, and the other metadata \
+                 beside the file states unit\n",
+                beside_a_copy.display()
+            )),
+            "{}",
+            stderr(&two_headers)
+        );
+    }
     std::fs::remove_file(beside_a_copy)?;
 
     for (meta, file, path, header, kind) in [
         ("a.meta", &wire, &wire_path, "simulator", "wire"),
         ("a.meta", &wire, &wire_path, "unit", "wire"),
+        ("a.meta", &wire, &wire_path, "generated", "wire"),
         ("b.meta", &dbh, &dbh_path, "none", "dbh"),
     ] {
         states(meta, file, serde_json::json!(header))?;
@@ -1241,7 +1245,8 @@ fn the_header_the_metadata_states_is_printed_and_must_go_with_the_file() -> Test
         states("a.meta", &wire, not_a_header)?;
         let output = verify(&wire_path)?;
         assert_eq!(output.status.code(), Some(1));
-        assert!(stderr(&output).ends_with(": its header is not one of simulator, unit, none\n"));
+        assert!(stderr(&output)
+            .ends_with(": its header is not one of simulator, unit, none, generated\n"));
     }
 
     files.put(

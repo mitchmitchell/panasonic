@@ -25,6 +25,7 @@ fn a_b1_digest_pins_nothing_even_in_the_apply_it_is_logged_with() -> TestResult 
         b0: Some(RestorePoint {
             backup_id: "aaaaaaaaaaaaaaaa".into(),
             sha256: SHA.into(),
+            tables_sha256: None,
             profile: Profile::Prod,
             line: BackupLine::Serial,
         }),
@@ -34,6 +35,8 @@ fn a_b1_digest_pins_nothing_even_in_the_apply_it_is_logged_with() -> TestResult 
         b1_id: "bbbbbbbbbbbbbbbb".into(),
         b0_sha256: SHA.into(),
         b1_sha256: SHA.into(),
+        b0_tables_sha256: None,
+        b1_tables_sha256: None,
         equal: true,
     })?;
     assert_eq!(log.backups_in_use(false)?, ["aaaaaaaaaaaaaaaa"]);

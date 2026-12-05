@@ -9,7 +9,6 @@ pub mod audit;
 pub mod backup;
 mod caller_id;
 pub mod config;
-pub mod dbh;
 pub mod deadline;
 pub mod discard;
 pub mod epoch_store;
