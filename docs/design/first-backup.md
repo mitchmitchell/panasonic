@@ -1,45 +1,46 @@
 # The first backup of a real unit
 
-Issues #126 to #129 (R1 to R4 of the 2026-11-28 handoff). This covers what the daemon
-does when it backs up a unit for which it has no `.DBH` header yet, and what a backup
-may then be used for.
+Issues #126 to #129 (R1 to R4 of the 2026-11-28 handoff), and #155 for the file a backup
+is saved as. This covers what the daemon does when it backs up a unit, what it saves,
+and what a backup may then be used for.
 
-## Two kinds of backup, and whose header
+## The file a backup is saved as
 
-| | With a header | Headerless |
+Every backup the daemon saves is a `.dbh` file, `<id>.dbh`: a 256-byte header, and then
+every table. `kxtd1232::dbh_header` generates the header from a label and the table
+layout (#155). No byte of it comes from the unit, from the line, from the simulator or
+from an earlier backup. So the same tables make the same file wherever they were read,
+and the first backup of a unit is a `.dbh` like any other: nothing has to be there
+before it. Every backup is saved under the same label for now.
+
+The metadata records the kind of file as `header`:
+
+| `header` in `<id>.meta` | File | What saved it |
 |---|---|---|
-| File | `<id>.dbh` | `<id>.wire` |
-| `header` in `<id>.meta` | `simulator` or `unit`: whose header and whose tables | `none` |
-| Can the switch to Production read its caller-ID digest | Yes | Yes |
+| `generated` | `<id>.dbh` | Every save since headers were generated |
+| `simulator` | `<id>.dbh` | An older daemon, on the simulator. Metadata from before the field existed reads as this |
+| `none` | `<id>.wire` | An older daemon, on the serial line, where it had no header to give |
+| `unit` | `<id>.dbh` | No daemon. The kind was kept for a `.dbh` under a unit's own header, and nothing ever supplied one |
 
-Every backup with a header records whose header it has. Metadata written before that
-was recorded reads as `simulator`: until now a backup could only be taken through the
-simulator, so no earlier `.dbh` can hold a real unit's header.
+- A generated header says nothing about the line or the unit. `line` says where the
+  tables were read.
+- Beside `generated` the metadata records `generator`: which version of the generator
+  made the header of the stored file. It is in the metadata only. It is not in the
+  file and not in the id, and a backup does not count by it.
+- A save has no way to ask for another kind of file. The image it is given is made in
+  one place, from the tables alone, and is always a generated `.dbh`.
+- Files of the three older kinds are still read, and still count as they did. When
+  their tables are saved again, the record moves to a generated `.dbh` (see "One id
+  names one image" below). Nothing else turns one kind of file into another.
 
-A header is used only on the kind of line it came from. Which backup may supply a
-header depends on the transport. (Whether a backup stands as the backup a write needs
-does not depend on its header at all: see "What the write gate asks of a backup".)
-
-| Transport | A header may come from | So a backup taken there is |
-|---|---|---|
-| Simulator | The newest backup made on the simulator, else the simulator's own placeholder. Never a backup with a unit's header | A `.dbh` recorded as `simulator` |
-| Serial | Only a backup with the unit's own header | A `.wire`, until such a backup exists; then a `.dbh` recorded as `unit` |
-
-So `unit` in the metadata always means both: the unit's own header, and tables read from
-the unit over the serial transport. A backup taken on the simulator is never recorded as
-`unit`, whatever else is in the directory.
-
-The daemon never makes up a header. No placeholder, zeros or simulator header is ever
-combined with tables read from a real unit, including a simulator header sitting in a
-`.dbh` that an earlier simulator run left in the same directory. Nothing supplies a
-real unit's header: the unit never sends one over the line, and none is taken from an
-operator's file (the rulings on #154). So every serial backup is headerless for now, and
-nothing turns a `.wire` into a `.dbh`. Generating a header when a backup is saved is
-#155.
+The daemon copies no header. The copying that an older daemon did, from an earlier
+backup or from the simulator, is gone, and `crates/kxprovd/tests/no_embedded_header.rs`
+holds the sources to that.
 
 ## The wire image
 
-A headerless backup is exactly what was read:
+A `.wire` file is what an older daemon saved on the serial line. It is exactly what was
+read:
 
 1. The eight bytes `KXWIRE1\n`.
 2. Every table in `kxtd1232::tables::TABLES` order. Each is one byte of table id, four
@@ -47,20 +48,21 @@ A headerless backup is exactly what was read:
 
 `kxtd1232::wire_image` encodes and decodes it. Decoding refuses a wrong first eight
 bytes, a table out of order, a table that is not its full length, an image that ends
-early, and bytes after the last table.
+early, and bytes after the last table. The digest of a backup's tables is the SHA-256
+of this image, whatever kind of file the backup is saved as.
 
 ## The manifest
 
 Every backup's `<id>.meta` lists each table in table order with its id, its length and
-the SHA-256 of its bytes, next to the SHA-256 of the whole file. Before a headerless
-backup is saved, the image is decoded again and its tables are checked against the
-manifest. Metadata written before this field existed has an empty list.
+the SHA-256 of its bytes, next to the SHA-256 of the whole file. Before a backup is
+saved, the image is decoded again and its tables are checked against the manifest.
+Metadata written before this field existed has an empty list.
 
 ## A table of the wrong length
 
 A table that is missing, or is not `TableSpec::wire_bytes()` long, fails the backup.
 The error names the table, the length expected and the length found. Nothing is
-filled in with zeros, for either kind of backup.
+filled in with zeros.
 
 ## Retries
 
@@ -103,11 +105,34 @@ neither does anything in a header. The whole-file SHA-256 is recorded beside it,
 `sha256`, and both are checked.
 
 One id names one image. A second backup of an unchanged unit has the same id, and when
-a backup of those tables is already stored and counts, it is the same backup: its image
-stands as it is, whatever kind of file it is, and the save only writes the metadata
-again with its own save added to the record. If that metadata cannot be written,
-nothing is removed: the earlier image is still there, with its earlier metadata, or
-with the new metadata if the failure came after that was in place.
+a backup of those tables is already stored and counts, it is the same backup. The save
+writes the metadata again with its own save added to the record. What becomes of the
+stored file depends on its kind:
+
+- **A stored generated `.dbh` stands as it is.** It is not written again, and the
+  record goes on describing it.
+- **A stored `.wire` gives way to the generated `.dbh`.** The `.dbh` is written and
+  made durable first. Only then is the metadata written, which moves the record to the
+  `.dbh` and keeps every save on record. The save neither rewrites nor removes the
+  `.wire`: it stays beside the `.dbh` until the backup is pruned. A save that is cut
+  short between the two writes leaves the backup counting by its `.wire`, and the next
+  save of the same tables finishes the move without writing the `.dbh` a second time.
+- **A stored `.dbh` of an older kind is replaced by the generated one**, which has the
+  same name. If that save is cut short after the file is in place and before the
+  metadata is, the record describes a file that is no longer there. It does not count,
+  and the next save begins the record again with itself alone: a record never counts
+  by a file it does not describe. Only a `.dbh` saved after ids were cut from tables
+  and before headers were generated can be under such an id, and only the simulator
+  saved those.
+
+A record's `header`, `generator`, `bytes`, `sha256` and `path` describe the stored
+file. Its `line`, `operational_mode`, `profile`, `created_at_ms` and `saves` describe
+the saves. So a file of an older kind can be on record with the line of a later save,
+and what kind of file it is says nothing about that save.
+
+A failed save removes nothing that an earlier save committed. If the generated file of
+a move cannot be written, what the save itself put beside a `.wire` is removed again
+and the backup is as it was.
 
 A save looks at what is already under its id before it writes:
 
@@ -123,7 +148,10 @@ A save looks at what is already under its id before it writes:
   of what they hold, the save is refused and nothing is written
   (`SavedBackupUnread`). The record may name an image of another kind, so this holds
   whether or not anything is at the save's own image path. An image that is simply not
-  there is no such reason: the record then does not count.
+  there is no such reason: the record then does not count. That is believed only while
+  the directory, too, has nothing at the place the record names. A read that says the
+  image is not there while a file is at that place is a read that failed, and the save
+  is refused like any other.
 - A record that does not count gives nothing to the save, which begins the record
   again. A file at the image's path that is neither this image nor another backup's (a
   damaged copy, or other bytes that hold the same tables with no record that counts
@@ -132,12 +160,15 @@ A save looks at what is already under its id before it writes:
 Metadata written before `tables_sha256` was recorded has none. Its id is the start of
 `sha256`, the file's own hash, and it is read by that rule and keeps counting. The two
 rules are never mixed for one backup. For a `.wire` the two digests are the same
-number, so no `.wire` backup changed its id. A `.dbh` from before was named by its
-file's hash, so a new backup of the same tables gets the id cut from the tables and is
-a second backup beside it. Only the simulator ever saved such a `.dbh`.
+number, so no `.wire` backup changed its id, and a save of the same tables finds it
+and moves it to a generated `.dbh` as above. A `.dbh` from before was named by its
+file's hash, whatever header its metadata records. A new backup of the same tables
+gets the id cut from the tables, and is a second backup beside it. Only the simulator
+ever saved such a `.dbh`.
 
-The off-site copy keeps the backup's file name, so a `.wire` backup is copied as
-`.wire`.
+The off-site copy keeps the backup's file name, which is `<id>.dbh` for every backup
+saved now. What is copied is the file the record names, so a save that moves a record
+copies the generated `.dbh`.
 
 ## What counts as a backup
 
@@ -154,6 +185,13 @@ Metadata alone is not a backup. The daemon counts one only while all of this hol
   that SHA-256. A `.wire` is shorter than a `.dbh`, so wire bytes under a `.dbh` name,
   or the reverse, do not count, whatever metadata is written to match them.
 - Where the metadata records `tables_sha256`, the tables in the image hash to it.
+- A record whose `header` is `generated` records its `line` and its `tables_sha256`, as
+  every save of one does. A generated header says nothing of the line, and no
+  generated file was ever named by its own hash, so there is nothing to fall back on.
+- A `.dbh` recorded as `simulator` with the line `serial`, or as `unit` with the line
+  `simulator`, counts only where it records `tables_sha256`. A save of the same tables
+  on the other line wrote such a record, once ids were cut from tables. Without
+  `tables_sha256` no daemon wrote it.
 - Its image holds the tables the metadata lists (the manifest check that a save makes).
   One kind of backup is let off: a `.dbh` with the simulator's header that was saved
   before tables were listed, which is checked for its length alone. Its metadata lists
@@ -170,9 +208,9 @@ not count, even if a file that hashes rightly is there. A data directory that wa
 therefore counts nothing its metadata still records under the old location, until a
 new backup is taken.
 
-Metadata that fails any of these is not listed. It is never a header source, supplies
-no caller-ID digest, does not stand as the backup a write needs, and takes no place
-when the oldest backups are pruned. An older backup that does count is used in its
+Metadata that fails any of these is not listed. It supplies no caller-ID digest, does
+not stand as the backup a write needs, and takes no place when the oldest backups are
+pruned. An older backup that does count is used in its
 place. Each time the directory is listed, metadata that does not count is logged with
 its name and the reason. It is left where it is: nothing removes it, not even pruning,
 and it counts again if its image is put back. So clearing out what does not count is
@@ -181,12 +219,13 @@ checks a file and the metadata beside it offline, with the same rule for what an
 is.
 
 The image is read once for each listing, and never past the length of a backup of its
-kind. The header for a write is taken from the bytes that were checked, not from a
-second read of the file.
+kind.
 
 Pruning removes a backup's metadata first, syncs the directory, and removes the image
 only once the metadata is gone for good. A prune that stops halfway, or a crash in the
-middle of one, leaves no metadata without its image.
+middle of one, leaves no metadata without its image. Every image file named for the
+id goes, `<id>.dbh` and `<id>.wire` alike. So a `.wire` that a save left beside the
+generated `.dbh`, whole or damaged, is removed with the backup whose id it has.
 
 ## What the write gate asks of a backup
 
@@ -196,14 +235,16 @@ the profile the daemon is on. Only the prod profile needs one. The apply job ask
 gate before it opens the apply in the journal. It takes no backup itself.
 
 - **Headers play no part.** No write sends a header: an apply sends table words and
-  reads each one back. So a `.wire` backup stands for a write exactly as a `.dbh` does.
+  reads each one back. So a stored `.wire` backup stands for a write exactly as a
+  `.dbh` does, whatever header the `.dbh` is under.
   What shows that a backup matches the unit is its tables: the manifest check, the
   image that still hashes to its id, and the read-back of every word a write touches.
 - **The line is recorded.** A backup's metadata says which line its tables were read
   from: `line` is `simulator` or `serial`. Metadata written before the field existed
   says it through its header. Only the simulator ever saved a backup with the
   simulator's header, and only the serial line saved one with no header or with the
-  unit's own. `list_backups` gives each backup's line.
+  unit's own. A generated header says nothing of the line, and a record of a generated
+  file always has `line`. `list_backups` gives each backup's line.
 - **A backup never stands for the other line.** A backup taken on the simulator does
   not count for a write to the unit (`NoSerialBackup`), and a backup of a unit does not
   count for a write to the simulator (`NoSimulatorBackup`). With no backup at all the
@@ -256,6 +297,16 @@ gate before it opens the apply in the journal. It takes no backup itself.
   the backups that qualify, the one most lately saved on the write's line stands. The
   restore point in the write log is named for the profile and the line the gate went
   by.
+- **A restore point is known by the digest of its tables.** For the backup the gate
+  accepted, the write log records the id, the hash of the file and `tables_sha256`. A
+  backup named for a restore, and the backup taken after one, are compared with it by
+  `tables_sha256`, whole. That digest stays the same when the record moves to a
+  generated `.dbh`, so a backup is still the restore point its applies recorded after
+  its file has changed. A log entry from before the digest was kept has the hash of
+  the file alone. It compares equal to a backup of that same file, and to a backup
+  whose `tables_sha256` is that hash, which is so for a backup that was a `.wire` when
+  the entry was written. Where neither holds, the two are not known to be the same
+  backup, and they are taken to differ.
 - **Nothing is taken from a backup that does not count.** A save of an image that is
   already there keeps the saves of the backup it writes over only if that backup
   counts. Metadata that does not parse, records another path or another digest, or
@@ -284,8 +335,7 @@ gate before it opens the apply in the journal. It takes no backup itself.
   backup was taken under, the latest first, so the list says why prod accepts a backup
   or refuses it.
 - **Off the prod profile no backup is needed** (v2.9), whatever the directory holds. A
-  directory of headerless backups, or of another line's backups, refuses no more than
-  an empty one. The gate still names the newest backup of the write's line and profile
+  directory of another line's backups refuses no more than an empty one. The gate still names the newest backup of the write's line and profile
   when there is one.
 - **The journal names the backup the gate accepted.** `ApplyStart` records that
   backup's id, and not the newest in the directory, so a newer backup of the other line
@@ -315,18 +365,14 @@ If a refusal before the first write frame cannot itself be closed in the journal
 approval still goes back, because nothing was sent. The apply stays open in the
 journal, so the next start locks, and the job's message is the journal's.
 
-The header lookups are a separate matter. `backup_header_tail` and
-`header_tail_from_backup` decide only whether a backup is saved as a `.dbh` or as a
-`.wire`, and they keep their own rules for that: a headerless backup is never a header
-source (`HeaderlessOnly`), the simulator's header is never used on the serial line
-(`NoUnitHeader`), and a unit's header is never used on the simulator
-(`NoSimulatorHeader`). Since pruning keeps the newest backups whatever they are,
-simulator backups taken in a directory of real ones can in time push the real ones out
-(#137), so the simulator is better given a data directory of its own.
+Since pruning keeps the newest backups whatever they are, simulator backups taken in a
+directory of real ones can in time push the real ones out (#137), so the simulator is
+better given a data directory of its own.
 
 The caller-ID digest is of the wire bytes of tables 0x24 and 0x25 only, not of the
-whole file, so it is the same for a `.dbh` and a `.wire` backup of the same tables, and
-the switch to Production may take it from a headerless Production backup. A caller-ID
+whole file, so it is the same for every kind of file that holds the same tables, and
+the switch to Production may take it from a stored `.wire` Production backup as from a
+`.dbh`. A caller-ID
 table that is missing or short is an error, not a digest of what is left.
 
 The digest has one source: the tables in the image (#162). A save works it out from the
@@ -414,12 +460,21 @@ backup offline. It reads files only: it opens no transport and no socket.
   the metadata lists no tables) or `meta matches` (the hash and every table matched).
   With `--require-meta`, anything but `meta matches` is an error.
 - Whenever there is metadata, a second line says which header it states the backup
-  carries: `meta header simulator`, `unit` or `none`, or `meta header unstated` for
-  metadata that does not say (older metadata, and the one beside an off-site copy).
-  The daemon reads metadata that does not say as `simulator`. A stated header has to
-  go with the file: a `.dbh` always has a header and a `.wire` never does. If two
-  metadata files each state a header, they have to state the same one. The command
-  does not read the header to check whose it is; it reports what the metadata says.
+  carries: `meta header generated`, `simulator`, `unit` or `none`, or
+  `meta header unstated` for metadata that does not say (older metadata, and the one
+  beside an off-site copy). The daemon reads metadata that does not say as
+  `simulator`. A stated header has to go with the file: a `.dbh` always has a header
+  and a `.wire` never does. If two metadata files each state a header, they have to
+  state the same one. The command does not read the header to check whose it is, and
+  does not make a generated header again to compare. It reports what the metadata
+  says.
+- The command checks that the metadata describes the file. It does not apply every
+  rule by which the daemon counts a backup (see "What counts as a backup"). Whether a
+  `generated` record has its `line` and `tables_sha256`, whether a header is recorded
+  on the other line with no `tables_sha256`, and whether the path the metadata records
+  is the image's place are the daemon's to say. It says so in its log each time it
+  lists the directory. So metadata that passes here can still be metadata the daemon
+  does not count.
 - A comparison is by table id. A table that only one of two lists has, or that
   either list has twice, counts as differing.
 - A table that is all zeros is a warning, or an error with `--strict`. On a real unit
@@ -431,8 +486,9 @@ backup offline. It reads files only: it opens no transport and no socket.
   listed and the exit code is 1. A `.dbh` and a `.wire` backup of the same tables
   compare as identical.
 
-`kxtd1232::dbh_image` holds where the tables sit in a `.DBH` file, for the daemon's
-assembly and for this command.
+`kxtd1232::dbh_image` holds where the tables sit in a `.DBH` file, for the generator
+in `kxtd1232::dbh_header`, for the daemon's reading of a stored file and for this
+command.
 
 ## A verified full backup
 

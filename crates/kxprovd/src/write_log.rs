@@ -21,7 +21,7 @@
 //! its own end is given one by [`WriteLog::open_applies`] and [`WriteLog::close`], at the
 //! next start and before the next apply.
 
-use crate::backup::BackupMeta;
+use crate::backup::{BackupDigests, BackupMeta};
 use kxprov_api::{BackupLine, Profile};
 use kxtd1232::frame::MAX_WRITE_PAYLOAD;
 use kxtd1232::plan::ChunkWrite;
@@ -72,9 +72,16 @@ pub enum WriteLogError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorePoint {
     pub backup_id: String,
-    /// The full 64-character sha256 of the backup image, so a later B1 can be compared
-    /// to this B0 by the hash, not only by the 16-hex id they can share.
+    /// The full 64-character sha256 of the backup's file as it was when this was
+    /// recorded.
     pub sha256: String,
+    /// The full digest of the backup's tables, where the backup records one. A later
+    /// B1, or the backup a restore names, is compared with this B0 by it and not only
+    /// by the 16-hex id they can share. It is the digest that stays the same when the
+    /// same tables are stored again as another kind of file. Absent in a record written
+    /// before it was kept; `sha256` is then all there is to compare by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables_sha256: Option<String>,
     /// The profile the backup was taken under.
     pub profile: Profile,
     /// The line its tables were read from.
@@ -90,8 +97,17 @@ impl RestorePoint {
         Self {
             backup_id: meta.id.clone(),
             sha256: meta.sha256.clone(),
+            tables_sha256: meta.tables_sha256.clone(),
             profile,
             line,
+        }
+    }
+
+    /// The digests this B0 is compared by.
+    pub fn digests(&self) -> BackupDigests<'_> {
+        BackupDigests {
+            sha256: &self.sha256,
+            tables_sha256: self.tables_sha256.as_deref(),
         }
     }
 }
@@ -189,13 +205,18 @@ pub enum WriteEvent {
         target: WriteTarget,
         b0_id: Option<String>,
     },
-    /// A backup B1 taken after a restore, compared with B0 by their full sha256. Only
-    /// the two ids, the two digests and whether they are equal are here.
+    /// A backup B1 taken after a restore, compared with B0 ([`compare_with_b0`]). Only
+    /// the two ids, the digests of each and whether the two are the same tables are
+    /// here. The digest of the tables is absent for a backup that records none.
     B1Digest {
         b0_id: String,
         b1_id: String,
         b0_sha256: String,
         b1_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        b0_tables_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        b1_tables_sha256: Option<String>,
         equal: bool,
     },
 }
@@ -608,22 +629,22 @@ impl JobWriteLog<'_> {
     }
 }
 
-/// Why two backup hashes cannot be compared.
+/// Why two backups cannot be compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum NotComparable {
-    #[error("there is no B0: its sha256 is empty or is not 64 lowercase hex digits")]
+    #[error("there is no B0: a sha256 of it is empty or is not 64 lowercase hex digits")]
     NoB0,
-    #[error("there is no B1: its sha256 is empty or is not 64 lowercase hex digits")]
+    #[error("there is no B1: a sha256 of it is empty or is not 64 lowercase hex digits")]
     NoB1,
 }
 
-/// How two backups' images compare.
+/// How two backups compare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Comparison {
-    /// The two full sha256 hashes are equal: the unit is as B0 had it.
+    /// They hold the same tables: the unit is as B0 had it.
     Equal,
-    /// They are not.
+    /// They do not, or it cannot be told that they do.
     Different,
 }
 
@@ -637,24 +658,46 @@ fn is_full_sha256(sha256: &str) -> bool {
 
 const SHA256_HEX_DIGITS: usize = 64;
 
-/// Compares the sha256 of B0 with that of another backup, B1 or the image a restore was
-/// asked to use. Each must be a full hash: an empty or other value is no backup at all
-/// (an apply from before the hash was recorded has none), and nothing is compared then.
-/// The two strings are compared whole, with `==`, never by a prefix, because an empty
-/// string is a prefix of every other and a backup id is a prefix of its own hash.
+/// Whether every digest here is a full sha256.
+fn are_full(digests: BackupDigests<'_>) -> bool {
+    is_full_sha256(digests.sha256) && digests.tables_sha256.is_none_or(is_full_sha256)
+}
+
+/// Compares B0 with another backup: B1, or the backup a restore was asked to use.
+///
+/// They are compared by the digest of their tables where both record one. That digest
+/// does not change when the same tables are stored again as another kind of file, so a
+/// B0 whose record has since moved to another file still compares equal to itself.
+/// Where one of them records only the hash of its file, they are equal when the two
+/// files are the same file, or when that hash is the other's digest of its tables: a
+/// `.wire` file is the wire image of its tables, so its hash is their digest.
+///
+/// Every digest must be a full hash: an empty or other value is no backup at all (an
+/// apply from before the hash was recorded has none), and nothing is compared then.
+/// Strings are compared whole, with `==`, never by a prefix, because an empty string is
+/// a prefix of every other and a backup id is a prefix of its own digest.
 ///
 /// # Errors
 ///
-/// [`NotComparable::NoB0`] when B0's value is not a full sha256, checked first;
-/// [`NotComparable::NoB1`] when the other is not.
-pub fn compare_with_b0(b0_sha256: &str, other_sha256: &str) -> Result<Comparison, NotComparable> {
-    if !is_full_sha256(b0_sha256) {
+/// [`NotComparable::NoB0`] when a digest of B0 is not a full sha256, checked first;
+/// [`NotComparable::NoB1`] when one of the other's is not.
+pub fn compare_with_b0(
+    b0: BackupDigests<'_>,
+    other: BackupDigests<'_>,
+) -> Result<Comparison, NotComparable> {
+    if !are_full(b0) {
         return Err(NotComparable::NoB0);
     }
-    if !is_full_sha256(other_sha256) {
+    if !are_full(other) {
         return Err(NotComparable::NoB1);
     }
-    Ok(if b0_sha256 == other_sha256 {
+    let the_same_tables = match (b0.tables_sha256, other.tables_sha256) {
+        (Some(of_b0), Some(of_the_other)) => of_b0 == of_the_other,
+        (Some(tables), None) => tables == other.sha256 || b0.sha256 == other.sha256,
+        (None, Some(tables)) => tables == b0.sha256 || b0.sha256 == other.sha256,
+        (None, None) => b0.sha256 == other.sha256,
+    };
+    Ok(if the_same_tables {
         Comparison::Equal
     } else {
         Comparison::Different
@@ -877,6 +920,7 @@ mod tests {
         compare_with_b0, refused, ApplyEnd, Comparison, NotComparable, OpenApply, RestorePoint,
         WriteEvent, WriteLog, WriteLogError, WriteTarget, WRITE_LOG_FILE,
     };
+    use crate::backup::BackupDigests;
     use kxprov_api::{BackupLine, Profile};
     use kxtd1232::plan::ChunkWrite;
     use std::os::unix::fs::PermissionsExt;
@@ -1172,27 +1216,57 @@ mod tests {
     const B0_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const B1_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee";
 
+    const TABLES_SHA: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const OTHER_TABLES_SHA: &str =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba987654321f";
+
+    fn of_a_file(sha256: &str) -> BackupDigests<'_> {
+        BackupDigests {
+            sha256,
+            tables_sha256: None,
+        }
+    }
+
+    fn of_a_file_and_its_tables<'a>(sha256: &'a str, tables_sha256: &'a str) -> BackupDigests<'a> {
+        BackupDigests {
+            sha256,
+            tables_sha256: Some(tables_sha256),
+        }
+    }
+
     #[test]
     fn full_hashes_compare_by_equality_of_every_digit() {
-        assert_eq!(compare_with_b0(B0_SHA, B0_SHA), Ok(Comparison::Equal));
-        assert_eq!(compare_with_b0(B0_SHA, B1_SHA), Ok(Comparison::Different));
-        assert_eq!(compare_with_b0(B1_SHA, B0_SHA), Ok(Comparison::Different));
+        assert_eq!(
+            compare_with_b0(of_a_file(B0_SHA), of_a_file(B0_SHA)),
+            Ok(Comparison::Equal)
+        );
+        assert_eq!(
+            compare_with_b0(of_a_file(B0_SHA), of_a_file(B1_SHA)),
+            Ok(Comparison::Different)
+        );
+        assert_eq!(
+            compare_with_b0(of_a_file(B1_SHA), of_a_file(B0_SHA)),
+            Ok(Comparison::Different)
+        );
     }
 
     #[test]
     fn a_b1_that_only_begins_like_b0_is_not_equal_to_it() {
         let longer = format!("{B0_SHA}0");
         assert_eq!(
-            compare_with_b0(B0_SHA, &longer),
+            compare_with_b0(of_a_file(B0_SHA), of_a_file(&longer)),
             Err(NotComparable::NoB1),
             "a 65-digit string is no hash"
         );
         assert_eq!(
-            compare_with_b0(B0_SHA, &B0_SHA[..63]),
+            compare_with_b0(of_a_file(B0_SHA), of_a_file(&B0_SHA[..63])),
             Err(NotComparable::NoB1),
             "a prefix of B0 is no hash"
         );
-        assert_eq!(compare_with_b0(B0_SHA, B1_SHA), Ok(Comparison::Different));
+        assert_eq!(
+            compare_with_b0(of_a_file(B0_SHA), of_a_file(B1_SHA)),
+            Ok(Comparison::Different)
+        );
     }
 
     #[test]
@@ -1210,9 +1284,13 @@ mod tests {
             &padded,
         ];
         for b0 in cases {
-            assert_eq!(compare_with_b0(b0, b0), Err(NotComparable::NoB0), "{b0:?}");
             assert_eq!(
-                compare_with_b0(b0, B0_SHA),
+                compare_with_b0(of_a_file(b0), of_a_file(b0)),
+                Err(NotComparable::NoB0),
+                "{b0:?}"
+            );
+            assert_eq!(
+                compare_with_b0(of_a_file(b0), of_a_file(B0_SHA)),
                 Err(NotComparable::NoB0),
                 "{b0:?}"
             );
@@ -1221,16 +1299,104 @@ mod tests {
 
     #[test]
     fn an_empty_b0_is_no_b0_even_when_b1_is_empty_too() {
-        assert_eq!(compare_with_b0("", ""), Err(NotComparable::NoB0));
+        assert_eq!(
+            compare_with_b0(of_a_file(""), of_a_file("")),
+            Err(NotComparable::NoB0)
+        );
     }
 
     #[test]
     fn a_b1_that_is_empty_or_not_64_lowercase_hex_is_no_b1() {
         for b1 in ["", &B0_SHA.to_uppercase(), &B0_SHA[..63]] {
             assert_eq!(
-                compare_with_b0(B0_SHA, b1),
+                compare_with_b0(of_a_file(B0_SHA), of_a_file(b1)),
                 Err(NotComparable::NoB1),
                 "{b1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_backups_that_record_the_digest_of_their_tables_compare_by_it_alone() {
+        assert_eq!(
+            compare_with_b0(
+                of_a_file_and_its_tables(B0_SHA, TABLES_SHA),
+                of_a_file_and_its_tables(B1_SHA, TABLES_SHA)
+            ),
+            Ok(Comparison::Equal),
+            "the same tables stored as two kinds of file"
+        );
+        assert_eq!(
+            compare_with_b0(
+                of_a_file_and_its_tables(B0_SHA, TABLES_SHA),
+                of_a_file_and_its_tables(B1_SHA, OTHER_TABLES_SHA)
+            ),
+            Ok(Comparison::Different)
+        );
+        assert_eq!(
+            compare_with_b0(
+                of_a_file_and_its_tables(B0_SHA, TABLES_SHA),
+                of_a_file_and_its_tables(B0_SHA, OTHER_TABLES_SHA)
+            ),
+            Ok(Comparison::Different),
+            "one file does not hold two sets of tables, and two records that say it does \
+             are not taken for the same backup"
+        );
+    }
+
+    #[test]
+    fn a_backup_that_records_only_its_file_is_equal_to_one_whose_tables_that_file_is() {
+        let later = of_a_file_and_its_tables(B1_SHA, TABLES_SHA);
+        let as_a_wire_file = of_a_file(TABLES_SHA);
+        assert_eq!(
+            compare_with_b0(as_a_wire_file, later),
+            Ok(Comparison::Equal),
+            "B0 from before the digest was kept, the other after"
+        );
+        assert_eq!(
+            compare_with_b0(later, as_a_wire_file),
+            Ok(Comparison::Equal),
+            "and the other way about"
+        );
+        assert_eq!(
+            compare_with_b0(of_a_file(B1_SHA), later),
+            Ok(Comparison::Equal),
+            "the same file is the same tables, whichever of the two records their digest"
+        );
+        assert_eq!(
+            compare_with_b0(later, of_a_file(B1_SHA)),
+            Ok(Comparison::Equal)
+        );
+        assert_eq!(
+            compare_with_b0(of_a_file(B0_SHA), later),
+            Ok(Comparison::Different),
+            "neither the same file nor the file of those tables"
+        );
+        assert_eq!(
+            compare_with_b0(later, of_a_file(B0_SHA)),
+            Ok(Comparison::Different)
+        );
+    }
+
+    #[test]
+    fn a_digest_of_the_tables_that_is_not_a_full_hash_is_no_backup() {
+        let capitals = TABLES_SHA.to_uppercase();
+        for not_a_hash in ["", &TABLES_SHA[..16], &TABLES_SHA[..63], &capitals] {
+            let with_it = of_a_file_and_its_tables(B0_SHA, not_a_hash);
+            assert_eq!(
+                compare_with_b0(with_it, of_a_file(B0_SHA)),
+                Err(NotComparable::NoB0),
+                "{not_a_hash:?}"
+            );
+            assert_eq!(
+                compare_with_b0(of_a_file(B0_SHA), with_it),
+                Err(NotComparable::NoB1),
+                "{not_a_hash:?}"
+            );
+            assert_eq!(
+                compare_with_b0(with_it, with_it),
+                Err(NotComparable::NoB0),
+                "B0 is looked at first: {not_a_hash:?}"
             );
         }
     }
@@ -1259,6 +1425,17 @@ mod tests {
                 b1_id: "b".into(),
                 b0_sha256: B0_SHA.into(),
                 b1_sha256: B1_SHA.into(),
+                b0_tables_sha256: None,
+                b1_tables_sha256: None,
+                equal: false,
+            },
+            WriteEvent::B1Digest {
+                b0_id: "a".into(),
+                b1_id: "b".into(),
+                b0_sha256: B0_SHA.into(),
+                b1_sha256: B1_SHA.into(),
+                b0_tables_sha256: Some(TABLES_SHA.into()),
+                b1_tables_sha256: Some(OTHER_TABLES_SHA.into()),
                 equal: false,
             },
         ];
@@ -1267,6 +1444,7 @@ mod tests {
             "restore_verified",
             "rollback_intent",
             "rollback_verified",
+            "b1_digest",
             "b1_digest",
         ];
         for (event, kind) in events.into_iter().zip(kinds) {
@@ -1283,9 +1461,72 @@ mod tests {
         RestorePoint {
             backup_id: id.into(),
             sha256: B0_SHA.into(),
+            tables_sha256: None,
             profile: Profile::Prod,
             line: BackupLine::Serial,
         }
+    }
+
+    #[test]
+    fn a_restore_point_from_before_the_digest_of_the_tables_was_kept_reads_as_it_was_written(
+    ) -> TestResult {
+        let from_before = point("a");
+        assert_eq!(from_before.tables_sha256, None);
+        let written = serde_json::to_value(&from_before)?;
+        let mut its_fields: Vec<&str> = written
+            .as_object()
+            .ok_or("a restore point is not an object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        its_fields.sort_unstable();
+        assert_eq!(
+            its_fields,
+            ["backup_id", "line", "profile", "sha256"],
+            "one that records no digest of its tables is written as it was before there was \
+             one to record"
+        );
+        assert_eq!(
+            serde_json::from_value::<RestorePoint>(written)?,
+            from_before,
+            "and such a line in the log reads as a point with none"
+        );
+        assert_eq!(from_before.digests(), of_a_file(B0_SHA));
+
+        let with_it = RestorePoint {
+            tables_sha256: Some(TABLES_SHA.into()),
+            ..from_before
+        };
+        let written = serde_json::to_value(&with_it)?;
+        assert_eq!(written["tables_sha256"], TABLES_SHA);
+        assert_eq!(serde_json::from_value::<RestorePoint>(written)?, with_it);
+        assert_eq!(
+            with_it.digests(),
+            of_a_file_and_its_tables(B0_SHA, TABLES_SHA)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_b1_entry_from_before_the_digest_of_the_tables_was_kept_reads_as_it_was_written(
+    ) -> TestResult {
+        let from_before = WriteEvent::B1Digest {
+            b0_id: "a".into(),
+            b1_id: "b".into(),
+            b0_sha256: B0_SHA.into(),
+            b1_sha256: B1_SHA.into(),
+            b0_tables_sha256: None,
+            b1_tables_sha256: None,
+            equal: false,
+        };
+        let written = serde_json::to_value(&from_before)?;
+        let fields = written.as_object().ok_or("an entry is not an object")?;
+        assert!(
+            !fields.contains_key("b0_tables_sha256") && !fields.contains_key("b1_tables_sha256"),
+            "{written}"
+        );
+        assert_eq!(serde_json::from_value::<WriteEvent>(written)?, from_before);
+        Ok(())
     }
 
     fn an_apply_with_b0(
@@ -1383,6 +1624,8 @@ mod tests {
                 b1_id: "digest-b1".into(),
                 b0_sha256: B0_SHA.into(),
                 b1_sha256: B1_SHA.into(),
+                b0_tables_sha256: None,
+                b1_tables_sha256: None,
                 equal: false,
             })?;
 

@@ -1,21 +1,21 @@
-//! The backup store with headerless wire images next to `.dbh` backups.
+//! The backup store: generated `.dbh` backups, beside the files an older daemon stored.
 
 use kxprov_api::{
     DiffHash, OperationalMode, PlanId, Profile, TokenId, BACKUP_ID_HEX_DIGITS, DEFAULT_BACKUP_KEEP,
 };
 use kxprovd::apply::{run_apply, ApplyError, ApplyFailure, ApplyJob};
 use kxprovd::backup::{
-    image_from_wire, table_manifest, BackupError, BackupForWrite, BackupHeader, BackupImage,
-    BackupLine, BackupMeta, BackupStore, HeaderSource, HeaderTail, Taken, DBH_EXTENSION,
-    WIRE_EXTENSION,
+    image_from_wire, table_manifest, BackupError, BackupForWrite, BackupHeader, BackupLine,
+    BackupMeta, BackupStore, Taken, DBH_EXTENSION, WIRE_EXTENSION,
 };
 use kxprovd::config::{profile_data_dir, Config, TransportKind};
 use kxprovd::goliath::GoliathQueue;
 use kxprovd::plan_store::PlanStore;
-use kxprovd::restore::{plan_restore, RestoreRefused, RestoreRequest, RestoreScope};
+use kxprovd::restore::{plan_restore, report_b1, RestoreRefused, RestoreRequest, RestoreScope};
 use kxprovd::transition::{caller_id_wire_digest, verify_enter_production, TransitionError};
-use kxprovd::transport::{device_arbiter, open};
-use kxprovd::write_log::{WriteLog, WriteTarget};
+use kxprovd::transport::device_arbiter;
+use kxprovd::write_log::{ApplyEnd, Comparison, RestorePoint, WriteEvent, WriteLog, WriteTarget};
+use kxtd1232::dbh_header::{GENERATOR_VERSION, LABEL_LEN};
 use kxtd1232::dbh_image;
 use kxtd1232::tables::TABLES;
 use kxtd1232::wire_image;
@@ -68,26 +68,61 @@ fn db_marked(marker: u8) -> Result<Wire, TestError> {
     Ok(db)
 }
 
-fn simulator_header_tail() -> Result<HeaderTail, TestError> {
-    let fx = fixture()?;
-    let port = device_arbiter(&fx.config);
-    let simulator = open(&fx.config, &port, "job-header")?;
-    let nothing_saved = BackupStore::new(fx.tmp.path().join("empty"), Profile::Prod)?;
-    Ok(nothing_saved.pre_write_header_tail(&simulator)?)
+/// What stands in these tests for a header this tool did not generate: every byte of
+/// the header after the label is this one.
+const A_HEADER_BYTE_NOT_GENERATED: u8 = 0x5A;
+
+/// Puts a backup of `wire` in `store` as a daemon stored one before headers were
+/// generated, as a file of the kind `header`, and places it so that the next one saved
+/// is newer. No save writes such a file any more, so it is put there by hand: the
+/// record is the one a save of the same tables writes, with the path, the length, the
+/// hash and the kind of that file and no generator. A `.dbh` of an older kind is the
+/// generated file under another header: the tables in a `.dbh` are read from behind
+/// its header, whatever the header says.
+fn stored_by_an_older_daemon(
+    store: &BackupStore,
+    wire: &Wire,
+    header: BackupHeader,
+    taken: Taken,
+) -> Result<BackupMeta, TestError> {
+    let scratch = tempfile::tempdir()?;
+    let elsewhere = BackupStore::new(scratch.path().join("backups"), Profile::Prod)?;
+    let its_own_copies = GoliathQueue::new(scratch.path().join("goliath"))?;
+    let as_saved_now = elsewhere.save_verified(&image_from_wire(wire)?, &its_own_copies, taken)?;
+    let (bytes, extension) = match header {
+        BackupHeader::None => (
+            wire_image::encode(|id| wire.get(&id).map(Vec::as_slice))?,
+            WIRE_EXTENSION,
+        ),
+        BackupHeader::Simulator | BackupHeader::Unit => {
+            let mut bytes = std::fs::read(&as_saved_now.path)?;
+            bytes
+                .get_mut(LABEL_LEN..dbh_image::HEADER_LEN)
+                .ok_or("a file shorter than its header")?
+                .fill(A_HEADER_BYTE_NOT_GENERATED);
+            (bytes, DBH_EXTENSION)
+        }
+        BackupHeader::Generated => return Err("a generated file is saved, not placed".into()),
+    };
+    let meta = BackupMeta {
+        path: store.dir().join(format!("{}.{extension}", as_saved_now.id)),
+        bytes: u64::try_from(bytes.len())?,
+        sha256: hex::encode(Sha256::digest(&bytes)),
+        header,
+        generator: None,
+        ..as_saved_now
+    };
+    std::fs::write(&meta.path, &bytes)?;
+    std::fs::write(
+        store.dir().join(format!("{}.meta", meta.id)),
+        serde_json::to_vec_pretty(&meta)?,
+    )?;
+    placed_after_the_earlier_ones(&meta)
 }
 
-/// The line an image of this kind comes from: the simulator saves its own header, and
-/// only the serial line saves an image with no header or with the unit's.
-fn line_of(image: &BackupImage) -> BackupLine {
-    match image.header {
-        BackupHeader::Simulator => BackupLine::Simulator,
-        BackupHeader::None | BackupHeader::Unit => BackupLine::Serial,
-    }
-}
-
-fn taken(image: &BackupImage, mode: OperationalMode) -> Taken {
+fn on(line: BackupLine, mode: OperationalMode) -> Taken {
     Taken {
-        line: line_of(image),
+        line,
         operational_mode: mode,
         profile: Profile::Prod,
     }
@@ -138,22 +173,21 @@ fn placed_after_the_earlier_ones(saved: &BackupMeta) -> Result<BackupMeta, TestE
     with_its_latest_save_at(saved, the_next_placed_ms())
 }
 
-/// Saves a backup of `wire` in `store` as a daemon on `profile` would, and places it so
-/// that the next one saved is newer.
+/// Saves a backup of `wire`, read on `line`, in `store` as a daemon on `profile` would,
+/// and places it so that the next one saved is newer.
 fn save_under(
     store: &BackupStore,
     fx: &Fixture,
     wire: &Wire,
-    header_tail: Option<&HeaderTail>,
+    line: BackupLine,
     profile: Profile,
 ) -> Result<BackupMeta, TestError> {
-    let image = image_from_wire(wire, header_tail)?;
     let meta = store.save_verified(
-        &image,
+        &image_from_wire(wire)?,
         &fx.goliath,
         Taken {
             profile,
-            ..taken(&image, OperationalMode::Production)
+            ..on(line, OperationalMode::Production)
         },
     )?;
     placed_after_the_earlier_ones(&meta)
@@ -182,18 +216,22 @@ fn as_saved_before_the_profile_was_recorded(saved: &BackupMeta) -> Result<Backup
 fn save(
     fx: &Fixture,
     wire: &Wire,
-    header_tail: Option<&HeaderTail>,
+    line: BackupLine,
     mode: OperationalMode,
 ) -> Result<BackupMeta, TestError> {
-    let image = image_from_wire(wire, header_tail)?;
     let meta = fx
         .store
-        .save_verified(&image, &fx.goliath, taken(&image, mode))?;
+        .save_verified(&image_from_wire(wire)?, &fx.goliath, on(line, mode))?;
     placed_after_the_earlier_ones(&meta)
 }
 
-fn save_headerless(fx: &Fixture, marker: u8) -> Result<BackupMeta, TestError> {
-    save(fx, &db_marked(marker)?, None, OperationalMode::Testing)
+fn save_from_the_serial_line(fx: &Fixture, marker: u8) -> Result<BackupMeta, TestError> {
+    save(
+        fx,
+        &db_marked(marker)?,
+        BackupLine::Serial,
+        OperationalMode::Testing,
+    )
 }
 
 fn with_extension(dir: &Path, extension: &str) -> std::io::Result<Vec<PathBuf>> {
@@ -256,57 +294,54 @@ fn apply_with_no_plan(fx: &Fixture, profile: Profile) -> Result<usize, ApplyErro
 }
 
 #[test]
-fn a_headerless_image_is_a_private_wire_file_with_every_table_in_its_manifest() -> TestResult {
-    let fx = fixture()?;
+fn a_backup_is_a_private_generated_dbh_file_with_every_table_in_its_manifest() -> TestResult {
     let db = synthetic_db();
-    let meta = save(&fx, &db, None, OperationalMode::Testing)?;
+    let mut the_file_on_each_line = Vec::new();
+    for line in [BackupLine::Simulator, BackupLine::Serial] {
+        let fx = fixture()?;
+        let meta = save(&fx, &db, line, OperationalMode::Testing)?;
 
-    assert_eq!(meta.header, BackupHeader::None);
-    assert_eq!(meta.tables, table_manifest(&db)?);
-    assert_eq!(meta.tables.len(), TABLES.len());
-    assert_eq!(
-        meta.path.extension().and_then(|e| e.to_str()),
-        Some(WIRE_EXTENSION)
-    );
-    assert_eq!(mode_of(&meta.path)?, 0o600);
-    assert_eq!(
-        mode_of(&fx.store.dir().join(format!("{}.meta", meta.id)))?,
-        0o600
-    );
-    assert!(with_extension(fx.store.dir(), DBH_EXTENSION)?.is_empty());
+        assert_eq!(
+            (meta.header, meta.generator),
+            (BackupHeader::Generated, Some(GENERATOR_VERSION)),
+            "{line:?}"
+        );
+        assert_eq!(meta.line, Some(line));
+        assert_eq!(meta.tables, table_manifest(&db)?);
+        assert_eq!(meta.tables.len(), TABLES.len());
+        assert_eq!(
+            meta.path.extension().and_then(|e| e.to_str()),
+            Some(DBH_EXTENSION)
+        );
+        assert_eq!(mode_of(&meta.path)?, 0o600);
+        assert_eq!(
+            mode_of(&fx.store.dir().join(format!("{}.meta", meta.id)))?,
+            0o600
+        );
+        assert!(with_extension(fx.store.dir(), WIRE_EXTENSION)?.is_empty());
 
-    let saved = std::fs::read(&meta.path)?;
-    assert_eq!(meta.bytes, saved.len() as u64);
-    let read_back: Wire = wire_image::decode(&saved)?.into_iter().collect();
-    assert_eq!(read_back, db);
-    assert_eq!(fx.store.list()?, vec![meta]);
+        let saved = std::fs::read(&meta.path)?;
+        assert_eq!(meta.bytes, saved.len() as u64);
+        let read_back: Wire = dbh_image::tables(&saved)?.into_iter().collect();
+        assert_eq!(read_back, db);
+        assert_eq!(fx.store.list()?, vec![meta]);
+        the_file_on_each_line.push(saved);
+    }
+    let [on_the_simulator, on_the_serial_line] =
+        <[Vec<u8>; 2]>::try_from(the_file_on_each_line).map_err(|_| "not two files")?;
+    assert!(
+        on_the_simulator == on_the_serial_line,
+        "the same tables make the same file on either line"
+    );
     Ok(())
 }
 
 #[test]
-fn a_backup_with_a_header_is_a_private_dbh_file_with_the_same_manifest() -> TestResult {
+fn with_only_backups_of_the_serial_line_the_gate_refuses_a_prod_write_on_the_simulator(
+) -> TestResult {
     let fx = fixture()?;
-    let db = synthetic_db();
-    let tail = simulator_header_tail()?;
-    let meta = save(&fx, &db, Some(&tail), OperationalMode::Testing)?;
-
-    assert_eq!(meta.header, BackupHeader::Simulator);
-    assert_eq!(meta.tables, table_manifest(&db)?);
-    assert_eq!(
-        meta.path.extension().and_then(|e| e.to_str()),
-        Some(DBH_EXTENSION)
-    );
-    assert_eq!(mode_of(&meta.path)?, 0o600);
-    assert!(with_extension(fx.store.dir(), WIRE_EXTENSION)?.is_empty());
-    assert_eq!(fx.store.header_tail_from_backup(TransportKind::Sim)?, tail);
-    Ok(())
-}
-
-#[test]
-fn with_only_headerless_backups_the_gate_goes_by_the_line_and_not_by_the_header() -> TestResult {
-    let fx = fixture()?;
-    let first = save_headerless(&fx, 1)?;
-    save_headerless(&fx, 2)?;
+    let first = save_from_the_serial_line(&fx, 1)?;
+    save_from_the_serial_line(&fx, 2)?;
     assert_eq!(first.line, Some(BackupLine::Serial));
     assert_eq!(fx.config.transport, TransportKind::Sim);
 
@@ -339,10 +374,6 @@ fn with_only_headerless_backups_the_gate_goes_by_the_line_and_not_by_the_header(
              stops it: {apply:?}"
         );
     }
-    assert!(matches!(
-        fx.store.header_tail_from_backup(TransportKind::Sim),
-        Err(BackupError::HeaderlessOnly)
-    ));
     Ok(())
 }
 
@@ -368,23 +399,8 @@ fn with_no_backup_at_all_only_the_prod_profile_refuses_a_write() -> TestResult {
 }
 
 #[test]
-fn a_newer_headerless_backup_never_becomes_the_header_source() -> TestResult {
-    let fx = fixture()?;
-    let tail = simulator_header_tail()?;
-    let with_header = save(&fx, &db_marked(1)?, Some(&tail), OperationalMode::Testing)?;
-    let newer = save_headerless(&fx, 2)?;
-    let newest = save_headerless(&fx, 3)?;
-
-    let listed: Vec<String> = fx.store.list()?.into_iter().map(|meta| meta.id).collect();
-    assert_eq!(listed, [newest.id, newer.id, with_header.id]);
-    assert_eq!(fx.store.header_tail_from_backup(TransportKind::Sim)?, tail);
-    fx.store
-        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
-    Ok(())
-}
-
-#[test]
-fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestResult {
+fn a_production_backup_of_the_serial_line_supplies_the_caller_id_digest_for_that_line() -> TestResult
+{
     let fx = fixture()?;
     assert_eq!(
         fx.store
@@ -394,8 +410,18 @@ fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestR
     let mut other_numbers = db_marked(2)?;
     let table = other_numbers.get_mut(&0x24).ok_or("no table 0x24")?;
     *table.first_mut().ok_or("table 0x24 is empty")? ^= 0x01;
-    let production = save(&fx, &db_marked(1)?, None, OperationalMode::Production)?;
-    let testing = save(&fx, &other_numbers, None, OperationalMode::Testing)?;
+    let production = save(
+        &fx,
+        &db_marked(1)?,
+        BackupLine::Serial,
+        OperationalMode::Production,
+    )?;
+    let testing = save(
+        &fx,
+        &other_numbers,
+        BackupLine::Serial,
+        OperationalMode::Testing,
+    )?;
     assert_ne!(testing.caller_id_digest, production.caller_id_digest);
 
     assert_eq!(
@@ -414,28 +440,19 @@ fn a_headerless_production_backup_still_supplies_the_caller_id_digest() -> TestR
     Ok(())
 }
 
-/// A Production backup recorded as taken on the fixture's own line, whatever kind of
-/// image it is, so that the fixture's switch to Production looks at it.
-fn save_production(
-    fx: &Fixture,
-    wire: &Wire,
-    header_tail: Option<&HeaderTail>,
-) -> Result<BackupMeta, TestError> {
-    let image = image_from_wire(wire, header_tail)?;
-    let meta = fx.store.save_verified(
-        &image,
-        &fx.goliath,
-        Taken {
-            line: fx.config.transport.into(),
-            operational_mode: OperationalMode::Production,
-            profile: Profile::Prod,
-        },
-    )?;
-    placed_after_the_earlier_ones(&meta)
+/// A Production backup taken on the fixture's own line, so that the fixture's switch to
+/// Production looks at it.
+fn save_production(fx: &Fixture, wire: &Wire) -> Result<BackupMeta, TestError> {
+    save(
+        fx,
+        wire,
+        fx.config.transport.into(),
+        OperationalMode::Production,
+    )
 }
 
 #[test]
-fn the_caller_id_digest_is_of_the_two_tables_only_whichever_kind_of_backup() -> TestResult {
+fn the_caller_id_digest_is_of_the_two_tables_only() -> TestResult {
     use sha2::{Digest, Sha256};
     let db = synthetic_db();
     let caller_id_numbers = db.get(&0x24).ok_or("no table 0x24")?;
@@ -445,20 +462,21 @@ fn the_caller_id_digest_is_of_the_two_tables_only_whichever_kind_of_backup() -> 
     ));
     assert_eq!(caller_id_wire_digest(&db)?, of_the_tables);
 
-    let tail = simulator_header_tail()?;
-    for header_tail in [None, Some(&tail)] {
-        let fx = fixture()?;
-        let meta = save_production(&fx, &db, header_tail)?;
-        assert_eq!(
-            meta.caller_id_digest.as_deref(),
-            Some(of_the_tables.as_str())
-        );
-        assert_ne!(
-            meta.caller_id_digest.as_deref(),
-            Some(meta.sha256.as_str()),
-            "the digest is not of the image"
-        );
-    }
+    let fx = fixture()?;
+    let meta = save_production(&fx, &db)?;
+    assert_eq!(
+        meta.caller_id_digest.as_deref(),
+        Some(of_the_tables.as_str())
+    );
+    assert_ne!(
+        meta.caller_id_digest.as_deref(),
+        Some(meta.sha256.as_str()),
+        "the digest is not of the image"
+    );
+    assert_ne!(
+        meta.caller_id_digest, meta.tables_sha256,
+        "nor of all the tables"
+    );
 
     let mut short = db.clone();
     short.entry(0x25).and_modify(|bytes| {
@@ -472,7 +490,7 @@ fn the_caller_id_digest_is_of_the_two_tables_only_whichever_kind_of_backup() -> 
 }
 
 #[test]
-fn the_switch_to_production_passes_on_a_headerless_production_backup_alone() -> TestResult {
+fn the_switch_to_production_passes_on_a_production_backup_of_its_own_line_alone() -> TestResult {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
     assert!(matches!(
@@ -480,8 +498,8 @@ fn the_switch_to_production_passes_on_a_headerless_production_backup_alone() -> 
         Err(TransitionError::NoDigest)
     ));
 
-    let headerless = save_production(&fx, &synthetic_db(), None)?;
-    assert_eq!(headerless.header, BackupHeader::None);
+    let of_its_own_line = save_production(&fx, &synthetic_db())?;
+    assert_eq!(of_its_own_line.header, BackupHeader::Generated);
     verify_enter_production(&fx.config, &port, &fx.store)?;
     assert_eq!(
         fx.store
@@ -493,7 +511,7 @@ fn the_switch_to_production_passes_on_a_headerless_production_backup_alone() -> 
     let mut other_numbers = synthetic_db();
     let table = other_numbers.get_mut(&0x24).ok_or("no table 0x24")?;
     *table.first_mut().ok_or("table 0x24 is empty")? ^= 0x01;
-    save_production(&fx, &other_numbers, None)?;
+    save_production(&fx, &other_numbers)?;
     assert!(matches!(
         verify_enter_production(&fx.config, &port, &fx.store),
         Err(TransitionError::Mismatch)
@@ -504,16 +522,19 @@ fn the_switch_to_production_passes_on_a_headerless_production_backup_alone() -> 
 #[test]
 fn metadata_written_before_the_header_was_recorded_reads_as_the_simulators() -> TestResult {
     let fx = fixture()?;
-    let tail = simulator_header_tail()?;
-    let image = image_from_wire(&synthetic_db(), Some(&tail))?;
-    let sha256 = hex::encode(Sha256::digest(&image.bytes));
+    let mut image = image_from_wire(&synthetic_db())?.bytes().to_vec();
+    image
+        .get_mut(LABEL_LEN..dbh_image::HEADER_LEN)
+        .ok_or("a file shorter than its header")?
+        .fill(A_HEADER_BYTE_NOT_GENERATED);
+    let sha256 = hex::encode(Sha256::digest(&image));
     let id = sha256.get(..BACKUP_ID_HEX_DIGITS).ok_or("a short hash")?;
     let path = fx.store.dir().join(format!("{id}.dbh"));
-    std::fs::write(&path, &image.bytes)?;
+    std::fs::write(&path, &image)?;
     let old = serde_json::json!({
         "id": id,
         "created_at_ms": 1,
-        "bytes": image.bytes.len(),
+        "bytes": image.len(),
         "sha256": sha256,
         "path": path,
     });
@@ -526,14 +547,10 @@ fn metadata_written_before_the_header_was_recorded_reads_as_the_simulators() -> 
     assert_eq!(meta.header, BackupHeader::Simulator);
     assert!(meta.tables.is_empty());
     assert_eq!(meta.line, None);
-    assert_eq!(meta.taken_on(), BackupLine::Simulator);
+    assert_eq!(meta.taken_on(), Some(BackupLine::Simulator));
+    assert_eq!(meta.generator, None);
     fx.store
         .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
-    assert_eq!(fx.store.header_tail_from_backup(TransportKind::Sim)?, tail);
-    assert!(matches!(
-        fx.store.header_tail_from_backup(TransportKind::Serial),
-        Err(BackupError::NoUnitHeader)
-    ));
     assert!(matches!(
         fx.store
             .require_backup_for_write(Profile::Prod, TransportKind::Serial),
@@ -544,13 +561,12 @@ fn metadata_written_before_the_header_was_recorded_reads_as_the_simulators() -> 
 
 #[test]
 fn an_apply_is_refused_on_prod_once_the_only_backups_image_is_gone_or_changed() -> TestResult {
-    let tail = simulator_header_tail()?;
     for damage in [None, Some(b"not the image".as_slice())] {
         let fx = fixture()?;
         let saved = save(
             &fx,
             &synthetic_db(),
-            Some(&tail),
+            BackupLine::Simulator,
             OperationalMode::Production,
         )?;
         fx.store
@@ -583,11 +599,10 @@ fn an_apply_is_refused_on_prod_once_the_only_backups_image_is_gone_or_changed() 
 fn the_switch_to_production_looks_only_at_backups_of_the_daemons_own_line() -> TestResult {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
-    let tail = simulator_header_tail()?;
     let on_the_simulator = save(
         &fx,
         &synthetic_db(),
-        Some(&tail),
+        BackupLine::Simulator,
         OperationalMode::Production,
     )?;
     assert_eq!(on_the_simulator.line, Some(BackupLine::Simulator));
@@ -609,7 +624,7 @@ fn the_switch_to_production_looks_only_at_backups_of_the_daemons_own_line() -> T
 fn the_switch_to_production_takes_no_digest_from_metadata_that_records_another() -> TestResult {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
-    let saved = save_production(&fx, &synthetic_db(), None)?;
+    let saved = save_production(&fx, &synthetic_db())?;
     verify_enter_production(&fx.config, &port, &fx.store)?;
     let meta_path = fx.store.dir().join(format!("{}.meta", saved.id));
 
@@ -641,7 +656,7 @@ fn the_switch_to_production_takes_no_digest_from_metadata_that_records_another()
 fn the_switch_to_production_says_so_when_the_backup_directory_cannot_be_read() -> TestResult {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
-    save_production(&fx, &synthetic_db(), None)?;
+    save_production(&fx, &synthetic_db())?;
     verify_enter_production(&fx.config, &port, &fx.store)?;
 
     std::fs::remove_dir_all(fx.store.dir())?;
@@ -665,8 +680,7 @@ fn the_switch_to_production_says_so_when_the_backup_directory_cannot_be_read() -
 fn the_switch_to_production_says_so_when_the_latest_image_does_not_decode() -> TestResult {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
-    let tail = simulator_header_tail()?;
-    let older = save_production(&fx, &synthetic_db(), Some(&tail))?;
+    let older = save_production(&fx, &synthetic_db())?;
     verify_enter_production(&fx.config, &port, &fx.store)?;
 
     let written_on = last_byte_written_over(&std::fs::read(&older.path)?)?;
@@ -688,6 +702,7 @@ fn the_switch_to_production_says_so_when_the_latest_image_does_not_decode() -> T
         caller_id_digest: None,
         operational_mode: Some(OperationalMode::Production),
         header: BackupHeader::Simulator,
+        generator: None,
         tables: Vec::new(),
         line: None,
         profile: None,
@@ -723,7 +738,6 @@ fn the_switch_to_production_says_so_when_the_latest_image_does_not_decode() -> T
 #[test]
 fn the_digest_lookup_goes_by_the_recorded_mode_and_not_by_the_recorded_profile() -> TestResult {
     let fx = fixture()?;
-    let tail = simulator_header_tail()?;
     let taken = |mode: OperationalMode, profile: Profile| Taken {
         line: fx.config.transport.into(),
         operational_mode: mode,
@@ -736,7 +750,7 @@ fn the_digest_lookup_goes_by_the_recorded_mode_and_not_by_the_recorded_profile()
             .join(format!("production-mode-on-{not_prod:?}"));
         let store = BackupStore::new(dir, Profile::Prod)?;
         let wire = db_marked(u8::try_from(nth)? + 1)?;
-        let image = image_from_wire(&wire, Some(&tail))?;
+        let image = image_from_wire(&wire)?;
         let in_production_mode = store.save_verified(
             &image,
             &fx.goliath,
@@ -766,7 +780,7 @@ fn the_digest_lookup_goes_by_the_recorded_mode_and_not_by_the_recorded_profile()
             caller_id_wire_digest(&wire)?
         );
         let in_testing_mode = store.save_verified(
-            &image_from_wire(&other_names, Some(&tail))?,
+            &image_from_wire(&other_names)?,
             &fx.goliath,
             taken(OperationalMode::Testing, Profile::Prod),
         )?;
@@ -786,7 +800,7 @@ fn the_digest_lookup_goes_by_the_recorded_mode_and_not_by_the_recorded_profile()
     let only_testing_mode =
         BackupStore::new(fx.tmp.path().join("testing-mode-on-prod"), Profile::Prod)?;
     only_testing_mode.save_verified(
-        &image_from_wire(&synthetic_db(), Some(&tail))?,
+        &image_from_wire(&synthetic_db())?,
         &fx.goliath,
         taken(OperationalMode::Testing, Profile::Prod),
     )?;
@@ -803,7 +817,7 @@ fn the_digest_lookup_goes_by_the_recorded_mode_and_not_by_the_recorded_profile()
 fn the_switch_to_production_takes_no_digest_from_a_backup_whose_image_is_gone() -> TestResult {
     let fx = fixture()?;
     let port = device_arbiter(&fx.config);
-    let saved = save_production(&fx, &synthetic_db(), None)?;
+    let saved = save_production(&fx, &synthetic_db())?;
     verify_enter_production(&fx.config, &port, &fx.store)?;
 
     std::fs::remove_file(&saved.path)?;
@@ -823,12 +837,12 @@ fn a_backup_that_does_not_count_takes_no_place_from_one_that_does() -> TestResul
     let fx = fixture()?;
     let mut saved = Vec::new();
     for marker in 0..DEFAULT_BACKUP_KEEP {
-        saved.push(save_headerless(&fx, u8::try_from(marker + 1)?)?);
+        saved.push(save_from_the_serial_line(&fx, u8::try_from(marker + 1)?)?);
     }
     let newest = saved.last().ok_or("nothing saved")?;
     std::fs::remove_file(&newest.path)?;
 
-    save_headerless(&fx, u8::try_from(DEFAULT_BACKUP_KEEP + 1)?)?;
+    save_from_the_serial_line(&fx, u8::try_from(DEFAULT_BACKUP_KEEP + 1)?)?;
     let oldest = saved.first().ok_or("nothing saved")?;
     assert!(
         oldest.path.exists(),
@@ -841,7 +855,7 @@ fn a_backup_that_does_not_count_takes_no_place_from_one_that_does() -> TestResul
 #[test]
 fn pruning_never_touches_a_file_outside_the_directory_whatever_metadata_says() -> TestResult {
     let fx = fixture()?;
-    let oldest = save_headerless(&fx, 1)?;
+    let oldest = save_from_the_serial_line(&fx, 1)?;
     let image = std::fs::read(&oldest.path)?;
     let outside = tempfile::tempdir()?;
     let moved_out = outside
@@ -860,7 +874,7 @@ fn pruning_never_touches_a_file_outside_the_directory_whatever_metadata_says() -
     );
 
     for marker in 0..=DEFAULT_BACKUP_KEEP {
-        save_headerless(&fx, u8::try_from(marker + 2)?)?;
+        save_from_the_serial_line(&fx, u8::try_from(marker + 2)?)?;
     }
     assert_eq!(
         fx.store.list()?.len(),
@@ -876,16 +890,16 @@ fn pruning_never_touches_a_file_outside_the_directory_whatever_metadata_says() -
 }
 
 #[test]
-fn pruning_removes_the_oldest_wire_files_with_their_metadata() -> TestResult {
+fn pruning_removes_the_oldest_backups_with_their_metadata() -> TestResult {
     let fx = fixture()?;
     let extra = 2;
     let mut saved = Vec::new();
     for marker in 0..DEFAULT_BACKUP_KEEP + extra {
-        saved.push(save_headerless(&fx, u8::try_from(marker + 1)?)?);
+        saved.push(save_from_the_serial_line(&fx, u8::try_from(marker + 1)?)?);
     }
 
     assert_eq!(
-        with_extension(fx.store.dir(), WIRE_EXTENSION)?.len(),
+        with_extension(fx.store.dir(), DBH_EXTENSION)?.len(),
         DEFAULT_BACKUP_KEEP
     );
     assert_eq!(
@@ -915,28 +929,41 @@ fn copy_ended(fx: &Fixture, meta: &BackupMeta) -> Result<kxprov_api::GoliathCopy
 }
 
 #[test]
-fn a_save_of_tables_stored_as_another_kind_of_file_copies_the_stored_file_off_site() -> TestResult {
+fn a_save_that_moves_a_backup_to_a_generated_dbh_copies_the_generated_file_off_site() -> TestResult
+{
     let fx = fixture()?;
-    let tail = simulator_header_tail()?;
-    let stored = save_headerless(&fx, 7)?;
-    assert_eq!(copy_ended(&fx, &stored)?, kxprov_api::GoliathCopyStatus::Ok);
-
-    let again = save(&fx, &db_marked(7)?, Some(&tail), OperationalMode::Testing)?;
+    let stored = stored_by_an_older_daemon(
+        &fx.store,
+        &db_marked(7)?,
+        BackupHeader::None,
+        on(BackupLine::Serial, OperationalMode::Testing),
+    )?;
     assert_eq!(
-        (again.id.as_str(), again.path.as_path()),
-        (stored.id.as_str(), stored.path.as_path()),
-        "the stored .wire stands for the same tables saved as a .dbh"
+        stored.path.extension().and_then(|e| e.to_str()),
+        Some(WIRE_EXTENSION)
+    );
+
+    let again = fx.store.save_verified(
+        &image_from_wire(&db_marked(7)?)?,
+        &fx.goliath,
+        on(BackupLine::Serial, OperationalMode::Testing),
+    )?;
+    assert_eq!(again.id, stored.id, "the same tables, so the same backup");
+    assert_eq!(
+        again.path,
+        fx.store.dir().join(format!("{}.dbh", again.id)),
+        "its record has moved to the generated .dbh"
     );
     assert_eq!(
         copy_ended(&fx, &again)?,
         kxprov_api::GoliathCopyStatus::Ok,
-        "what is copied is the stored image, from its own place"
+        "what is copied is the file the record names now"
     );
-    let copy = fx.goliath.target().join(format!("{}.wire", again.id));
-    assert_eq!(std::fs::read(&copy)?, std::fs::read(&stored.path)?);
+    let copy = fx.goliath.target().join(format!("{}.dbh", again.id));
+    assert_eq!(std::fs::read(&copy)?, std::fs::read(&again.path)?);
     assert!(
-        with_extension(fx.goliath.target(), DBH_EXTENSION)?.is_empty(),
-        "no .dbh is copied, for none was saved"
+        with_extension(fx.goliath.target(), WIRE_EXTENSION)?.is_empty(),
+        "the .wire the record no longer names is not copied by this save"
     );
     let beside: serde_json::Value = serde_json::from_slice(&std::fs::read(
         fx.goliath.target().join(format!("{}.meta.json", again.id)),
@@ -953,21 +980,20 @@ fn a_save_of_tables_stored_as_another_kind_of_file_copies_the_stored_file_off_si
 }
 
 #[test]
-fn the_off_site_copy_of_a_headerless_backup_keeps_its_wire_name() -> TestResult {
+fn the_off_site_copy_of_a_backup_keeps_its_dbh_name() -> TestResult {
     let fx = fixture()?;
-    let meta = save_headerless(&fx, 7)?;
+    let meta = save_from_the_serial_line(&fx, 7)?;
     assert_eq!(copy_ended(&fx, &meta)?, kxprov_api::GoliathCopyStatus::Ok);
 
-    let copy = fx.goliath.target().join(format!("{}.wire", meta.id));
+    let copy = fx.goliath.target().join(format!("{}.dbh", meta.id));
     assert_eq!(std::fs::read(&copy)?, std::fs::read(&meta.path)?);
     assert_eq!(mode_of(&copy)?, 0o600);
-    assert!(with_extension(fx.goliath.target(), DBH_EXTENSION)?.is_empty());
+    assert!(with_extension(fx.goliath.target(), WIRE_EXTENSION)?.is_empty());
     Ok(())
 }
 
 #[test]
-fn a_short_or_missing_table_is_refused_by_name_whichever_kind_of_backup() -> TestResult {
-    let tail = simulator_header_tail()?;
+fn a_short_or_missing_table_is_refused_by_name() -> TestResult {
     let spec = TABLES.get(TABLES.len() / 2).ok_or("no middle table")?;
     let full = spec.wire_bytes();
 
@@ -985,130 +1011,47 @@ fn a_short_or_missing_table_is_refused_by_name_whichever_kind_of_backup() -> Tes
         full - 1
     );
     let missing_text = format!("table {:#04x} is missing, expected {full} bytes", spec.id);
-    for header_tail in [None, Some(&tail)] {
-        for (wire, text) in [(&short, &short_text), (&missing, &missing_text)] {
-            match image_from_wire(wire, header_tail) {
-                Err(BackupError::Table(e)) => assert_eq!(&e.to_string(), text),
-                other => return Err(format!("expected a table error, got {other:?}").into()),
-            }
+    for (wire, text) in [(&short, &short_text), (&missing, &missing_text)] {
+        match image_from_wire(wire) {
+            Err(BackupError::Table(e)) => assert_eq!(&e.to_string(), text),
+            other => return Err(format!("expected a table error, got {other:?}").into()),
         }
     }
     Ok(())
 }
 
 #[test]
-fn an_image_that_does_not_match_what_describes_it_is_not_saved() -> TestResult {
-    let fx = fixture()?;
-    let good = image_from_wire(&db_marked(1)?, None)?;
-    let other_tables = table_manifest(&db_marked(2)?)?;
-
-    let wrong_manifest = BackupImage {
-        tables: other_tables,
-        ..good.clone()
-    };
-    let cut_short = BackupImage {
-        bytes: good.bytes[..good.bytes.len() - 1].to_vec(),
-        ..good.clone()
-    };
-    let not_a_dbh = BackupImage {
-        header: BackupHeader::Simulator,
-        ..good.clone()
-    };
-
-    let refused = |image: &BackupImage| {
-        fx.store
-            .save_verified(image, &fx.goliath, taken(image, OperationalMode::Testing))
-    };
-    assert!(matches!(refused(&wrong_manifest), Err(BackupError::Verify)));
-    assert!(matches!(
-        refused(&cut_short),
-        Err(BackupError::WireImage(
-            wire_image::WireImageError::Truncated { .. }
-        ))
-    ));
-    assert!(matches!(refused(&not_a_dbh), Err(BackupError::Dbh(_))));
-
-    let tail = simulator_header_tail()?;
-    for header_tail in [tail, the_units_own(&tail)] {
-        let with_a_header = image_from_wire(&db_marked(1)?, Some(&header_tail))?;
-        let a_dbh_that_lists_other_tables = BackupImage {
-            tables: table_manifest(&db_marked(2)?)?,
-            ..with_a_header.clone()
-        };
-        let with_a_header_bytes = with_a_header.bytes.clone();
-        let a_dbh_that_lists_none = BackupImage {
-            tables: Vec::new(),
-            ..with_a_header
-        };
-        let refused_for_its_tables = refused(&a_dbh_that_lists_other_tables);
-        assert!(
-            matches!(refused_for_its_tables, Err(BackupError::Verify)),
-            "{:?}: a .dbh is saved only with the tables it holds: {refused_for_its_tables:?}",
-            header_tail.source
-        );
-        let second_half_written_on = BackupImage {
-            bytes: last_byte_written_over(&with_a_header_bytes)?,
-            ..a_dbh_that_lists_none.clone()
-        };
-        let its_true_tables = BackupImage {
-            tables: table_manifest(&db_marked(1)?)?,
-            ..second_half_written_on
-        };
-        let refused_for_its_second_half = refused(&its_true_tables);
-        assert!(
-            matches!(
-                refused_for_its_second_half,
-                Err(BackupError::DbhImage(
-                    dbh_image::DbhImageError::SecondHalfNotBlank { .. }
-                ))
-            ),
-            "{:?}: a .dbh that does not decode says why, and is not \"verify failed\": \
-             {refused_for_its_second_half:?}",
-            header_tail.source
-        );
-        let refused_for_listing_none = refused(&a_dbh_that_lists_none);
-        assert!(
-            matches!(refused_for_listing_none, Err(BackupError::NoTablesListed)),
-            "{:?}: only metadata from before tables were listed lists none, and no save \
-             writes that any more: {refused_for_listing_none:?}",
-            header_tail.source
-        );
-    }
-    assert_eq!(std::fs::read_dir(fx.store.dir())?.count(), 0);
-    Ok(())
-}
-
-#[test]
 fn a_failed_save_keeps_its_image_when_the_metadata_path_cannot_be_cleared() -> TestResult {
-    let tail = simulator_header_tail()?;
-    for (header_tail, extension) in [(None, WIRE_EXTENSION), (Some(&tail), DBH_EXTENSION)] {
-        let fx = fixture()?;
-        let image = image_from_wire(&db_marked(9)?, header_tail)?;
-        let of_its_tables =
-            hex::encode(Sha256::digest(image_from_wire(&db_marked(9)?, None)?.bytes));
-        let id = of_its_tables
-            .get(..BACKUP_ID_HEX_DIGITS)
-            .ok_or("a short hash")?
-            .to_string();
-        let cannot_be_replaced_or_removed = fx.store.dir().join(format!("{id}.meta"));
-        std::fs::create_dir(&cannot_be_replaced_or_removed)?;
+    let fx = fixture()?;
+    let wire = db_marked(9)?;
+    let image = image_from_wire(&wire)?;
+    let of_its_tables = hex::encode(Sha256::digest(wire_image::encode(|id| {
+        wire.get(&id).map(Vec::as_slice)
+    })?));
+    let id = of_its_tables
+        .get(..BACKUP_ID_HEX_DIGITS)
+        .ok_or("a short hash")?
+        .to_string();
+    let cannot_be_replaced_or_removed = fx.store.dir().join(format!("{id}.meta"));
+    std::fs::create_dir(&cannot_be_replaced_or_removed)?;
 
-        let saved =
-            fx.store
-                .save_verified(&image, &fx.goliath, taken(&image, OperationalMode::Testing));
-        assert!(matches!(saved, Err(BackupError::Io(_))), "{saved:?}");
-        let kept = with_extension(fx.store.dir(), extension)?;
-        let [image_path] = kept.as_slice() else {
-            return Err(format!("expected the image to be kept, found {}", kept.len()).into());
-        };
-        assert_eq!(
-            std::fs::read(image_path)?,
-            image.bytes,
-            "whatever is at the metadata path may still be listed, so its image stays"
-        );
-        std::fs::remove_dir(&cannot_be_replaced_or_removed)?;
-        assert!(fx.store.list()?.is_empty());
-    }
+    let saved = fx.store.save_verified(
+        &image,
+        &fx.goliath,
+        on(BackupLine::Serial, OperationalMode::Testing),
+    );
+    assert!(matches!(saved, Err(BackupError::Io(_))), "{saved:?}");
+    let kept = with_extension(fx.store.dir(), DBH_EXTENSION)?;
+    let [image_path] = kept.as_slice() else {
+        return Err(format!("expected the image to be kept, found {}", kept.len()).into());
+    };
+    assert_eq!(
+        std::fs::read(image_path)?,
+        image.bytes(),
+        "whatever is at the metadata path may still be listed, so its image stays"
+    );
+    std::fs::remove_dir(&cannot_be_replaced_or_removed)?;
+    assert!(fx.store.list()?.is_empty());
     Ok(())
 }
 
@@ -1119,20 +1062,16 @@ fn last_byte_written_over(dbh: &[u8]) -> Result<Vec<u8>, TestError> {
     Ok([rest, [!last].as_slice()].concat())
 }
 
-fn the_units_own(tail: &HeaderTail) -> HeaderTail {
-    HeaderTail {
-        bytes: tail.bytes.map(|byte| !byte),
-        source: HeaderSource::Unit,
-    }
-}
-
 #[test]
 fn on_the_serial_line_a_backup_taken_on_the_simulator_counts_for_nothing() -> TestResult {
     let fx = fixture()?;
-    let tail = simulator_header_tail()?;
-    assert_eq!(tail.source, HeaderSource::Simulator);
-    let made_on_the_simulator = save(&fx, &db_marked(1)?, Some(&tail), OperationalMode::Testing)?;
-    assert_eq!(made_on_the_simulator.header, BackupHeader::Simulator);
+    let made_on_the_simulator = save(
+        &fx,
+        &db_marked(1)?,
+        BackupLine::Simulator,
+        OperationalMode::Testing,
+    )?;
+    assert_eq!(made_on_the_simulator.header, BackupHeader::Generated);
     assert_eq!(made_on_the_simulator.line, Some(BackupLine::Simulator));
 
     fx.store
@@ -1142,52 +1081,58 @@ fn on_the_serial_line_a_backup_taken_on_the_simulator_counts_for_nothing() -> Te
         .require_backup_for_write(Profile::Prod, TransportKind::Serial);
     assert!(
         matches!(for_the_unit, Err(BackupError::NoSerialBackup)),
-        "{for_the_unit:?}"
+        "the file is the kind a backup of the unit is, and it is still not one: \
+         {for_the_unit:?}"
     );
     for profile in [Profile::Test, Profile::Sim] {
         for line in [TransportKind::Sim, TransportKind::Serial] {
             fx.store.require_backup_for_write(profile, line)?;
         }
     }
-    assert!(matches!(
-        fx.store.header_tail_from_backup(TransportKind::Serial),
-        Err(BackupError::NoUnitHeader)
-    ));
 
-    let from_the_unit = save(
+    let from_the_unit = save_from_the_serial_line(&fx, 2)?;
+    assert_eq!(from_the_unit.header, BackupHeader::Generated);
+    let newer_on_the_simulator = save(
         &fx,
-        &db_marked(2)?,
-        Some(&the_units_own(&tail)),
+        &db_marked(3)?,
+        BackupLine::Simulator,
         OperationalMode::Testing,
     )?;
-    assert_eq!(from_the_unit.header, BackupHeader::Unit);
-    save(&fx, &db_marked(3)?, Some(&tail), OperationalMode::Testing)?;
-    save_headerless(&fx, 4)?;
-    for line in [TransportKind::Serial, TransportKind::Sim] {
-        fx.store.require_backup_for_write(Profile::Prod, line)?;
-    }
+    let on_the_serial_line = fx
+        .store
+        .require_backup_for_write(Profile::Prod, TransportKind::Serial)?;
     assert_eq!(
-        fx.store.header_tail_from_backup(TransportKind::Serial)?,
-        the_units_own(&tail),
-        "the newest backup with the unit's own header, not the newer simulator one"
+        on_the_serial_line.backup(),
+        Some(&from_the_unit),
+        "the newest backup of the unit, not the newer one of the simulator"
     );
-    assert_eq!(
-        fx.store.header_tail_from_backup(TransportKind::Sim)?,
-        tail,
-        "on the simulator, the newest backup made on the simulator"
-    );
+    let on_the_simulator = fx
+        .store
+        .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
+    assert_eq!(on_the_simulator.backup(), Some(&newer_on_the_simulator));
     Ok(())
 }
 
 #[test]
 fn on_the_simulator_a_backup_of_a_unit_counts_for_nothing() -> TestResult {
-    let tail = simulator_header_tail()?;
-    let units_own = the_units_own(&tail);
-    assert_ne!(units_own.bytes, tail.bytes);
-    for from_the_unit in [Some(&units_own), None] {
+    let of_the_unit = on(BackupLine::Serial, OperationalMode::Testing);
+    for header in [
+        BackupHeader::Generated,
+        BackupHeader::Unit,
+        BackupHeader::None,
+    ] {
         let fx = fixture()?;
-        let saved = save(&fx, &db_marked(1)?, from_the_unit, OperationalMode::Testing)?;
+        let saved = match header {
+            BackupHeader::Generated => save_from_the_serial_line(&fx, 1)?,
+            older => stored_by_an_older_daemon(&fx.store, &db_marked(1)?, older, of_the_unit)?,
+        };
+        assert_eq!(saved.header, header);
         assert_eq!(saved.line, Some(BackupLine::Serial));
+        assert_eq!(
+            fx.store.list()?,
+            vec![saved.clone()],
+            "{header:?}: it counts"
+        );
 
         fx.store
             .require_backup_for_write(Profile::Prod, TransportKind::Serial)?;
@@ -1196,8 +1141,7 @@ fn on_the_simulator_a_backup_of_a_unit_counts_for_nothing() -> TestResult {
             .require_backup_for_write(Profile::Prod, TransportKind::Sim);
         assert!(
             matches!(for_the_simulator, Err(BackupError::NoSimulatorBackup)),
-            "{:?}: {for_the_simulator:?}",
-            saved.header
+            "{header:?}: {for_the_simulator:?}"
         );
         for profile in [Profile::Test, Profile::Sim] {
             for line in [TransportKind::Sim, TransportKind::Serial] {
@@ -1205,53 +1149,14 @@ fn on_the_simulator_a_backup_of_a_unit_counts_for_nothing() -> TestResult {
             }
         }
     }
-
-    let fx = fixture()?;
-    save(
-        &fx,
-        &db_marked(1)?,
-        Some(&units_own),
-        OperationalMode::Testing,
-    )?;
-    assert!(matches!(
-        fx.store.header_tail_from_backup(TransportKind::Sim),
-        Err(BackupError::NoSimulatorHeader)
-    ));
-    let made_on_the_simulator = save(&fx, &db_marked(2)?, Some(&tail), OperationalMode::Testing)?;
-    assert_eq!(made_on_the_simulator.header, BackupHeader::Simulator);
-    save(
-        &fx,
-        &db_marked(3)?,
-        Some(&units_own),
-        OperationalMode::Testing,
-    )?;
-    save_headerless(&fx, 4)?;
-    for line in [TransportKind::Serial, TransportKind::Sim] {
-        fx.store.require_backup_for_write(Profile::Prod, line)?;
-    }
-    assert_eq!(
-        fx.store.header_tail_from_backup(TransportKind::Sim)?,
-        tail,
-        "the newest backup made on the simulator, not the newer one with the unit's header"
-    );
-    assert_eq!(
-        fx.store.header_tail_from_backup(TransportKind::Serial)?,
-        units_own
-    );
     Ok(())
 }
 
 #[test]
 fn a_prod_apply_on_the_simulator_is_gated_on_backups_taken_on_the_simulator() -> TestResult {
-    let tail = simulator_header_tail()?;
     let fx = fixture()?;
     assert_eq!(fx.config.transport, TransportKind::Sim);
-    save(
-        &fx,
-        &db_marked(1)?,
-        Some(&the_units_own(&tail)),
-        OperationalMode::Testing,
-    )?;
+    save_from_the_serial_line(&fx, 1)?;
     let with_only_a_units_backup = apply_with_no_plan(&fx, Profile::Prod);
     assert!(
         matches!(
@@ -1269,7 +1174,12 @@ fn a_prod_apply_on_the_simulator_is_gated_on_backups_taken_on_the_simulator() ->
         );
     }
 
-    save(&fx, &db_marked(2)?, Some(&tail), OperationalMode::Testing)?;
+    save(
+        &fx,
+        &db_marked(2)?,
+        BackupLine::Simulator,
+        OperationalMode::Testing,
+    )?;
     let with_one_of_its_own = apply_with_no_plan(&fx, Profile::Prod);
     assert!(
         matches!(with_one_of_its_own, Err(ApplyError::Plan(_))),
@@ -1281,7 +1191,6 @@ fn a_prod_apply_on_the_simulator_is_gated_on_backups_taken_on_the_simulator() ->
 #[test]
 fn an_apply_runs_only_behind_the_gate_passed_for_its_own_profile_and_line() -> TestResult {
     let fx = fixture()?;
-    let tail = simulator_header_tail()?;
     assert_eq!(fx.config.transport, TransportKind::Sim);
 
     for off_prod in [Profile::Test, Profile::Sim] {
@@ -1297,7 +1206,7 @@ fn an_apply_runs_only_behind_the_gate_passed_for_its_own_profile_and_line() -> T
         );
     }
 
-    save_headerless(&fx, 1)?;
+    save_from_the_serial_line(&fx, 1)?;
     let for_the_serial_line = fx
         .store
         .require_backup_for_write(Profile::Prod, TransportKind::Serial)?;
@@ -1310,7 +1219,7 @@ fn an_apply_runs_only_behind_the_gate_passed_for_its_own_profile_and_line() -> T
     save(
         &fx,
         &db_marked(2)?,
-        Some(&tail),
+        BackupLine::Simulator,
         OperationalMode::Production,
     )?;
     let for_this_write = fx
@@ -1332,11 +1241,27 @@ fn an_apply_runs_only_behind_the_gate_passed_for_its_own_profile_and_line() -> T
 #[test]
 fn the_gate_gives_the_newest_backup_of_the_writes_own_line_and_profile() -> TestResult {
     let fx = fixture()?;
-    let tail = simulator_header_tail()?;
-    let accepted = save_under(&fx.store, &fx, &db_marked(1)?, Some(&tail), Profile::Prod)?;
-    let of_the_other_line = save_under(&fx.store, &fx, &db_marked(2)?, None, Profile::Prod)?;
-    let of_another_profile =
-        save_under(&fx.store, &fx, &db_marked(3)?, Some(&tail), Profile::Test)?;
+    let accepted = save_under(
+        &fx.store,
+        &fx,
+        &db_marked(1)?,
+        BackupLine::Simulator,
+        Profile::Prod,
+    )?;
+    let of_the_other_line = save_under(
+        &fx.store,
+        &fx,
+        &db_marked(2)?,
+        BackupLine::Serial,
+        Profile::Prod,
+    )?;
+    let of_another_profile = save_under(
+        &fx.store,
+        &fx,
+        &db_marked(3)?,
+        BackupLine::Simulator,
+        Profile::Test,
+    )?;
     let newest_first: Vec<String> = fx.store.list()?.into_iter().map(|meta| meta.id).collect();
     assert_eq!(
         newest_first,
@@ -1361,7 +1286,13 @@ fn the_gate_gives_the_newest_backup_of_the_writes_own_line_and_profile() -> Test
         .require_backup_for_write(Profile::Prod, TransportKind::Serial)?;
     assert_eq!(on_the_serial_line.backup(), Some(&of_the_other_line));
 
-    let a_newer_one = save_under(&fx.store, &fx, &db_marked(4)?, Some(&tail), Profile::Prod)?;
+    let a_newer_one = save_under(
+        &fx.store,
+        &fx,
+        &db_marked(4)?,
+        BackupLine::Simulator,
+        Profile::Prod,
+    )?;
     let once_there_is_a_newer_one = fx
         .store
         .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
@@ -1382,12 +1313,11 @@ fn the_gate_gives_the_newest_backup_of_the_writes_own_line_and_profile() -> Test
 fn a_backup_taken_under_another_profile_is_refused_for_a_prod_write_after_a_switch() -> TestResult {
     for before_the_switch in [Profile::Test, Profile::Sim] {
         let fx = fixture()?;
-        let tail = simulator_header_tail()?;
         save_under(
             &fx.store,
             &fx,
             &db_marked(1)?,
-            Some(&tail),
+            BackupLine::Simulator,
             before_the_switch,
         )?;
         assert_eq!(fx.store.list()?.len(), 1, "it counts as a backup");
@@ -1415,7 +1345,13 @@ fn a_backup_taken_under_another_profile_is_refused_for_a_prod_write_after_a_swit
             "{before_the_switch:?}: the line is what is missing there: {on_the_other_line:?}"
         );
 
-        let on_prod = save_under(&fx.store, &fx, &db_marked(2)?, Some(&tail), Profile::Prod)?;
+        let on_prod = save_under(
+            &fx.store,
+            &fx,
+            &db_marked(2)?,
+            BackupLine::Simulator,
+            Profile::Prod,
+        )?;
         let with_one_taken_on_prod = fx
             .store
             .require_backup_for_write(Profile::Prod, TransportKind::Sim)?;
@@ -1429,10 +1365,21 @@ fn a_prod_backup_taken_again_on_another_profile_still_stands_behind_an_apply_on_
 {
     for again_under in [Profile::Test, Profile::Sim] {
         let fx = fixture()?;
-        let tail = simulator_header_tail()?;
         let unchanged = db_marked(1)?;
-        let on_prod = save_under(&fx.store, &fx, &unchanged, Some(&tail), Profile::Prod)?;
-        let again = save_under(&fx.store, &fx, &unchanged, Some(&tail), again_under)?;
+        let on_prod = save_under(
+            &fx.store,
+            &fx,
+            &unchanged,
+            BackupLine::Simulator,
+            Profile::Prod,
+        )?;
+        let again = save_under(
+            &fx.store,
+            &fx,
+            &unchanged,
+            BackupLine::Simulator,
+            again_under,
+        )?;
         assert_eq!(again.id, on_prod.id, "the unit has not changed");
         assert_eq!(again.profile, Some(again_under));
         assert_eq!(fx.store.profiles_of(&again), [again_under, Profile::Prod]);
@@ -1460,7 +1407,6 @@ fn a_prod_backup_taken_again_on_another_profile_still_stands_behind_an_apply_on_
 fn a_backup_that_records_no_profile_is_of_the_profile_whose_data_directory_it_is_in() -> TestResult
 {
     let fx = fixture()?;
-    let tail = simulator_header_tail()?;
     for (home, counts_for_prod) in [
         (Profile::Prod, true),
         (Profile::Test, false),
@@ -1471,7 +1417,13 @@ fn a_backup_that_records_no_profile_is_of_the_profile_whose_data_directory_it_is
         on_its_profile.data_dir = profile_data_dir(&on_its_profile.provision_root, home);
         let store = BackupStore::for_daemon(&on_its_profile)?;
         assert_eq!(store.dir(), on_its_profile.data_dir.join("backups"));
-        let saved = save_under(&store, &fx, &db_marked(1)?, Some(&tail), Profile::Test)?;
+        let saved = save_under(
+            &store,
+            &fx,
+            &db_marked(1)?,
+            BackupLine::Simulator,
+            Profile::Test,
+        )?;
         let older = as_saved_before_the_profile_was_recorded(&saved)?;
         assert_eq!(store.list()?, vec![older.clone()], "{home:?}");
         assert_eq!(store.profiles_of(&older), [home]);
@@ -1492,83 +1444,9 @@ fn a_backup_that_records_no_profile_is_of_the_profile_whose_data_directory_it_is
 }
 
 #[test]
-fn a_backup_taken_on_the_simulator_never_gets_the_units_header() -> TestResult {
-    let fx = fixture()?;
-    let port = device_arbiter(&fx.config);
-    let simulator = open(&fx.config, &port, "job-simulator")?;
-    let its_own = fx.store.pre_write_header_tail(&simulator)?;
-    assert_eq!(its_own.source, HeaderSource::Simulator);
-
-    let units_own = the_units_own(&its_own);
-    save(
-        &fx,
-        &db_marked(1)?,
-        Some(&units_own),
-        OperationalMode::Testing,
-    )?;
-    assert_eq!(
-        fx.store.pre_write_header_tail(&simulator)?,
-        its_own,
-        "with only a unit-headed backup in the store, the simulator still uses its own header"
-    );
-    assert_eq!(fx.store.backup_header_tail(&simulator)?, Some(its_own));
-    let taken_on_the_simulator = image_from_wire(&db_marked(2)?, Some(&its_own))?;
-    assert_eq!(taken_on_the_simulator.header, BackupHeader::Simulator);
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn the_serial_transport_takes_a_header_only_from_a_backup_with_the_units_own() -> TestResult {
-    let mut fx = fixture()?;
-    let pty = nix::pty::openpty(None, None)?;
-    let _unit_side = std::fs::File::from(pty.master);
-    fx.config.transport = TransportKind::Serial;
-    fx.config.serial_device = nix::unistd::ttyname(&pty.slave)?;
-    let port = device_arbiter(&fx.config);
-    let serial = open(&fx.config, &port, "job-serial")?;
-
-    assert!(matches!(
-        fx.store.pre_write_header_tail(&serial),
-        Err(BackupError::NoBackupForWrite)
-    ));
-    assert_eq!(fx.store.backup_header_tail(&serial)?, None);
-
-    save_headerless(&fx, 1)?;
-    assert!(matches!(
-        fx.store.pre_write_header_tail(&serial),
-        Err(BackupError::HeaderlessOnly)
-    ));
-    assert_eq!(fx.store.backup_header_tail(&serial)?, None);
-
-    let tail = simulator_header_tail()?;
-    save(&fx, &db_marked(2)?, Some(&tail), OperationalMode::Testing)?;
-    assert!(matches!(
-        fx.store.pre_write_header_tail(&serial),
-        Err(BackupError::NoUnitHeader)
-    ));
-    assert_eq!(
-        fx.store.backup_header_tail(&serial)?,
-        None,
-        "the simulator's header never reaches the serial transport"
-    );
-
-    let units_own = the_units_own(&tail);
-    save(
-        &fx,
-        &db_marked(3)?,
-        Some(&units_own),
-        OperationalMode::Testing,
-    )?;
-    assert_eq!(fx.store.pre_write_header_tail(&serial)?, units_own);
-    assert_eq!(fx.store.backup_header_tail(&serial)?, Some(units_own));
-    Ok(())
-}
-
-#[test]
 fn verified_takes_a_backup_id_and_never_a_path() -> TestResult {
     let fx = fixture()?;
-    let saved = save_headerless(&fx, 1)?;
+    let saved = save_from_the_serial_line(&fx, 1)?;
     assert!(fx.store.verified(&saved.id).is_ok());
     std::fs::copy(
         fx.tmp
@@ -1590,7 +1468,7 @@ fn is_the_refusal_to_place(why: &TestError) -> bool {
 #[test]
 fn a_latest_save_is_not_placed_before_an_earlier_save_of_the_same_backup() -> TestResult {
     let fx = fixture()?;
-    let image = image_from_wire(&db_marked(1)?, None)?;
+    let image = image_from_wire(&db_marked(1)?)?;
     let at_the_clocks_time = |line, profile| {
         fx.store.save_verified(
             &image,
@@ -1620,13 +1498,13 @@ fn a_latest_save_is_not_placed_before_an_earlier_save_of_the_same_backup() -> Te
 
     let fx = fixture()?;
     let wire = db_marked(2)?;
-    let placed_first = save_under(&fx.store, &fx, &wire, None, Profile::Prod)?;
+    let placed_first = save_under(&fx.store, &fx, &wire, BackupLine::Serial, Profile::Prod)?;
     let again = fx.store.save_verified(
-        &image_from_wire(&wire, None)?,
+        &image_from_wire(&wire)?,
         &fx.goliath,
         Taken {
             profile: Profile::Test,
-            ..taken(&image_from_wire(&wire, None)?, OperationalMode::Production)
+            ..on(BackupLine::Serial, OperationalMode::Production)
         },
     )?;
     assert_eq!(again.saves.len(), 2);
@@ -1663,13 +1541,13 @@ fn a_writable_frame() -> Result<WriteTarget, TestError> {
     })
 }
 
-fn save_headerless_on(
+fn save_on(
     fx: &Fixture,
     wire: &Wire,
     line: BackupLine,
     profile: Profile,
 ) -> Result<BackupMeta, TestError> {
-    let image = image_from_wire(wire, None)?;
+    let image = image_from_wire(wire)?;
     Ok(fx.store.save_verified(
         &image,
         &fx.goliath,
@@ -1689,11 +1567,11 @@ fn a_restore_goes_by_every_save_of_the_backup_and_not_only_by_its_latest() -> Te
     ] {
         let fx = fixture()?;
         let wire = db_marked(1)?;
-        save_headerless_on(&fx, &wire, first, Profile::Prod)?;
-        let backup = save_headerless_on(&fx, &wire, then, Profile::Test)?;
+        save_on(&fx, &wire, first, Profile::Prod)?;
+        let backup = save_on(&fx, &wire, then, Profile::Test)?;
         assert_eq!(
             (backup.taken_on(), backup.profile),
-            (then, Some(Profile::Test)),
+            (Some(then), Some(Profile::Test)),
             "its latest save"
         );
         let log = WriteLog::new(&fx.config.data_dir);
@@ -1718,6 +1596,152 @@ fn a_restore_goes_by_every_save_of_the_backup_and_not_only_by_its_latest() -> Te
                 "{first:?} then {then:?}: no save under {profile:?} on {line:?}: {refused:?}"
             );
         }
+    }
+    Ok(())
+}
+
+/// Logs an apply on prod over the serial line that recorded `b0` as its restore point,
+/// wrote one frame and ended. Gives its apply id.
+fn a_logged_apply_that_recorded(log: &WriteLog, b0: RestorePoint) -> Result<String, TestError> {
+    let apply = log.start_apply("job-apply", Profile::Prod, BackupLine::Serial)?;
+    apply.record(WriteEvent::ApplyIntent {
+        plan_id: "p".into(),
+        diff_hash: "d".into(),
+        b0: Some(b0),
+    })?;
+    let target = a_writable_frame()?;
+    apply.record(WriteEvent::WriteIntent { target })?;
+    apply.record(WriteEvent::WriteVerified { target })?;
+    apply.ended(ApplyEnd::Applied, None)?;
+    Ok(apply.apply_id().to_string())
+}
+
+#[test]
+fn a_backup_that_moved_to_a_generated_dbh_is_still_the_b0_its_applies_recorded() -> TestResult {
+    let wire = db_marked(1)?;
+    let of_the_unit = on(BackupLine::Serial, OperationalMode::Production);
+    for (header, the_log_has_the_digest_of_its_tables, still_b0) in [
+        (BackupHeader::None, false, true),
+        (BackupHeader::None, true, true),
+        (BackupHeader::Unit, true, true),
+        (BackupHeader::Unit, false, false),
+    ] {
+        let which = format!(
+            "{header:?}, and a log entry {} the digest of its tables",
+            if the_log_has_the_digest_of_its_tables {
+                "with"
+            } else {
+                "from before it kept"
+            }
+        );
+        let fx = fixture()?;
+        let as_stored = stored_by_an_older_daemon(&fx.store, &wire, header, of_the_unit)?;
+        let recorded = RestorePoint {
+            tables_sha256: as_stored
+                .tables_sha256
+                .clone()
+                .filter(|_| the_log_has_the_digest_of_its_tables),
+            ..RestorePoint::of(&as_stored, Profile::Prod, BackupLine::Serial)
+        };
+        let log = WriteLog::new(&fx.config.data_dir);
+        let apply_id = a_logged_apply_that_recorded(&log, recorded.clone())?;
+
+        let moved = fx.store.save_verified(
+            &image_from_wire(&wire)?,
+            &fx.goliath,
+            on(BackupLine::Serial, OperationalMode::Testing),
+        )?;
+        assert_eq!(
+            (moved.id.as_str(), moved.header),
+            (as_stored.id.as_str(), BackupHeader::Generated),
+            "{which}"
+        );
+        assert_ne!(
+            moved.sha256, as_stored.sha256,
+            "{which}: its file is another file now"
+        );
+
+        let request = RestoreRequest {
+            backup_id: as_stored.id.clone(),
+            scope: RestoreScope::Applies(vec![apply_id.clone()]),
+        };
+        let planned = plan_restore(&request, &log, &fx.store, Profile::Prod, BackupLine::Serial);
+        let after_the_restore = log.start_apply("job-b1", Profile::Prod, BackupLine::Serial)?;
+        let compared = report_b1(&fx.store, &after_the_restore, &recorded, &moved.id)?;
+        let logged = log.load()?;
+        let Some(WriteEvent::B1Digest {
+            b0_sha256,
+            b1_sha256,
+            b0_tables_sha256,
+            b1_tables_sha256,
+            equal,
+            ..
+        }) = logged.last().map(|entry| &entry.event)
+        else {
+            return Err(format!("{which}: the comparison is not the last entry logged").into());
+        };
+        assert_eq!(
+            (b0_sha256, b0_tables_sha256),
+            (&recorded.sha256, &recorded.tables_sha256),
+            "{which}: B0's digests are logged as the apply recorded them"
+        );
+        assert_eq!(
+            (b1_sha256, b1_tables_sha256, *equal),
+            (&moved.sha256, &moved.tables_sha256, still_b0),
+            "{which}: with both digests of the backup it was compared with"
+        );
+        if still_b0 {
+            assert_eq!(
+                planned?.frames.len(),
+                1,
+                "{which}: the restore is planned from the backup the apply recorded"
+            );
+            assert_eq!(
+                compared,
+                Comparison::Equal,
+                "{which}: a backup of the same tables is B0 again"
+            );
+        } else {
+            assert!(
+                matches!(planned, Err(RestoreRefused::OtherB0 { .. })),
+                "{which}: the log has only the hash of a file that is gone, and that hash \
+                 is no digest of its tables, so it cannot be told that this is B0. The \
+                 restore is refused rather than guessed at: {planned:?}"
+            );
+            assert_eq!(compared, Comparison::Different, "{which}");
+        }
+
+        let of_other_tables = save(
+            &fx,
+            &db_marked(2)?,
+            BackupLine::Serial,
+            OperationalMode::Testing,
+        )?;
+        assert_eq!(
+            report_b1(
+                &fx.store,
+                &after_the_restore,
+                &recorded,
+                &of_other_tables.id
+            )?,
+            Comparison::Different,
+            "{which}: a backup of other tables is never B0"
+        );
+        let with_another_backup = RestoreRequest {
+            backup_id: of_other_tables.id.clone(),
+            scope: RestoreScope::Applies(vec![apply_id]),
+        };
+        let refused = plan_restore(
+            &with_another_backup,
+            &log,
+            &fx.store,
+            Profile::Prod,
+            BackupLine::Serial,
+        );
+        assert!(
+            matches!(refused, Err(RestoreRefused::OtherB0 { .. })),
+            "{which}: {refused:?}"
+        );
     }
     Ok(())
 }

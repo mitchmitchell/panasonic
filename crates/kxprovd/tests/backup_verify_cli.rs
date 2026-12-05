@@ -60,12 +60,10 @@ fn saved_meta(backups: &Path, id: &str) -> Result<BackupMeta, TestError> {
     Ok(serde_json::from_slice(&text)?)
 }
 
-fn headerless_backup_of_the_serial_line(
-    dir: &Path,
-) -> Result<(BackupMeta, GoliathQueue), TestError> {
-    let store = BackupStore::new(dir.join("headerless"), kxprov_api::Profile::Test)?;
-    let copies = GoliathQueue::new(dir.join("headerless-copies"))?;
-    let image = image_from_wire(&synthetic_db(), None)?;
+fn a_backup_of_the_serial_line(dir: &Path) -> Result<(BackupMeta, GoliathQueue), TestError> {
+    let store = BackupStore::new(dir.join("serial"), kxprov_api::Profile::Test)?;
+    let copies = GoliathQueue::new(dir.join("serial-copies"))?;
+    let image = image_from_wire(&synthetic_db())?;
     let meta = store.save_verified(
         &image,
         &copies,
@@ -76,6 +74,29 @@ fn headerless_backup_of_the_serial_line(
         },
     )?;
     Ok((meta, copies))
+}
+
+/// The tables of `generated` as a `.wire` file in `dir`, with the metadata a daemon
+/// wrote beside one before headers were generated: the same record, of that file.
+fn as_a_wire_backup(dir: &Path, generated: &BackupMeta) -> Result<BackupMeta, TestError> {
+    use sha2::{Digest, Sha256};
+    let wire = synthetic_db();
+    let bytes = kxtd1232::wire_image::encode(|id| wire.get(&id).map(Vec::as_slice))?;
+    std::fs::create_dir_all(dir)?;
+    let meta = BackupMeta {
+        path: dir.join(format!("{}.wire", generated.id)),
+        bytes: bytes.len() as u64,
+        sha256: hex::encode(Sha256::digest(&bytes)),
+        header: BackupHeader::None,
+        generator: None,
+        ..generated.clone()
+    };
+    std::fs::write(&meta.path, &bytes)?;
+    std::fs::write(
+        dir.join(format!("{}.meta", meta.id)),
+        serde_json::to_vec(&meta)?,
+    )?;
+    Ok(meta)
 }
 
 const COPY_WAIT: Duration = Duration::from_secs(10);
@@ -166,7 +187,7 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
             format!("file dbh {} {}", meta.bytes, meta.sha256).as_str(),
             format!("id {} {of_its_tables}", meta.id).as_str(),
             "meta matches",
-            "meta header simulator"
+            "meta header generated"
         ]
     );
 
@@ -195,33 +216,51 @@ async fn a_backup_taken_by_the_daemon_verifies_and_matches_its_metadata() -> Tes
     let again = verify(&meta.path, Some(&meta.path))?;
     assert_eq!(again.status.code(), Some(0), "{again:?}");
     assert!(stdout(&again)
-        .ends_with("against meta matches\nagainst meta header simulator\nagainst identical\n"));
+        .ends_with("against meta matches\nagainst meta header generated\nagainst identical\n"));
 
-    let (headerless, copies) = headerless_backup_of_the_serial_line(tmp.path())?;
+    let (of_the_serial_line, copies) = a_backup_of_the_serial_line(tmp.path())?;
     assert_eq!(
-        headerless.id, meta.id,
-        "a .wire and a .dbh of the same tables are given one id"
+        (
+            of_the_serial_line.id.as_str(),
+            of_the_serial_line.sha256.as_str(),
+            of_the_serial_line.header
+        ),
+        (
+            meta.id.as_str(),
+            meta.sha256.as_str(),
+            BackupHeader::Generated
+        ),
+        "the same tables make the same file on the serial line as on the simulator"
     );
-    assert_eq!(headerless.tables_sha256, Some(of_its_tables.clone()));
+    let across_lines = verify(&meta.path, Some(&of_the_serial_line.path))?;
+    assert_eq!(across_lines.status.code(), Some(0), "{across_lines:?}");
+    let generated_and_identical =
+        "against meta matches\nagainst meta header generated\nagainst identical\n";
+    assert!(stdout(&across_lines).ends_with(generated_and_identical));
+
+    let headerless = as_a_wire_backup(&tmp.path().join("headerless"), &meta)?;
     assert_eq!(
         headerless.sha256, of_its_tables,
         "for a wire image the digest of the tables is the file's own hash"
     );
     let across_kinds = verify(&meta.path, Some(&headerless.path))?;
     assert_eq!(across_kinds.status.code(), Some(0), "{across_kinds:?}");
-    let headerless_and_identical =
-        "against meta matches\nagainst meta header none\nagainst identical\n";
-    assert!(stdout(&across_kinds).ends_with(headerless_and_identical));
+    assert!(
+        stdout(&across_kinds)
+            .ends_with("against meta matches\nagainst meta header none\nagainst identical\n"),
+        "a .wire that an older daemon stored and a generated .dbh of the same tables are \
+         identical: {across_kinds:?}"
+    );
     assert!(stdout(&across_kinds).contains("\nagainst file wire "));
 
-    let copy = off_site_copy(&copies, &headerless).await?;
-    let of_the_copy = verify(&copy, Some(&headerless.path))?;
+    let copy = off_site_copy(&copies, &of_the_serial_line).await?;
+    let of_the_copy = verify(&copy, Some(&of_the_serial_line.path))?;
     assert_eq!(of_the_copy.status.code(), Some(0), "{of_the_copy:?}");
     assert!(
         stdout(&of_the_copy).contains("\nmeta file-hash-only\nmeta header unstated\n"),
         "the metadata beside an off-site copy holds the whole-file hash only: {of_the_copy:?}"
     );
-    assert!(stdout(&of_the_copy).ends_with(headerless_and_identical));
+    assert!(stdout(&of_the_copy).ends_with(generated_and_identical));
     let copy_required = verify_requiring_meta(&copy)?;
     assert_eq!(
         copy_required.status.code(),

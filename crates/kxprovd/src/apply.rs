@@ -24,7 +24,7 @@ pub enum ApplyError {
     Plan(#[from] crate::plan_store::PlanError),
     #[error("backup")]
     Backup(#[from] crate::backup::BackupError),
-    #[error("no verified backup; header tail unavailable")]
+    #[error("no verified backup")]
     NoBackup,
     #[error("read-back mismatch at table {0:#x} record {1} word {2}")]
     ReadBackMismatch(u8, u16, u16),

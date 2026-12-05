@@ -10,9 +10,10 @@
   and they are recorded on issue 155, in the comment of that date and in the Architect's
   ruling. That replaces the rule of Oct 22 (design v2.4 §15), which kept header bytes
   0x1E-0xFF out of code and fixtures.
-- The daemon does not use the generator yet. Until it does (issue 155), it still copies
-  bytes 0x1E-0xFF at runtime, from an earlier backup or from the simulator, and
-  `crates/kxprovd/tests/no_embedded_header.rs` still holds its sources to that.
+- The daemon saves every backup under the generated header and copies no header bytes:
+  none from an earlier backup, none from the simulator and none from the line.
+  `crates/kxprovd/tests/no_embedded_header.rs` holds its sources and the simulator's to
+  that, and keeps the format stamp in `kxtd1232::dbh_header` alone.
 - A SHA-256 of a generated header or file may be pinned in a test. The bytes of a real
   header, and any comparison with one, stay outside the repo.
 - `crates/kxtd1232/tests/no_vendor_header.rs` enforces what a test can. It fails on binary
