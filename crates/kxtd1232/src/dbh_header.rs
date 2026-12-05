@@ -143,7 +143,10 @@ const fn length_in_directory(spec: &TableSpec) -> usize {
 const _: () = {
     let mut next = 0;
     while next < TABLES.len() {
-        assert!(length_in_directory(&TABLES[next]) <= u16::MAX as usize);
+        assert!(
+            length_in_directory(&TABLES[next]) <= u16::MAX as usize,
+            "a table's directory length does not fit the two bytes of its entry"
+        );
         next += 1;
     }
 };
