@@ -1,5 +1,6 @@
 //! `kxprovd`: single serial owner, one-worker queue, backups, journal, gates (A3/v2.3).
 
+pub mod admin_hash;
 pub mod alert;
 pub mod api;
 pub mod apply;

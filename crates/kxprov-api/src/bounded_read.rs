@@ -106,7 +106,7 @@ fn is_a_link(path: &Path) -> bool {
 /// - [`ReadRefused::NotAFile`]: the path is not a regular file.
 /// - [`ReadRefused::TooLong`]: the file is longer than `limit` bytes.
 pub fn read_regular_file(path: &Path, limit: usize) -> Result<Vec<u8>, ReadRefused> {
-    read_file(path, limit, Links::Followed)
+    read_file(path, limit, Links::Followed).map(|(_, bytes)| bytes)
 }
 
 /// As [`read_regular_file`], for a place that holds only files it wrote itself, such as
@@ -121,10 +121,29 @@ pub fn read_regular_file(path: &Path, limit: usize) -> Result<Vec<u8>, ReadRefus
 /// As [`read_regular_file`], except that it never gives [`ReadRefused::TargetGone`]: a
 /// link is not a regular file, and is refused as one.
 pub fn read_regular_file_not_a_link(path: &Path, limit: usize) -> Result<Vec<u8>, ReadRefused> {
+    read_file(path, limit, Links::Refused).map(|(_, bytes)| bytes)
+}
+
+/// As [`read_regular_file_not_a_link`], and with what the file that was read is: the
+/// metadata of the open file itself, taken before a byte of it was read. A caller that
+/// goes by whose the file is and who may read it learns that of the file whose bytes
+/// it holds, and not of whatever is at the path a moment later.
+///
+/// # Errors
+///
+/// As [`read_regular_file_not_a_link`].
+pub fn read_regular_file_not_a_link_with_metadata(
+    path: &Path,
+    limit: usize,
+) -> Result<(std::fs::Metadata, Vec<u8>), ReadRefused> {
     read_file(path, limit, Links::Refused)
 }
 
-fn read_file(path: &Path, limit: usize, links: Links) -> Result<Vec<u8>, ReadRefused> {
+fn read_file(
+    path: &Path,
+    limit: usize,
+    links: Links,
+) -> Result<(std::fs::Metadata, Vec<u8>), ReadRefused> {
     let at_the_path = match links {
         Links::Followed => std::fs::metadata(path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound && is_a_link(path) {
@@ -139,21 +158,22 @@ fn read_file(path: &Path, limit: usize, links: Links) -> Result<Vec<u8>, ReadRef
         return Err(ReadRefused::NotAFile);
     }
     let opened = open_without_waiting(path, links).map_err(ReadRefused::Unreadable)?;
-    if !opened
-        .metadata()
-        .map_err(ReadRefused::Unreadable)?
-        .is_file()
-    {
+    let of_the_open_file = opened.metadata().map_err(ReadRefused::Unreadable)?;
+    if !of_the_open_file.is_file() {
         return Err(ReadRefused::NotAFile);
     }
-    read_within(opened, limit)
+    let bytes = read_within(opened, limit)
         .map_err(ReadRefused::Unreadable)?
-        .ok_or(ReadRefused::TooLong { limit })
+        .ok_or(ReadRefused::TooLong { limit })?;
+    Ok((of_the_open_file, bytes))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{read_regular_file, read_regular_file_not_a_link, read_within, ReadRefused};
+    use super::{
+        read_regular_file, read_regular_file_not_a_link,
+        read_regular_file_not_a_link_with_metadata, read_within, ReadRefused,
+    };
     use std::io::Read;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -359,6 +379,37 @@ mod tests {
                 "{links:?}: and the open file is seen for what it is"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_metadata_that_comes_with_the_bytes_is_that_of_the_file_that_was_read() -> TestResult {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a-file");
+        std::fs::write(&path, b"abc")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
+
+        let (of_the_file, bytes) = read_regular_file_not_a_link_with_metadata(&path, 8)?;
+
+        assert_eq!(bytes, b"abc");
+        assert_eq!(of_the_file.mode() & 0o7777, 0o640);
+        assert_eq!(of_the_file.len(), 3);
+        assert_eq!(of_the_file.ino(), std::fs::metadata(&path)?.ino());
+
+        let link = dir.path().join("a-link");
+        std::os::unix::fs::symlink(&path, &link)?;
+        let through_the_link = read_regular_file_not_a_link_with_metadata(&link, 8);
+        assert!(
+            matches!(through_the_link, Err(ReadRefused::NotAFile)),
+            "{through_the_link:?}"
+        );
+        let too_long = read_regular_file_not_a_link_with_metadata(&path, 2);
+        assert!(
+            matches!(too_long, Err(ReadRefused::TooLong { limit: 2 })),
+            "{too_long:?}"
+        );
         Ok(())
     }
 }

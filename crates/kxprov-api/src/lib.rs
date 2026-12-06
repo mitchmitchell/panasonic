@@ -29,9 +29,9 @@ pub use ids::{
 };
 pub use paths::{
     goliath_dir, mode_counter_path, production_layout, profile_data_dir, profile_dir_name,
-    profile_epoch_counter_path, resolve_profile_data_dir, sim_passed_path, DAEMON_ETC_CONFIG,
-    DAEMON_RUNTIME_DIR, DAEMON_SOCKET, DATA_DIR, EPOCH_DIR_NAME, GATEWAY_RUNTIME_DIR,
-    GATEWAY_WEB_SERVE_SOCKET, MODE_COUNTER, SIM_PASSED_JSON, TOKENS_JSON,
+    profile_epoch_counter_path, resolve_profile_data_dir, sim_passed_path, ADMIN_PASSWORD_HASH,
+    DAEMON_ETC_CONFIG, DAEMON_RUNTIME_DIR, DAEMON_SOCKET, DATA_DIR, EPOCH_DIR_NAME,
+    GATEWAY_RUNTIME_DIR, GATEWAY_WEB_SERVE_SOCKET, MODE_COUNTER, SIM_PASSED_JSON, TOKENS_JSON,
 };
 pub use plan_hash::{diff_hash, CanonicalPlan, CanonicalWrite};
 pub use protocol::*;
