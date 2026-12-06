@@ -86,7 +86,7 @@ fn daemon_auth(caller: &CallerIdentity, gateway_bearer: &str) -> (RequestAuth, O
             RequestAuth {
                 bearer: gateway_bearer.to_string(),
             },
-            Some(format!("web-session:{}", w.session_key)),
+            Some(format!("web-session:{}", w.session_hash().shown())),
         ),
         CallerIdentity::Mcp(t) => (
             RequestAuth {
@@ -460,6 +460,31 @@ mod tests {
     use kxprov_mock::BackendError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn a_web_caller_is_named_to_the_daemon_by_its_session_hash_and_never_by_its_session_id() {
+        const SESSION_ID: &str = "pB3nY0c7mK1xQe9tZr5uWg";
+        let hash = kxprov_api::SessionHash::of_session_id(SESSION_ID);
+        let caller =
+            CallerIdentity::Web(kxprov_mock::WebSessionIdentity::of_session_id(SESSION_ID));
+
+        let (auth, audit) = daemon_auth(&caller, "the-gateway-bearer");
+
+        assert_eq!(auth.bearer, "the-gateway-bearer");
+        assert_eq!(audit, Some(format!("web-session:{}", hash.shown())));
+        assert_eq!(
+            hash.shown().len(),
+            kxprov_api::SESSION_HASH_SHOWN_HEX_DIGITS
+        );
+        for told in [
+            audit.unwrap_or_default(),
+            caller.rate_limit_key(),
+            caller.plan_requester_token().0,
+        ] {
+            assert_eq!(told, format!("web-session:{}", hash.shown()));
+            assert!(!told.contains(SESSION_ID), "{told}");
+        }
+    }
 
     #[test]
     fn transport_and_protocol_job_errors_map_to_pbx_errors() {

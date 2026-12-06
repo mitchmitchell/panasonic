@@ -22,7 +22,10 @@ pub use apply_status::{
     PlanStatus, PLAN_ID_HEX_DIGITS,
 };
 pub use client::{ApiClient, ApiError, SmdrEventStream};
-pub use ids::{Approval, DiffHash, PlanId, Profile, TokenId};
+pub use ids::{
+    Approval, DiffHash, NotASessionHash, PlanId, Profile, SessionHash, TokenId,
+    SESSION_HASH_HEX_DIGITS, SESSION_HASH_SHOWN_HEX_DIGITS,
+};
 pub use paths::{
     goliath_dir, mode_counter_path, production_layout, profile_data_dir, profile_dir_name,
     profile_epoch_counter_path, resolve_profile_data_dir, sim_passed_path, DAEMON_ETC_CONFIG,

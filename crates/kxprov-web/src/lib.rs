@@ -262,8 +262,8 @@ fn read_error_message(err: BackendError) -> String {
 }
 
 fn caller_from_session(session: &Session) -> CallerIdentity {
-    let session_key = session.id().map(|id| id.to_string()).unwrap_or_default();
-    CallerIdentity::Web(WebSessionIdentity { session_key })
+    let session_id = session.id().map(|id| id.to_string()).unwrap_or_default();
+    CallerIdentity::Web(WebSessionIdentity::of_session_id(&session_id))
 }
 
 /// Display / audit client IP (last XFF hop when trusted Serve proxy, else socket peer).

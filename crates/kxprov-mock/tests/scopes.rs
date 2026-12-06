@@ -302,9 +302,7 @@ async fn plan_change_rejects_non_writable_table() {
 async fn web_created_plan_can_receive_mcp_approval() {
     let daemon = MockDaemon::with_profile(Profile::Prod);
     enable_prod_live_writes(&daemon).await;
-    let web = CallerIdentity::Web(WebSessionIdentity {
-        session_key: "sess-abc".into(),
-    });
+    let web = CallerIdentity::Web(WebSessionIdentity::of_session_id("sess-abc"));
     let plan = daemon
         .plan_change(
             &web,

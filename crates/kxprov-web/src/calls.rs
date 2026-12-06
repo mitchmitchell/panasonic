@@ -528,7 +528,7 @@ pub async fn calls_stream(
 ) -> Response {
     let caller = crate::caller_from_session(&session);
     let key = match &caller {
-        kxprov_mock::CallerIdentity::Web(w) => w.session_key.clone(),
+        kxprov_mock::CallerIdentity::Web(w) => w.session_hash().shown().to_owned(),
         kxprov_mock::CallerIdentity::Mcp(t) => t.token_id.0.clone(),
     };
     let Some(permit) = state.call_streams.try_acquire(&key) else {

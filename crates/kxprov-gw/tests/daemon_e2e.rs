@@ -35,9 +35,7 @@ async fn daemon_client_status_uses_bearer_and_audit() {
     let client = DaemonClient::connect(&sock, GATEWAY_SECRET.to_string())
         .await
         .expect("connect");
-    let caller = CallerIdentity::Web(WebSessionIdentity {
-        session_key: "sess-e2e".into(),
-    });
+    let caller = CallerIdentity::Web(WebSessionIdentity::of_session_id("sess-e2e"));
     client.status(&caller).await.expect("status");
 
     let mut api = kxprov_api::ApiClient::connect(&sock).await.unwrap();
@@ -198,9 +196,7 @@ async fn daemon_client_plan_change_old_value_matches_daemon_read() {
     let client = DaemonClient::connect(&sock, GATEWAY_SECRET.to_string())
         .await
         .expect("connect");
-    let caller = CallerIdentity::Web(WebSessionIdentity {
-        session_key: "sess-old-value".into(),
-    });
+    let caller = CallerIdentity::Web(WebSessionIdentity::of_session_id("sess-old-value"));
     let kind = kxtd1232::FieldKind::CidName;
 
     let mut api = kxprov_api::ApiClient::connect(&sock).await.unwrap();
@@ -277,9 +273,7 @@ async fn daemon_client_plan_change_fails_closed_when_row_missing() {
     let client = DaemonClient::connect(&sock, GATEWAY_SECRET.to_string())
         .await
         .expect("connect");
-    let caller = CallerIdentity::Web(WebSessionIdentity {
-        session_key: "sess-missing-row".into(),
-    });
+    let caller = CallerIdentity::Web(WebSessionIdentity::of_session_id("sess-missing-row"));
     let kind = kxtd1232::FieldKind::CidName;
     let err = client
         .plan_change(
@@ -323,9 +317,7 @@ async fn gateway_bearer_reaches_the_call_log_for_web_sessions() {
     let client = DaemonClient::connect(&sock, GATEWAY_SECRET.to_string())
         .await
         .expect("connect");
-    let caller = CallerIdentity::Web(WebSessionIdentity {
-        session_key: "sess-calls".into(),
-    });
+    let caller = CallerIdentity::Web(WebSessionIdentity::of_session_id("sess-calls"));
     let params = kxprov_api::SmdrQueryParams::with_defaults(None, None, 1_800_000_000_000);
     match client.smdr_query(&caller, params).await {
         Ok(_)
