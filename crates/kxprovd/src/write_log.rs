@@ -533,25 +533,7 @@ impl WriteLog {
     /// [`WriteLogError::NotPrivate`]; nothing is appended then. Any failure to open,
     /// write or sync it.
     pub fn append(&self, entry: &WriteLogEntry) -> Result<(), WriteLogError> {
-        let mut line = serde_json::to_string(entry)?;
-        line.push('\n');
-        if refused::is_refused(&self.path) {
-            return Err(std::io::Error::other("a test refused this append").into());
-        }
-        let mut file = open_for_append(&self.path)?;
-        let len = checked_length(&file)?;
-        if len == 0 {
-            sync_directory_of(&self.path)?;
-        } else if !ends_in_newline(&file, len)? {
-            tracing::warn!(
-                offset = len,
-                "write log: the last line was cut short and is kept as a line of its own"
-            );
-            line.insert(0, '\n');
-        }
-        file.write_all(line.as_bytes())?;
-        sync_entry(&file, &self.path)?;
-        Ok(())
+        Ok(append_line(&self.path, serde_json::to_string(entry)?)?)
     }
 
     /// Every entry so far, oldest first. A line cut short by a crash mid-append is
@@ -696,6 +678,66 @@ pub fn compare_with_b0(
     })
 }
 
+/// Why a line was not appended to a log the daemon keeps for itself.
+#[derive(Debug, Error)]
+pub enum AppendRefused {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("the file may be read by others than its owner (mode {0:o})")]
+    NotPrivate(u32),
+    #[error("it is not a regular file")]
+    NotRegular,
+    #[error("the file is owned by uid {0}, not by the daemon")]
+    NotOwned(u32),
+}
+
+impl From<AppendRefused> for WriteLogError {
+    fn from(refused: AppendRefused) -> Self {
+        match refused {
+            AppendRefused::Io(error) => Self::Io(error),
+            AppendRefused::NotPrivate(mode) => Self::NotPrivate(mode),
+            AppendRefused::NotRegular => Self::NotRegular,
+            AppendRefused::NotOwned(uid) => Self::NotOwned(uid),
+        }
+    }
+}
+
+/// Appends `line` and a newline to the log at `path`, and syncs it. This is how the
+/// write log is appended to, and any other log of lines the daemon keeps for itself is
+/// appended to in the same way.
+///
+/// The file is made with no access for anyone but the daemon, and a link at its place
+/// is not followed. The directory is synced before the first line. A last line that was
+/// cut short (the daemon stopped in the middle of an append) is left as a line of its
+/// own, so that the line appended now is whole and the log stays readable.
+///
+/// # Errors
+///
+/// [`AppendRefused::NotRegular`], [`AppendRefused::NotOwned`] or
+/// [`AppendRefused::NotPrivate`] for a file that is not the daemon's own private one;
+/// nothing is appended then. Any failure to open, write or sync it.
+pub(crate) fn append_line(path: &Path, mut line: String) -> Result<(), AppendRefused> {
+    line.push('\n');
+    if refused::is_refused(path) {
+        return Err(std::io::Error::other("a test refused this append").into());
+    }
+    let mut file = open_for_append(path)?;
+    let len = checked_length(&file)?;
+    if len == 0 {
+        sync_directory_of(path)?;
+    } else if !ends_in_newline(&file, len)? {
+        tracing::warn!(
+            offset = len,
+            log = ?path.file_name(),
+            "the last line of a log was cut short and is kept as a line of its own"
+        );
+        line.insert(0, '\n');
+    }
+    file.write_all(line.as_bytes())?;
+    sync_entry(&file, path)?;
+    Ok(())
+}
+
 fn open_for_append(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).create(true).append(true);
@@ -711,24 +753,24 @@ fn open_for_append(path: &Path) -> std::io::Result<File> {
 /// The length of the opened log, once it is known to be a regular file of the daemon's
 /// that nobody else may read.
 #[cfg(unix)]
-fn checked_length(file: &File) -> Result<u64, WriteLogError> {
+fn checked_length(file: &File) -> Result<u64, AppendRefused> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(WriteLogError::NotRegular);
+        return Err(AppendRefused::NotRegular);
     }
     if meta.uid() != nix::unistd::geteuid().as_raw() {
-        return Err(WriteLogError::NotOwned(meta.uid()));
+        return Err(AppendRefused::NotOwned(meta.uid()));
     }
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
-        return Err(WriteLogError::NotPrivate(mode));
+        return Err(AppendRefused::NotPrivate(mode));
     }
     Ok(meta.len())
 }
 
 #[cfg(not(unix))]
-fn checked_length(file: &File) -> Result<u64, WriteLogError> {
+fn checked_length(file: &File) -> Result<u64, AppendRefused> {
     Ok(file.metadata()?.len())
 }
 

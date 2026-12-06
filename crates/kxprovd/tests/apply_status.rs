@@ -492,6 +492,26 @@ async fn a_record_of_applies_that_does_not_read_is_an_error_and_not_a_plan_with_
 }
 
 #[tokio::test]
+async fn an_approval_book_that_does_not_read_is_an_error_and_not_a_plan_with_no_approval(
+) -> TestResult {
+    let mut on_prod = daemon_on(Profile::Prod).await?;
+    let sock = on_prod.sock.clone();
+    let plan = planned(&mut on_prod.api).await?;
+    approve(&sock, &plan).await?;
+    let book = on_prod.data_dir(Profile::Prod).join("approvals.json");
+    assert!(book.is_file(), "the approval left {}", book.display());
+    std::fs::write(&book, b"not json")?;
+
+    let answer = asked_as(&mut on_prod.api, plan.plan_id.as_str(), writer()).await;
+    assert_eq!(
+        refused_with(&answer),
+        Some(("approvals", "the approval book could not be read")),
+        "{answer:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_gateway_peer_needs_a_bearer_and_any_token_with_read_is_enough() -> TestResult {
     let root = tempfile::tempdir()?;
     let uid = nix::unistd::getuid().as_raw();

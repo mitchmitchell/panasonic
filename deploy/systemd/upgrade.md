@@ -250,10 +250,16 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
   - *The daemon keeps one more file.* `apply-audit.jsonl`, in the profile's data
     directory beside `write-log.jsonl`, gets one line for the end of every apply job,
     with the job, the plan, how it ended and the code it reported. It is created by
-    the first apply after the upgrade, with mode 0600, and the daemon does not prune
-    it. An apply job that ended before the upgrade has no line: the status tells it
-    from the write log if it got as far as logging its intent, and tells no job for it
-    otherwise.
+    the first apply after the upgrade, with mode 0600, and it is appended to as the
+    write log is. The daemon does not prune it, and reads at most 4 MiB of it, which
+    is the ends of about sixteen thousand apply jobs. Past that the file is still
+    appended to, and `apply_status` answers with the error code `apply_audit` until
+    the file is moved aside. An apply job that ended before the upgrade has no line:
+    the status tells it from the write log if it got as far as logging its intent,
+    and tells no job for it otherwise.
+  - *A record that cannot be read is an error, not an empty answer.* `apply_status`
+    answers with the code `plan`, `approvals`, `write_log` or `apply_audit`, and the
+    daemon logs the cause. The reply never carries it.
   - *The daemon is upgraded before the gateway.* An earlier daemon does not know the
     request and refuses it.
 - **Each profile needs a backups directory of its own.** `backups` in a profile's data

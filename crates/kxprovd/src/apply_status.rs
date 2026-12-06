@@ -40,9 +40,10 @@ fn refusal(code: &str, message: &str) -> ApiErrorBody {
 /// # Errors
 ///
 /// `invalid_plan_id` for a name that is not a whole plan id, before anything is looked
-/// up by it. `plan` where there is no such plan or it cannot be read. `write_log` or
-/// `apply_audit` where that record cannot be read: a status that left out how the
-/// latest apply went would pass for one of a plan that was never applied.
+/// up by it. `plan` where there is no such plan or it cannot be read. `approvals`,
+/// `write_log` or `apply_audit` where that record cannot be read: a status that left
+/// out an approval, or how the latest apply went, would pass for one of a plan that was
+/// never approved or never applied. The cause of a failed read is logged and not sent.
 pub(crate) async fn apply_status(
     state: &ApiState,
     params: &ApplyStatusParams,
@@ -56,17 +57,24 @@ pub(crate) async fn apply_status(
     }
     let plan = state.plans.get(&params.plan_id).map_err(|e| match e {
         PlanError::NotFound => refusal("plan", "plan not found"),
-        _ => refusal("plan", "the plan could not be read"),
+        unread => {
+            tracing::warn!(error = %unread, "apply_status: the plan could not be read");
+            refusal("plan", "the plan could not be read")
+        }
     })?;
     let profile = *state.profile.read().await;
-    let now = now_ms();
+    let approval = state
+        .approvals
+        .state_of(&plan.id, &plan.diff_hash, profile, now_ms())
+        .map_err(|e| {
+            tracing::warn!(error = %e, "apply_status: the approval book could not be read");
+            refusal("approvals", "the approval book could not be read")
+        })?;
     Ok(ApplyStatusResult {
         gates: gates_now(state, profile, locked).await,
         approval: ApprovalStatus {
             required: approval_required(profile),
-            state: state
-                .approvals
-                .state_of(&plan.id, &plan.diff_hash, profile, now),
+            state: approval,
         },
         b0_expected: b0_expected(state, profile),
         job: latest_job(state, &plan.id).await?,
@@ -82,7 +90,9 @@ pub(crate) async fn apply_status(
 
 /// Whether an apply under `profile` needs an approval of its own, by the rule an apply
 /// goes by. That rule is given the mode and takes nothing from it, and reading the mode
-/// can write to the audit log, so the mode is not read here.
+/// can write to the audit log, so the mode is not read here: the apply job's own gate
+/// does the same. A test holds that the rule answers alike for every mode, so that a
+/// rule that comes to go by the mode fails here first.
 fn approval_required(profile: Profile) -> bool {
     write_approval_required(profile, OperationalMode::Production)
 }
@@ -138,21 +148,39 @@ fn b0_expected(state: &ApiState, profile: Profile) -> Option<B0Expected> {
                 label: accepted.label().map(str::to_owned),
             })
         }),
-        Err(refused) => Some(B0Expected::Refused {
-            refused: why_no_backup(&refused),
-        }),
+        Err(refused) => {
+            let why = why_no_backup(&refused);
+            if why == B0Refusal::NotListed {
+                tracing::warn!(error = %refused, "apply_status: the backups could not be listed");
+            }
+            Some(B0Expected::Refused { refused: why })
+        }
     }
 }
 
 /// The gate's refusal as the reply names it. A failure to list the backups is told as
-/// that and no more: its cause names a path.
+/// that and no more, because its cause names a path: the caller of this logs the cause.
+/// Every error a backup can fail with is named here, so that one added later is given
+/// its place on purpose.
 fn why_no_backup(refused: &BackupError) -> B0Refusal {
     match refused {
         BackupError::NoBackupForWrite => B0Refusal::NoBackup,
         BackupError::NoSerialBackup => B0Refusal::NoSerialBackup,
         BackupError::NoSimulatorBackup => B0Refusal::NoSimulatorBackup,
         BackupError::NoProdProfileBackup => B0Refusal::NoProdProfileBackup,
-        _ => B0Refusal::NotListed,
+        BackupError::Protocol(_)
+        | BackupError::Io(_)
+        | BackupError::Verify
+        | BackupError::Json(_)
+        | BackupError::Table(_)
+        | BackupError::WireImage(_)
+        | BackupError::DbhImage(_)
+        | BackupError::NoTablesListed
+        | BackupError::NotAVerifiedBackup { .. }
+        | BackupError::RetriesExhausted { .. }
+        | BackupError::IdInUse { .. }
+        | BackupError::SavedBackupUnread { .. }
+        | BackupError::SavedBackupUndecodable { .. } => B0Refusal::NotListed,
     }
 }
 
@@ -175,7 +203,7 @@ async fn latest_job(
         return Ok(Some(not_ended(live, &logged)));
     }
     let audited = ApplyAudit::new(&state.config.data_dir)
-        .latest_of(plan_id.as_str())
+        .latest_of(plan_id)
         .map_err(|e| {
             tracing::warn!(error = %e, "apply_status: the apply audit could not be read");
             refusal("apply_audit", "the apply audit could not be read")
@@ -210,6 +238,10 @@ fn not_ended(live: LiveApply, logged: &[LoggedApply]) -> ApplyJobStatus {
 /// daemon stopped under it) leaves none: its intent is in the write log, and its end is
 /// put there when the daemon next starts. Such an apply is the latest when its intent is
 /// later than the last end in the audit and that end is not its own.
+///
+/// Later is by the daemon's clock, which is all the two records have in common. If the
+/// clock was set back between an audited end and the intent of an apply that was then
+/// cut off, that apply is not told as the latest: the audited end is.
 fn ended_last(audited: Option<ApplyJobEnded>, logged: &[LoggedApply]) -> Option<ApplyJobStatus> {
     let last_logged = logged.last();
     let Some(ended) = audited else {
@@ -253,7 +285,7 @@ fn b0_of(apply: &LoggedApply) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use kxprov_api::{ApplyEnd, BackupLine};
+    use kxprov_api::{ApplyEnd, BackupLine, DiffHash};
 
     use super::*;
     use crate::write_log::{ApplyOwner, RestorePoint};
@@ -287,8 +319,8 @@ mod tests {
         ApplyJobEnded {
             at_ms,
             job_id: job_id.to_owned(),
-            plan_id: PLAN.to_owned(),
-            diff_hash: "d".repeat(64),
+            plan_id: PlanId(PLAN.to_owned()),
+            diff_hash: DiffHash("d".repeat(64)),
             profile: Profile::Prod,
             line: BackupLine::Simulator,
             end,
@@ -325,10 +357,20 @@ mod tests {
     }
 
     #[test]
-    fn only_the_prod_profile_asks_for_an_approval() {
+    fn only_the_prod_profile_asks_for_an_approval_whatever_the_mode() {
         assert!(approval_required(Profile::Prod));
         assert!(!approval_required(Profile::Test));
         assert!(!approval_required(Profile::Sim));
+        for profile in [Profile::Sim, Profile::Test, Profile::Prod] {
+            for mode in [OperationalMode::Production, OperationalMode::Testing] {
+                assert_eq!(
+                    write_approval_required(profile, mode),
+                    approval_required(profile),
+                    "{profile:?} in {mode:?}: the status asks the rule without the mode, so \
+                     the rule must not go by it"
+                );
+            }
+        }
     }
 
     #[test]
@@ -349,8 +391,16 @@ mod tests {
             why_no_backup(&BackupError::NoProdProfileBackup),
             B0Refusal::NoProdProfileBackup
         );
-        let unlisted = BackupError::Io(std::io::Error::other("/a/path/of/the/host"));
-        assert_eq!(why_no_backup(&unlisted), B0Refusal::NotListed);
+        for unlisted in [
+            BackupError::Io(std::io::Error::other("/a/path/of/the/host")),
+            BackupError::Verify,
+            BackupError::NoTablesListed,
+            BackupError::NotAVerifiedBackup {
+                id: "0011223344556677".into(),
+            },
+        ] {
+            assert_eq!(why_no_backup(&unlisted), B0Refusal::NotListed, "{unlisted}");
+        }
     }
 
     #[test]

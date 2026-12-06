@@ -497,13 +497,17 @@ impl NothingSent {
 
 async fn run_apply_job(ctx: &WorkerCtx, job_id: &str, request: ApplyRequest) -> JobOutcome {
     let profile = *ctx.profile.read().await;
-    let mut logged_as = None;
-    let ended = apply_job(ctx, job_id, profile, &request, &mut logged_as);
+    let begun = begin_apply(ctx, job_id, profile, &request);
+    let logged_as = begun
+        .as_ref()
+        .ok()
+        .map(|begun| begun.log.apply_id().to_owned());
+    let ended = begun.and_then(|begun| finish_apply(ctx, job_id, profile, &request, begun));
     let mut audited = ApplyJobEnded {
         at_ms: now_ms(),
         job_id: job_id.to_owned(),
-        plan_id: request.plan_id.as_str().to_owned(),
-        diff_hash: request.diff_hash.0.clone(),
+        plan_id: request.plan_id.clone(),
+        diff_hash: request.diff_hash.clone(),
         profile,
         line: ctx.config.transport.into(),
         end: ApplyEnd::NothingSent,
@@ -539,8 +543,8 @@ async fn audit_apply_not_run(ctx: &WorkerCtx, job_id: &str, kind: &JobKind, code
         &ApplyJobEnded {
             at_ms: now_ms(),
             job_id: job_id.to_owned(),
-            plan_id: request.plan_id.as_str().to_owned(),
-            diff_hash: request.diff_hash.0.clone(),
+            plan_id: request.plan_id.clone(),
+            diff_hash: request.diff_hash.clone(),
             profile: *ctx.profile.read().await,
             line: ctx.config.transport.into(),
             end: ApplyEnd::NothingSent,
@@ -661,22 +665,29 @@ fn give_approval_back(
     .into()
 }
 
-/// Runs an apply. An apply that did not end with nothing sent says which end it came
-/// to, beside what the job reports. `logged_as` is given the id the write log gave the
-/// apply, once its intent is in the log, however the apply then ends.
+/// An apply whose intent is in the write log.
+struct BegunApply<'a> {
+    log: JobWriteLog<'a>,
+    /// The backup gate's answer for this write.
+    backup: BackupForWrite,
+    /// The backup the intent records as B0.
+    b0: Option<RestorePoint>,
+}
+
+/// Begins an apply: the gates, the backup, and then its intent in the write log. Until
+/// that intent is logged the write log holds nothing of the job, and a job refused here
+/// has no apply id.
 ///
 /// # Errors
 ///
-/// [`NothingSent`] when the job ended before its first write frame: at a gate, at the
-/// journal, or at any step of the apply before that frame. Every other end (the apply
-/// that succeeded, and the one that failed once a write frame was sent) is `Ok`.
-fn apply_job(
-    ctx: &WorkerCtx,
+/// [`NothingSent`] when a gate refused, no backup stands behind the write, an earlier
+/// apply was found open and locked the daemon, or the intent could not be logged.
+fn begin_apply<'a>(
+    ctx: &'a WorkerCtx,
     job_id: &str,
     profile: Profile,
     request: &ApplyRequest,
-    logged_as: &mut Option<String>,
-) -> Result<(ApplyEnd, JobOutcome), NothingSent> {
+) -> Result<BegunApply<'a>, NothingSent> {
     if let Some(refused) = apply_job_prod_gate(ctx, profile) {
         return Err(NothingSent(refused));
     }
@@ -702,7 +713,25 @@ fn apply_job(
         b0: b0.clone(),
     })
     .map_err(|e| NothingSent::because("write_log", format!("apply intent not logged: {e}")))?;
-    *logged_as = Some(log.apply_id().to_owned());
+    Ok(BegunApply { log, backup, b0 })
+}
+
+/// Runs an apply that has begun, from its intent on. An apply that did not end with
+/// nothing sent says which end it came to, beside what the job reports.
+///
+/// # Errors
+///
+/// [`NothingSent`] when the job ended before its first write frame: at the journal, or
+/// at any step of the apply before that frame. Every other end (the apply that
+/// succeeded, and the one that failed once a write frame was sent) is `Ok`.
+fn finish_apply(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    profile: Profile,
+    request: &ApplyRequest,
+    begun: BegunApply<'_>,
+) -> Result<(ApplyEnd, JobOutcome), NothingSent> {
+    let BegunApply { log, backup, b0 } = begun;
     ctx.journal
         .append(&JournalEntry::ApplyStart {
             job_id: job_id.to_string(),
@@ -2477,8 +2506,8 @@ mod apply_outcome_tests {
         Ok(vec![ApplyJobEnded {
             at_ms,
             job_id: APPLY_JOB.to_owned(),
-            plan_id: plan.0.as_str().to_owned(),
-            diff_hash: plan.1 .0.clone(),
+            plan_id: plan.0.clone(),
+            diff_hash: plan.1.clone(),
             profile,
             line: BackupLine::Simulator,
             end,

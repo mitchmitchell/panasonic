@@ -228,24 +228,27 @@ impl ApprovalBook {
     ///
     /// An approval an apply has taken comes first, because that is what an apply job
     /// asks about before it runs. An approval that can still be used comes next, with
-    /// the time the latest such one runs out. A book that cannot be read holds no
-    /// approval for the plan, as it holds none for an apply.
+    /// the time the latest such one runs out.
+    ///
+    /// # Errors
+    ///
+    /// The book is there and could not be read. An apply takes such a book for one
+    /// that holds no approval, which refuses it. A caller that is only told is told
+    /// that the book could not be read, and not that there is no approval.
     pub fn state_of(
         &self,
         plan_id: &PlanId,
         diff_hash: &DiffHash,
         profile: Profile,
         now_ms: u64,
-    ) -> kxprov_api::ApprovalState {
+    ) -> Result<kxprov_api::ApprovalState, ApprovalError> {
         use kxprov_api::ApprovalState;
 
         let _guard = self
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Ok(store) = self.load() else {
-            return ApprovalState::None;
-        };
+        let store = self.load()?;
         let of_the_plan = || {
             store
                 .items
@@ -253,15 +256,15 @@ impl ApprovalBook {
                 .filter(|a| a.matches(plan_id, diff_hash, profile))
         };
         if of_the_plan().any(|a| a.consumed) {
-            return ApprovalState::Consumed;
+            return Ok(ApprovalState::Consumed);
         }
-        of_the_plan()
+        Ok(of_the_plan()
             .filter(|a| a.active(now_ms, profile))
             .map(|a| a.expires_at_ms)
             .max()
             .map_or(ApprovalState::None, |expires_at_ms| ApprovalState::Active {
                 expires_at_ms,
-            })
+            }))
     }
 
     pub fn has_active(
@@ -317,7 +320,7 @@ mod tests {
         let writer = TokenId("writer".into());
         let (plan, diff) = (PlanId("p".into()), DiffHash("d".into()));
         let stands = |now_ms| book.state_of(&plan, &diff, Profile::Prod, now_ms);
-        assert_eq!(stands(0), ApprovalState::None, "no book is no approval");
+        assert_eq!(stands(0)?, ApprovalState::None, "no book is no approval");
 
         let given = book.submit(
             plan.clone(),
@@ -332,10 +335,10 @@ mod tests {
         };
         let on_disk = || std::fs::read(dir.path().join("approvals.json"));
         let as_given = on_disk()?;
-        assert_eq!(stands(1_000), active);
-        assert_eq!(stands(given.expires_at_ms - 1), active);
+        assert_eq!(stands(1_000)?, active);
+        assert_eq!(stands(given.expires_at_ms - 1)?, active);
         assert_eq!(
-            stands(given.expires_at_ms),
+            stands(given.expires_at_ms)?,
             ApprovalState::None,
             "it has run out at the time it names"
         );
@@ -345,7 +348,7 @@ mod tests {
             (plan.clone(), diff.clone(), Profile::Test),
         ] {
             assert_eq!(
-                book.state_of(&other_plan, &other_diff, other_profile, 1_000),
+                book.state_of(&other_plan, &other_diff, other_profile, 1_000)?,
                 ApprovalState::None,
                 "{other_plan:?} {other_diff:?} {other_profile:?}"
             );
@@ -354,20 +357,24 @@ mod tests {
         assert!(book.has_active(&plan, &diff, Profile::Prod, 1_000));
 
         let lease = book.consume(&plan, &diff, Profile::Prod, 1_000)?;
-        assert_eq!(stands(1_000), ApprovalState::Consumed);
+        assert_eq!(stands(1_000)?, ApprovalState::Consumed);
         assert_eq!(
-            stands(given.expires_at_ms + 1),
+            stands(given.expires_at_ms + 1)?,
             ApprovalState::Consumed,
             "an apply took it, and that does not run out"
         );
         book.release_consumed(lease)?;
-        assert_eq!(stands(1_000), active, "given back, it can be used again");
+        assert_eq!(stands(1_000)?, active, "given back, it can be used again");
 
         std::fs::write(dir.path().join("approvals.json"), b"not json")?;
-        assert_eq!(
-            stands(1_000),
-            ApprovalState::None,
-            "a book that cannot be read holds no approval"
+        let unread = stands(1_000);
+        assert!(
+            matches!(unread, Err(ApprovalError::Json(_))),
+            "a book that cannot be read is not a book with no approval: {unread:?}"
+        );
+        assert!(
+            !book.has_active(&plan, &diff, Profile::Prod, 1_000),
+            "and an apply is still refused by it"
         );
         Ok(())
     }
@@ -399,13 +406,13 @@ mod tests {
         };
         for now_ms in [5_000, earlier.expires_at_ms] {
             assert_eq!(
-                book.state_of(&plan, &diff, Profile::Prod, now_ms),
+                book.state_of(&plan, &diff, Profile::Prod, now_ms)?,
                 until_the_later_runs_out,
                 "{now_ms}"
             );
         }
         assert_eq!(
-            book.state_of(&plan, &diff, Profile::Prod, later.expires_at_ms),
+            book.state_of(&plan, &diff, Profile::Prod, later.expires_at_ms)?,
             ApprovalState::None
         );
         Ok(())
