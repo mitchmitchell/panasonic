@@ -2920,7 +2920,6 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
             let plan = (PlanId::from_bytes([0xaa; 16]), DiffHash("d".repeat(64)));
-            let turned_away = |outcome: &JobOutcome| matches!(outcome, JobOutcome::Err { code: told, .. } if told == code);
 
             let waiting = with_an_apply_waiting(&tmp, &plan).await?;
             let queue = Arc::clone(&waiting.queue);
@@ -2958,10 +2957,10 @@ mod apply_outcome_tests {
 
             let (worker, told_the_apply) = waiting.worked(&ctx);
             let outcome = told_the_apply.await?;
-            assert!(turned_away(&outcome), "{code}: {outcome:?}");
+            assert!(failed_as(&outcome, code, ""), "{code}: {outcome:?}");
             for told in reads {
                 let outcome = told.await?;
-                assert!(turned_away(&outcome), "{code}: {outcome:?}");
+                assert!(failed_as(&outcome, code, ""), "{code}: {outcome:?}");
             }
 
             assert_eq!(
