@@ -745,6 +745,27 @@ async fn a_reply_holds_no_secret_no_token_no_path_and_no_byte_of_the_change() ->
     )?);
     assert_eq!(name_on_the_unit(api).await?, CHANGED);
 
+    let records = resolve_profile_data_dir(on_prod.root.path(), Profile::Prod);
+    for (record, names) in [
+        (
+            "write-log.jsonl",
+            [
+                r#""by":"token:writer""#,
+                r#""approved_by":"token:approver""#,
+            ]
+            .as_slice(),
+        ),
+        ("apply-audit.jsonl", [r#""by":"token:writer""#].as_slice()),
+    ] {
+        let held = std::fs::read_to_string(records.join(record))?;
+        for name in names {
+            assert!(
+                held.contains(name),
+                "{record} is where a token is named, and it does not say {name}"
+            );
+        }
+    }
+
     for reply in &replies {
         for (what, never) in [
             ("the writer's bearer", common::WRITER_SECRET),
