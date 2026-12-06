@@ -35,8 +35,13 @@ pub enum ApplyAuditError {
     Append(#[from] AppendRefused),
     #[error("the apply audit was not read: {0}")]
     Read(#[source] ReadRefused),
-    #[error("the apply audit is not text")]
-    NotText,
+    #[error("line {line} of the apply audit is not text: {cause}")]
+    NotText {
+        /// The line, counted from one.
+        line: usize,
+        #[source]
+        cause: std::str::Utf8Error,
+    },
 }
 
 /// How one apply job ended.
@@ -88,7 +93,10 @@ impl ApplyAudit {
     }
 
     /// Every entry, oldest first. A line that was cut short is skipped with a warning,
-    /// wherever it is, as the write log skips one. No more than
+    /// wherever it is, as the write log skips one. Such a line can be in the middle:
+    /// the daemon stopped during an append, and the next append left the fragment on a
+    /// line of its own. Each line is read by itself, so a line that is not an entry
+    /// spoils no other. No more than
     /// [`APPLY_AUDIT_READ_LIMIT`] bytes are read, and only of a regular file that is
     /// not a link.
     ///
@@ -106,9 +114,24 @@ impl ApplyAudit {
             }
             Err(refused) => return Err(ApplyAuditError::Read(refused)),
         };
-        let data = String::from_utf8(bytes).map_err(|_| ApplyAuditError::NotText)?;
         let mut entries = Vec::new();
-        for (at, line) in data.lines().enumerate() {
+        for (at, bytes) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            let line = match std::str::from_utf8(bytes) {
+                Ok(line) => line,
+                Err(cut_short) if cut_short.error_len().is_none() => {
+                    tracing::warn!(
+                        line = at + 1,
+                        "apply audit: skipping a line cut short in the middle of a character"
+                    );
+                    continue;
+                }
+                Err(cause) => {
+                    return Err(ApplyAuditError::NotText {
+                        line: at + 1,
+                        cause,
+                    })
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -279,8 +302,49 @@ mod tests {
         assert!(matches!(audit.load(), Err(ApplyAuditError::Json(_))));
         assert!(audit.latest_of(&plan("a")).is_err());
 
-        file.write_all(&[0xff, b'\n'])?;
-        assert!(matches!(audit.load(), Err(ApplyAuditError::NotText)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_that_is_not_text_is_an_error_that_says_which_line() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        audit.append(&ended("j1", "a", ApplyEnd::Applied))?;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(audit.path())?
+            .write_all(&[b'{', 0xff, b'}', b'\n'])?;
+        audit.append(&ended("j2", "a", ApplyEnd::Applied))?;
+
+        let unread = audit.load();
+        assert!(
+            matches!(
+                &unread,
+                Err(ApplyAuditError::NotText { line: 2, cause }) if cause.valid_up_to() == 1
+            ),
+            "{unread:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_cut_short_in_the_middle_of_a_character_is_skipped_like_any_cut_short_line(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        let before = ended("j1", "a", ApplyEnd::Applied);
+        audit.append(&before)?;
+        let half_a_character = "{\"at_ms\":2,\"job_id\":\"j\u{e9}".as_bytes();
+        let (cut, _the_rest_of_it) = half_a_character.split_at(half_a_character.len() - 1);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(audit.path())?
+            .write_all(cut)?;
+        assert_eq!(audit.load()?, vec![before.clone()]);
+
+        let after = ended("j3", "a", ApplyEnd::NothingSent);
+        audit.append(&after)?;
+        assert_eq!(audit.load()?, vec![before, after]);
         Ok(())
     }
 

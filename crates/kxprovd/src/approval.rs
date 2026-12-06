@@ -419,6 +419,38 @@ mod tests {
     }
 
     #[test]
+    fn an_approval_an_apply_took_is_told_before_one_that_can_still_be_used(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use kxprov_api::ApprovalState;
+
+        let dir = tempfile::tempdir()?;
+        let book = ApprovalBook::new(dir.path());
+        let (plan, diff) = (PlanId("p".into()), DiffHash("d".into()));
+        for given_at in [1_000, 2_000] {
+            book.submit(
+                plan.clone(),
+                diff.clone(),
+                Profile::Prod,
+                &TokenId("writer".into()),
+                TokenId("approver".into()),
+                given_at,
+            )?;
+        }
+        book.consume(&plan, &diff, Profile::Prod, 2_000)?;
+
+        assert!(
+            book.has_active(&plan, &diff, Profile::Prod, 2_000),
+            "one of the two can still be used"
+        );
+        assert_eq!(
+            book.state_of(&plan, &diff, Profile::Prod, 2_000)?,
+            ApprovalState::Consumed,
+            "and the one an apply took is what is told"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_lease_releases_only_the_row_it_was_taken_for_and_only_while_it_is_spent(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;

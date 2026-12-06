@@ -680,6 +680,7 @@ pub fn compare_with_b0(
 
 /// Why a line was not appended to a log the daemon keeps for itself.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum AppendRefused {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),

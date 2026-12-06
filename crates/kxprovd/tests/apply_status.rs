@@ -491,6 +491,74 @@ async fn a_record_of_applies_that_does_not_read_is_an_error_and_not_a_plan_with_
     Ok(())
 }
 
+/// Sets every `expires_at_ms` in `book` to `at`.
+fn run_out_at(book: &mut serde_json::Value, at: u64) {
+    match book {
+        serde_json::Value::Object(fields) => {
+            for (name, value) in fields {
+                if name == "expires_at_ms" {
+                    *value = at.into();
+                } else {
+                    run_out_at(value, at);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                run_out_at(item, at);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn an_approval_that_has_run_out_is_told_as_none_and_lets_no_apply_through() -> TestResult {
+    let mut on_prod = daemon_on(Profile::Prod).await?;
+    let sock = on_prod.sock.clone();
+    taken_with_a_note(&mut on_prod.api).await?;
+    let plan = planned(&mut on_prod.api).await?;
+    approve(&sock, &plan).await?;
+    let given = status_of(&mut on_prod.api, &plan).await?.approval;
+    assert!(
+        matches!(given.state, ApprovalState::Active { .. }),
+        "{given:?}"
+    );
+
+    let file = on_prod.data_dir(Profile::Prod).join("approvals.json");
+    let mut book: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    let a_moment_ago = now_ms()?.saturating_sub(1);
+    run_out_at(&mut book, a_moment_ago);
+    std::fs::write(&file, serde_json::to_vec_pretty(&book)?)?;
+
+    assert_eq!(
+        status_of(&mut on_prod.api, &plan).await?.approval,
+        ApprovalStatus {
+            required: true,
+            state: ApprovalState::None,
+        },
+        "it ran out a moment ago, by the daemon's clock and not by a time of zero"
+    );
+    let apply = on_prod
+        .api
+        .call_auth(
+            RequestBody::ApplyPlan {
+                params: ApplyPlanParams {
+                    plan_id: plan.plan_id.clone(),
+                    diff_hash: plan.diff_hash.clone(),
+                },
+            },
+            writer(),
+        )
+        .await;
+    assert!(
+        matches!(apply, Ok(ResponseResult::ApplyApprovalRequired(_))),
+        "an apply is sent back for an approval by the same book: {apply:?}"
+    );
+    assert_eq!(status_of(&mut on_prod.api, &plan).await?.job, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_approval_book_that_does_not_read_is_an_error_and_not_a_plan_with_no_approval(
 ) -> TestResult {

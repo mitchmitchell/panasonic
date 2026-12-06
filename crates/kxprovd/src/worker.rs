@@ -51,52 +51,9 @@ pub async fn run_worker(
     tokens: TokenStore,
 ) {
     while let Some(job) = rx.recv().await {
-        if let Some(ref principal) = job.principal {
-            if let Some(tid) = principal.token_id() {
-                let stale = job.token_epoch < queue_jobs.token_epoch(tid);
-                match tokens.is_revoked(tid) {
-                    Ok(revoked) if stale || revoked => {
-                        audit_apply_not_run(&ctx, &job.id, &job.kind, "token_revoked").await;
-                        queue_jobs.set_state(&job.id, JobState::Failed).await;
-                        queue_jobs.release_token(job.principal.as_ref()).await;
-                        crate::discard::send_job_outcome_best_effort(
-                            job.reply,
-                            JobOutcome::Err {
-                                code: "token_revoked".into(),
-                                message: "bearer token was revoked".into(),
-                            },
-                        );
-                        continue;
-                    }
-                    Err(crate::tokens::TokenError::StoreUnavailable) => {
-                        audit_apply_not_run(&ctx, &job.id, &job.kind, "token").await;
-                        queue_jobs.set_state(&job.id, JobState::Failed).await;
-                        queue_jobs.release_token(job.principal.as_ref()).await;
-                        crate::discard::send_job_outcome_best_effort(
-                            job.reply,
-                            JobOutcome::Err {
-                                code: "token".into(),
-                                message: "token store unavailable".into(),
-                            },
-                        );
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        audit_apply_not_run(&ctx, &job.id, &job.kind, "token").await;
-                        queue_jobs.set_state(&job.id, JobState::Failed).await;
-                        queue_jobs.release_token(job.principal.as_ref()).await;
-                        crate::discard::send_job_outcome_best_effort(
-                            job.reply,
-                            JobOutcome::Err {
-                                code: "token".into(),
-                                message: "token store unavailable".into(),
-                            },
-                        );
-                        continue;
-                    }
-                }
-            }
+        if let Some(refused) = refused_for_its_token(&job, &queue_jobs, &tokens) {
+            turn_away(&ctx, &queue_jobs, job, refused).await;
+            continue;
         }
         queue_jobs.set_state(&job.id, JobState::Running).await;
         let outcome = execute_job(&ctx, &job.id, job.kind).await;
@@ -114,6 +71,61 @@ pub async fn run_worker(
         queue_jobs.release_token(job.principal.as_ref()).await;
         crate::discard::send_job_outcome_best_effort(job.reply, outcome);
     }
+}
+
+/// Why the worker will not run a job: the code and the message its caller is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnedAway {
+    code: &'static str,
+    message: &'static str,
+}
+
+/// Whether the worker must turn `job` away for its token, and with what. `None` for a
+/// job that runs under no token and for one whose token stands.
+///
+/// A token that was revoked, or reissued since the job was queued, turns the job away
+/// as `token_revoked`. A token store that cannot say is not taken for a yes: the job is
+/// turned away as `token`.
+fn refused_for_its_token(
+    job: &JobRequest,
+    queue_jobs: &crate::queue::JobQueue,
+    tokens: &TokenStore,
+) -> Option<TurnedAway> {
+    let token_id = job.principal.as_ref()?.token_id()?;
+    let stale = job.token_epoch < queue_jobs.token_epoch(token_id);
+    match tokens.is_revoked(token_id) {
+        Ok(revoked) if stale || revoked => Some(TurnedAway {
+            code: "token_revoked",
+            message: "bearer token was revoked",
+        }),
+        Ok(_) => None,
+        Err(_) => Some(TurnedAway {
+            code: "token",
+            message: "token store unavailable",
+        }),
+    }
+}
+
+/// Turns away a job the worker will not run. The end of an apply is audited, the job
+/// leaves the queue as failed, its token's place in the queue is given back, and its
+/// caller is told. Every way of turning a job away comes through here, so that none of
+/// them can leave one of the four out.
+async fn turn_away(
+    ctx: &WorkerCtx,
+    queue_jobs: &crate::queue::JobQueue,
+    job: JobRequest,
+    refused: TurnedAway,
+) {
+    audit_apply_not_run(ctx, &job.id, &job.kind, refused.code).await;
+    queue_jobs.set_state(&job.id, JobState::Failed).await;
+    queue_jobs.release_token(job.principal.as_ref()).await;
+    crate::discard::send_job_outcome_best_effort(
+        job.reply,
+        JobOutcome::Err {
+            code: refused.code.into(),
+            message: refused.message.into(),
+        },
+    );
 }
 
 async fn execute_job(ctx: &WorkerCtx, job_id: &str, kind: JobKind) -> JobOutcome {
@@ -2582,6 +2594,69 @@ mod apply_outcome_tests {
     }
 
     #[tokio::test]
+    async fn an_apply_that_may_have_sent_and_could_not_persist_locked_is_audited_as_may_have_sent(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let mut ctx = worker_on(&tmp, profile, true).await?;
+            let lock_dir = tmp.path().join("lock-on-a-disk-that-cannot-sync");
+            std::fs::create_dir_all(&lock_dir)?;
+            ctx.locked = crate::locked::LockedStore::new(&lock_dir);
+            let refused_syncs = crate::atomic_write::observed::refuse_syncs_of(&lock_dir);
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            inject(&ctx, Fault::NoAckApplied)?;
+            inject(&ctx, Fault::SilentWrite)?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+            drop(refused_syncs);
+
+            assert!(
+                failed_as(&outcome, "locked", "LOCKED could not be persisted"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(logged_as(&ctx)?.is_some(), "{profile:?}");
+            assert_eq!(
+                audited(&ctx)?,
+                the_one_end(&ctx, &plan, profile, ApplyEnd::MayHaveSent, Some("locked"))?,
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_whose_end_cannot_be_written_to_the_audit_still_ends_as_it_did() -> TestResult
+    {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let in_the_audits_place = ctx
+                .config
+                .data_dir
+                .join(crate::apply_audit::APPLY_AUDIT_FILE);
+            std::fs::create_dir(&in_the_audits_place)?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                matches!(outcome, JobOutcome::ApplyPlan { .. }),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(in_the_audits_place.is_dir(), "{profile:?}");
+            let ends: Vec<WriteEvent> = logged_for_the_apply(&ctx)?
+                .into_iter()
+                .filter(|event| matches!(event, WriteEvent::ApplyOutcome { .. }))
+                .collect();
+            assert_eq!(ends, [ended(ApplyEnd::Applied, None)], "{profile:?}");
+            assert!(!ctx.locked.in_force().locked, "{profile:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn an_apply_turned_away_at_a_gate_is_audited_with_the_gate_and_no_apply_id() -> TestResult
     {
         let tmp = tempfile::tempdir()?;
@@ -2692,18 +2767,39 @@ mod apply_outcome_tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn an_apply_the_worker_turns_away_for_its_token_is_audited_and_a_read_is_not(
-    ) -> TestResult {
-        let tmp = tempfile::tempdir()?;
-        let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
-        crate::test_util::write_integration_tokens(&tmp.path().join("tokens.json"));
-        let tokens = crate::tokens::TokenStore::load_insecure(tmp.path().join("tokens.json"))?;
+    /// What has become of the writer's token by the time the worker takes up its jobs.
+    enum Token {
+        /// It was reissued after the jobs were queued.
+        Reissued,
+        /// The token store can no longer say.
+        Unreadable,
+    }
+
+    /// Queues a read and an apply of `plan` under the writer's token, lets `token`
+    /// happen to it, and gives what the worker told each of the two.
+    async fn told_by_the_worker(
+        tmp: &tempfile::TempDir,
+        ctx: &Arc<WorkerCtx>,
+        plan: &Plan,
+        token: Token,
+    ) -> Result<[JobOutcome; 2], TestError> {
+        let token_file = tmp.path().join("tokens.json");
+        crate::test_util::write_integration_tokens(&token_file);
+        let tokens = crate::tokens::TokenStore::load_insecure(token_file.clone())?;
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let queue = Arc::new(crate::queue::JobQueue::new(tx.clone()));
-        queue.bump_token_epoch(&writer());
-        let plan = (PlanId("a".repeat(32)), DiffHash("d".repeat(64)));
-        let stale = |id: &str, kind| {
+        match token {
+            Token::Reissued => queue.bump_token_epoch(&writer()),
+            Token::Unreadable => {
+                tokens.set_enforce_secure_reload_for_test(true);
+                std::fs::remove_file(&token_file)?;
+                std::fs::create_dir(&token_file)?;
+                if tokens.is_revoked(&writer()).is_ok() {
+                    return Err("the token store still answers".into());
+                }
+            }
+        }
+        let queued = |id: &str, kind| {
             let (reply, outcome) = tokio::sync::oneshot::channel();
             let request = crate::queue::JobRequest {
                 id: id.to_owned(),
@@ -2714,7 +2810,7 @@ mod apply_outcome_tests {
             };
             (request, outcome)
         };
-        let (a_read, read_outcome) = stale(
+        let (a_read, read_outcome) = queued(
             "job-read",
             crate::queue::JobKind::ReadFields {
                 params: kxprov_api::ReadFieldsParams {
@@ -2724,7 +2820,7 @@ mod apply_outcome_tests {
                 },
             },
         );
-        let (an_apply, apply_outcome) = stale(
+        let (an_apply, apply_outcome) = queued(
             APPLY_JOB,
             crate::queue::JobKind::ApplyPlan(ApplyRequest {
                 plan_id: plan.0.clone(),
@@ -2733,29 +2829,50 @@ mod apply_outcome_tests {
                 approval: None,
             }),
         );
-        let worker = tokio::spawn(super::run_worker(rx, Arc::clone(&ctx), queue, tokens));
+        let worker = tokio::spawn(super::run_worker(rx, Arc::clone(ctx), queue, tokens));
         tx.send(a_read).await.map_err(|_| "the worker is gone")?;
         tx.send(an_apply).await.map_err(|_| "the worker is gone")?;
+        let told = [read_outcome.await?, apply_outcome.await?];
+        worker.abort();
+        Ok(told)
+    }
 
-        for outcome in [read_outcome.await?, apply_outcome.await?] {
-            assert!(
-                matches!(&outcome, JobOutcome::Err { code, .. } if code == "token_revoked"),
-                "{outcome:?}"
+    #[tokio::test]
+    async fn an_apply_the_worker_turns_away_for_its_token_is_audited_and_a_read_is_not(
+    ) -> TestResult {
+        for (token, code) in [
+            (Token::Reissued, "token_revoked"),
+            (Token::Unreadable, "token"),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
+            let plan = (PlanId("a".repeat(32)), DiffHash("d".repeat(64)));
+
+            for outcome in told_by_the_worker(&tmp, &ctx, &plan, token).await? {
+                assert!(
+                    matches!(&outcome, JobOutcome::Err { code: told, .. } if told == code),
+                    "{code}: {outcome:?}"
+                );
+            }
+
+            assert_eq!(
+                audited(&ctx)?,
+                the_one_end(
+                    &ctx,
+                    &plan,
+                    Profile::Test,
+                    ApplyEnd::NothingSent,
+                    Some(code)
+                )?,
+                "{code}: the apply left its one end, with no apply id, and the read, which \
+                 is no apply, left none"
+            );
+            assert_eq!(
+                logged_as(&ctx)?,
+                None,
+                "{code}: it never reached the write log"
             );
         }
-        worker.abort();
-        assert_eq!(
-            audited(&ctx)?,
-            the_one_end(
-                &ctx,
-                &plan,
-                Profile::Test,
-                ApplyEnd::NothingSent,
-                Some("token_revoked")
-            )?,
-            "the apply left its end, and the read, which is no apply, left none"
-        );
-        assert_eq!(logged_as(&ctx)?, None, "it never reached the write log");
         Ok(())
     }
 
