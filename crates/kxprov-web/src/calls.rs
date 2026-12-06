@@ -418,7 +418,10 @@ pub async fn calls_page(
             return (StatusCode::BAD_REQUEST, crate::render_page(&tpl)).into_response();
         }
     };
-    let caller = crate::caller_from_session(&session);
+    let caller = match crate::caller_from_session(&session) {
+        Ok(caller) => caller,
+        Err(no_session) => return no_session.into_response(),
+    };
     let client = kxprov_mock::ReadOnlyPbxClient::new(state.backend.clone());
     if let Ok(status) = client.smdr_status(&caller).await {
         tpl.banner = banner_text(&status.port_mode);
@@ -463,7 +466,10 @@ pub async fn calls_page(
 
 /// `GET /calls/status`: banner state and counters as JSON.
 pub async fn calls_status(State(state): State<WebState>, session: Session) -> Response {
-    let caller = crate::caller_from_session(&session);
+    let caller = match crate::caller_from_session(&session) {
+        Ok(caller) => caller,
+        Err(no_session) => return no_session.into_response(),
+    };
     match kxprov_mock::ReadOnlyPbxClient::new(state.backend.clone())
         .smdr_status(&caller)
         .await
@@ -526,7 +532,10 @@ pub async fn calls_stream(
     headers: HeaderMap,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    let caller = crate::caller_from_session(&session);
+    let caller = match crate::caller_from_session(&session) {
+        Ok(caller) => caller,
+        Err(no_session) => return no_session.into_response(),
+    };
     let key = match &caller {
         kxprov_mock::CallerIdentity::Web(w) => w.session_hash().shown().to_owned(),
         kxprov_mock::CallerIdentity::Mcp(t) => t.token_id.0.clone(),
@@ -694,7 +703,10 @@ pub async fn calls_export_csv(
         Err(e) => return plain(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let client = kxprov_mock::ReadOnlyPbxClient::new(state.backend.clone());
-    let caller = crate::caller_from_session(&session);
+    let caller = match crate::caller_from_session(&session) {
+        Ok(caller) => caller,
+        Err(no_session) => return no_session.into_response(),
+    };
     let page = match client.smdr_query(&caller, params.clone()).await {
         Ok(p) => p,
         Err(e) => {

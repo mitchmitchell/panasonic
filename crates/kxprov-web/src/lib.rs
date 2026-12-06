@@ -261,9 +261,32 @@ fn read_error_message(err: BackendError) -> String {
     }
 }
 
-fn caller_from_session(session: &Session) -> CallerIdentity {
-    let session_id = session.id().map(|id| id.to_string()).unwrap_or_default();
-    CallerIdentity::Web(WebSessionIdentity::of_session_id(&session_id))
+/// A request whose session has no id. It is from no one, and is answered `401`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoSession;
+
+impl IntoResponse for NoSession {
+    fn into_response(self) -> Response {
+        (StatusCode::UNAUTHORIZED, "no session").into_response()
+    }
+}
+
+/// Who a request is from: its web session, named by the hash of the session's id.
+///
+/// A session that has no id is no one. Its request goes no further, so that an
+/// identity is only ever made from an id that is there: no two sessions without one
+/// share a hash, a rate limit or a plan.
+///
+/// # Errors
+///
+/// [`NoSession`] when the session has no id.
+fn caller_from_session(session: &Session) -> Result<CallerIdentity, NoSession> {
+    match session.id() {
+        Some(id) => Ok(CallerIdentity::Web(WebSessionIdentity::of_session_id(
+            &id.to_string(),
+        ))),
+        None => Err(NoSession),
+    }
 }
 
 /// Display / audit client IP (last XFF hop when trusted Serve proxy, else socket peer).
@@ -499,7 +522,10 @@ async fn read_record(
         return resp;
     }
     let token = csrf::token_for_session(&session).await;
-    let caller = caller_from_session(&session);
+    let caller = match caller_from_session(&session) {
+        Ok(caller) => caller,
+        Err(no_session) => return no_session.into_response(),
+    };
     let mut tpl = empty_dashboard(&token);
     tpl.table_value = form.table.clone();
     tpl.record_value = form.record.clone();
@@ -541,13 +567,16 @@ async fn read_record(
     render_page(&tpl).into_response()
 }
 
-async fn dashboard(State(state): State<WebState>, session: Session) -> impl IntoResponse {
+async fn dashboard(State(state): State<WebState>, session: Session) -> Response {
     let token = csrf::token_for_session(&session).await;
     let cookie = csrf::csrf_set_cookie_value(&token);
-    let caller = caller_from_session(&session);
+    let caller = match caller_from_session(&session) {
+        Ok(caller) => caller,
+        Err(no_session) => return no_session.into_response(),
+    };
     let mut tpl = empty_dashboard(&token);
     fill_dashboard_from_status(&mut tpl, &state, &caller).await;
-    ([(header::SET_COOKIE, cookie)], render_page(&tpl))
+    ([(header::SET_COOKIE, cookie)], render_page(&tpl)).into_response()
 }
 
 fn parse_plan_form(form: &PlanForm) -> Result<PlanChangeRequest, String> {
@@ -577,7 +606,10 @@ async fn plan_change(
         return resp;
     }
     let token = csrf::token_for_session(&session).await;
-    let caller = caller_from_session(&session);
+    let caller = match caller_from_session(&session) {
+        Ok(caller) => caller,
+        Err(no_session) => return no_session.into_response(),
+    };
     let mut tpl = empty_dashboard(&token);
     tpl.table_value = form.table.clone();
     tpl.record_value = form.record.clone();
@@ -718,5 +750,58 @@ mod pbx_error_message_tests {
             read_error_message(BackendError::PbxTransport),
             PBX_TRANSPORT_MESSAGE
         );
+    }
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::caller_from_session;
+    use axum::http::StatusCode;
+    use kxprov_mock::CallerIdentity;
+    use std::sync::Arc;
+    use tower_sessions::session::Id;
+    use tower_sessions::{MemoryStore, Session};
+
+    fn session_with(id: Option<Id>) -> Session {
+        Session::new(id, Arc::new(MemoryStore::default()), None)
+    }
+
+    /// The hash a session with the id `id` is named by.
+    fn named_by(id: Id) -> Result<kxprov_api::SessionHash, String> {
+        match caller_from_session(&session_with(Some(id))) {
+            Ok(CallerIdentity::Web(web)) => Ok(web.session_hash().clone()),
+            Ok(other) => Err(format!("not a web caller: {other:?}")),
+            Err(refused) => Err(format!("refused: {refused:?}")),
+        }
+    }
+
+    #[test]
+    fn a_session_is_named_by_the_hash_of_its_own_id() -> Result<(), String> {
+        let (one, another) = (Id::default(), Id::default());
+        assert_ne!(one, another);
+
+        assert_eq!(
+            named_by(one)?,
+            kxprov_api::SessionHash::of_session_id(&one.to_string())
+        );
+        assert_ne!(named_by(one)?, named_by(another)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_with_no_id_is_refused_and_is_given_no_name() -> Result<(), String> {
+        let refused = match caller_from_session(&session_with(None)) {
+            Err(refused) => refused,
+            Ok(named) => {
+                return Err(format!(
+                "a session with no id was named, as every other such session would be: {named:?}"
+            ))
+            }
+        };
+        assert_eq!(
+            axum::response::IntoResponse::into_response(refused).status(),
+            StatusCode::UNAUTHORIZED
+        );
+        Ok(())
     }
 }

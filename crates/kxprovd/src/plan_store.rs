@@ -185,10 +185,7 @@ impl PlanStore {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if !name.ends_with(".json") {
-                continue;
-            }
-            if let Ok(id) = name.trim_end_matches(".json").parse() {
+            if let Some(Ok(id)) = name.strip_suffix(".json").map(str::parse) {
                 ids.push(id);
             }
         }
@@ -374,6 +371,7 @@ mod resolve_tests {
             format!("{prefix}-copy.json"),
             format!("{whole}-copy.json"),
             format!("{whole}0.json"),
+            format!("{whole}.json.json"),
             format!("{}.json", whole.to_ascii_uppercase()),
         ] {
             std::fs::write(
@@ -383,6 +381,17 @@ mod resolve_tests {
         }
 
         assert_eq!(store.resolve_plan_ref(prefix)?, stored.id);
+
+        let of_no_plan = PlanId::from_bytes([0x5c; 16]);
+        std::fs::write(
+            plans.join(format!("{}.json.json", of_no_plan.as_str())),
+            serde_json::to_vec_pretty(&stored)?,
+        )?;
+        let by_its_start = store.resolve_plan_ref(&of_no_plan.as_str()[..8]);
+        assert!(
+            matches!(by_its_start, Err(PlanError::NotFound)),
+            "a file that ends in `.json` twice is no plan's file: {by_its_start:?}"
+        );
         Ok(())
     }
 

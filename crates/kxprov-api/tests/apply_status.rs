@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use kxprov_api::{
-    is_plan_id, ApplyApprovalRequiredResult, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus,
+    ApplyApprovalRequiredResult, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus,
     ApplyPlanAwaitingStatus, ApplyStatusParams, ApplyStatusResult, ApprovalState, ApprovalStatus,
     B0Backup, B0Expected, B0Refusal, BackupLine, DiffHash, GateRefusal, JobRef, PlanId, PlanStatus,
     Profile, RequestBody, RequestEnvelope, Response, ResponseResult,
@@ -160,6 +160,7 @@ fn a_request_that_names_no_plan_is_not_a_request() {
 
 #[test]
 fn a_plan_id_is_thirty_two_hex_digits_in_lower_case_and_nothing_else() {
+    let is_plan_id = |text: &str| text.parse::<kxprov_api::PlanId>().is_ok();
     assert!(is_plan_id(PLAN));
     assert!(is_plan_id("ffffffffffffffffffffffffffffffff"));
     for not_one in [

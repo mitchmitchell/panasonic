@@ -148,3 +148,51 @@ fn rotate_keeps_the_name_of_the_gateway_token() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn rotate_does_not_bring_back_a_token_the_gateway_must_not_be_and_leaves_the_file_as_it_was(
+) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut file = a_tokens_file();
+    let mut a_writer_that_was_revoked = entry("once-a-writer", &[Scope::Read, Scope::Write]);
+    a_writer_that_was_revoked.revoked = true;
+    file.tokens.push(a_writer_that_was_revoked);
+    file.gateway_token_id = Some(TokenId("once-a-writer".into()));
+    kxprov_api::validate_tokens_file(&file).map_err(|refused| {
+        format!("the file is to be valid while that token is revoked: {refused:?}")
+    })?;
+    let path = written(&dir, &file)?;
+    let before = std::fs::read(&path)?;
+
+    let ran = kxprov(&["token", "rotate", "--id", "once-a-writer"], &path)?;
+
+    assert_eq!(ran.status.code(), Some(2), "{ran:?}");
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert!(said.contains("must not hold write or approve"), "{said}");
+    assert!(
+        !String::from_utf8_lossy(&ran.stdout).contains("new bearer"),
+        "no bearer is printed for a rotation that was not written: {ran:?}"
+    );
+    assert_eq!(
+        std::fs::read(&path)?,
+        before,
+        "a rotation that would leave a file the daemon refuses writes nothing"
+    );
+
+    let another = kxprov(&["token", "rotate", "--id", "retired"], &path)?;
+    assert_eq!(
+        another.status.code(),
+        Some(0),
+        "a revoked token the gateway is not named as is rotated and comes back: {another:?}"
+    );
+    let after = read(&path)?;
+    assert!(after
+        .tokens
+        .iter()
+        .any(|token| token.id.as_str() == "retired" && !token.revoked));
+    assert_eq!(
+        after.gateway_token_id,
+        Some(TokenId("once-a-writer".into()))
+    );
+    Ok(())
+}

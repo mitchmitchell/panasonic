@@ -40,6 +40,7 @@ pub enum GatewayToken {
 
 impl GatewayToken {
     /// The gateway's token, where there is one that can be used.
+    #[must_use]
     pub fn usable(&self) -> Option<&TokenId> {
         match self {
             Self::Named(id) => Some(id),
@@ -62,6 +63,7 @@ pub fn gateway_token_of(gateway_token_id: Option<&TokenId>, tokens: &[TokenEntry
 
 impl TokensFile {
     /// What this file says of the gateway's token.
+    #[must_use]
     pub fn gateway_token(&self) -> GatewayToken {
         gateway_token_of(self.gateway_token_id.as_ref(), &self.tokens)
     }

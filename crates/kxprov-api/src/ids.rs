@@ -16,8 +16,9 @@ use std::str::FromStr;
 pub const PLAN_ID_HEX_DIGITS: usize = 32;
 
 /// Whether `text` is a plan id as the daemon writes one: [`PLAN_ID_HEX_DIGITS`]
-/// hexadecimal digits, in lower case.
-pub fn is_plan_id(text: &str) -> bool {
+/// hexadecimal digits, in lower case. [`PlanId`] is the one way to ask this from
+/// outside: a string is a plan id if it parses as one.
+fn is_plan_id(text: &str) -> bool {
     text.len() == PLAN_ID_HEX_DIGITS
         && text
             .bytes()
@@ -27,8 +28,8 @@ pub fn is_plan_id(text: &str) -> bool {
 /// A plan's id: 128 random bits as [`PLAN_ID_HEX_DIGITS`] hexadecimal digits in lower
 /// case.
 ///
-/// It is only ever made from such a string ([`is_plan_id`]), also where it is read off
-/// the wire or out of a file, so whatever holds a `PlanId` may use it as a file name.
+/// It is only ever made from such a string, also where it is read off the wire or out
+/// of a file, so whatever holds a `PlanId` may use it as a file name.
 /// A string that is anything else does not parse, and [`NotAPlanId`] says so.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]

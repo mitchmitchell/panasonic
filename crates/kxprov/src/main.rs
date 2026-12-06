@@ -411,22 +411,22 @@ fn token_admin(cli: &Cli) -> Result<(), CliError> {
             let bearer = hex::encode(secret_bytes);
             entry.secret_hash = kxprov_api::hash_bearer_secret(&bearer);
             entry.revoked = false;
+            kxprov_api::validate_tokens_file(&file)
+                .map_err(|refused| CliError::Usage(why_the_tokens_file_is_refused(&refused)))?;
             write_tokens_file(tokens_path, &file)?;
             println!("rotated token {id}; new bearer (store securely):\n{bearer}");
             Ok(())
         }
         TokenCommand::SetGateway { id, tokens_path } => {
             let mut file = read_tokens_file(tokens_path)?;
-            file.gateway_token_id = Some(kxprov_api::TokenId(id.clone()));
-            match file.gateway_token() {
-                kxprov_api::GatewayToken::Named(_) => {}
-                kxprov_api::GatewayToken::Revoked(_) => {
+            match file.tokens.iter().find(|token| token.id.as_str() == id) {
+                None => return Err(CliError::Usage(format!("token id {id} not found"))),
+                Some(token) if token.revoked => {
                     return Err(CliError::Usage(format!("token id {id} is revoked")));
                 }
-                kxprov_api::GatewayToken::Gone(_) | kxprov_api::GatewayToken::NotNamed => {
-                    return Err(CliError::Usage(format!("token id {id} not found")));
-                }
+                Some(_) => {}
             }
+            file.gateway_token_id = Some(kxprov_api::TokenId(id.clone()));
             kxprov_api::validate_tokens_file(&file)
                 .map_err(|refused| CliError::Usage(why_the_tokens_file_is_refused(&refused)))?;
             write_tokens_file(tokens_path, &file)?;

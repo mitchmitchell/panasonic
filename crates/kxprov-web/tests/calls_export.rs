@@ -18,7 +18,6 @@ use kxprov_web::{csv_cell, CSV_EXPORT_MAX_ROWS, CSV_HEADER};
 use kxprov_web::{LoginRateLimiter, WebState};
 use support::TestVerifier;
 use tower::ServiceExt;
-use tower_sessions::{MemoryStore, SessionManagerLayer};
 
 fn call(id: i64, rx_ts: &str, ext: &str, direction: CallDirection, cid: &str) -> SmdrCallView {
     SmdrCallView {
@@ -64,7 +63,7 @@ async fn app(calls: Vec<SmdrCallView>) -> Router {
             Duration::from_secs(300),
         )),
     };
-    kxprov_web::router(state).layer(SessionManagerLayer::new(MemoryStore::default()))
+    support::for_one_session(kxprov_web::router(state)).await
 }
 
 async fn get(app: Router, uri: &str) -> (StatusCode, Option<String>, String) {
