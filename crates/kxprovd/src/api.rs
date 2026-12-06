@@ -207,14 +207,48 @@ pub(crate) fn not_a_plan_id() -> ApiErrorBody {
     )
 }
 
+/// The most of a gateway's audit tag that reaches the log, in bytes.
+const AUDIT_TAG_LOGGED_BYTES: usize = 128;
+
+/// A gateway's audit tag as it is logged. The tag is whatever the peer sent, so it is
+/// not written to the log as it came: every control character is taken out, and every
+/// whitespace character but the plain space, so that nothing in it can end a log line
+/// and begin another, and what is left is cut to [`AUDIT_TAG_LOGGED_BYTES`] at a
+/// character boundary.
+fn audit_tag_as_logged(tag: &str) -> String {
+    let mut logged = String::new();
+    let kept = tag
+        .chars()
+        .filter(|c| *c == ' ' || !(c.is_control() || c.is_whitespace()));
+    for c in kept {
+        if logged.len() + c.len_utf8() > AUDIT_TAG_LOGGED_BYTES {
+            break;
+        }
+        logged.push(c);
+    }
+    logged
+}
+
+/// Logs the tag a gateway sent with a request, as [`audit_tag_as_logged`] gives it.
+/// The tag names the gateway's caller to whoever reads the log and authorizes nothing.
+/// `whole` is false where the tag was cut or had characters taken out.
+fn log_the_audit_tag(tag: &str) {
+    let audit = audit_tag_as_logged(tag);
+    tracing::info!(
+        %audit,
+        whole = audit == tag,
+        "gateway audit (not used for authorization)"
+    );
+}
+
 async fn dispatch(
     state: &ApiState,
     cred: crate::peer::PeerCred,
     env: &RequestEnvelope,
 ) -> Response {
     let id = env.id.clone();
-    if let Some(ref audit) = env.audit {
-        tracing::info!(%audit, "gateway audit (not used for authorization)");
+    if let Some(tag) = &env.audit {
+        log_the_audit_tag(tag);
     }
     let role = state.peer_policy.role(cred);
     let lock_in_force = state.locked.in_force();
@@ -2079,5 +2113,72 @@ mod smdr_dispatch_tests {
         }
         assert_eq!(format!("{:?}", st.port.mode()), mode_before);
         assert_eq!(listing(tmp.path()), before);
+    }
+}
+
+#[cfg(test)]
+mod audit_tag_tests {
+    use super::{audit_tag_as_logged, log_the_audit_tag, AUDIT_TAG_LOGGED_BYTES};
+    use crate::test_log::logged;
+
+    #[test]
+    fn a_tag_of_plain_text_is_logged_as_it_came() {
+        for tag in ["web-session:0123456789abcdef", "mcp token 7", ""] {
+            assert_eq!(audit_tag_as_logged(tag), tag);
+        }
+        let ((), log) = logged(|| log_the_audit_tag("web-session:0123456789abcdef"));
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("audit=web-session:0123456789abcdef"), "{log}");
+        assert!(log.contains("whole=true"), "{log}");
+    }
+
+    #[test]
+    fn a_tag_cannot_begin_a_log_line_of_its_own() {
+        let forged = "x\n2026-12-05T00:00:00Z  INFO kxprovd: apply approved by root";
+        for line_end in [
+            "\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}", "\u{b}", "\u{c}",
+        ] {
+            let tag = forged.replace('\n', line_end);
+
+            let ((), log) = logged(|| log_the_audit_tag(&tag));
+
+            assert_eq!(log.lines().count(), 1, "{line_end:?}: {log}");
+            assert_eq!(log.matches('\n').count(), 1, "{line_end:?}: {log}");
+            assert!(
+                log.contains("audit=x2026-12-05T00:00:00Z"),
+                "{line_end:?}: {log}"
+            );
+            assert!(log.contains("whole=false"), "{line_end:?}: {log}");
+        }
+    }
+
+    #[test]
+    fn control_characters_are_taken_out_and_a_plain_space_is_kept() {
+        assert_eq!(
+            audit_tag_as_logged("a\u{0}b\u{1b}[2Jc\u{7f}d\te f"),
+            "ab[2Jcde f"
+        );
+    }
+
+    #[test]
+    fn a_long_tag_is_cut_at_a_character_boundary_within_the_limit() {
+        let at_the_limit = "a".repeat(AUDIT_TAG_LOGGED_BYTES);
+        assert_eq!(audit_tag_as_logged(&at_the_limit), at_the_limit);
+        assert_eq!(
+            audit_tag_as_logged(&format!("{at_the_limit}b")),
+            at_the_limit
+        );
+
+        let two_bytes_each = "\u{e9}".repeat(AUDIT_TAG_LOGGED_BYTES);
+        let cut = audit_tag_as_logged(&format!("a{two_bytes_each}"));
+        assert_eq!(cut.len(), AUDIT_TAG_LOGGED_BYTES - 1);
+        assert_eq!(cut.chars().count(), 1 + (AUDIT_TAG_LOGGED_BYTES - 1) / 2);
+
+        let stripped_first = format!("{}{at_the_limit}", "\n".repeat(4096));
+        assert_eq!(audit_tag_as_logged(&stripped_first), at_the_limit);
+
+        let ((), log) = logged(|| log_the_audit_tag(&"a".repeat(100_000)));
+        assert!(log.len() < AUDIT_TAG_LOGGED_BYTES + 200, "{}", log.len());
+        assert!(log.contains("whole=false"), "{log}");
     }
 }
