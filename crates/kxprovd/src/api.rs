@@ -1343,6 +1343,7 @@ mod unbuilt_sim_trigger_tests {
         let cfg = Config::sim_test(data.clone(), data.join("kxprovd.sock"), 1000);
         let tokens = TokensFile {
             approver_token_id: TokenId("approver".into()),
+            gateway_token_id: None,
             tokens: vec![TokenEntry {
                 id: TokenId("approver".into()),
                 secret_hash: hash_bearer_secret("approver-secret"),
@@ -1472,6 +1473,7 @@ mod smdr_dispatch_tests {
         let cfg = Config::sim_test(data.clone(), data.join("kxprovd.sock"), 1000);
         let tokens = TokensFile {
             approver_token_id: TokenId("approver".into()),
+            gateway_token_id: None,
             tokens: vec![
                 entry("approver", vec![Scope::Read, Scope::Approve]),
                 entry("bots", vec![Scope::Read, Scope::CallLog]),
@@ -1525,6 +1527,7 @@ mod smdr_dispatch_tests {
             let mut st = state(&tmp);
             let tokens = TokensFile {
                 approver_token_id: TokenId("approver".into()),
+                gateway_token_id: None,
                 tokens: vec![
                     entry("approver", vec![Scope::Read, Scope::Approve]),
                     entry(

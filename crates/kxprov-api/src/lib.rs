@@ -44,7 +44,7 @@ pub use smdr::{
 pub use smdr_relay::{spawn_smdr_relay, spawn_smdr_relay_with_alerts, SMDR_RELAY_BUFFER};
 pub use surface::*;
 pub use tokens::{
-    hash_bearer_secret, token_id_is_reserved, validate_tokens_file, TokenEntry,
-    TokenValidationError, TokensFile, TOKEN_JOBS_PER_MINUTE, TOKEN_QUEUE_DEPTH_MAX,
+    gateway_token_of, hash_bearer_secret, token_id_is_reserved, validate_tokens_file, GatewayToken,
+    TokenEntry, TokenValidationError, TokensFile, TOKEN_JOBS_PER_MINUTE, TOKEN_QUEUE_DEPTH_MAX,
 };
 pub use types::*;

@@ -1,8 +1,8 @@
 //! Daemon token store: verify bearer secrets (hashed on disk only).
 
 use kxprov_api::{
-    hash_bearer_secret, validate_tokens_file, Scope, TokenEntry, TokenId, TokenValidationError,
-    TokensFile,
+    gateway_token_of, hash_bearer_secret, validate_tokens_file, GatewayToken, Scope, TokenEntry,
+    TokenId, TokenValidationError, TokensFile,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -45,6 +45,9 @@ pub struct VerifiedToken {
 struct TokenState {
     path: PathBuf,
     approver_token_id: TokenId,
+    /// The gateway's token as the file names it, which may be a token that is revoked
+    /// or gone. What that comes to is [`TokenState::gateway_token`].
+    gateway_token_id: Option<TokenId>,
     entries: Vec<TokenEntry>,
     /// SHA-256 of raw tokens.json bytes; reload when disk content differs.
     loaded_digest: Option<[u8; 32]>,
@@ -258,6 +261,39 @@ struct TokenRefreshDelta {
     newly_revoked: Vec<TokenId>,
     reactivated: Vec<TokenId>,
     rotated: Vec<TokenId>,
+}
+
+impl TokenState {
+    /// What the loaded file says of the gateway's token.
+    fn gateway_token(&self) -> GatewayToken {
+        gateway_token_of(self.gateway_token_id.as_ref(), &self.entries)
+    }
+}
+
+/// Says in the log where the gateway's token stands: once when the file is first loaded
+/// and once each time a reload changes it. A token that cannot be used is a warning,
+/// since a web apply is then off; one that can be is told at info.
+fn say_where_the_gateway_token_stands(gateway_token: &GatewayToken) {
+    match gateway_token {
+        GatewayToken::Named(id) => tracing::info!(
+            gateway_token_id = %id.as_str(),
+            "tokens.json names the gateway's token"
+        ),
+        GatewayToken::NotNamed => tracing::warn!(
+            reason = "no_gateway_token",
+            "tokens.json names no gateway token (gateway_token_id): a web apply is off"
+        ),
+        GatewayToken::Revoked(id) => tracing::warn!(
+            reason = "no_gateway_token",
+            gateway_token_id = %id.as_str(),
+            "the gateway token tokens.json names is revoked: a web apply is off"
+        ),
+        GatewayToken::Gone(id) => tracing::warn!(
+            reason = "no_gateway_token",
+            gateway_token_id = %id.as_str(),
+            "the gateway token tokens.json names is not in the file: a web apply is off"
+        ),
+    }
 }
 
 impl Clone for TokenStore {
@@ -857,7 +893,12 @@ impl TokenStore {
     fn load_unchecked(path: PathBuf) -> Result<Self, TokenError> {
         let mut state = Self::read_state(&path)?;
         state.enforce_secure_reload = true;
-        Self::validate_file(&state.entries, &state.approver_token_id)?;
+        Self::validate_file(
+            &state.entries,
+            &state.approver_token_id,
+            state.gateway_token_id.as_ref(),
+        )?;
+        say_where_the_gateway_token_stands(&state.gateway_token());
         Ok(Self::wrap_state(state))
     }
 
@@ -865,7 +906,12 @@ impl TokenStore {
     fn load_unchecked_insecure(path: PathBuf) -> Result<Self, TokenError> {
         let mut state = Self::read_state(&path)?;
         state.enforce_secure_reload = false;
-        Self::validate_file(&state.entries, &state.approver_token_id)?;
+        Self::validate_file(
+            &state.entries,
+            &state.approver_token_id,
+            state.gateway_token_id.as_ref(),
+        )?;
+        say_where_the_gateway_token_stands(&state.gateway_token());
         Ok(Self::wrap_state(state))
     }
 
@@ -1408,6 +1454,7 @@ impl TokenStore {
         Ok(TokenState {
             path: path.to_path_buf(),
             approver_token_id: file.approver_token_id,
+            gateway_token_id: file.gateway_token_id,
             entries: file.tokens,
             loaded_digest: Some(loaded_digest),
             enforce_secure_reload: true,
@@ -1427,6 +1474,7 @@ impl TokenStore {
         Ok(TokenState {
             path: path.to_path_buf(),
             approver_token_id: file.approver_token_id,
+            gateway_token_id: file.gateway_token_id,
             entries: file.tokens,
             loaded_digest: Some(Self::digest_bytes(raw)),
             enforce_secure_reload: true,
@@ -1444,6 +1492,7 @@ impl TokenStore {
     fn validate_file(
         entries: &[TokenEntry],
         approver_token_id: &TokenId,
+        gateway_token_id: Option<&TokenId>,
     ) -> Result<(), TokenError> {
         if entries.is_empty() {
             return Err(TokenError::Invalid("no tokens".into()));
@@ -1460,9 +1509,16 @@ impl TokenStore {
         }
         validate_tokens_file(&TokensFile {
             approver_token_id: approver_token_id.clone(),
+            gateway_token_id: gateway_token_id.cloned(),
             tokens: entries.to_vec(),
         })
         .map_err(|e| match e {
+            TokenValidationError::GatewayIsTheApprover => {
+                TokenError::Invalid("gateway_token_id must not name the approver token".into())
+            }
+            TokenValidationError::GatewayMustNotHoldWriteOrApprove => TokenError::Invalid(
+                "the gateway token must not include Write or Approve scope".into(),
+            ),
             TokenValidationError::ApproverMustNotHoldPlanOrWrite => {
                 TokenError::Invalid("approver token must not include Plan or Write scope".into())
             }
@@ -1696,7 +1752,15 @@ impl TokenStore {
             .map(|t| (t.id.as_str().to_string(), t.secret_hash.clone()))
             .collect();
         let fresh = Self::read_state_from_raw(&state.path, &raw)?;
-        Self::validate_file(&fresh.entries, &fresh.approver_token_id)?;
+        Self::validate_file(
+            &fresh.entries,
+            &fresh.approver_token_id,
+            fresh.gateway_token_id.as_ref(),
+        )?;
+        let gateway_token = fresh.gateway_token();
+        if gateway_token != state.gateway_token() {
+            say_where_the_gateway_token_stands(&gateway_token);
+        }
         let fresh_ids: HashSet<String> = fresh
             .entries
             .iter()
@@ -1763,6 +1827,24 @@ impl TokenStore {
 
     pub fn path(&self) -> PathBuf {
         self.inner.lock().expect("token store lock").path.clone()
+    }
+
+    /// What tokens.json says of the gateway's token, as of the file on disk now: the
+    /// file is read again first if it changed, as it is before a bearer is checked, so a
+    /// token that was just revoked is not told as one that can be used.
+    ///
+    /// # Errors
+    ///
+    /// As [`TokenStore::is_revoked`]: the file could not be read again and the store
+    /// no longer answers from what it has.
+    pub fn gateway_token(&self) -> Result<GatewayToken, TokenError> {
+        let delta = self.refresh_if_modified()?;
+        self.notify_token_revocation_changes(&delta);
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(state.gateway_token())
     }
 
     pub fn approver_token_id(&self) -> TokenId {
@@ -1842,6 +1924,7 @@ impl TokenStore {
         let state = TokenState {
             path,
             approver_token_id: file.approver_token_id,
+            gateway_token_id: file.gateway_token_id,
             entries: file.tokens,
             loaded_digest: None,
             enforce_secure_reload: false,
@@ -2188,6 +2271,7 @@ mod tests {
     fn approve_scope_requires_configured_cos_token_id() {
         let file = TokensFile {
             approver_token_id: TokenId("approver".into()),
+            gateway_token_id: None,
             tokens: vec![
                 TokenEntry {
                     id: TokenId("approver".into()),
@@ -3819,5 +3903,212 @@ mod tests {
             assert!(ok.is_ok(), "expected valid fifo read, got {ok:?}");
             assert_eq!(fds_open_on(&path), 0, "successful fifo read must close fd");
         });
+    }
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod gateway_token_tests {
+    use super::*;
+    use crate::test_log::logged;
+    use crate::test_util::{default_tokens_file, GATEWAY_SECRET};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const WEB_APPLY_IS_OFF: &str = "a web apply is off";
+
+    fn naming(gateway: Option<&str>) -> TokensFile {
+        let mut file = default_tokens_file();
+        file.gateway_token_id = gateway.map(|id| TokenId(id.into()));
+        file
+    }
+
+    fn with_the_gateway_token(
+        mut file: TokensFile,
+        change: impl Fn(&mut TokenEntry),
+    ) -> TokensFile {
+        for entry in &mut file.tokens {
+            if entry.id.as_str() == "gateway" {
+                change(entry);
+            }
+        }
+        file
+    }
+
+    fn without_the_gateway_token(mut file: TokensFile) -> TokensFile {
+        file.tokens.retain(|entry| entry.id.as_str() != "gateway");
+        file
+    }
+
+    fn warnings(log: &str) -> Vec<&str> {
+        log.lines().filter(|line| line.contains("WARN")).collect()
+    }
+
+    fn the_gateway(named: fn(TokenId) -> GatewayToken) -> GatewayToken {
+        named(TokenId("gateway".into()))
+    }
+
+    #[test]
+    fn a_file_that_names_no_gateway_token_loads_and_says_once_that_a_web_apply_is_off() -> TestResult
+    {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("tokens.json");
+        TokenStore::write_test_file(&path, &naming(None))?;
+
+        let (store, at_the_start) = logged(|| TokenStore::load_insecure(path.clone()));
+        let store = store?;
+        let (asked, afterwards) = logged(|| {
+            let first = store.gateway_token();
+            let again = store.gateway_token();
+            let a_bearer = store.verify_bearer(GATEWAY_SECRET, 0, Scope::Read);
+            (first, again, a_bearer)
+        });
+
+        assert_eq!(asked.0?, GatewayToken::NotNamed);
+        assert_eq!(asked.1?, GatewayToken::NotNamed);
+        assert_eq!(asked.2?.id.as_str(), "gateway", "the daemon runs as before");
+        let said = warnings(&at_the_start);
+        assert_eq!(said.len(), 1, "{at_the_start}");
+        assert!(said[0].contains("no_gateway_token"), "{at_the_start}");
+        assert!(said[0].contains(WEB_APPLY_IS_OFF), "{at_the_start}");
+        assert_eq!(warnings(&afterwards), Vec::<&str>::new(), "{afterwards}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_names_the_gateway_token_loads_with_no_warning() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("tokens.json");
+        TokenStore::write_test_file(&path, &naming(Some("gateway")))?;
+
+        let (store, at_the_start) = logged(|| TokenStore::load_insecure(path.clone()));
+
+        assert_eq!(store?.gateway_token()?, the_gateway(GatewayToken::Named));
+        assert_eq!(
+            warnings(&at_the_start),
+            Vec::<&str>::new(),
+            "{at_the_start}"
+        );
+        assert!(
+            at_the_start.contains("gateway_token_id=gateway"),
+            "{at_the_start}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_names_a_token_the_gateway_must_not_be_does_not_load() -> TestResult {
+        for (named, why) in [
+            ("writer", "must not include Write or Approve"),
+            ("approver", "must not name the approver"),
+            ("root", "reserved"),
+            ("local:1000", "reserved"),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("tokens.json");
+            TokenStore::write_test_file(&path, &naming(Some(named)))?;
+
+            match TokenStore::load_insecure(path) {
+                Err(TokenError::Invalid(said)) => assert!(said.contains(why), "{named}: {said}"),
+                Err(other) => return Err(format!("{named}: refused as {other:?}").into()),
+                Ok(_) => return Err(format!("{named}: the file loaded").into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_gateway_token_that_is_revoked_or_gone_is_a_valid_file_and_is_told_as_that() -> TestResult {
+        let holding_write = |entry: &mut TokenEntry| {
+            entry.revoked = true;
+            entry.scopes.push(Scope::Write);
+        };
+        for (file, stands) in [
+            (
+                with_the_gateway_token(naming(Some("gateway")), |entry| entry.revoked = true),
+                the_gateway(GatewayToken::Revoked),
+            ),
+            (
+                with_the_gateway_token(naming(Some("gateway")), holding_write),
+                the_gateway(GatewayToken::Revoked),
+            ),
+            (
+                without_the_gateway_token(naming(Some("gateway"))),
+                the_gateway(GatewayToken::Gone),
+            ),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("tokens.json");
+            TokenStore::write_test_file(&path, &file)?;
+
+            let (store, at_the_start) = logged(|| TokenStore::load_insecure(path.clone()));
+
+            assert_eq!(store?.gateway_token()?, stands);
+            assert_eq!(stands.usable(), None);
+            let said = warnings(&at_the_start);
+            assert_eq!(said.len(), 1, "{stands:?}: {at_the_start}");
+            assert!(
+                said[0].contains(WEB_APPLY_IS_OFF),
+                "{stands:?}: {at_the_start}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revoking_the_gateway_token_on_disk_is_told_at_the_next_question_and_warned_of_once(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("tokens.json");
+        TokenStore::write_test_file(&path, &naming(Some("gateway")))?;
+        let store = TokenStore::load_insecure(path.clone())?;
+        assert_eq!(store.gateway_token()?, the_gateway(GatewayToken::Named));
+
+        for (file, stands, warned) in [
+            (
+                with_the_gateway_token(naming(Some("gateway")), |entry| entry.revoked = true),
+                the_gateway(GatewayToken::Revoked),
+                1,
+            ),
+            (
+                without_the_gateway_token(naming(Some("gateway"))),
+                the_gateway(GatewayToken::Gone),
+                1,
+            ),
+            (naming(None), GatewayToken::NotNamed, 1),
+            (naming(Some("gateway")), the_gateway(GatewayToken::Named), 0),
+        ] {
+            TokenStore::write_test_file(&path, &file)?;
+
+            let (asked, log) = logged(|| (store.gateway_token(), store.gateway_token()));
+
+            assert_eq!(asked.0?, stands);
+            assert_eq!(asked.1?, stands);
+            assert_eq!(warnings(&log).len(), warned, "{stands:?}: {log}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reload_that_names_a_token_the_gateway_must_not_be_is_not_applied() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("tokens.json");
+        TokenStore::write_test_file(&path, &naming(Some("gateway")))?;
+        let store = TokenStore::load_insecure(path.clone())?;
+
+        TokenStore::write_test_file(&path, &naming(Some("writer")))?;
+        assert!(matches!(store.gateway_token(), Err(TokenError::Invalid(_))));
+        assert!(store.verify_bearer(GATEWAY_SECRET, 0, Scope::Read).is_err());
+
+        TokenStore::write_test_file(&path, &naming(Some("gateway")))?;
+        store.clear_probe_fast_fail_window_for_test();
+        assert_eq!(store.gateway_token()?, the_gateway(GatewayToken::Named));
+        assert_eq!(
+            store
+                .verify_bearer(GATEWAY_SECRET, 0, Scope::Read)?
+                .id
+                .as_str(),
+            "gateway"
+        );
+        Ok(())
     }
 }

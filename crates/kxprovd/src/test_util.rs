@@ -49,6 +49,7 @@ pub async fn plan_change_hold_if_armed() {
 pub fn default_tokens_file() -> TokensFile {
     TokensFile {
         approver_token_id: TokenId("approver".into()),
+        gateway_token_id: None,
         tokens: vec![
             TokenEntry {
                 id: TokenId("reader".into()),
