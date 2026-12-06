@@ -197,6 +197,16 @@ fn api_err(code: &str, message: &str) -> ApiErrorBody {
     }
 }
 
+/// The refusal of a request that names a plan by anything but a whole plan id
+/// ([`kxprov_api::is_plan_id`]). It is given before the name is used to look for a file,
+/// so it is the same whatever is at the path the name would have made.
+pub(crate) fn not_a_plan_id() -> ApiErrorBody {
+    api_err(
+        "invalid_plan_id",
+        "plan_id must be the plan's whole id: 32 hex digits in lower case",
+    )
+}
+
 async fn dispatch(
     state: &ApiState,
     cred: crate::peer::PeerCred,
@@ -840,6 +850,9 @@ async fn apply_plan(
         };
         return Err(api_err(code, message));
     }
+    if !kxprov_api::is_plan_id(params.plan_id.as_str()) {
+        return Err(not_a_plan_id());
+    }
     state
         .plans
         .verify_for_apply(&params.plan_id, &params.diff_hash, profile, &token, now)
@@ -1189,7 +1202,7 @@ mod apply_plan_tests {
         apply_plan(
             &state,
             &ApplyPlanParams {
-                plan_id: kxprov_api::PlanId("unknown".into()),
+                plan_id: kxprov_api::PlanId("0".repeat(32)),
                 diff_hash: kxprov_api::DiffHash("unknown".into()),
             },
             TokenId("writer".into()),

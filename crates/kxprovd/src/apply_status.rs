@@ -50,10 +50,7 @@ pub(crate) async fn apply_status(
     locked: bool,
 ) -> Result<ApplyStatusResult, ApiErrorBody> {
     if !kxprov_api::is_plan_id(params.plan_id.as_str()) {
-        return Err(refusal(
-            "invalid_plan_id",
-            "plan_id must be the plan's whole id: 32 hex digits in lower case",
-        ));
+        return Err(crate::api::not_a_plan_id());
     }
     let plan = state.plans.get(&params.plan_id).map_err(|e| match e {
         PlanError::NotFound => refusal("plan", "plan not found"),

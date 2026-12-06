@@ -111,7 +111,21 @@ impl PlanStore {
         Ok(rec)
     }
 
+    /// The plan `id`, read from its file.
+    ///
+    /// The id becomes part of a path, so it is checked first: only a whole plan id
+    /// ([`kxprov_api::is_plan_id`]) is looked for. Any other string is refused whatever
+    /// file it would have named.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError::InvalidRef`] for a string that is not a plan id, before any file is
+    /// looked for. [`PlanError::NotFound`] where there is no such plan. The file's own
+    /// failures, and [`PlanError::IdMismatch`] for a file that holds another plan.
     pub fn get(&self, id: &PlanId) -> Result<PlanRecord, PlanError> {
+        if !kxprov_api::is_plan_id(id.as_str()) {
+            return Err(PlanError::InvalidRef);
+        }
         let path = self.path(id);
         if !path.exists() {
             return Err(PlanError::NotFound);
@@ -298,6 +312,61 @@ pub fn compute_diff_hash(profile: Profile, snap: &PlanSnapshot) -> DiffHash {
 mod resolve_tests {
     use super::*;
     use kxprov_api::TokenId;
+
+    #[test]
+    fn only_a_whole_plan_id_is_looked_for_whatever_file_another_name_would_reach(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let plans = dir.path().join("plans");
+        let store = PlanStore::new(plans.clone())?;
+        let snap = PlanSnapshot {
+            table: 0x24,
+            record_size: 34,
+            writes: Vec::new(),
+            diff: Vec::new(),
+        };
+        let stored = store.put(Profile::Test, &TokenId("writer".into()), &snap, 1_000)?;
+        assert_eq!(store.get(&stored.id)?.id, stored.id);
+
+        let outside = PlanId("../outside".into());
+        let planted = PlanRecord {
+            id: outside.clone(),
+            ..stored.clone()
+        };
+        std::fs::write(
+            dir.path().join("outside.json"),
+            serde_json::to_vec_pretty(&planted)?,
+        )?;
+        let whole = stored.id.as_str();
+        for not_an_id in [
+            outside.as_str(),
+            "../nothing-there",
+            "",
+            &whole[..8],
+            &whole.to_ascii_uppercase(),
+            &format!("{whole}/"),
+            &format!("./{whole}"),
+        ] {
+            let refused = store.get(&PlanId(not_an_id.to_owned()));
+            assert!(
+                matches!(refused, Err(PlanError::InvalidRef)),
+                "{not_an_id:?}: {refused:?}"
+            );
+        }
+        let for_an_apply = store.verify_for_apply(
+            &outside,
+            &planted.diff_hash,
+            Profile::Test,
+            &planted.creator_token,
+            1_001,
+        );
+        assert!(
+            matches!(for_an_apply, Err(PlanError::InvalidRef)),
+            "a record put outside the plans directory under a matching id is no plan: \
+             {for_an_apply:?}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn ambiguous_prefix_rejected() {
