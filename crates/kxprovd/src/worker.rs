@@ -2945,13 +2945,13 @@ mod apply_outcome_tests {
                     }
                 }
                 Token::Revoked => {
-                    let mut file = crate::test_util::default_tokens_file();
-                    for entry in &mut file.tokens {
-                        if entry.id == writer() {
-                            entry.revoked = true;
-                        }
+                    crate::test_util::write_tokens_with_the_writer_revoked(
+                        &waiting.token_file,
+                        true,
+                    )?;
+                    if !waiting.tokens.is_revoked(&writer())? {
+                        return Err("the token store does not say the writer is revoked".into());
                     }
-                    crate::tokens::TokenStore::write_test_file(&waiting.token_file, &file)?;
                 }
             }
 

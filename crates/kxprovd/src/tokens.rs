@@ -2298,13 +2298,7 @@ mod tests {
     }
 
     fn write_tokens_revoking_writer(path: &Path, revoke: bool) {
-        let mut file = crate::test_util::default_tokens_file();
-        for t in &mut file.tokens {
-            if t.id.as_str() == "writer" {
-                t.revoked = revoke;
-            }
-        }
-        TokenStore::write_test_file(path, &file).expect("write tokens");
+        crate::test_util::write_tokens_with_the_writer_revoked(path, revoke).expect("write tokens");
     }
 
     #[test]
