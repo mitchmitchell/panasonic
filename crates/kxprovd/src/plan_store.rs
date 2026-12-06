@@ -367,11 +367,14 @@ mod resolve_tests {
         let plans = dir.path().join("plans");
         let store = PlanStore::new(plans.clone())?;
         let stored = a_stored_plan(&store)?;
-        let prefix = &stored.id.as_str()[..8];
+        let whole = stored.id.as_str();
+        let prefix = &whole[..8];
         for not_named_by_an_id in [
             format!("{prefix}.json"),
             format!("{prefix}-copy.json"),
-            format!("{}.json", stored.id.as_str().to_ascii_uppercase()),
+            format!("{whole}-copy.json"),
+            format!("{whole}0.json"),
+            format!("{}.json", whole.to_ascii_uppercase()),
         ] {
             std::fs::write(
                 plans.join(not_named_by_an_id),

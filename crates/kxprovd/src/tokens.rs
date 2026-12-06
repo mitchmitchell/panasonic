@@ -3934,6 +3934,17 @@ mod gateway_token_tests {
         file
     }
 
+    /// A file that differs from `file` in a token that is not the gateway's, so that
+    /// it is read again and the gateway's token stands where it stood.
+    fn with_the_reader_revoked(mut file: TokensFile) -> TokensFile {
+        for entry in &mut file.tokens {
+            if entry.id.as_str() == "reader" {
+                entry.revoked = true;
+            }
+        }
+        file
+    }
+
     fn without_the_gateway_token(mut file: TokensFile) -> TokensFile {
         file.tokens.retain(|entry| entry.id.as_str() != "gateway");
         file
@@ -4075,6 +4086,11 @@ mod gateway_token_tests {
                 1,
             ),
             (naming(None), GatewayToken::NotNamed, 1),
+            (
+                with_the_reader_revoked(naming(None)),
+                GatewayToken::NotNamed,
+                0,
+            ),
             (naming(Some("gateway")), the_gateway(GatewayToken::Named), 0),
         ] {
             TokenStore::write_test_file(&path, &file)?;
