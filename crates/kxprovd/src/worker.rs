@@ -2516,9 +2516,22 @@ mod apply_outcome_tests {
             .map(|entry| entry.owner.apply_id))
     }
 
-    /// The one entry the apply audit is to hold for the apply job of `plan`, with the
-    /// time the entry itself has.
+    /// The one entry the apply audit is to hold for the apply job of `plan` that
+    /// [`apply`] runs, with the time the entry itself has.
     fn the_one_end(
+        ctx: &WorkerCtx,
+        plan: &Plan,
+        profile: Profile,
+        end: ApplyEnd,
+        code: Option<&str>,
+    ) -> Result<Vec<ApplyJobEnded>, TestError> {
+        the_one_end_of(APPLY_JOB, ctx, plan, profile, end, code)
+    }
+
+    /// The one entry the apply audit is to hold for the apply job `job_id` of `plan`,
+    /// with the time the entry itself has.
+    fn the_one_end_of(
+        job_id: &str,
         ctx: &WorkerCtx,
         plan: &Plan,
         profile: Profile,
@@ -2532,7 +2545,7 @@ mod apply_outcome_tests {
         }
         Ok(vec![ApplyJobEnded {
             at_ms,
-            job_id: APPLY_JOB.to_owned(),
+            job_id: job_id.to_owned(),
             plan_id: plan.0.clone(),
             diff_hash: plan.1.clone(),
             profile,
@@ -2793,15 +2806,37 @@ mod apply_outcome_tests {
         Revoked,
     }
 
-    /// A queue with a worker on it, and the writer's jobs that wait in it: one apply
-    /// and as many reads as fill the token's place in the queue to its limit.
-    struct Waiting {
+    /// A queue no worker is on yet, with an apply of a plan waiting in it under the
+    /// writer's token, queued as the API queues it.
+    struct Queued {
         queue: Arc<crate::queue::JobQueue>,
-        worker: tokio::task::JoinHandle<()>,
+        /// What a worker will take the queue's jobs from.
+        jobs: tokio::sync::mpsc::Receiver<crate::queue::JobRequest>,
+        tokens: crate::tokens::TokenStore,
+        token_file: std::path::PathBuf,
         /// The id the queue gave the apply.
         apply_job: String,
-        /// What the worker will tell each job, the apply first.
-        outcomes: Vec<tokio::sync::oneshot::Receiver<JobOutcome>>,
+        /// What the worker will tell the apply.
+        told_the_apply: tokio::sync::oneshot::Receiver<JobOutcome>,
+    }
+
+    impl Queued {
+        /// Puts a worker on the queue, and gives it with what it will tell the apply.
+        fn worked(
+            self,
+            ctx: &Arc<WorkerCtx>,
+        ) -> (
+            tokio::task::JoinHandle<()>,
+            tokio::sync::oneshot::Receiver<JobOutcome>,
+        ) {
+            let worker = tokio::spawn(super::run_worker(
+                self.jobs,
+                Arc::clone(ctx),
+                self.queue,
+                self.tokens,
+            ));
+            (worker, self.told_the_apply)
+        }
     }
 
     fn a_read() -> crate::queue::JobKind {
@@ -2825,19 +2860,14 @@ mod apply_outcome_tests {
             .map_err(|refused| format!("not queued: {:?}", refused.error).into())
     }
 
-    /// Queues an apply of `plan` and reads under the writer's token, as the API queues
-    /// them, until the token is at its limit. Then `token` happens to the token, and
-    /// only then is a worker put on the queue.
-    async fn waiting_for_the_worker(
+    async fn with_an_apply_waiting(
         tmp: &tempfile::TempDir,
-        ctx: &Arc<WorkerCtx>,
         plan: &Plan,
-        token: Token,
-    ) -> Result<Waiting, TestError> {
+    ) -> Result<Queued, TestError> {
         let token_file = tmp.path().join("tokens.json");
         crate::test_util::write_integration_tokens(&token_file);
         let tokens = crate::tokens::TokenStore::load_insecure(token_file.clone())?;
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let (tx, jobs) = tokio::sync::mpsc::channel(32);
         let queue = Arc::new(crate::queue::JobQueue::new(tx));
         let an_apply = crate::queue::JobKind::ApplyPlan(ApplyRequest {
             plan_id: plan.0.clone(),
@@ -2846,48 +2876,42 @@ mod apply_outcome_tests {
             approval: None,
         });
         let (apply_job, told_the_apply) = queued_as_the_writer(&queue, an_apply).await?;
-        let mut outcomes = vec![told_the_apply];
-        for _ in 1..crate::rate_limit::QUEUE_DEPTH_MAX {
-            outcomes.push(queued_as_the_writer(&queue, a_read()).await?.1);
-        }
-        match token {
-            Token::Reissued => queue.bump_token_epoch(&writer()),
-            Token::Unreadable => {
-                tokens.set_enforce_secure_reload_for_test(true);
-                std::fs::remove_file(&token_file)?;
-                std::fs::create_dir(&token_file)?;
-                if tokens.is_revoked(&writer()).is_ok() {
-                    return Err("the token store still answers".into());
-                }
-            }
-            Token::Revoked => {
-                let mut file = crate::test_util::default_tokens_file();
-                for entry in &mut file.tokens {
-                    if entry.id == writer() {
-                        entry.revoked = true;
-                    }
-                }
-                crate::tokens::TokenStore::write_test_file(&token_file, &file)?;
-            }
-        }
-        let worker = tokio::spawn(super::run_worker(
-            rx,
-            Arc::clone(ctx),
-            Arc::clone(&queue),
-            tokens,
-        ));
-        Ok(Waiting {
+        Ok(Queued {
             queue,
-            worker,
+            jobs,
+            tokens,
+            token_file,
             apply_job,
-            outcomes,
+            told_the_apply,
         })
+    }
+
+    /// Waits until the worker has answered each of these jobs, whatever it told them.
+    /// A job queued after its token was reissued carries the new epoch and runs. One
+    /// queued under a token store that cannot say is turned away. Either way nothing
+    /// is left in the queue for a worker that is about to be stopped.
+    async fn answered_whatever_the_answer(
+        told: Vec<tokio::sync::oneshot::Receiver<JobOutcome>>,
+    ) -> TestResult {
+        for told in told {
+            told.await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
     async fn a_job_the_worker_turns_away_for_its_token_is_audited_failed_and_gives_its_place_back(
     ) -> TestResult {
-        let at_its_limit = usize::try_from(crate::rate_limit::QUEUE_DEPTH_MAX)?;
+        use crate::rate_limit::{JOBS_PER_MINUTE, QUEUE_DEPTH_MAX};
+
+        let at_its_limit = usize::try_from(QUEUE_DEPTH_MAX)?;
+        const {
+            assert!(
+                JOBS_PER_MINUTE > 2 * QUEUE_DEPTH_MAX,
+                "this test queues the token to its limit twice, and once more, within a minute: \
+                 the limit it means to meet is the one on the token's place in the queue"
+            );
+        }
         for (token, code) in [
             (Token::Reissued, "token_revoked"),
             (Token::Unreadable, "token"),
@@ -2898,34 +2922,58 @@ mod apply_outcome_tests {
             let plan = (PlanId::from_bytes([0xaa; 16]), DiffHash("d".repeat(64)));
             let turned_away = |outcome: &JobOutcome| matches!(outcome, JobOutcome::Err { code: told, .. } if told == code);
 
-            let waiting = waiting_for_the_worker(&tmp, &ctx, &plan, token).await?;
-            let queue = &waiting.queue;
-            assert_eq!(waiting.outcomes.len(), at_its_limit, "{code}");
+            let waiting = with_an_apply_waiting(&tmp, &plan).await?;
+            let queue = Arc::clone(&waiting.queue);
+            let apply_job = waiting.apply_job.clone();
+            let mut reads = Vec::new();
+            for _ in 1..at_its_limit {
+                reads.push(queued_as_the_writer(&queue, a_read()).await?.1);
+            }
             let as_the_writer = Some(crate::job_principal::JobPrincipal::Token(writer()));
             let one_more = queue.enqueue(a_read(), as_the_writer, now_ms()).await;
             assert!(
                 matches!(one_more, Err(crate::queue::QueueError::RateLimit)),
                 "{code}: the token is at its limit while its jobs wait"
             );
+            match token {
+                Token::Reissued => queue.bump_token_epoch(&writer()),
+                Token::Unreadable => {
+                    waiting.tokens.set_enforce_secure_reload_for_test(true);
+                    std::fs::remove_file(&waiting.token_file)?;
+                    std::fs::create_dir(&waiting.token_file)?;
+                    if waiting.tokens.is_revoked(&writer()).is_ok() {
+                        return Err("the token store still answers".into());
+                    }
+                }
+                Token::Revoked => {
+                    let mut file = crate::test_util::default_tokens_file();
+                    for entry in &mut file.tokens {
+                        if entry.id == writer() {
+                            entry.revoked = true;
+                        }
+                    }
+                    crate::tokens::TokenStore::write_test_file(&waiting.token_file, &file)?;
+                }
+            }
 
-            for told in waiting.outcomes {
+            let (worker, told_the_apply) = waiting.worked(&ctx);
+            let outcome = told_the_apply.await?;
+            assert!(turned_away(&outcome), "{code}: {outcome:?}");
+            for told in reads {
                 let outcome = told.await?;
                 assert!(turned_away(&outcome), "{code}: {outcome:?}");
             }
 
-            let mut the_applys_one_end = the_one_end(
-                &ctx,
-                &plan,
-                Profile::Test,
-                ApplyEnd::NothingSent,
-                Some(code),
-            )?;
-            for end in &mut the_applys_one_end {
-                end.job_id.clone_from(&waiting.apply_job);
-            }
             assert_eq!(
                 audited(&ctx)?,
-                the_applys_one_end,
+                the_one_end_of(
+                    &apply_job,
+                    &ctx,
+                    &plan,
+                    Profile::Test,
+                    ApplyEnd::NothingSent,
+                    Some(code),
+                )?,
                 "{code}: the apply left its one end, with no apply id, and the reads, which \
                  are no applies, left none"
             );
@@ -2946,17 +2994,16 @@ mod apply_outcome_tests {
 
             let mut again = Vec::new();
             for nth in 0..at_its_limit {
-                let (_, told) = queued_as_the_writer(queue, a_read())
-                    .await
-                    .map_err(|refused| {
-                        format!("{code}: place {nth} was not given back: {refused}")
-                    })?;
+                let (_, told) =
+                    queued_as_the_writer(&queue, a_read())
+                        .await
+                        .map_err(|refused| {
+                            format!("{code}: place {nth} was not given back: {refused}")
+                        })?;
                 again.push(told);
             }
-            for told in again {
-                told.await?;
-            }
-            waiting.worker.abort();
+            answered_whatever_the_answer(again).await?;
+            worker.abort();
         }
         Ok(())
     }
@@ -2966,35 +3013,20 @@ mod apply_outcome_tests {
         let tmp = tempfile::tempdir()?;
         let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
         let plan = (PlanId::from_bytes([0xaa; 16]), DiffHash("d".repeat(64)));
-        let token_file = tmp.path().join("tokens.json");
-        crate::test_util::write_integration_tokens(&token_file);
-        let tokens = crate::tokens::TokenStore::load_insecure(token_file)?;
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        let queue = Arc::new(crate::queue::JobQueue::new(tx));
-        let an_apply = crate::queue::JobKind::ApplyPlan(ApplyRequest {
-            plan_id: plan.0.clone(),
-            diff_hash: plan.1.clone(),
-            token_id: writer(),
-            approval: None,
-        });
-        let (apply_job, told) = queued_as_the_writer(&queue, an_apply).await?;
+        let waiting = with_an_apply_waiting(&tmp, &plan).await?;
+        let queue = Arc::clone(&waiting.queue);
         assert_eq!(
             queue.live_apply_of(&plan.0).await,
             Some(crate::queue::LiveApply {
-                job_id: apply_job,
+                job_id: waiting.apply_job.clone(),
                 running: false,
             }),
             "the entry the worker has to take away is there"
         );
         queue.bump_token_epoch(&writer());
 
-        let worker = tokio::spawn(super::run_worker(
-            rx,
-            Arc::clone(&ctx),
-            Arc::clone(&queue),
-            tokens,
-        ));
-        let outcome = told.await?;
+        let (worker, told_the_apply) = waiting.worked(&ctx);
+        let outcome = told_the_apply.await?;
         worker.abort();
 
         assert!(
