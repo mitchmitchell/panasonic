@@ -2774,6 +2774,8 @@ mod apply_outcome_tests {
         Reissued,
         /// The token store can no longer say.
         Unreadable,
+        /// It was revoked in the token store, and nothing told the queue.
+        Revoked,
     }
 
     /// A queue with a worker on it, and the writer's jobs that wait in it: one apply
@@ -2843,6 +2845,15 @@ mod apply_outcome_tests {
                     return Err("the token store still answers".into());
                 }
             }
+            Token::Revoked => {
+                let mut file = crate::test_util::default_tokens_file();
+                for entry in &mut file.tokens {
+                    if entry.id == writer() {
+                        entry.revoked = true;
+                    }
+                }
+                crate::tokens::TokenStore::write_test_file(&token_file, &file)?;
+            }
         }
         let worker = tokio::spawn(super::run_worker(
             rx,
@@ -2865,6 +2876,7 @@ mod apply_outcome_tests {
         for (token, code) in [
             (Token::Reissued, "token_revoked"),
             (Token::Unreadable, "token"),
+            (Token::Revoked, "token_revoked"),
         ] {
             let tmp = tempfile::tempdir()?;
             let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
