@@ -196,9 +196,21 @@ fn api_err(code: &str, message: &str) -> ApiErrorBody {
 /// has it, so it is the same whatever is at the path the name would have made.
 fn not_a_plan_id() -> ApiErrorBody {
     api_err(
-        "invalid_plan_id",
+        kxprov_api::INVALID_PLAN_ID,
         "plan_id must be the plan's whole id: 32 hex digits in lower case",
     )
+}
+
+/// What a request is told of a plan the store did not give it:
+/// [`kxprov_api::PLAN_NOT_FOUND`] for a plan the daemon does not hold, and `plan` with
+/// the store's own words for a plan it holds and will not give.
+fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
+    match refused {
+        crate::plan_store::PlanError::NotFound => {
+            api_err(kxprov_api::PLAN_NOT_FOUND, "plan not found")
+        }
+        other => api_err("plan", &other.to_string()),
+    }
 }
 
 /// The id a refusal is sent under where the line it answers gave none that could be
@@ -789,15 +801,12 @@ async fn submit_approval(
                 api_err("ambiguous_prefix", "plan prefix matches more than one plan")
             }
             crate::plan_store::PlanError::InvalidRef => api_err(
-                "invalid_plan_id",
+                kxprov_api::INVALID_PLAN_ID,
                 "plan_id must be 32-hex id or 8-hex prefix",
             ),
-            _ => api_err("plan", &e.to_string()),
+            other => plan_refused(&other),
         })?;
-    let rec = state
-        .plans
-        .get(&plan_id)
-        .map_err(|e| api_err("plan", &e.to_string()))?;
+    let rec = state.plans.get(&plan_id).map_err(|e| plan_refused(&e))?;
     if rec.diff_hash != params.diff_hash {
         return Err(api_err("plan", "diff hash mismatch"));
     }
@@ -902,7 +911,7 @@ async fn apply_plan(
     state
         .plans
         .verify_for_apply(&params.plan_id, &params.diff_hash, profile, &token, now)
-        .map_err(|e| api_err("plan", &e.to_string()))?;
+        .map_err(|e| plan_refused(&e))?;
 
     verify_live_diff_hash(
         &state.config,
@@ -1272,7 +1281,7 @@ mod apply_plan_tests {
     async fn apply_plan_live_writes_gate_skips_non_prod_profiles_on_sim_transport() {
         for profile in [Profile::Test, Profile::Sim] {
             let err = apply_plan_error_on(crate::config::TransportKind::Sim, profile, false).await;
-            assert_eq!(err.code, "plan", "{profile:?}");
+            assert_eq!(err.code, kxprov_api::PLAN_NOT_FOUND, "{profile:?}");
         }
     }
 
@@ -1281,7 +1290,7 @@ mod apply_plan_tests {
         for profile in [Profile::Test, Profile::Sim] {
             let err =
                 apply_plan_error_on(crate::config::TransportKind::Serial, profile, true).await;
-            assert_eq!(err.code, "plan", "{profile:?}");
+            assert_eq!(err.code, kxprov_api::PLAN_NOT_FOUND, "{profile:?}");
         }
     }
 

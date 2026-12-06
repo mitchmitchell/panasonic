@@ -480,7 +480,7 @@ async fn a_name_that_is_not_a_whole_plan_id_is_refused_and_an_unknown_plan_is_no
     let unknown = asked_as(api, &no_such_plan, writer()).await;
     assert_eq!(
         refused_with(&unknown),
-        Some(("plan", "plan not found")),
+        Some(("plan_not_found", "plan not found")),
         "{unknown:?}"
     );
     let root = on_test.root.path().display().to_string();

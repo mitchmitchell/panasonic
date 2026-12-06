@@ -113,9 +113,8 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
     match code {
         "forbidden" | "scope" => BackendError::ForbiddenScope,
         kxprov_api::BAD_NOTE => BackendError::BadNote,
-        "not_found" if lower.contains("plan") => BackendError::PlanNotFound,
-        "plan" if lower == "plan not found" => BackendError::PlanNotFound,
-        "invalid_plan_id" => BackendError::BadRequest("plan_id"),
+        kxprov_api::PLAN_NOT_FOUND => BackendError::PlanNotFound,
+        kxprov_api::INVALID_PLAN_ID => BackendError::BadRequest("plan_id"),
         "not_found" if lower.contains("job") => BackendError::JobNotFound,
         "expired" => BackendError::PlanExpired,
         "rate_limited" => BackendError::ApprovalRateLimited,
@@ -495,6 +494,26 @@ mod tests {
             map_remote_error("range", "record range out of bounds"),
             BackendError::BadRequest("daemon")
         ));
+    }
+
+    #[test]
+    fn a_plan_the_daemon_does_not_hold_is_known_by_its_code_and_not_by_the_message() {
+        for message in ["plan not found", "worded in some other way", ""] {
+            assert!(
+                matches!(
+                    map_remote_error(kxprov_api::PLAN_NOT_FOUND, message),
+                    BackendError::PlanNotFound
+                ),
+                "{message:?}"
+            );
+        }
+        for another_code in ["plan", "not_found", "bad_request"] {
+            let mapped = map_remote_error(another_code, "plan not found");
+            assert!(
+                !matches!(mapped, BackendError::PlanNotFound),
+                "{another_code}: {mapped:?}"
+            );
+        }
     }
 
     #[test]
