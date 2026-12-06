@@ -4,8 +4,10 @@ use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
 use kxprov_api::{
-    ApplyApprovalRequiredResult, ApplyPlanAwaitingStatus, Approval, DiffHash, OperationalMode,
-    PlanId, PortModeView, Profile, Scope, SmdrCallView, SmdrCounters, SmdrCursor, SmdrPage,
+    ApplyApprovalRequiredResult, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus,
+    ApplyPlanAwaitingStatus, ApplyStatusResult, Approval, ApprovalState, ApprovalStatus, B0Backup,
+    B0Expected, BackupLine, DiffHash, GateRefusal, OperationalMode, PlanId, PlanStatus,
+    PortModeView, Profile, Scope, SmdrCallView, SmdrCounters, SmdrCursor, SmdrPage,
     SmdrQueryParams, SmdrStatus,
 };
 use kxtd1232::dbh_header::Label;
@@ -30,6 +32,14 @@ struct StoredApproval {
     approval: Approval,
 }
 
+/// What the mock keeps of an apply, for `apply_status`.
+struct MockApply {
+    job_id: String,
+    at_ms: u64,
+    /// The newest backup the mock had when the apply ran.
+    b0: Option<String>,
+}
+
 struct SubmitRateState {
     hour_window: Instant,
     hour_count: u32,
@@ -44,6 +54,8 @@ struct Inner {
     plan_approvals: HashMap<String, StoredApproval>,
     submit_rates: HashMap<String, SubmitRateState>,
     backups: Vec<BackupInfo>,
+    /// The apply of each plan that has been applied, by plan id.
+    applies: HashMap<String, MockApply>,
     next_job: u64,
     live_writes_approved: bool,
     requested_indexes: Vec<u16>,
@@ -111,6 +123,7 @@ impl MockDaemon {
                     created_at: "2026-01-01T00:00:00Z".into(),
                     label: Some(Label::default().text()),
                 }],
+                applies: HashMap::new(),
                 next_job: 0,
                 live_writes_approved: false,
                 requested_indexes: Vec::new(),
@@ -231,6 +244,13 @@ impl Default for MockDaemon {
 
 fn now_ms() -> u64 {
     OffsetDateTime::now_utc().unix_timestamp() as u64 * 1000
+}
+
+/// `at` in milliseconds since the Unix epoch, and zero for a time before it.
+fn unix_ms(at: OffsetDateTime) -> u64 {
+    u64::try_from(at.unix_timestamp())
+        .unwrap_or_default()
+        .saturating_mul(1000)
 }
 
 fn expires_at_ms_from_ttl(ttl: time::Duration) -> u64 {
@@ -454,10 +474,103 @@ impl DaemonBackend for MockDaemon {
         }
 
         inner.next_job += 1;
+        let job_id = format!("job-{}", inner.next_job);
+        let b0 = inner.backups.last().map(|backup| backup.id.clone());
+        inner.applies.insert(
+            Self::plan_key(&plan_id),
+            MockApply {
+                job_id: job_id.clone(),
+                at_ms: now_ms(),
+                b0,
+            },
+        );
         Ok(ApplyJob {
-            job_id: JobId(format!("job-{}", inner.next_job)),
+            job_id: JobId(job_id),
             state: JobState::Succeeded,
             message: "simulated apply".into(),
+        })
+    }
+
+    /// The mock's every apply succeeds at once, so a plan's job is either absent or
+    /// ended as applied. Its only gate is `live_writes_approved` on the prod profile,
+    /// and its newest backup stands behind every write.
+    async fn apply_status(
+        &self,
+        caller: &CallerIdentity,
+        plan_id: PlanId,
+    ) -> Result<ApplyStatusResult, BackendError> {
+        Self::require_scope(caller, Scope::Read)?;
+        if !kxprov_api::is_plan_id(plan_id.as_str()) {
+            return Err(BackendError::BadRequest("plan_id"));
+        }
+        let inner = self.inner.read().await;
+        let plan = inner
+            .plans
+            .get(&Self::plan_key(&plan_id))
+            .ok_or(BackendError::PlanNotFound)?;
+        let profile = inner.profile;
+        let gated = prod_profile_write_gates_active(profile);
+        let now = now_ms();
+        let approvals = || {
+            inner
+                .plan_approvals
+                .values()
+                .map(|stored| &stored.approval)
+                .filter(|approval| approval.matches(&plan.id, &plan.diff_hash, profile))
+        };
+        let approval = if approvals().any(|approval| approval.consumed) {
+            ApprovalState::Consumed
+        } else {
+            approvals()
+                .filter(|approval| approval.active(now, profile))
+                .map(|approval| approval.expires_at_ms)
+                .max()
+                .map_or(ApprovalState::None, |expires_at_ms| ApprovalState::Active {
+                    expires_at_ms,
+                })
+        };
+        let applied = inner.applies.get(&Self::plan_key(&plan_id));
+        Ok(ApplyStatusResult {
+            plan: PlanStatus {
+                plan_id: plan.id.clone(),
+                diff_hash: plan.diff_hash.clone(),
+                profile: plan.profile,
+                expires_at_ms: unix_ms(plan.stored_at + plan_storage_ttl()),
+                applied_at_ms: applied.map(|apply| apply.at_ms),
+            },
+            gates: ApplyGates {
+                profile,
+                locked: false,
+                live_writes_approved: inner.live_writes_approved,
+                transition_blocked: false,
+                line: BackupLine::Simulator,
+                sim_only: false,
+                refused_by: (gated && !inner.live_writes_approved)
+                    .then_some(GateRefusal::LiveWritesNotApproved),
+            },
+            approval: ApprovalStatus {
+                required: gated,
+                state: approval,
+            },
+            b0_expected: inner.backups.last().map(|backup| {
+                B0Expected::Backup(B0Backup {
+                    backup_id: backup.id.clone(),
+                    taken_at_ms: OffsetDateTime::parse(
+                        &backup.created_at,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .map(unix_ms)
+                    .unwrap_or_default(),
+                    label: backup.label.clone(),
+                })
+            }),
+            job: applied.map(|apply| ApplyJobStatus {
+                job_id: apply.job_id.clone(),
+                state: ApplyJobState::Ended,
+                end: Some(ApplyEnd::Applied),
+                code: None,
+                b0_recorded: apply.b0.clone(),
+            }),
         })
     }
 

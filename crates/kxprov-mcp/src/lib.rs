@@ -414,6 +414,14 @@ mod smdr_tool_tests {
             self.0.list_backups(caller).await
         }
 
+        async fn apply_status(
+            &self,
+            caller: &CallerIdentity,
+            plan_id: kxprov_api::PlanId,
+        ) -> Result<kxprov_api::ApplyStatusResult, BackendError> {
+            self.0.apply_status(caller, plan_id).await
+        }
+
         async fn backup_now(
             &self,
             caller: &CallerIdentity,

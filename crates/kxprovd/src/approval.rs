@@ -222,6 +222,51 @@ impl ApprovalBook {
         })
     }
 
+    /// Where the approval of a plan stands at `now_ms`, for a caller that is told of it
+    /// and may not spend it. It reads the book and changes nothing in it. It never says
+    /// who approved.
+    ///
+    /// An approval an apply has taken comes first, because that is what an apply job
+    /// asks about before it runs. An approval that can still be used comes next, with
+    /// the time the latest such one runs out.
+    ///
+    /// # Errors
+    ///
+    /// The book is there and could not be read. An apply takes such a book for one
+    /// that holds no approval, which refuses it. A caller that is only told is told
+    /// that the book could not be read, and not that there is no approval.
+    pub fn state_of(
+        &self,
+        plan_id: &PlanId,
+        diff_hash: &DiffHash,
+        profile: Profile,
+        now_ms: u64,
+    ) -> Result<kxprov_api::ApprovalState, ApprovalError> {
+        use kxprov_api::ApprovalState;
+
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self.load()?;
+        let of_the_plan = || {
+            store
+                .items
+                .iter()
+                .filter(|a| a.matches(plan_id, diff_hash, profile))
+        };
+        if of_the_plan().any(|a| a.consumed) {
+            return Ok(ApprovalState::Consumed);
+        }
+        Ok(of_the_plan()
+            .filter(|a| a.active(now_ms, profile))
+            .map(|a| a.expires_at_ms)
+            .max()
+            .map_or(ApprovalState::None, |expires_at_ms| ApprovalState::Active {
+                expires_at_ms,
+            }))
+    }
+
     pub fn has_active(
         &self,
         plan_id: &PlanId,
@@ -263,6 +308,146 @@ mod tests {
         assert!(!book.has_active(&plan_id, &diff, Profile::Prod, 0));
         book.release_consumed(lease).unwrap();
         assert!(book.has_active(&plan_id, &diff, Profile::Prod, 0));
+    }
+
+    #[test]
+    fn where_an_approval_stands_is_told_for_its_own_plan_and_asking_spends_nothing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use kxprov_api::ApprovalState;
+
+        let dir = tempfile::tempdir()?;
+        let book = ApprovalBook::new(dir.path());
+        let writer = TokenId("writer".into());
+        let (plan, diff) = (PlanId("p".into()), DiffHash("d".into()));
+        let stands = |now_ms| book.state_of(&plan, &diff, Profile::Prod, now_ms);
+        assert_eq!(stands(0)?, ApprovalState::None, "no book is no approval");
+
+        let given = book.submit(
+            plan.clone(),
+            diff.clone(),
+            Profile::Prod,
+            &writer,
+            TokenId("approver".into()),
+            1_000,
+        )?;
+        let active = ApprovalState::Active {
+            expires_at_ms: given.expires_at_ms,
+        };
+        let on_disk = || std::fs::read(dir.path().join("approvals.json"));
+        let as_given = on_disk()?;
+        assert_eq!(stands(1_000)?, active);
+        assert_eq!(stands(given.expires_at_ms - 1)?, active);
+        assert_eq!(
+            stands(given.expires_at_ms)?,
+            ApprovalState::None,
+            "it has run out at the time it names"
+        );
+        for (other_plan, other_diff, other_profile) in [
+            (PlanId("q".into()), diff.clone(), Profile::Prod),
+            (plan.clone(), DiffHash("e".into()), Profile::Prod),
+            (plan.clone(), diff.clone(), Profile::Test),
+        ] {
+            assert_eq!(
+                book.state_of(&other_plan, &other_diff, other_profile, 1_000)?,
+                ApprovalState::None,
+                "{other_plan:?} {other_diff:?} {other_profile:?}"
+            );
+        }
+        assert_eq!(on_disk()?, as_given, "asking wrote nothing");
+        assert!(book.has_active(&plan, &diff, Profile::Prod, 1_000));
+
+        let lease = book.consume(&plan, &diff, Profile::Prod, 1_000)?;
+        assert_eq!(stands(1_000)?, ApprovalState::Consumed);
+        assert_eq!(
+            stands(given.expires_at_ms + 1)?,
+            ApprovalState::Consumed,
+            "an apply took it, and that does not run out"
+        );
+        book.release_consumed(lease)?;
+        assert_eq!(stands(1_000)?, active, "given back, it can be used again");
+
+        std::fs::write(dir.path().join("approvals.json"), b"not json")?;
+        let unread = stands(1_000);
+        assert!(
+            matches!(unread, Err(ApprovalError::Json(_))),
+            "a book that cannot be read is not a book with no approval: {unread:?}"
+        );
+        assert!(
+            !book.has_active(&plan, &diff, Profile::Prod, 1_000),
+            "and an apply is still refused by it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn of_two_approvals_that_can_be_used_the_one_that_runs_out_last_is_told(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use kxprov_api::ApprovalState;
+
+        let dir = tempfile::tempdir()?;
+        let book = ApprovalBook::new(dir.path());
+        let (plan, diff) = (PlanId("p".into()), DiffHash("d".into()));
+        let given_at = |now_ms| {
+            book.submit(
+                plan.clone(),
+                diff.clone(),
+                Profile::Prod,
+                &TokenId("writer".into()),
+                TokenId("approver".into()),
+                now_ms,
+            )
+        };
+        let later = given_at(5_000)?;
+        let earlier = given_at(1_000)?;
+        assert!(later.expires_at_ms > earlier.expires_at_ms);
+
+        let until_the_later_runs_out = ApprovalState::Active {
+            expires_at_ms: later.expires_at_ms,
+        };
+        for now_ms in [5_000, earlier.expires_at_ms] {
+            assert_eq!(
+                book.state_of(&plan, &diff, Profile::Prod, now_ms)?,
+                until_the_later_runs_out,
+                "{now_ms}"
+            );
+        }
+        assert_eq!(
+            book.state_of(&plan, &diff, Profile::Prod, later.expires_at_ms)?,
+            ApprovalState::None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_approval_an_apply_took_is_told_before_one_that_can_still_be_used(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use kxprov_api::ApprovalState;
+
+        let dir = tempfile::tempdir()?;
+        let book = ApprovalBook::new(dir.path());
+        let (plan, diff) = (PlanId("p".into()), DiffHash("d".into()));
+        for given_at in [1_000, 2_000] {
+            book.submit(
+                plan.clone(),
+                diff.clone(),
+                Profile::Prod,
+                &TokenId("writer".into()),
+                TokenId("approver".into()),
+                given_at,
+            )?;
+        }
+        book.consume(&plan, &diff, Profile::Prod, 2_000)?;
+
+        assert!(
+            book.has_active(&plan, &diff, Profile::Prod, 2_000),
+            "one of the two can still be used"
+        );
+        assert_eq!(
+            book.state_of(&plan, &diff, Profile::Prod, 2_000)?,
+            ApprovalState::Consumed,
+            "and the one an apply took is what is told"
+        );
+        Ok(())
     }
 
     #[test]

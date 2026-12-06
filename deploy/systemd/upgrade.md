@@ -236,6 +236,32 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
   The gateway and the daemon are upgraded together. A gateway of this version in front
   of an earlier daemon would send a note the daemon ignores, and the reply would have
   no `label`, so nothing would say the note was applied.
+- **`apply_status` tells where a plan stands and how its latest apply went.** It is a
+  new request of the daemon's API, `apply_status` with the plan's whole id as
+  `plan_id`, and any token with `read` may ask. The reply gives the plan (its id, its
+  hash, its profile, when it runs out, when it was applied), the gates as an apply
+  would meet them now and the first of them that would refuse, whether an approval is
+  needed and where it stands, the backup an apply would record or why the backup gate
+  would refuse, and the latest apply job of the plan: waiting, running or ended, how
+  it ended and the backup it recorded. Asking reads nothing from the unit, queues no
+  job and changes no file. The reply names no token, no session, no path, no frame
+  and no byte of the change. Nothing in this version calls it yet: it is there for
+  the web page that applies a plan. Two things follow.
+  - *The daemon keeps one more file.* `apply-audit.jsonl`, in the profile's data
+    directory beside `write-log.jsonl`, gets one line for the end of every apply job,
+    with the job, the plan, how it ended and the code it reported. It is created by
+    the first apply after the upgrade, with mode 0600, and it is appended to as the
+    write log is. The daemon does not prune it, and reads at most 4 MiB of it, which
+    is the ends of about sixteen thousand apply jobs. Past that the file is still
+    appended to, and `apply_status` answers with the error code `apply_audit` until
+    the file is moved aside. An apply job that ended before the upgrade has no line:
+    the status tells it from the write log if it got as far as logging its intent,
+    and tells no job for it otherwise.
+  - *A record that cannot be read is an error, not an empty answer.* `apply_status`
+    answers with the code `plan`, `approvals`, `write_log` or `apply_audit`, and the
+    daemon logs the cause. The reply never carries it.
+  - *The daemon is upgraded before the gateway.* An earlier daemon does not know the
+    request and refuses it.
 - **Each profile needs a backups directory of its own.** `backups` in a profile's data
   directory may be a link. The daemon does not start, and `kxprovd --check-config`
   fails, if two profiles' `backups` lead to the same directory, or if one is a link

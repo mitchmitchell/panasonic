@@ -20,6 +20,14 @@ pub enum JobState {
     Failed,
 }
 
+/// An apply job that has not ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveApply {
+    pub job_id: String,
+    /// Whether the worker has taken it up. Until then it waits in the queue.
+    pub running: bool,
+}
+
 #[derive(Debug)]
 pub enum JobKind {
     ReadFields {
@@ -94,6 +102,12 @@ pub struct JobQueue {
     tx: mpsc::Sender<JobRequest>,
     non_root_slots: u32,
     pub jobs: Mutex<HashMap<String, JobState>>,
+    /// The apply job of each plan that is waiting or running, by plan id. It is what
+    /// lets a caller be told so. An entry goes when its job ends. A job that could not
+    /// be queued takes away its own entry and no other: another request for the same
+    /// plan may have put its job there in between. Where both locks are held, `jobs` is
+    /// taken first.
+    applies: Mutex<HashMap<String, String>>,
     token_rates: Mutex<HashMap<String, TokenRateState>>,
     /// Bumped when a token is revoked or reactivated (rotate); jobs with older epochs fail.
     token_epochs: StdMutex<HashMap<String, u64>>,
@@ -106,6 +120,7 @@ impl JobQueue {
             non_root_slots: capacity.saturating_sub(ROOT_RESERVED_SLOTS),
             tx,
             jobs: Mutex::new(HashMap::new()),
+            applies: Mutex::new(HashMap::new()),
             token_rates: Mutex::new(HashMap::new()),
             token_epochs: StdMutex::new(HashMap::new()),
         }
@@ -182,7 +197,20 @@ impl JobQueue {
                 }
             }
         }
-        self.jobs.lock().await.insert(id.clone(), JobState::Queued);
+        let applies_plan = match &kind {
+            JobKind::ApplyPlan(request) => Some(request.plan_id.as_str().to_owned()),
+            JobKind::ReadFields { .. }
+            | JobKind::PlanChange { .. }
+            | JobKind::BackupNow { .. }
+            | JobKind::Restore(_) => None,
+        };
+        {
+            let mut jobs = self.jobs.lock().await;
+            jobs.insert(id.clone(), JobState::Queued);
+            if let Some(plan_id) = applies_plan.clone() {
+                self.applies.lock().await.insert(plan_id, id.clone());
+            }
+        }
         let sent = self
             .tx
             .send(JobRequest {
@@ -202,7 +230,14 @@ impl JobQueue {
                     }
                 }
             }
-            self.jobs.lock().await.remove(&id);
+            let mut jobs = self.jobs.lock().await;
+            jobs.remove(&id);
+            if let Some(plan_id) = applies_plan {
+                let mut applies = self.applies.lock().await;
+                if applies.get(&plan_id) == Some(&id) {
+                    applies.remove(&plan_id);
+                }
+            }
             return Err(NotQueued {
                 error: QueueError::Shutdown,
                 kind: not_sent.kind,
@@ -226,8 +261,29 @@ impl JobQueue {
         let mut jobs = self.jobs.lock().await;
         if matches!(state, JobState::Done | JobState::Failed) {
             jobs.remove(id);
+            self.applies.lock().await.retain(|_, job_id| job_id != id);
         } else {
             jobs.insert(id.to_string(), state);
+        }
+    }
+
+    /// The apply job of the plan `plan_id` that is waiting or running. `None` once the
+    /// latest apply taken for the plan has ended, and for a plan no apply was taken for
+    /// since the daemon started. It only reads.
+    pub async fn live_apply_of(&self, plan_id: &PlanId) -> Option<LiveApply> {
+        let jobs = self.jobs.lock().await;
+        let applies = self.applies.lock().await;
+        let job_id = applies.get(plan_id.as_str())?;
+        match jobs.get(job_id)? {
+            JobState::Queued => Some(LiveApply {
+                job_id: job_id.clone(),
+                running: false,
+            }),
+            JobState::Running => Some(LiveApply {
+                job_id: job_id.clone(),
+                running: true,
+            }),
+            JobState::Done | JobState::Failed => None,
         }
     }
 
@@ -315,6 +371,117 @@ mod tests {
     use crate::job_principal::JobPrincipal;
     use crate::rate_limit::QUEUE_DEPTH_MAX;
     use kxprov_api::ReadFieldsParams;
+
+    fn apply_of(plan: &str) -> JobKind {
+        JobKind::ApplyPlan(ApplyRequest {
+            plan_id: PlanId(plan.to_owned()),
+            diff_hash: DiffHash("d".repeat(64)),
+            token_id: TokenId("writer".into()),
+            approval: None,
+        })
+    }
+
+    async fn queued(q: &JobQueue, kind: JobKind) -> Result<String, QueueError> {
+        let root = JobPrincipal::SyntheticRoot;
+        let (job_id, _reply) = q
+            .enqueue_or_hand_back(kind, Some(root), crate::time::now_ms())
+            .await
+            .map_err(|not_queued| not_queued.error)?;
+        Ok(job_id)
+    }
+
+    #[tokio::test]
+    async fn the_apply_of_a_plan_is_told_while_it_waits_and_runs_and_not_once_it_has_ended(
+    ) -> Result<(), QueueError> {
+        let (tx, _rx) = mpsc::channel(64);
+        let q = JobQueue::new(tx);
+        let (a, b) = (PlanId("a".into()), PlanId("b".into()));
+        assert_eq!(q.live_apply_of(&a).await, None);
+
+        let of_a = queued(&q, apply_of("a")).await?;
+        let waiting = Some(LiveApply {
+            job_id: of_a.clone(),
+            running: false,
+        });
+        assert_eq!(q.live_apply_of(&a).await, waiting);
+        assert_eq!(q.live_apply_of(&a).await, waiting, "asking changes nothing");
+        assert_eq!(q.live_apply_of(&b).await, None, "another plan has none");
+
+        q.set_state(&of_a, JobState::Running).await;
+        assert_eq!(
+            q.live_apply_of(&a).await,
+            Some(LiveApply {
+                job_id: of_a.clone(),
+                running: true,
+            })
+        );
+
+        let of_b = queued(&q, apply_of("b")).await?;
+        q.set_state(&of_a, JobState::Failed).await;
+        assert_eq!(q.live_apply_of(&a).await, None, "it ended");
+        assert_eq!(
+            q.live_apply_of(&b).await,
+            Some(LiveApply {
+                job_id: of_b.clone(),
+                running: false,
+            }),
+            "the end of one plan's apply takes nothing from another's"
+        );
+        q.set_state(&of_b, JobState::Done).await;
+        assert_eq!(q.live_apply_of(&b).await, None);
+        assert!(
+            q.applies.lock().await.is_empty(),
+            "nothing is kept of either"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_later_apply_of_a_plan_is_the_one_told_and_a_job_of_another_kind_is_never_told(
+    ) -> Result<(), QueueError> {
+        let (tx, _rx) = mpsc::channel(64);
+        let q = JobQueue::new(tx);
+        let a = PlanId("a".into());
+        let first = queued(&q, apply_of("a")).await?;
+        let second = queued(&q, apply_of("a")).await?;
+        assert_ne!(first, second);
+        assert_eq!(
+            q.live_apply_of(&a).await.map(|live| live.job_id),
+            Some(second.clone())
+        );
+        q.set_state(&first, JobState::Failed).await;
+        assert_eq!(
+            q.live_apply_of(&a).await.map(|live| live.job_id),
+            Some(second),
+            "the end of the earlier one leaves the later one told"
+        );
+
+        let (tx, _rx) = mpsc::channel(64);
+        let q = JobQueue::new(tx);
+        queued(
+            &q,
+            JobKind::ReadFields {
+                params: ReadFieldsParams {
+                    kind: FieldKindWire::CidName,
+                    first: 0,
+                    count: 1,
+                },
+            },
+        )
+        .await?;
+        assert!(q.applies.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_could_not_be_queued_is_not_told() {
+        let (tx, rx) = mpsc::channel(64);
+        drop(rx);
+        let q = JobQueue::new(tx);
+        assert_eq!(queued(&q, apply_of("a")).await, Err(QueueError::Shutdown));
+        assert_eq!(q.live_apply_of(&PlanId("a".into())).await, None);
+        assert!(q.applies.lock().await.is_empty());
+    }
 
     #[tokio::test]
     async fn a_job_that_is_not_queued_comes_back_with_the_reason() {

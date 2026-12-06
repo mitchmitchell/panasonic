@@ -3,6 +3,8 @@
 pub mod alert;
 pub mod api;
 pub mod apply;
+pub mod apply_audit;
+mod apply_status;
 pub mod approval;
 pub mod atomic_write;
 pub mod audit;

@@ -1,6 +1,7 @@
 use crate::apply::{
     lock_on_apply_failure, refuse_off_the_simulator, run_apply, ApplyError, ApplyFailure,
 };
+use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
 use crate::approval::{ApprovalBook, ConsumedApproval};
 use crate::backup::{image_from_wire, BackupForWrite, BackupStore, Saved, Taken};
 use crate::config::Config;
@@ -50,49 +51,9 @@ pub async fn run_worker(
     tokens: TokenStore,
 ) {
     while let Some(job) = rx.recv().await {
-        if let Some(ref principal) = job.principal {
-            if let Some(tid) = principal.token_id() {
-                let stale = job.token_epoch < queue_jobs.token_epoch(tid);
-                match tokens.is_revoked(tid) {
-                    Ok(revoked) if stale || revoked => {
-                        queue_jobs.set_state(&job.id, JobState::Failed).await;
-                        queue_jobs.release_token(job.principal.as_ref()).await;
-                        crate::discard::send_job_outcome_best_effort(
-                            job.reply,
-                            JobOutcome::Err {
-                                code: "token_revoked".into(),
-                                message: "bearer token was revoked".into(),
-                            },
-                        );
-                        continue;
-                    }
-                    Err(crate::tokens::TokenError::StoreUnavailable) => {
-                        queue_jobs.set_state(&job.id, JobState::Failed).await;
-                        queue_jobs.release_token(job.principal.as_ref()).await;
-                        crate::discard::send_job_outcome_best_effort(
-                            job.reply,
-                            JobOutcome::Err {
-                                code: "token".into(),
-                                message: "token store unavailable".into(),
-                            },
-                        );
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        queue_jobs.set_state(&job.id, JobState::Failed).await;
-                        queue_jobs.release_token(job.principal.as_ref()).await;
-                        crate::discard::send_job_outcome_best_effort(
-                            job.reply,
-                            JobOutcome::Err {
-                                code: "token".into(),
-                                message: "token store unavailable".into(),
-                            },
-                        );
-                        continue;
-                    }
-                }
-            }
+        if let Some(refused) = refused_for_its_token(&job, &queue_jobs, &tokens) {
+            turn_away(&ctx, &queue_jobs, job, refused).await;
+            continue;
         }
         queue_jobs.set_state(&job.id, JobState::Running).await;
         let outcome = execute_job(&ctx, &job.id, job.kind).await;
@@ -110,6 +71,62 @@ pub async fn run_worker(
         queue_jobs.release_token(job.principal.as_ref()).await;
         crate::discard::send_job_outcome_best_effort(job.reply, outcome);
     }
+}
+
+/// Why the worker will not run a job: the code and the message its caller is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnedAway {
+    code: &'static str,
+    message: &'static str,
+}
+
+/// Whether the worker must turn `job` away for its token, and with what. `None` for a
+/// job that runs under no token and for one whose token stands.
+///
+/// A token that was revoked, or reissued since the job was queued, turns the job away
+/// as `token_revoked`. A token store that cannot say is not taken for a yes: the job is
+/// turned away as `token`.
+fn refused_for_its_token(
+    job: &JobRequest,
+    queue_jobs: &crate::queue::JobQueue,
+    tokens: &TokenStore,
+) -> Option<TurnedAway> {
+    let token_id = job.principal.as_ref()?.token_id()?;
+    let stale = job.token_epoch < queue_jobs.token_epoch(token_id);
+    match tokens.is_revoked(token_id) {
+        Ok(revoked) if stale || revoked => Some(TurnedAway {
+            code: "token_revoked",
+            message: "bearer token was revoked",
+        }),
+        Ok(_) => None,
+        Err(_) => Some(TurnedAway {
+            code: "token",
+            message: "token store unavailable",
+        }),
+    }
+}
+
+/// Turns away a job the worker will not run. The end of an apply is audited, the job
+/// leaves the queue as failed, its token's place in the queue is given back, and its
+/// caller is told. Every refusal before a job runs comes through here, so that none of
+/// them can leave one of the four out. A job refused once it runs, at a gate of its
+/// own, is audited where it is refused.
+async fn turn_away(
+    ctx: &WorkerCtx,
+    queue_jobs: &crate::queue::JobQueue,
+    job: JobRequest,
+    refused: TurnedAway,
+) {
+    audit_apply_not_run(ctx, &job.id, &job.kind, refused.code).await;
+    queue_jobs.set_state(&job.id, JobState::Failed).await;
+    queue_jobs.release_token(job.principal.as_ref()).await;
+    crate::discard::send_job_outcome_best_effort(
+        job.reply,
+        JobOutcome::Err {
+            code: refused.code.into(),
+            message: refused.message.into(),
+        },
+    );
 }
 
 async fn execute_job(ctx: &WorkerCtx, job_id: &str, kind: JobKind) -> JobOutcome {
@@ -493,10 +510,61 @@ impl NothingSent {
 
 async fn run_apply_job(ctx: &WorkerCtx, job_id: &str, request: ApplyRequest) -> JobOutcome {
     let profile = *ctx.profile.read().await;
-    match apply_job(ctx, job_id, profile, &request) {
-        Ok(outcome) => outcome,
+    let begun = begin_apply(ctx, job_id, profile, &request);
+    let logged_as = begun
+        .as_ref()
+        .ok()
+        .map(|begun| begun.log.apply_id().to_owned());
+    let ended = begun.and_then(|begun| finish_apply(ctx, job_id, profile, &request, begun));
+    let mut audited = ApplyJobEnded {
+        at_ms: now_ms(),
+        job_id: job_id.to_owned(),
+        plan_id: request.plan_id.clone(),
+        diff_hash: request.diff_hash.clone(),
+        profile,
+        line: ctx.config.transport.into(),
+        end: ApplyEnd::NothingSent,
+        code: None,
+        apply_id: logged_as,
+    };
+    let outcome = match ended {
+        Ok((end, outcome)) => {
+            audited.end = end;
+            outcome
+        }
         Err(NothingSent(refusal)) => give_approval_back(&ctx.approvals, request.approval, refusal),
+    };
+    if let JobOutcome::Err { code, .. } = &outcome {
+        audited.code = Some(code.clone());
     }
+    crate::discard::apply_audit_append_best_effort(
+        &ApplyAudit::new(&ctx.config.data_dir),
+        &audited,
+    );
+    outcome
+}
+
+/// Records the end of an apply job that the worker turned away before it ran, with the
+/// code it is turned away with. Nothing of it was sent, and nothing of it is in the
+/// write log. A job of any other kind is not an apply and leaves no entry.
+async fn audit_apply_not_run(ctx: &WorkerCtx, job_id: &str, kind: &JobKind, code: &str) {
+    let JobKind::ApplyPlan(request) = kind else {
+        return;
+    };
+    crate::discard::apply_audit_append_best_effort(
+        &ApplyAudit::new(&ctx.config.data_dir),
+        &ApplyJobEnded {
+            at_ms: now_ms(),
+            job_id: job_id.to_owned(),
+            plan_id: request.plan_id.clone(),
+            diff_hash: request.diff_hash.clone(),
+            profile: *ctx.profile.read().await,
+            line: ctx.config.transport.into(),
+            end: ApplyEnd::NothingSent,
+            code: Some(code.to_owned()),
+            apply_id: None,
+        },
+    );
 }
 
 async fn run_restore_job(ctx: &WorkerCtx, job_id: &str, request: &RestoreRequest) -> JobOutcome {
@@ -610,19 +678,29 @@ fn give_approval_back(
     .into()
 }
 
-/// Runs an apply.
+/// An apply whose intent is in the write log.
+struct BegunApply<'a> {
+    log: JobWriteLog<'a>,
+    /// The backup gate's answer for this write.
+    backup: BackupForWrite,
+    /// The backup the intent records as B0.
+    b0: Option<RestorePoint>,
+}
+
+/// Begins an apply: the gates, the backup, and then its intent in the write log. Until
+/// that intent is logged the write log holds nothing of the job, and a job refused here
+/// has no apply id.
 ///
 /// # Errors
 ///
-/// [`NothingSent`] when the job ended before its first write frame: at a gate, at the
-/// journal, or at any step of the apply before that frame. Every other end (the apply
-/// that succeeded, and the one that failed once a write frame was sent) is `Ok`.
-fn apply_job(
-    ctx: &WorkerCtx,
+/// [`NothingSent`] when a gate refused, no backup stands behind the write, an earlier
+/// apply was found open and locked the daemon, or the intent could not be logged.
+fn begin_apply<'a>(
+    ctx: &'a WorkerCtx,
     job_id: &str,
     profile: Profile,
     request: &ApplyRequest,
-) -> Result<JobOutcome, NothingSent> {
+) -> Result<BegunApply<'a>, NothingSent> {
     if let Some(refused) = apply_job_prod_gate(ctx, profile) {
         return Err(NothingSent(refused));
     }
@@ -648,6 +726,25 @@ fn apply_job(
         b0: b0.clone(),
     })
     .map_err(|e| NothingSent::because("write_log", format!("apply intent not logged: {e}")))?;
+    Ok(BegunApply { log, backup, b0 })
+}
+
+/// Runs an apply that has begun, from its intent on. An apply that did not end with
+/// nothing sent says which end it came to, beside what the job reports.
+///
+/// # Errors
+///
+/// [`NothingSent`] when the job ended before its first write frame: at the journal, or
+/// at any step of the apply before that frame. Every other end (the apply that
+/// succeeded, and the one that failed once a write frame was sent) is `Ok`.
+fn finish_apply(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    profile: Profile,
+    request: &ApplyRequest,
+    begun: BegunApply<'_>,
+) -> Result<(ApplyEnd, JobOutcome), NothingSent> {
+    let BegunApply { log, backup, b0 } = begun;
     ctx.journal
         .append(&JournalEntry::ApplyStart {
             job_id: job_id.to_string(),
@@ -680,7 +777,7 @@ fn apply_job(
         },
     );
     match applied {
-        Ok(_blocks) => Ok(close_applied(ctx, job_id, request, &log)),
+        Ok(_blocks) => Ok((ApplyEnd::Applied, close_applied(ctx, job_id, request, &log))),
         Err(ApplyFailure::NothingSent(refused)) => Err(logged_nothing_sent(
             &log,
             journal_apply_abort(ctx, job_id)
@@ -689,20 +786,32 @@ fn apply_job(
         Err(ApplyFailure::RolledBack(failed)) => {
             let rolled_back = journal_apply_abort(ctx, job_id)
                 .unwrap_or_else(|| Refusal::because("apply", failed.report()));
-            Ok(logged_end(&log, ApplyEnd::RolledBack, rolled_back).into())
+            Ok((
+                ApplyEnd::RolledBack,
+                logged_end(&log, ApplyEnd::RolledBack, rolled_back).into(),
+            ))
         }
         Err(ApplyFailure::MayHaveSent(failed)) => {
             if lock_on_apply_failure(&ctx.locked, &failed.report(), job_id).is_err() {
-                return Ok(logged_end(
-                    &log,
+                return Ok((
                     ApplyEnd::MayHaveSent,
-                    Refusal::because("locked", "apply failed and LOCKED could not be persisted"),
-                )
-                .into());
+                    logged_end(
+                        &log,
+                        ApplyEnd::MayHaveSent,
+                        Refusal::because(
+                            "locked",
+                            "apply failed and LOCKED could not be persisted",
+                        ),
+                    )
+                    .into(),
+                ));
             }
             let may_have_sent = journal_apply_abort(ctx, job_id)
                 .unwrap_or_else(|| Refusal::because("apply", failed.report()));
-            Ok(logged_end(&log, ApplyEnd::MayHaveSent, may_have_sent).into())
+            Ok((
+                ApplyEnd::MayHaveSent,
+                logged_end(&log, ApplyEnd::MayHaveSent, may_have_sent).into(),
+            ))
         }
     }
 }
@@ -1132,6 +1241,7 @@ mod apply_outcome_tests {
         build_plan, field_kind_wire, field_patch, give_approval_back, run_apply_job, run_backup,
         run_plan, run_restore_job, Granularity, JobOutcome, Refusal, WorkerCtx,
     };
+    use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
     use crate::approval::ConsumedApproval;
     use crate::backup::{image_from_wire, BackupImage, BackupLine, BackupMeta, Taken};
     use crate::config::TransportKind;
@@ -1151,6 +1261,7 @@ mod apply_outcome_tests {
     use kxtd1232::dbh_header::Label;
     use kxtd1232::frame::Cmd;
     use kxtd1232_sim::{synthetic_db, Fault};
+    use std::sync::Arc;
 
     type TestError = Box<dyn std::error::Error>;
     type TestResult = Result<(), TestError>;
@@ -2373,6 +2484,509 @@ mod apply_outcome_tests {
             "the write log, not the journal, gives the apply its one end"
         );
         assert!(ctx.locked.in_force().locked);
+        Ok(())
+    }
+
+    /// What the apply audit holds, oldest first.
+    fn audited(ctx: &WorkerCtx) -> Result<Vec<ApplyJobEnded>, TestError> {
+        Ok(ApplyAudit::new(&ctx.config.data_dir).load()?)
+    }
+
+    /// The id the write log gave the apply of the apply job, if its intent was logged.
+    fn logged_as(ctx: &WorkerCtx) -> Result<Option<String>, TestError> {
+        Ok(ctx
+            .write_log
+            .load()?
+            .into_iter()
+            .find(|entry| entry.owner.job_id == APPLY_JOB)
+            .map(|entry| entry.owner.apply_id))
+    }
+
+    /// The one entry the apply audit is to hold for the apply job of `plan`, with the
+    /// time the entry itself has.
+    fn the_one_end(
+        ctx: &WorkerCtx,
+        plan: &Plan,
+        profile: Profile,
+        end: ApplyEnd,
+        code: Option<&str>,
+    ) -> Result<Vec<ApplyJobEnded>, TestError> {
+        let entries = audited(ctx)?;
+        let at_ms = entries.first().map(|entry| entry.at_ms).unwrap_or_default();
+        if at_ms == 0 {
+            return Err(format!("no entry with a time: {entries:?}").into());
+        }
+        Ok(vec![ApplyJobEnded {
+            at_ms,
+            job_id: APPLY_JOB.to_owned(),
+            plan_id: plan.0.clone(),
+            diff_hash: plan.1.clone(),
+            profile,
+            line: BackupLine::Simulator,
+            end,
+            code: code.map(str::to_owned),
+            apply_id: logged_as(ctx)?,
+        }])
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_wrote_is_audited_as_applied_under_the_id_the_write_log_gave_it(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            assert_eq!(
+                audited(&ctx)?,
+                Vec::new(),
+                "{profile:?}: a plan is no apply"
+            );
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                matches!(outcome, JobOutcome::ApplyPlan { .. }),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(logged_as(&ctx)?.is_some(), "{profile:?}");
+            assert_eq!(
+                audited(&ctx)?,
+                the_one_end(&ctx, &plan, profile, ApplyEnd::Applied, None)?,
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_was_rolled_back_or_may_have_sent_is_audited_as_that() -> TestResult {
+        for profile in EVERY_PROFILE {
+            for (faults, end) in [
+                (&[Fault::SilentWrite][..], ApplyEnd::RolledBack),
+                (
+                    &[Fault::NoAckApplied, Fault::SilentWrite][..],
+                    ApplyEnd::MayHaveSent,
+                ),
+            ] {
+                let tmp = tempfile::tempdir()?;
+                let ctx = worker_on(&tmp, profile, true).await?;
+                let plan = planned(&ctx).await?;
+                let approval = approved(&ctx, &plan).await?;
+                for fault in faults {
+                    inject(&ctx, fault.clone())?;
+                }
+
+                let outcome = apply(&ctx, &plan, approval).await;
+
+                assert!(
+                    failed_as_an_apply(&outcome, "read-back mismatch"),
+                    "{profile:?}: {outcome:?}"
+                );
+                assert!(logged_as(&ctx)?.is_some(), "{profile:?}");
+                assert_eq!(
+                    audited(&ctx)?,
+                    the_one_end(&ctx, &plan, profile, end, Some("apply"))?,
+                    "{profile:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_may_have_sent_and_could_not_persist_locked_is_audited_as_may_have_sent(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let mut ctx = worker_on(&tmp, profile, true).await?;
+            let lock_dir = tmp.path().join("lock-on-a-disk-that-cannot-sync");
+            std::fs::create_dir_all(&lock_dir)?;
+            ctx.locked = crate::locked::LockedStore::new(&lock_dir);
+            let refused_syncs = crate::atomic_write::observed::refuse_syncs_of(&lock_dir);
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            inject(&ctx, Fault::NoAckApplied)?;
+            inject(&ctx, Fault::SilentWrite)?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+            drop(refused_syncs);
+
+            assert!(
+                failed_as(&outcome, "locked", "LOCKED could not be persisted"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(logged_as(&ctx)?.is_some(), "{profile:?}");
+            assert_eq!(
+                audited(&ctx)?,
+                the_one_end(&ctx, &plan, profile, ApplyEnd::MayHaveSent, Some("locked"))?,
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_whose_end_cannot_be_written_to_the_audit_still_ends_as_it_did() -> TestResult
+    {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let in_the_audits_place = ctx
+                .config
+                .data_dir
+                .join(crate::apply_audit::APPLY_AUDIT_FILE);
+            std::fs::create_dir(&in_the_audits_place)?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                matches!(outcome, JobOutcome::ApplyPlan { .. }),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(in_the_audits_place.is_dir(), "{profile:?}");
+            let ends: Vec<WriteEvent> = logged_for_the_apply(&ctx)?
+                .into_iter()
+                .filter(|event| matches!(event, WriteEvent::ApplyOutcome { .. }))
+                .collect();
+            assert_eq!(ends, [ended(ApplyEnd::Applied, None)], "{profile:?}");
+            assert!(!ctx.locked.in_force().locked, "{profile:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_turned_away_at_a_gate_is_audited_with_the_gate_and_no_apply_id() -> TestResult
+    {
+        let tmp = tempfile::tempdir()?;
+        let with_no_backup = worker_on(&tmp, Profile::Prod, false).await?;
+        let plan = planned(&with_no_backup).await?;
+        let approval = approved(&with_no_backup, &plan).await?;
+        let outcome = apply(&with_no_backup, &plan, approval).await;
+        assert!(failed_as_an_apply(&outcome, "backup"), "{outcome:?}");
+        assert_eq!(logged_as(&with_no_backup)?, None, "no intent was logged");
+        assert_eq!(
+            audited(&with_no_backup)?,
+            the_one_end(
+                &with_no_backup,
+                &plan,
+                Profile::Prod,
+                ApplyEnd::NothingSent,
+                Some("apply")
+            )?
+        );
+
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            ctx.locked.set_locked("a rollback failed", Some("j1"), 1)?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                failed_as(&outcome, "locked", "LOCKED"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(logged_as(&ctx)?, None, "{profile:?}");
+            assert_eq!(
+                audited(&ctx)?,
+                the_one_end(&ctx, &plan, profile, ApplyEnd::NothingSent, Some("locked"))?,
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_refused_after_its_intent_is_audited_under_the_id_of_that_intent() -> TestResult
+    {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let no_such_plan = (PlanId("0".repeat(32)), DiffHash("0".repeat(64)));
+            let approval = approved(&ctx, &no_such_plan).await?;
+
+            let outcome = apply(&ctx, &no_such_plan, approval).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "plan"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert!(logged_as(&ctx)?.is_some(), "{profile:?}");
+            assert_eq!(
+                audited(&ctx)?,
+                the_one_end(
+                    &ctx,
+                    &no_such_plan,
+                    profile,
+                    ApplyEnd::NothingSent,
+                    Some("apply")
+                )?,
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_wrote_and_could_not_log_its_end_is_audited_as_applied_with_why(
+    ) -> TestResult {
+        let counted = tempfile::tempdir()?;
+        let ctx = worker_on(&counted, Profile::Prod, true).await?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        apply(&ctx, &plan, approval).await;
+        let before_the_end = logged_for_the_apply(&ctx)?.len() - 1;
+
+        let tmp = tempfile::tempdir()?;
+        let ctx = worker_on(&tmp, Profile::Prod, true).await?;
+        let plan = planned(&ctx).await?;
+        let approval = approved(&ctx, &plan).await?;
+        let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), before_the_end);
+        let outcome = apply(&ctx, &plan, approval).await;
+        drop(refused_appends);
+
+        assert!(
+            failed_as(&outcome, "write_log", "applied end was not written"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            audited(&ctx)?,
+            the_one_end(
+                &ctx,
+                &plan,
+                Profile::Prod,
+                ApplyEnd::Applied,
+                Some("write_log")
+            )?,
+            "every write was sent and read back, and the code says what then failed"
+        );
+        Ok(())
+    }
+
+    /// What has become of the writer's token by the time the worker takes up its jobs.
+    enum Token {
+        /// It was reissued after the jobs were queued.
+        Reissued,
+        /// The token store can no longer say.
+        Unreadable,
+        /// It was revoked in the token store, and nothing told the queue.
+        Revoked,
+    }
+
+    /// A queue with a worker on it, and the writer's jobs that wait in it: one apply
+    /// and as many reads as fill the token's place in the queue to its limit.
+    struct Waiting {
+        queue: Arc<crate::queue::JobQueue>,
+        worker: tokio::task::JoinHandle<()>,
+        /// The id the queue gave the apply.
+        apply_job: String,
+        /// What the worker will tell each job, the apply first.
+        outcomes: Vec<tokio::sync::oneshot::Receiver<JobOutcome>>,
+    }
+
+    fn a_read() -> crate::queue::JobKind {
+        crate::queue::JobKind::ReadFields {
+            params: kxprov_api::ReadFieldsParams {
+                kind: FieldKindWire::CidName,
+                first: 0,
+                count: 1,
+            },
+        }
+    }
+
+    async fn queued_as_the_writer(
+        queue: &crate::queue::JobQueue,
+        kind: crate::queue::JobKind,
+    ) -> Result<(String, tokio::sync::oneshot::Receiver<JobOutcome>), TestError> {
+        let as_the_writer = Some(crate::job_principal::JobPrincipal::Token(writer()));
+        queue
+            .enqueue_or_hand_back(kind, as_the_writer, now_ms())
+            .await
+            .map_err(|refused| format!("not queued: {:?}", refused.error).into())
+    }
+
+    /// Queues an apply of `plan` and reads under the writer's token, as the API queues
+    /// them, until the token is at its limit. Then `token` happens to the token, and
+    /// only then is a worker put on the queue.
+    async fn waiting_for_the_worker(
+        tmp: &tempfile::TempDir,
+        ctx: &Arc<WorkerCtx>,
+        plan: &Plan,
+        token: Token,
+    ) -> Result<Waiting, TestError> {
+        let token_file = tmp.path().join("tokens.json");
+        crate::test_util::write_integration_tokens(&token_file);
+        let tokens = crate::tokens::TokenStore::load_insecure(token_file.clone())?;
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let queue = Arc::new(crate::queue::JobQueue::new(tx));
+        let an_apply = crate::queue::JobKind::ApplyPlan(ApplyRequest {
+            plan_id: plan.0.clone(),
+            diff_hash: plan.1.clone(),
+            token_id: writer(),
+            approval: None,
+        });
+        let (apply_job, told_the_apply) = queued_as_the_writer(&queue, an_apply).await?;
+        let mut outcomes = vec![told_the_apply];
+        for _ in 1..crate::rate_limit::QUEUE_DEPTH_MAX {
+            outcomes.push(queued_as_the_writer(&queue, a_read()).await?.1);
+        }
+        match token {
+            Token::Reissued => queue.bump_token_epoch(&writer()),
+            Token::Unreadable => {
+                tokens.set_enforce_secure_reload_for_test(true);
+                std::fs::remove_file(&token_file)?;
+                std::fs::create_dir(&token_file)?;
+                if tokens.is_revoked(&writer()).is_ok() {
+                    return Err("the token store still answers".into());
+                }
+            }
+            Token::Revoked => {
+                let mut file = crate::test_util::default_tokens_file();
+                for entry in &mut file.tokens {
+                    if entry.id == writer() {
+                        entry.revoked = true;
+                    }
+                }
+                crate::tokens::TokenStore::write_test_file(&token_file, &file)?;
+            }
+        }
+        let worker = tokio::spawn(super::run_worker(
+            rx,
+            Arc::clone(ctx),
+            Arc::clone(&queue),
+            tokens,
+        ));
+        Ok(Waiting {
+            queue,
+            worker,
+            apply_job,
+            outcomes,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_job_the_worker_turns_away_for_its_token_is_audited_failed_and_gives_its_place_back(
+    ) -> TestResult {
+        let at_its_limit = usize::try_from(crate::rate_limit::QUEUE_DEPTH_MAX)?;
+        for (token, code) in [
+            (Token::Reissued, "token_revoked"),
+            (Token::Unreadable, "token"),
+            (Token::Revoked, "token_revoked"),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
+            let plan = (PlanId("a".repeat(32)), DiffHash("d".repeat(64)));
+            let turned_away = |outcome: &JobOutcome| matches!(outcome, JobOutcome::Err { code: told, .. } if told == code);
+
+            let waiting = waiting_for_the_worker(&tmp, &ctx, &plan, token).await?;
+            let queue = &waiting.queue;
+            assert_eq!(waiting.outcomes.len(), at_its_limit, "{code}");
+            let as_the_writer = Some(crate::job_principal::JobPrincipal::Token(writer()));
+            let one_more = queue.enqueue(a_read(), as_the_writer, now_ms()).await;
+            assert!(
+                matches!(one_more, Err(crate::queue::QueueError::RateLimit)),
+                "{code}: the token is at its limit while its jobs wait"
+            );
+
+            for told in waiting.outcomes {
+                let outcome = told.await?;
+                assert!(turned_away(&outcome), "{code}: {outcome:?}");
+            }
+
+            let mut the_applys_one_end = the_one_end(
+                &ctx,
+                &plan,
+                Profile::Test,
+                ApplyEnd::NothingSent,
+                Some(code),
+            )?;
+            for end in &mut the_applys_one_end {
+                end.job_id.clone_from(&waiting.apply_job);
+            }
+            assert_eq!(
+                audited(&ctx)?,
+                the_applys_one_end,
+                "{code}: the apply left its one end, with no apply id, and the reads, which \
+                 are no applies, left none"
+            );
+            assert_eq!(
+                logged_as(&ctx)?,
+                None,
+                "{code}: it never reached the write log"
+            );
+            assert_eq!(
+                queue.live_apply_of(&plan.0).await,
+                None,
+                "{code}: the plan has no apply waiting any more"
+            );
+            assert!(
+                queue.jobs.lock().await.is_empty(),
+                "{code}: every job that was turned away has left the queue"
+            );
+
+            let mut again = Vec::new();
+            for nth in 0..at_its_limit {
+                let (_, told) = queued_as_the_writer(queue, a_read())
+                    .await
+                    .map_err(|refused| {
+                        format!("{code}: place {nth} was not given back: {refused}")
+                    })?;
+                again.push(told);
+            }
+            for told in again {
+                told.await?;
+            }
+            waiting.worker.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_waits_as_queued_until_the_worker_turns_it_away() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
+        let plan = (PlanId("a".repeat(32)), DiffHash("d".repeat(64)));
+        let token_file = tmp.path().join("tokens.json");
+        crate::test_util::write_integration_tokens(&token_file);
+        let tokens = crate::tokens::TokenStore::load_insecure(token_file)?;
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let queue = Arc::new(crate::queue::JobQueue::new(tx));
+        let an_apply = crate::queue::JobKind::ApplyPlan(ApplyRequest {
+            plan_id: plan.0.clone(),
+            diff_hash: plan.1.clone(),
+            token_id: writer(),
+            approval: None,
+        });
+        let (apply_job, told) = queued_as_the_writer(&queue, an_apply).await?;
+        assert_eq!(
+            queue.live_apply_of(&plan.0).await,
+            Some(crate::queue::LiveApply {
+                job_id: apply_job,
+                running: false,
+            }),
+            "the entry the worker has to take away is there"
+        );
+        queue.bump_token_epoch(&writer());
+
+        let worker = tokio::spawn(super::run_worker(
+            rx,
+            Arc::clone(&ctx),
+            Arc::clone(&queue),
+            tokens,
+        ));
+        let outcome = told.await?;
+        worker.abort();
+
+        assert!(
+            failed_as(&outcome, "token_revoked", "revoked"),
+            "{outcome:?}"
+        );
+        assert_eq!(queue.live_apply_of(&plan.0).await, None);
         Ok(())
     }
 
