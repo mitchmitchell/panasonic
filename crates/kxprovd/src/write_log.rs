@@ -231,11 +231,28 @@ pub struct WriteLogEntry {
     pub event: WriteEvent,
 }
 
-/// An apply found in the log with an intent and no end, and the end it is to be given.
+/// An apply or a restore found in the log with an intent and no end, and the end it is
+/// to be given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenApply {
     pub owner: ApplyOwner,
     pub end: ApplyEnd,
+    /// Which of the two it is.
+    pub what: Opened,
+}
+
+/// What was left open in the write log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opened {
+    /// An apply of a plan, with what its intent says of it. The apply audit is told the
+    /// end of each one the daemon closes.
+    Apply {
+        plan_id: String,
+        diff_hash: String,
+        by: Option<RecordedPrincipal>,
+    },
+    /// A restore. It is no apply of a plan, and the apply audit holds nothing of it.
+    Restore,
 }
 
 impl OpenApply {
@@ -323,25 +340,35 @@ impl WriteLog {
     /// As [`WriteLog::load`].
     pub fn open_applies(&self) -> Result<Vec<OpenApply>, WriteLogError> {
         let mut order: Vec<String> = Vec::new();
-        let mut found: HashMap<String, (ApplyOwner, bool, bool)> = HashMap::new();
+        let mut found: HashMap<String, (ApplyOwner, Opened, bool, bool)> = HashMap::new();
         for entry in self.load()? {
             let id = entry.owner.apply_id.clone();
             match entry.event {
-                WriteEvent::ApplyIntent { .. } => {
+                WriteEvent::ApplyIntent {
+                    plan_id,
+                    diff_hash,
+                    by,
+                    ..
+                } => {
                     if !found.contains_key(&id) {
                         order.push(id.clone());
                     }
-                    found.insert(id, (entry.owner, false, false));
+                    let an_apply = Opened::Apply {
+                        plan_id,
+                        diff_hash,
+                        by,
+                    };
+                    found.insert(id, (entry.owner, an_apply, false, false));
                 }
                 WriteEvent::WriteIntent { .. } => {
                     if let Some(open) = found.get_mut(&id) {
-                        open.1 = true;
+                        open.2 = true;
                     }
                 }
                 WriteEvent::RestoreIntent { .. } => {
                     if let Entry::Vacant(slot) = found.entry(id.clone()) {
                         order.push(id);
-                        slot.insert((entry.owner, true, false));
+                        slot.insert((entry.owner, Opened::Restore, true, false));
                     }
                 }
                 WriteEvent::WriteVerified { .. }
@@ -351,7 +378,7 @@ impl WriteLog {
                 | WriteEvent::B1Digest { .. } => {}
                 WriteEvent::ApplyOutcome { .. } => {
                     if let Some(open) = found.get_mut(&id) {
-                        open.2 = true;
+                        open.3 = true;
                     }
                 }
             }
@@ -359,16 +386,30 @@ impl WriteLog {
         Ok(order
             .into_iter()
             .filter_map(|id| found.remove(&id))
-            .filter(|(_, _, ended)| !ended)
-            .map(|(owner, wrote, _)| OpenApply {
+            .filter(|(_, _, _, ended)| !ended)
+            .map(|(owner, what, wrote, _)| OpenApply {
                 owner,
                 end: if wrote {
                     ApplyEnd::CutShort
                 } else {
                     ApplyEnd::Unterminated
                 },
+                what,
             })
             .collect())
+    }
+
+    /// The id of the newest apply in the log: the one whose intent was logged last. A
+    /// restore is no apply and is passed over. `None` for a log that holds no apply.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteLog::load`].
+    pub fn last_apply_id(&self) -> Result<Option<String>, WriteLogError> {
+        Ok(self
+            .logged_applies()?
+            .pop()
+            .map(|apply| apply.owner.apply_id))
     }
 
     /// Every apply in the log, oldest first, with the B0 it recorded, the frames it
@@ -961,8 +1002,8 @@ pub mod refused {
 #[cfg(test)]
 mod tests {
     use super::{
-        compare_with_b0, refused, ApplyEnd, Comparison, NotComparable, OpenApply, RestorePoint,
-        WriteEvent, WriteLog, WriteLogError, WriteTarget, WRITE_LOG_FILE,
+        compare_with_b0, refused, ApplyEnd, Comparison, NotComparable, OpenApply, Opened,
+        RestorePoint, WriteEvent, WriteLog, WriteLogError, WriteTarget, WRITE_LOG_FILE,
     };
     use crate::backup::BackupDigests;
     use crate::principal::RecordedPrincipal;
@@ -1824,6 +1865,102 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["restore", "verified"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn what_was_left_open_is_an_apply_with_what_its_intent_says_or_a_restore() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        let by = RecordedPrincipal::from(&crate::principal::Principal::Token(kxprov_api::TokenId(
+            "writer".into(),
+        )));
+        let apply = log.start_apply("j1", Profile::Prod, BackupLine::Serial)?;
+        apply.record(WriteEvent::ApplyIntent {
+            plan_id: "the plan".into(),
+            diff_hash: "its hash".into(),
+            by: Some(by.clone()),
+            approved_by: None,
+            b0: None,
+        })?;
+        let restore = log.start_apply("j2", Profile::Prod, BackupLine::Serial)?;
+        restore.record(WriteEvent::RestoreIntent {
+            target: target(),
+            b0_id: "b".into(),
+        })?;
+
+        let open: Vec<(String, Opened)> = log
+            .open_applies()?
+            .into_iter()
+            .map(|open| (open.owner.apply_id, open.what))
+            .collect();
+
+        assert_eq!(
+            open,
+            [
+                (
+                    apply.apply_id().to_owned(),
+                    Opened::Apply {
+                        plan_id: "the plan".into(),
+                        diff_hash: "its hash".into(),
+                        by: Some(by),
+                    }
+                ),
+                (restore.apply_id().to_owned(), Opened::Restore),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_newest_apply_is_the_one_whose_intent_was_logged_last_and_never_a_restore() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        assert_eq!(log.last_apply_id()?, None, "a log that is not there yet");
+
+        let restore = log.start_apply("restore", Profile::Test, BackupLine::Simulator)?;
+        restore.record(WriteEvent::RestoreIntent {
+            target: target(),
+            b0_id: "b".into(),
+        })?;
+        assert_eq!(log.last_apply_id()?, None, "a restore is no apply");
+
+        let first = log.start_apply("j1", Profile::Test, BackupLine::Simulator)?;
+        first.record(intent())?;
+        assert_eq!(log.last_apply_id()?.as_deref(), Some(first.apply_id()));
+
+        let second = log.start_apply("j2", Profile::Test, BackupLine::Simulator)?;
+        second.record(intent())?;
+        first.record(WriteEvent::WriteIntent { target: target() })?;
+        first.ended(ApplyEnd::Applied, None)?;
+        assert_eq!(
+            log.last_apply_id()?.as_deref(),
+            Some(second.apply_id()),
+            "the intent that was logged last, whichever apply logged anything after it"
+        );
+
+        let a_later_restore = log.start_apply("restore", Profile::Test, BackupLine::Simulator)?;
+        a_later_restore.record(WriteEvent::RestoreIntent {
+            target: target(),
+            b0_id: "b".into(),
+        })?;
+        a_later_restore.ended(ApplyEnd::Applied, None)?;
+        assert_eq!(log.last_apply_id()?.as_deref(), Some(second.apply_id()));
+        Ok(())
+    }
+
+    #[test]
+    fn the_newest_apply_of_a_log_that_does_not_read_is_an_error() -> TestResult {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        log.start_apply("j1", Profile::Test, BackupLine::Simulator)?
+            .record(intent())?;
+        let mut file = std::fs::OpenOptions::new().append(true).open(log.path())?;
+        file.write_all(b"{\"at_ms\":\"not a time\"}\n")?;
+
+        assert!(log.last_apply_id().is_err());
         Ok(())
     }
 

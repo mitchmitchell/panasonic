@@ -35,13 +35,15 @@ pub fn audit_append_nonblocking(audit: &AuditLog, entry: AuditEntry) {
 /// job only what the write log holds of it.
 pub fn apply_audit_append_best_effort(
     audit: &crate::apply_audit::ApplyAudit,
-    entry: &crate::apply_audit::ApplyJobEnded,
+    write_log: &crate::write_log::WriteLog,
+    entry: crate::apply_audit::ApplyJobEnded,
 ) {
-    if let Err(e) = audit.append(entry) {
+    let (job_id, end) = (entry.job_id.clone(), entry.end);
+    if let Err(e) = audit.append_placed(write_log, entry) {
         tracing::error!(
             error = %e,
-            job_id = %entry.job_id,
-            end = ?entry.end,
+            job_id = %job_id,
+            end = ?end,
             "the end of an apply job was not written to the apply audit"
         );
     }

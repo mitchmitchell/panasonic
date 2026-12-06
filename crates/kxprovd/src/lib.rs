@@ -21,6 +21,7 @@ pub mod journal;
 pub mod lock;
 pub mod locked;
 pub mod mode;
+pub mod open_applies;
 pub mod peer;
 pub mod plan_live;
 pub mod plan_store;
@@ -241,7 +242,11 @@ impl Daemon {
 
         let journal = Journal::new(&config.data_dir);
         let locked = LockedStore::new(&config.data_dir);
-        journal.replay(&locked, &write_log::WriteLog::new(&config.data_dir))?;
+        journal.replay(
+            &locked,
+            &write_log::WriteLog::new(&config.data_dir),
+            &apply_audit::ApplyAudit::new(&config.data_dir),
+        )?;
 
         let plans = PlanStore::new(config.data_dir.join("plans"))?;
         let backups = BackupStore::for_daemon(&config)?;

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::principal::RecordedPrincipal;
-use crate::write_log::{append_line, AppendRefused};
+use crate::write_log::{append_line, AppendRefused, WriteLog};
 
 /// The file's name in the daemon's data directory.
 pub const APPLY_AUDIT_FILE: &str = "apply-audit.jsonl";
@@ -64,6 +64,16 @@ pub struct ApplyJobEnded {
     /// intent was logged: the write log holds nothing of such a job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply_id: Option<String>,
+    /// For an entry that has no apply id, where it stands among the applies in the
+    /// write log: the id of the newest apply the write log held when the entry was
+    /// written. An entry that has an apply id is placed by that and has none of this.
+    /// Absent also where the write log held no apply, or could not be read, when the
+    /// entry was written, and in every entry written before this was recorded: such an
+    /// entry counts as older than every apply in the write log.
+    ///
+    /// [`ApplyAudit::append_placed`] sets it, and nothing else does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
     /// Who the apply was by. Absent in an entry written before this was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<RecordedPrincipal>,
@@ -150,24 +160,57 @@ impl ApplyAudit {
         Ok(entries)
     }
 
-    /// The end of the latest apply job of the plan `plan_id`, if any of its jobs has
-    /// ended.
+    /// Appends `entry` with its place among the applies of `write_log`.
+    ///
+    /// An entry that has an apply id is placed by it, and is written with no `after`.
+    /// One that has none is given `after`: the id of the newest apply the write log
+    /// holds now, read here and not when the job was queued. Where the write log holds
+    /// no apply the entry has no `after`. Where the write log cannot be read, that is
+    /// said in the log and the entry is appended with no `after` all the same: what the
+    /// audit could not learn does not stop it from recording the end.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApplyAudit::append`].
+    pub fn append_placed(
+        &self,
+        write_log: &WriteLog,
+        mut entry: ApplyJobEnded,
+    ) -> Result<(), ApplyAuditError> {
+        entry.after = if entry.apply_id.is_some() {
+            None
+        } else {
+            write_log.last_apply_id().unwrap_or_else(|cause| {
+                tracing::error!(
+                    error = %cause,
+                    job_id = %entry.job_id,
+                    "the write log could not be read to place an entry of the apply audit: \
+                     the entry is written with no place"
+                );
+                None
+            })
+        };
+        self.append(&entry)
+    }
+
+    /// The ends of the apply jobs of the plan `plan_id`, oldest first.
     ///
     /// # Errors
     ///
     /// As [`ApplyAudit::load`].
-    pub fn latest_of(&self, plan_id: &PlanId) -> Result<Option<ApplyJobEnded>, ApplyAuditError> {
+    pub fn of_plan(&self, plan_id: &PlanId) -> Result<Vec<ApplyJobEnded>, ApplyAuditError> {
         Ok(self
             .load()?
             .into_iter()
-            .rev()
-            .find(|ended| ended.plan_id == *plan_id))
+            .filter(|ended| ended.plan_id == *plan_id)
+            .collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write_log::{WriteEvent, WriteLogError};
     use std::io::Write;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -187,6 +230,7 @@ mod tests {
             end,
             code: None,
             apply_id: None,
+            after: None,
             by: None,
         }
     }
@@ -211,24 +255,30 @@ mod tests {
     }
 
     #[test]
-    fn the_latest_end_of_a_plan_is_its_own_and_the_last_appended() -> TestResult {
+    fn the_ends_of_a_plan_are_its_own_in_the_order_they_were_appended() -> TestResult {
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
-        assert_eq!(audit.latest_of(&plan(0xa))?, None);
+        assert_eq!(audit.of_plan(&plan(0xa))?, []);
 
         audit.append(&ended("j1", 0xa, ApplyEnd::NothingSent))?;
         audit.append(&ended("j2", 0xb, ApplyEnd::Applied))?;
         audit.append(&ended("j3", 0xa, ApplyEnd::Applied))?;
         audit.append(&ended("j4", 0xb, ApplyEnd::MayHaveSent))?;
         assert_eq!(
-            audit.latest_of(&plan(0xa))?,
-            Some(ended("j3", 0xa, ApplyEnd::Applied))
+            audit.of_plan(&plan(0xa))?,
+            [
+                ended("j1", 0xa, ApplyEnd::NothingSent),
+                ended("j3", 0xa, ApplyEnd::Applied)
+            ]
         );
         assert_eq!(
-            audit.latest_of(&plan(0xb))?,
-            Some(ended("j4", 0xb, ApplyEnd::MayHaveSent))
+            audit.of_plan(&plan(0xb))?,
+            [
+                ended("j2", 0xb, ApplyEnd::Applied),
+                ended("j4", 0xb, ApplyEnd::MayHaveSent)
+            ]
         );
-        assert_eq!(audit.latest_of(&plan(0xc))?, None);
+        assert_eq!(audit.of_plan(&plan(0xc))?, []);
         Ok(())
     }
 
@@ -242,6 +292,11 @@ mod tests {
             apply_id: Some("f00d".to_owned()),
             ..ended("j2", 0xa, ApplyEnd::MayHaveSent)
         })?;
+        audit.append(&ApplyJobEnded {
+            code: Some("locked".to_owned()),
+            after: Some("f00d".to_owned()),
+            ..ended("j3", 0xa, ApplyEnd::NothingSent)
+        })?;
         assert_eq!(
             std::fs::read_to_string(audit.path())?,
             concat!(
@@ -252,7 +307,171 @@ mod tests {
                 r#""diff_hash":"d","profile":"sim","line":"simulator","end":"may_have_sent","#,
                 r#""code":"locked","apply_id":"f00d"}"#,
                 "\n",
+                r#"{"at_ms":1,"job_id":"j3","plan_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","#,
+                r#""diff_hash":"d","profile":"sim","line":"simulator","end":"nothing_sent","#,
+                r#""code":"locked","after":"f00d"}"#,
+                "\n",
             )
+        );
+        Ok(())
+    }
+
+    fn an_apply_logged_in(write_log: &WriteLog, job_id: &str) -> Result<String, WriteLogError> {
+        let apply = write_log.start_apply(job_id, Profile::Sim, BackupLine::Simulator)?;
+        apply.record(WriteEvent::ApplyIntent {
+            plan_id: plan(0xa).as_str().to_owned(),
+            diff_hash: "d".to_owned(),
+            by: None,
+            approved_by: None,
+            b0: None,
+        })?;
+        Ok(apply.apply_id().to_owned())
+    }
+
+    #[test]
+    fn an_entry_with_no_apply_id_is_placed_after_the_newest_apply_and_one_with_an_id_is_not(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        let write_log = WriteLog::new(dir.path());
+        let refused = |job_id: &str| ended(job_id, 0xa, ApplyEnd::NothingSent);
+
+        audit.append_placed(&write_log, refused("j0"))?;
+        let older = an_apply_logged_in(&write_log, "j1")?;
+        let newer = an_apply_logged_in(&write_log, "j2")?;
+        audit.append_placed(&write_log, refused("j3"))?;
+        let of_the_older = ApplyJobEnded {
+            apply_id: Some(older.clone()),
+            ..ended("j1", 0xa, ApplyEnd::Applied)
+        };
+        audit.append_placed(&write_log, of_the_older.clone())?;
+        audit.append_placed(
+            &write_log,
+            ApplyJobEnded {
+                after: Some("a place it was handed in with".to_owned()),
+                ..of_the_older.clone()
+            },
+        )?;
+        audit.append_placed(
+            &write_log,
+            ApplyJobEnded {
+                after: Some(older),
+                ..refused("j4")
+            },
+        )?;
+
+        assert_eq!(
+            audit.load()?,
+            [
+                refused("j0"),
+                ApplyJobEnded {
+                    after: Some(newer.clone()),
+                    ..refused("j3")
+                },
+                of_the_older.clone(),
+                of_the_older,
+                ApplyJobEnded {
+                    after: Some(newer.clone()),
+                    ..refused("j4")
+                },
+            ],
+            "no place while the write log holds no apply; then the newest apply, whatever \
+             place the entry came with; and none for an entry that has an apply id"
+        );
+        let text = std::fs::read_to_string(audit.path())?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.get(1).copied(),
+            Some(
+                format!(
+                    concat!(
+                        r#"{{"at_ms":1,"job_id":"j3","plan_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","#,
+                        r#""diff_hash":"d","profile":"sim","line":"simulator","#,
+                        r#""end":"nothing_sent","after":"{}"}}"#
+                    ),
+                    newer
+                )
+                .as_str()
+            )
+        );
+        assert!(
+            lines.get(2).is_some_and(|line| !line.contains("after")),
+            "{lines:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_is_written_with_no_place_when_the_write_log_does_not_read() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        let write_log = WriteLog::new(dir.path());
+        an_apply_logged_in(&write_log, "j1")?;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(write_log.path())?;
+        file.write_all(b"{\"at_ms\":\"not a time\"}\n")?;
+        assert!(write_log.last_apply_id().is_err());
+
+        let (appended, log) = crate::test_log::logged(|| {
+            audit.append_placed(&write_log, ended("j2", 0xa, ApplyEnd::NothingSent))
+        });
+
+        appended?;
+        assert_eq!(audit.load()?, [ended("j2", 0xa, ApplyEnd::NothingSent)]);
+        assert!(
+            log.contains("ERROR") && log.contains("the write log could not be read to place"),
+            "{log}"
+        );
+        assert!(log.contains("job_id=j2"), "{log}");
+
+        let (appended, log) = crate::test_log::logged(|| {
+            audit.append_placed(
+                &write_log,
+                ApplyJobEnded {
+                    apply_id: Some("f00d".to_owned()),
+                    ..ended("j3", 0xa, ApplyEnd::Applied)
+                },
+            )
+        });
+        appended?;
+        assert_eq!(
+            log, "",
+            "an entry that has an apply id asks the write log nothing"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_written_before_places_were_recorded_reads_with_no_place() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        std::fs::write(
+            audit.path(),
+            concat!(
+                r#"{"at_ms":1,"job_id":"j1","plan_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","#,
+                r#""diff_hash":"d","profile":"sim","line":"simulator","end":"nothing_sent"}"#,
+                "\n",
+                r#"{"at_ms":1,"job_id":"j2","plan_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","#,
+                r#""diff_hash":"d","profile":"sim","line":"simulator","end":"applied","#,
+                r#""apply_id":"f00d"}"#,
+                "\n",
+            ),
+        )?;
+        std::fs::set_permissions(
+            audit.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )?;
+
+        assert_eq!(
+            audit.load()?,
+            [
+                ended("j1", 0xa, ApplyEnd::NothingSent),
+                ApplyJobEnded {
+                    apply_id: Some("f00d".to_owned()),
+                    ..ended("j2", 0xa, ApplyEnd::Applied)
+                },
+            ]
         );
         Ok(())
     }
@@ -329,7 +548,7 @@ mod tests {
             vec![before, after.clone(), after.clone()],
             "and every whole entry is still read, those after it included"
         );
-        assert_eq!(audit.latest_of(&plan(0xa))?, Some(after));
+        assert_eq!(audit.of_plan(&plan(0xa))?.last(), Some(&after));
         Ok(())
     }
 
@@ -343,7 +562,7 @@ mod tests {
             .open(audit.path())?;
         file.write_all(b"{\"at_ms\":\"not a time\"}\n")?;
         assert!(matches!(audit.load(), Err(ApplyAuditError::Json(_))));
-        assert!(audit.latest_of(&plan(0xa)).is_err());
+        assert!(audit.of_plan(&plan(0xa)).is_err());
 
         Ok(())
     }

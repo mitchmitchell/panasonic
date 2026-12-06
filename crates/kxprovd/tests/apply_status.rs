@@ -10,10 +10,12 @@ use kxprov_api::{
     FieldKindWire, GateRefusal, OperationalMode, PlanChangeParams, PlanChangeResult, PlanId,
     Profile, ReadFieldsParams, RequestBody, ResponseResult, SetModeParams, SubmitApprovalParams,
 };
+use kxprovd::apply_audit::ApplyAudit;
 use kxprovd::config::{Config, TransportKind};
 use kxprovd::locked::LockedStore;
 use kxprovd::test_util::GATEWAY_SECRET;
 use kxprovd::transition::TransitionBlockStore;
+use kxprovd::write_log::{ApplyOwner, WriteEvent, WriteLog, WriteLogEntry, WriteTarget};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -998,6 +1000,335 @@ async fn the_gates_and_the_approval_are_asked_under_the_profile_the_daemon_runs_
             refused: B0Refusal::NoProdProfileBackup
         }),
         "on prod a backup is asked for, and one taken under the test profile is not it"
+    );
+    Ok(())
+}
+
+const CUT_OFF_JOB: &str = "j-of-an-earlier-run";
+const A_YEAR_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
+/// Puts into the write log in `data_dir` what a daemon leaves there when it stops in
+/// the middle of an apply of `plan`: the intent of the apply, a write intent if it
+/// `wrote`, and no end. The intent says it was logged at `at_ms`. Gives the id of the
+/// apply. This is the one record these tests write themselves: a daemon that is
+/// running cannot be made to stop there, and every other record is the daemon's own.
+fn an_apply_cut_off(
+    data_dir: &Path,
+    plan: &PlanChangeResult,
+    wrote: bool,
+    at_ms: u64,
+) -> Result<String, TestError> {
+    let log = WriteLog::new(data_dir);
+    let begun = log.start_apply(CUT_OFF_JOB, Profile::Prod, BackupLine::Simulator)?;
+    let owner = ApplyOwner {
+        apply_id: begun.apply_id().to_owned(),
+        job_id: CUT_OFF_JOB.to_owned(),
+        profile: Profile::Prod,
+        line: BackupLine::Simulator,
+    };
+    log.append(&WriteLogEntry {
+        at_ms,
+        owner: owner.clone(),
+        event: WriteEvent::ApplyIntent {
+            plan_id: plan.plan_id.as_str().to_owned(),
+            diff_hash: plan.diff_hash.0.clone(),
+            by: None,
+            approved_by: None,
+            b0: None,
+        },
+    })?;
+    if wrote {
+        log.append(&WriteLogEntry {
+            at_ms,
+            owner: owner.clone(),
+            event: WriteEvent::WriteIntent {
+                target: WriteTarget {
+                    table: 0x25,
+                    record: 1,
+                    word: 0,
+                    words: 1,
+                },
+            },
+        })?;
+    }
+    Ok(owner.apply_id)
+}
+
+/// An entry of the audit as these tests compare it: the job, the id of its apply, and
+/// the apply it was placed after.
+type Placed = (String, Option<String>, Option<String>);
+
+/// What the audit holds for `plan`, oldest first.
+fn audited_for(audit: &ApplyAudit, plan: &PlanChangeResult) -> Result<Vec<Placed>, TestError> {
+    Ok(audit
+        .load()?
+        .into_iter()
+        .filter(|ended| ended.plan_id == plan.plan_id)
+        .map(|ended| (ended.job_id, ended.apply_id, ended.after))
+        .collect())
+}
+
+fn refused_at_the_backup_gate(job_id: &str) -> Option<ApplyJobStatus> {
+    Some(ApplyJobStatus {
+        job_id: job_id.to_owned(),
+        state: ApplyJobState::Ended,
+        end: Some(ApplyEnd::NothingSent),
+        code: Some("apply".into()),
+        b0_recorded: None,
+    })
+}
+
+#[tokio::test]
+async fn an_apply_cut_off_in_an_earlier_run_is_told_with_the_end_the_start_gave_it() -> TestResult {
+    for (wrote, end) in [(false, ApplyEnd::Unterminated), (true, ApplyEnd::CutShort)] {
+        let root = tempfile::tempdir()?;
+        let plan = a_plan_put_in(root.path(), Profile::Prod).await?;
+        let config = config_in(root.path(), Profile::Prod);
+        let data_dir = config.data_dir.clone();
+        let cut_off = an_apply_cut_off(&data_dir, &plan, wrote, now_ms()?)?;
+
+        let mut started = daemon_with(root, config).await?;
+
+        let status = status_of(&mut started.api, &plan).await?;
+        assert_eq!(
+            status.job,
+            Some(ApplyJobStatus {
+                job_id: CUT_OFF_JOB.to_owned(),
+                state: ApplyJobState::Ended,
+                end: Some(end),
+                code: None,
+                b0_recorded: None,
+            }),
+            "wrote: {wrote}"
+        );
+        assert_eq!(
+            status.gates.locked, wrote,
+            "one that logged a write locks the daemon"
+        );
+        let audited = ApplyAudit::new(&data_dir).load()?;
+        let told: Vec<_> = audited
+            .iter()
+            .map(|ended| {
+                (
+                    ended.job_id.as_str(),
+                    &ended.plan_id,
+                    &ended.diff_hash,
+                    ended.profile,
+                    ended.line,
+                    ended.end,
+                    ended.code.as_deref(),
+                    ended.apply_id.as_deref(),
+                    ended.after.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [(
+                CUT_OFF_JOB,
+                &plan.plan_id,
+                &plan.diff_hash,
+                Profile::Prod,
+                BackupLine::Simulator,
+                end,
+                None,
+                Some(cut_off.as_str()),
+                None,
+            )],
+            "wrote: {wrote}: the audit holds that end once"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_refused_after_an_apply_that_was_cut_off_is_the_latest_with_or_without_that_apply_in_the_audit(
+) -> TestResult {
+    for audit_in_reach in [false, true] {
+        let root = tempfile::tempdir()?;
+        let plan = a_plan_put_in(root.path(), Profile::Prod).await?;
+        let mut config = config_in(root.path(), Profile::Prod);
+        config.gates.live_writes_approved = true;
+        let data_dir = config.data_dir.clone();
+        let audit = ApplyAudit::new(&data_dir);
+        let a_year_from_now = now_ms()? + A_YEAR_MS;
+        let cut_off = an_apply_cut_off(&data_dir, &plan, false, a_year_from_now)?;
+        if !audit_in_reach {
+            std::fs::create_dir(audit.path())?;
+        }
+
+        let mut started = daemon_with(root, config).await?;
+        let sock = started.sock.clone();
+        let api = &mut started.api;
+        if !audit_in_reach {
+            assert!(audit.path().is_dir(), "the start went on without the audit");
+            std::fs::remove_dir(audit.path())?;
+        }
+        let closed: Vec<Placed> = if audit_in_reach {
+            vec![(CUT_OFF_JOB.to_owned(), Some(cut_off.clone()), None)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(audited_for(&audit, &plan)?, closed);
+        assert_eq!(
+            status_of(api, &plan)
+                .await?
+                .job
+                .map(|job| (job.job_id, job.end)),
+            Some((CUT_OFF_JOB.to_owned(), Some(ApplyEnd::Unterminated))),
+            "audit in reach: {audit_in_reach}: closed in the write log either way"
+        );
+
+        approve(&sock, &plan).await?;
+        let refused_job = applying(api, &plan).await?;
+        let refused = once_ended(api, &plan, &refused_job).await?;
+
+        assert_eq!(
+            refused.job,
+            refused_at_the_backup_gate(&refused_job),
+            "audit in reach: {audit_in_reach}: the job that was refused is the latest, \
+             though the intent of the apply before it says a time a year after it"
+        );
+        let mut held = closed;
+        held.push((refused_job, None, Some(cut_off)));
+        assert_eq!(
+            audited_for(&audit, &plan)?,
+            held,
+            "audit in reach: {audit_in_reach}: the refusal is placed after that apply"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_apply_the_audit_did_not_take_is_the_latest_after_a_refusal_that_came_before_it(
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let mut on_prod = daemon_on(Profile::Prod).await?;
+    let sock = on_prod.sock.clone();
+    let audit = ApplyAudit::new(&on_prod.data_dir(Profile::Prod));
+    let api = &mut on_prod.api;
+    let plan = planned(api).await?;
+    approve(&sock, &plan).await?;
+    let refused_job = applying(api, &plan).await?;
+    let refused = once_ended(api, &plan, &refused_job).await?;
+    assert_eq!(refused.job, refused_at_the_backup_gate(&refused_job));
+    assert_eq!(
+        audited_for(&audit, &plan)?,
+        [(refused_job, None, None)],
+        "placed after no apply: the write log held none"
+    );
+    let taken = taken_with_a_note(api).await?;
+    let held = std::fs::read_to_string(audit.path())?;
+    std::fs::set_permissions(audit.path(), std::fs::Permissions::from_mode(0o644))?;
+
+    let job_id = applying(api, &plan).await?;
+    let applied = once_ended(api, &plan, &job_id).await?;
+
+    assert_eq!(
+        applied.job,
+        Some(ApplyJobStatus {
+            job_id,
+            state: ApplyJobState::Ended,
+            end: Some(ApplyEnd::Applied),
+            code: None,
+            b0_recorded: Some(taken.id),
+        }),
+        "the apply is told from the write log, after the refusal the audit holds"
+    );
+    assert_eq!(
+        std::fs::read_to_string(audit.path())?,
+        held,
+        "the audit took no entry while others could read its file"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_refused_while_an_apply_was_open_stays_the_latest_when_that_apply_is_closed_after_it(
+) -> TestResult {
+    let mut on_prod = daemon_on(Profile::Prod).await?;
+    let sock = on_prod.sock.clone();
+    let data_dir = on_prod.data_dir(Profile::Prod);
+    let audit = ApplyAudit::new(&data_dir);
+    let api = &mut on_prod.api;
+    let plan = planned(api).await?;
+    let cut_off = an_apply_cut_off(&data_dir, &plan, false, now_ms()?)?;
+    assert_eq!(
+        status_of(api, &plan)
+            .await?
+            .job
+            .map(|job| (job.job_id, job.end)),
+        Some((CUT_OFF_JOB.to_owned(), None)),
+        "open, and told from the write log"
+    );
+
+    approve(&sock, &plan).await?;
+    let refused_job = applying(api, &plan).await?;
+    let refused = once_ended(api, &plan, &refused_job).await?;
+    assert_eq!(refused.job, refused_at_the_backup_gate(&refused_job));
+    assert_eq!(
+        WriteLog::new(&data_dir).open_applies()?.len(),
+        1,
+        "a job refused at the backup gate closes nothing"
+    );
+
+    let another = planned_as(api, ENTRY + 1, EARLIER).await?;
+    approve(&sock, &another).await?;
+    taken_with_a_note(api).await?;
+    let closing_job = applying(api, &another).await?;
+    let closed_by = once_ended(api, &another, &closing_job).await?;
+    assert_eq!(
+        closed_by.job.and_then(|job| job.end),
+        Some(ApplyEnd::Applied)
+    );
+
+    assert_eq!(
+        audited_for(&audit, &plan)?,
+        [
+            (refused_job, None, Some(cut_off.clone())),
+            (CUT_OFF_JOB.to_owned(), Some(cut_off), None),
+        ],
+        "the refusal, and after it in the file the end the next apply gave the open one"
+    );
+    assert_eq!(
+        status_of(api, &plan).await?.job,
+        refused.job,
+        "the refusal came after the intent of that apply, however late its end was written"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_apply_refused_for_the_lock_of_one_cut_off_before_it_is_the_latest() -> TestResult {
+    let mut on_sim = daemon_on(Profile::Sim).await?;
+    let data_dir = on_sim.data_dir(Profile::Sim);
+    let audit = ApplyAudit::new(&data_dir);
+    let api = &mut on_sim.api;
+    let plan = planned(api).await?;
+    let cut_off = an_apply_cut_off(&data_dir, &plan, true, now_ms()? + A_YEAR_MS)?;
+
+    let refused_job = applying(api, &plan).await?;
+    let refused = once_ended(api, &plan, &refused_job).await?;
+
+    assert_eq!(
+        refused.job,
+        Some(ApplyJobStatus {
+            job_id: refused_job.clone(),
+            state: ApplyJobState::Ended,
+            end: Some(ApplyEnd::NothingSent),
+            code: Some("locked".into()),
+            b0_recorded: None,
+        })
+    );
+    assert!(refused.gates.locked);
+    assert_eq!(
+        audited_for(&audit, &plan)?,
+        [
+            (CUT_OFF_JOB.to_owned(), Some(cut_off.clone()), None),
+            (refused_job, None, Some(cut_off)),
+        ],
+        "the apply that was cut short, then the job refused for it and placed after it"
     );
     Ok(())
 }

@@ -185,29 +185,30 @@ async fn latest_job(
     state: &ApiState,
     plan_id: &PlanId,
 ) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
-    let logged: Vec<LoggedApply> = WriteLog::new(&state.config.data_dir)
+    let logged = WriteLog::new(&state.config.data_dir)
         .logged_applies()
         .map_err(|e| {
             tracing::warn!(error = %e, "apply_status: the write log could not be read");
             refusal("write_log", "the write log could not be read")
-        })?
-        .into_iter()
-        .filter(|apply| apply.plan_id == plan_id.as_str())
-        .collect();
+        })?;
     if let Some(live) = state.queue.live_apply_of(plan_id).await {
         return Ok(Some(not_ended(live, &logged)));
     }
     let audited = ApplyAudit::new(&state.config.data_dir)
-        .latest_of(plan_id)
+        .of_plan(plan_id)
         .map_err(|e| {
             tracing::warn!(error = %e, "apply_status: the apply audit could not be read");
             refusal("apply_audit", "the apply audit could not be read")
         })?;
-    Ok(ended_last(audited, &logged))
+    Ok(ended_last(plan_id, &audited, &logged))
 }
 
 /// An apply job that waits or runs. Once it has logged its intent, the backup that
 /// intent records is told with it.
+///
+/// `logged` holds the applies of every plan. The one of this job is the open apply
+/// under its job id: what an earlier run of the daemon left open is closed before a
+/// job is served, and while the daemon runs a job id is one job's.
 fn not_ended(live: LiveApply, logged: &[LoggedApply]) -> ApplyJobStatus {
     let begun = logged
         .iter()
@@ -226,42 +227,98 @@ fn not_ended(live: LiveApply, logged: &[LoggedApply]) -> ApplyJobStatus {
     }
 }
 
-/// The apply that ended last, of the job the audit holds and the applies the write log
-/// holds for the plan.
+/// One thing that may be the latest apply of a plan.
+#[derive(Clone, Copy)]
+enum Ended<'a> {
+    /// An end the apply audit holds for the plan.
+    Audited(&'a ApplyJobEnded),
+    /// An apply of the plan in the write log that no entry of the audit is for.
+    OnlyLogged(&'a LoggedApply),
+}
+
+/// Where an [`Ended`] stands, to be compared: the greatest is the latest.
 ///
-/// Every apply job leaves its end in the audit. An apply whose job was cut off (the
-/// daemon stopped under it) leaves none: its intent is in the write log, and its end is
-/// put there when the daemon next starts. Such an apply is the latest when its intent is
-/// later than the last end in the audit and that end is not its own.
+/// 1. Its position among the applies of the write log. `None`, which is before every
+///    position, where it names no apply or names one the write log does not hold.
+/// 2. Whether it is placed by `after` and not by an apply id of its own. Of two at one
+///    position the apply is the earlier: an entry placed after an apply is one that
+///    came after that apply's intent, however late the apply's own end was written.
+/// 3. Its place in the audit file, which only tells apart two that are equal so far.
+type Standing = (Option<usize>, bool, usize);
+
+/// The apply of `plan_id` that ended last, or `None` where none is on record.
 ///
-/// Later is by the daemon's clock, which is all the two records have in common. If the
-/// clock was set back between an audited end and the intent of an apply that was then
-/// cut off, that apply is not told as the latest: the audited end is.
-fn ended_last(audited: Option<ApplyJobEnded>, logged: &[LoggedApply]) -> Option<ApplyJobStatus> {
-    let last_logged = logged.last();
-    let Some(ended) = audited else {
-        return last_logged.map(as_the_write_log_holds_it);
+/// `audited` is what the apply audit holds for the plan, oldest first, and `logged` is
+/// every apply in the write log, of every plan, oldest first. What may be the latest
+/// is each audited end, and each apply of the plan in the write log that no audited
+/// end is for: the audit is written after the write log and a write to it that fails
+/// stops nothing, so an apply can be in the one and not in the other.
+///
+/// The two records share no order of their own, and apply ids are random. What orders
+/// them is the write log: an apply stands where its intent is, and an end that has no
+/// apply id (a job refused before its intent, or turned away before it ran) stands
+/// after the apply its `after` names, which was the newest the write log held when it
+/// was written. [`Standing`] says how they compare. An end with no apply id and no
+/// `after`, or with one the write log does not hold, counts as older than every apply
+/// in it. That is so for an entry written before `after` was recorded, for a write
+/// log that held no apply or was moved aside, and for one that could not be read when
+/// the entry was written; in each the status tells the apply.
+///
+/// No time is compared. `at_ms` in either record says when, for whoever reads the
+/// file, and decides nothing here.
+pub(crate) fn ended_last(
+    plan_id: &PlanId,
+    audited: &[ApplyJobEnded],
+    logged: &[LoggedApply],
+) -> Option<ApplyJobStatus> {
+    let position_of = |apply_id: Option<&str>| {
+        let apply_id = apply_id?;
+        logged
+            .iter()
+            .position(|apply| apply.owner.apply_id == apply_id)
     };
-    let cut_off_since = last_logged.filter(|apply| {
-        apply.at_ms > ended.at_ms && ended.apply_id.as_deref() != Some(&apply.owner.apply_id)
+    let in_the_audit = audited.iter().enumerate().map(|(nth, ended)| {
+        let standing: Standing = match ended.apply_id.as_deref() {
+            Some(its_own) => (position_of(Some(its_own)), false, nth),
+            None => (position_of(ended.after.as_deref()), true, nth),
+        };
+        (standing, Ended::Audited(ended))
     });
-    if let Some(apply) = cut_off_since {
-        return Some(as_the_write_log_holds_it(apply));
-    }
-    let its_intent = ended
-        .apply_id
-        .as_deref()
-        .and_then(|apply_id| logged.iter().find(|apply| apply.owner.apply_id == apply_id));
-    Some(ApplyJobStatus {
-        job_id: ended.job_id,
-        state: ApplyJobState::Ended,
-        end: Some(ended.end),
-        code: ended.code,
-        b0_recorded: its_intent.and_then(b0_of),
+    let only_in_the_write_log = logged
+        .iter()
+        .enumerate()
+        .filter(|(_, apply)| apply.plan_id == plan_id.as_str())
+        .filter(|(_, apply)| {
+            !audited
+                .iter()
+                .any(|ended| ended.apply_id.as_deref() == Some(&apply.owner.apply_id))
+        })
+        .map(|(position, apply)| {
+            let standing: Standing = (Some(position), false, 0);
+            (standing, Ended::OnlyLogged(apply))
+        });
+    let (_, latest) = in_the_audit
+        .chain(only_in_the_write_log)
+        .max_by_key(|(standing, _)| *standing)?;
+    Some(match latest {
+        Ended::OnlyLogged(apply) => as_the_write_log_holds_it(apply),
+        Ended::Audited(ended) => {
+            let its_intent = ended
+                .apply_id
+                .as_deref()
+                .and_then(|apply_id| logged.iter().find(|apply| apply.owner.apply_id == apply_id));
+            ApplyJobStatus {
+                job_id: ended.job_id.clone(),
+                state: ApplyJobState::Ended,
+                end: Some(ended.end),
+                code: ended.code.clone(),
+                b0_recorded: its_intent.and_then(b0_of),
+            }
+        }
     })
 }
 
-/// An apply that has no job any more, told from the write log alone. Its end is absent
+/// An apply the audit holds no end of, told from the write log alone. Its end is absent
 /// until the daemon has put one there.
 fn as_the_write_log_holds_it(apply: &LoggedApply) -> ApplyJobStatus {
     ApplyJobStatus {
@@ -326,8 +383,64 @@ mod tests {
             end,
             code: None,
             apply_id: apply_id.map(str::to_owned),
+            after: None,
             by: None,
         }
+    }
+
+    /// The end of a job that was refused before its intent, written when the newest
+    /// apply in the write log was `after`.
+    fn refused(job_id: &str, at_ms: u64, after: Option<&str>) -> ApplyJobEnded {
+        ApplyJobEnded {
+            code: Some("locked".to_owned()),
+            after: after.map(str::to_owned),
+            ..audited(job_id, at_ms, ApplyEnd::NothingSent, None)
+        }
+    }
+
+    fn of_another_plan(apply: LoggedApply) -> LoggedApply {
+        LoggedApply {
+            plan_id: PlanId::from_bytes([0xee; 16]).as_str().to_owned(),
+            ..apply
+        }
+    }
+
+    fn closed(apply: LoggedApply, end: ApplyEnd) -> LoggedApply {
+        LoggedApply {
+            end: Some(end),
+            ..apply
+        }
+    }
+
+    /// The job that is told as the latest, by its id. It is asked for three times: with
+    /// the times the records have, with every time the same, and with the times turned
+    /// round so that what was written last has the earliest. The answer has to be one.
+    fn latest(audited: &[ApplyJobEnded], logged: &[LoggedApply]) -> Option<String> {
+        let told = ended_last(&the_plan(), audited, logged);
+        let at_one_time = |at_ms: u64| at_ms.min(1);
+        let turned_round = |at_ms: u64| u64::MAX - at_ms;
+        for clock in [&at_one_time as &dyn Fn(u64) -> u64, &turned_round] {
+            let audited: Vec<ApplyJobEnded> = audited
+                .iter()
+                .map(|ended| ApplyJobEnded {
+                    at_ms: clock(ended.at_ms),
+                    ..ended.clone()
+                })
+                .collect();
+            let logged: Vec<LoggedApply> = logged
+                .iter()
+                .map(|apply| LoggedApply {
+                    at_ms: clock(apply.at_ms),
+                    ..apply.clone()
+                })
+                .collect();
+            assert_eq!(
+                ended_last(&the_plan(), &audited, &logged),
+                told,
+                "the answer changed with the clock"
+            );
+        }
+        told.map(|job| job.job_id)
     }
 
     fn live(job_id: &str, running: bool) -> LiveApply {
@@ -447,7 +560,13 @@ mod tests {
 
     #[test]
     fn with_no_apply_on_record_there_is_no_job() {
-        assert_eq!(ended_last(None, &[]), None);
+        assert_eq!(ended_last(&the_plan(), &[], &[]), None);
+        let of_another = of_another_plan(logged("j1", "a1", 10, None));
+        assert_eq!(
+            ended_last(&the_plan(), &[], &[of_another]),
+            None,
+            "an apply of another plan is no apply of this one"
+        );
     }
 
     #[test]
@@ -457,7 +576,7 @@ mod tests {
             ..audited("j3", 50, ApplyEnd::NothingSent, None)
         };
         assert_eq!(
-            ended_last(Some(refused), &[]),
+            ended_last(&the_plan(), &[refused], &[]),
             Some(ApplyJobStatus {
                 job_id: "j3".to_owned(),
                 state: ApplyJobState::Ended,
@@ -470,19 +589,18 @@ mod tests {
 
     #[test]
     fn a_job_that_ended_tells_the_backup_of_its_own_intent_and_of_no_other() {
-        let an_earlier_run = LoggedApply {
-            end: Some(ApplyEnd::RolledBack),
-            ..logged("j1", "a1", 10, Some("b0-then"))
-        };
-        let its_own = LoggedApply {
-            end: Some(ApplyEnd::Applied),
-            ..logged("j4", "a2", 40, Some("b0-now"))
-        };
+        let an_earlier_run = closed(
+            logged("j1", "a1", 10, Some("b0-then")),
+            ApplyEnd::RolledBack,
+        );
+        let its_own = closed(logged("j4", "a2", 40, Some("b0-now")), ApplyEnd::Applied);
+        let both = [an_earlier_run.clone(), its_own];
+        let ends = [
+            audited("j1", 15, ApplyEnd::RolledBack, Some("a1")),
+            audited("j4", 45, ApplyEnd::Applied, Some("a2")),
+        ];
         assert_eq!(
-            ended_last(
-                Some(audited("j4", 45, ApplyEnd::Applied, Some("a2"))),
-                &[an_earlier_run.clone(), its_own]
-            ),
+            ended_last(&the_plan(), &ends, &both),
             Some(ApplyJobStatus {
                 job_id: "j4".to_owned(),
                 state: ApplyJobState::Ended,
@@ -491,27 +609,29 @@ mod tests {
                 b0_recorded: Some("b0-now".to_owned()),
             })
         );
+        let then_one_refused = [
+            audited("j1", 15, ApplyEnd::RolledBack, Some("a1")),
+            refused("j5", 60, Some("a1")),
+        ];
         assert_eq!(
-            ended_last(
-                Some(audited("j5", 60, ApplyEnd::NothingSent, None)),
-                &[an_earlier_run]
-            )
-            .and_then(|job| job.b0_recorded),
-            None,
+            ended_last(&the_plan(), &then_one_refused, &[an_earlier_run]),
+            Some(ApplyJobStatus {
+                job_id: "j5".to_owned(),
+                state: ApplyJobState::Ended,
+                end: Some(ApplyEnd::NothingSent),
+                code: Some("locked".to_owned()),
+                b0_recorded: None,
+            }),
             "a later job that was refused before its intent recorded no backup, whatever \
              an earlier apply of the plan recorded"
         );
     }
 
     #[test]
-    fn an_apply_cut_off_after_the_last_audited_end_is_the_latest() {
+    fn an_apply_the_audit_has_no_end_of_is_told_from_the_write_log() {
         let cut_off = logged("j2", "a9", 70, Some("b0-of-the-cut-off"));
-        let told = ended_last(
-            Some(audited("j1", 60, ApplyEnd::NothingSent, None)),
-            std::slice::from_ref(&cut_off),
-        );
         assert_eq!(
-            told,
+            ended_last(&the_plan(), &[], std::slice::from_ref(&cut_off)),
             Some(ApplyJobStatus {
                 job_id: "j2".to_owned(),
                 state: ApplyJobState::Ended,
@@ -522,13 +642,12 @@ mod tests {
             "its job is gone and the daemon has not yet put an end in the write log"
         );
 
-        let closed_at_the_next_start = LoggedApply {
-            end: Some(ApplyEnd::CutShort),
+        let closed_since = LoggedApply {
             code: Some("cut_short".to_owned()),
-            ..cut_off
+            ..closed(cut_off, ApplyEnd::CutShort)
         };
         assert_eq!(
-            ended_last(None, std::slice::from_ref(&closed_at_the_next_start)),
+            ended_last(&the_plan(), &[], &[closed_since]),
             Some(ApplyJobStatus {
                 job_id: "j2".to_owned(),
                 state: ApplyJobState::Ended,
@@ -540,41 +659,157 @@ mod tests {
     }
 
     #[test]
-    fn an_apply_logged_before_the_last_audited_end_is_not_the_latest() {
-        let earlier = LoggedApply {
-            end: Some(ApplyEnd::CutShort),
-            ..logged("j2", "a9", 30, Some("b0-then"))
-        };
+    fn a_refusal_after_an_apply_the_audit_missed_is_the_latest() {
+        let x = closed(logged("x", "ax", 40, None), ApplyEnd::Applied);
+        let r = refused("r", 50, Some("ax"));
         assert_eq!(
-            ended_last(
-                Some(audited("j3", 60, ApplyEnd::NothingSent, None)),
-                &[earlier]
-            )
-            .map(|job| job.job_id),
-            Some("j3".to_owned())
+            latest(std::slice::from_ref(&r), std::slice::from_ref(&x)).as_deref(),
+            Some("r"),
+            "X ended in the write log and its entry never reached the audit; R was \
+             written when X was the newest apply, so it is after X"
+        );
+
+        let and_more = [
+            r,
+            refused("r2", 60, Some("ax")),
+            refused("r3", 70, Some("ax")),
+        ];
+        assert_eq!(
+            latest(&and_more, &[x]).as_deref(),
+            Some("r3"),
+            "of several refusals after one apply, the last in the file"
         );
     }
 
     #[test]
-    fn the_audited_end_of_an_apply_is_not_taken_for_one_cut_off_after_it() {
-        let its_own = LoggedApply {
-            end: Some(ApplyEnd::MayHaveSent),
-            ..logged("j4", "a2", 40, Some("b0-now"))
-        };
-        let ended = ApplyJobEnded {
-            code: Some("apply".to_owned()),
-            ..audited("j4", 39, ApplyEnd::MayHaveSent, Some("a2"))
+    fn an_apply_the_audit_missed_is_the_latest_after_a_refusal_that_came_before_it() {
+        let w = closed(logged("w", "aw", 10, None), ApplyEnd::Applied);
+        let x = closed(logged("x", "ax", 40, None), ApplyEnd::Applied);
+        let both = [w, x];
+        let w_ended = audited("w", 15, ApplyEnd::Applied, Some("aw"));
+
+        let after_w = [w_ended.clone(), refused("r", 20, Some("aw"))];
+        assert_eq!(latest(&after_w, &both).as_deref(), Some("x"));
+
+        let with_no_place = [w_ended.clone(), refused("r", 20, None)];
+        assert_eq!(
+            latest(&with_no_place, &both).as_deref(),
+            Some("x"),
+            "an entry written before places were recorded is older than every apply"
+        );
+
+        let after_one_that_is_gone = [w_ended, refused("r", 20, Some("not-in-the-log"))];
+        assert_eq!(
+            latest(&after_one_that_is_gone, &both).as_deref(),
+            Some("x"),
+            "an entry placed after an apply the write log does not hold is older too"
+        );
+    }
+
+    #[test]
+    fn of_an_apply_and_a_refusal_that_are_both_audited_the_later_is_the_latest() {
+        let w = closed(logged("w", "aw", 10, None), ApplyEnd::Applied);
+        let x = closed(logged("x", "ax", 40, None), ApplyEnd::Applied);
+        let both = [w, x];
+
+        let x_then_r = [
+            audited("x", 45, ApplyEnd::Applied, Some("ax")),
+            refused("r", 50, Some("ax")),
+        ];
+        assert_eq!(latest(&x_then_r, &both).as_deref(), Some("r"));
+
+        let r_then_x = [
+            refused("r", 20, Some("aw")),
+            audited("x", 45, ApplyEnd::Applied, Some("ax")),
+        ];
+        assert_eq!(latest(&r_then_x, &both).as_deref(), Some("x"));
+
+        let in_the_file_the_other_way_round = [
+            audited("x", 45, ApplyEnd::Applied, Some("ax")),
+            refused("r", 20, Some("aw")),
+        ];
+        assert_eq!(
+            latest(&in_the_file_the_other_way_round, &both).as_deref(),
+            Some("x"),
+            "the place in the write log decides before the place in the audit does"
+        );
+    }
+
+    #[test]
+    fn a_refusal_after_a_cut_off_apply_is_the_latest_though_that_apply_was_closed_after_it() {
+        let z = closed(logged("z", "az", 40, None), ApplyEnd::CutShort);
+        let in_the_order_they_were_written = [
+            refused("r", 50, Some("az")),
+            audited("z", 60, ApplyEnd::CutShort, Some("az")),
+        ];
+        assert_eq!(
+            latest(&in_the_order_they_were_written, &[z]).as_deref(),
+            Some("r"),
+            "Z's intent is older than R, and only the entry of its end is later in the file"
+        );
+    }
+
+    #[test]
+    fn of_two_ends_of_one_apply_the_later_in_the_file_is_told() {
+        let z = closed(logged("z", "az", 40, Some("b0")), ApplyEnd::CutShort);
+        let its_job_and_then_the_daemon = [
+            audited("z", 45, ApplyEnd::Applied, Some("az")),
+            audited("z", 60, ApplyEnd::CutShort, Some("az")),
+        ];
+        assert_eq!(
+            ended_last(&the_plan(), &its_job_and_then_the_daemon, &[z]),
+            Some(ApplyJobStatus {
+                job_id: "z".to_owned(),
+                state: ApplyJobState::Ended,
+                end: Some(ApplyEnd::CutShort),
+                code: None,
+                b0_recorded: Some("b0".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn an_apply_the_audit_holds_an_end_of_is_told_from_the_audit_and_not_the_write_log() {
+        let not_closed_there = logged("x", "ax", 40, Some("b0"));
+        let its_end = ApplyJobEnded {
+            code: Some("write_log".to_owned()),
+            ..audited("x", 45, ApplyEnd::Applied, Some("ax"))
         };
         assert_eq!(
-            ended_last(Some(ended), &[its_own]),
+            ended_last(&the_plan(), &[its_end], &[not_closed_there]),
             Some(ApplyJobStatus {
-                job_id: "j4".to_owned(),
+                job_id: "x".to_owned(),
                 state: ApplyJobState::Ended,
-                end: Some(ApplyEnd::MayHaveSent),
-                code: Some("apply".to_owned()),
-                b0_recorded: Some("b0-now".to_owned()),
+                end: Some(ApplyEnd::Applied),
+                code: Some("write_log".to_owned()),
+                b0_recorded: Some("b0".to_owned()),
             }),
-            "the intent is its own even where the clock went back between the two records"
+            "its job wrote and could not log its end: the audit says how it ended, and \
+             the write log, which has no end for it yet, is asked only for the backup"
+        );
+    }
+
+    #[test]
+    fn an_apply_of_another_plan_places_an_entry_and_is_never_told_for_this_plan() {
+        let x = closed(logged("x", "ax", 40, None), ApplyEnd::Applied);
+        let y = of_another_plan(closed(logged("y", "ay", 50, None), ApplyEnd::Applied));
+        let x_and_then_another_plans = [x, y];
+
+        let after_the_other_plans = [
+            refused("r", 20, Some("ay")),
+            audited("x", 45, ApplyEnd::Applied, Some("ax")),
+        ];
+        assert_eq!(
+            latest(&after_the_other_plans, &x_and_then_another_plans).as_deref(),
+            Some("r"),
+            "R was written when another plan's apply was the newest, which is after X"
+        );
+
+        let x_ended = [audited("x", 45, ApplyEnd::Applied, Some("ax"))];
+        assert_eq!(
+            latest(&x_ended, &x_and_then_another_plans).as_deref(),
+            Some("x"),
+            "the other plan's apply has no end in this plan's audit and is not this plan's"
         );
     }
 }
