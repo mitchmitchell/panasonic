@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use kxprov_api::{
-    Approval, DiffHash, PlanId, Profile, SmdrPage, SmdrQueryParams, SmdrStatus, SmdrStreamEvent,
+    ApplyStatusResult, Approval, DiffHash, PlanId, Profile, SmdrPage, SmdrQueryParams, SmdrStatus,
+    SmdrStreamEvent,
 };
 
 use crate::error::BackendError;
@@ -58,6 +59,15 @@ pub trait DaemonBackend: Send + Sync {
         caller: &CallerIdentity,
         job_id: JobId,
     ) -> Result<ApplyJob, BackendError>;
+
+    /// Where the plan `plan_id` stands and how its latest apply went; requires
+    /// [`kxprov_api::Scope::Read`]. It takes the plan's whole id. It never reaches the
+    /// PBX and changes nothing.
+    async fn apply_status(
+        &self,
+        caller: &CallerIdentity,
+        plan_id: PlanId,
+    ) -> Result<ApplyStatusResult, BackendError>;
 
     /// Stored call records; requires [`kxprov_api::Scope::CallLog`]. Never reaches the PBX.
     async fn smdr_query(

@@ -151,27 +151,9 @@ impl TryFrom<&ChunkWrite> for WriteTarget {
     }
 }
 
-/// How an apply ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApplyEnd {
-    /// Every write was sent and read back as planned.
-    Applied,
-    /// It stopped before its first write frame. The unit is as it was.
-    NothingSent,
-    /// It stopped at a write frame or after one. What the unit holds is not known.
-    MayHaveSent,
-    /// It stopped at a write frame or after one, and every frame it had logged an intent
-    /// for was written back and read back as the plan's base bytes. The unit is as it
-    /// was.
-    RolledBack,
-    /// Its intent and at least one write intent were found with no end, at a start or
-    /// before a later apply. What the unit holds is not known.
-    CutShort,
-    /// Its intent was found with no end and no write intent, so no frame of it can have
-    /// been sent.
-    Unterminated,
-}
+/// How an apply ended. The type is the API's, so that what the write log records of an
+/// end and what a caller is told of it are one thing.
+pub use kxprov_api::ApplyEnd;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -259,12 +241,18 @@ impl OpenApply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoggedApply {
     pub owner: ApplyOwner,
+    /// The plan it applies, as its intent names it.
+    pub plan_id: String,
+    /// When its intent was logged.
+    pub at_ms: u64,
     /// The backup recorded as B0 for it, if it had one.
     pub b0: Option<RestorePoint>,
     /// Every frame it logged a write intent for, once each, in the order first logged.
     pub frames: Vec<WriteTarget>,
     /// Its end, if it has one.
     pub end: Option<ApplyEnd>,
+    /// The code logged with its end, for one that did not simply apply.
+    pub code: Option<String>,
 }
 
 pub struct WriteLog {
@@ -387,7 +375,7 @@ impl WriteLog {
         for entry in self.load()? {
             let id = entry.owner.apply_id.clone();
             match entry.event {
-                WriteEvent::ApplyIntent { b0, .. } => {
+                WriteEvent::ApplyIntent { plan_id, b0, .. } => {
                     if !found.contains_key(&id) {
                         order.push(id.clone());
                     }
@@ -395,9 +383,12 @@ impl WriteLog {
                         id,
                         LoggedApply {
                             owner: entry.owner,
+                            plan_id,
+                            at_ms: entry.at_ms,
                             b0,
                             frames: Vec::new(),
                             end: None,
+                            code: None,
                         },
                     );
                 }
@@ -408,9 +399,10 @@ impl WriteLog {
                         }
                     }
                 }
-                WriteEvent::ApplyOutcome { end, .. } => {
+                WriteEvent::ApplyOutcome { end, code } => {
                     if let Some(apply) = found.get_mut(&id) {
                         apply.end = Some(end);
+                        apply.code = code;
                     }
                 }
                 WriteEvent::WriteVerified { .. }
@@ -541,25 +533,7 @@ impl WriteLog {
     /// [`WriteLogError::NotPrivate`]; nothing is appended then. Any failure to open,
     /// write or sync it.
     pub fn append(&self, entry: &WriteLogEntry) -> Result<(), WriteLogError> {
-        let mut line = serde_json::to_string(entry)?;
-        line.push('\n');
-        if refused::is_refused(&self.path) {
-            return Err(std::io::Error::other("a test refused this append").into());
-        }
-        let mut file = open_for_append(&self.path)?;
-        let len = checked_length(&file)?;
-        if len == 0 {
-            sync_directory_of(&self.path)?;
-        } else if !ends_in_newline(&file, len)? {
-            tracing::warn!(
-                offset = len,
-                "write log: the last line was cut short and is kept as a line of its own"
-            );
-            line.insert(0, '\n');
-        }
-        file.write_all(line.as_bytes())?;
-        sync_entry(&file, &self.path)?;
-        Ok(())
+        Ok(append_line(&self.path, serde_json::to_string(entry)?)?)
     }
 
     /// Every entry so far, oldest first. A line cut short by a crash mid-append is
@@ -704,6 +678,67 @@ pub fn compare_with_b0(
     })
 }
 
+/// Why a line was not appended to a log the daemon keeps for itself.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum AppendRefused {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("the file may be read by others than its owner (mode {0:o})")]
+    NotPrivate(u32),
+    #[error("it is not a regular file")]
+    NotRegular,
+    #[error("the file is owned by uid {0}, not by the daemon")]
+    NotOwned(u32),
+}
+
+impl From<AppendRefused> for WriteLogError {
+    fn from(refused: AppendRefused) -> Self {
+        match refused {
+            AppendRefused::Io(error) => Self::Io(error),
+            AppendRefused::NotPrivate(mode) => Self::NotPrivate(mode),
+            AppendRefused::NotRegular => Self::NotRegular,
+            AppendRefused::NotOwned(uid) => Self::NotOwned(uid),
+        }
+    }
+}
+
+/// Appends `line` and a newline to the log at `path`, and syncs it. This is how the
+/// write log is appended to, and any other log of lines the daemon keeps for itself is
+/// appended to in the same way.
+///
+/// The file is made with no access for anyone but the daemon, and a link at its place
+/// is not followed. The directory is synced before the first line. A last line that was
+/// cut short (the daemon stopped in the middle of an append) is left as a line of its
+/// own, so that the line appended now is whole and the log stays readable.
+///
+/// # Errors
+///
+/// [`AppendRefused::NotRegular`], [`AppendRefused::NotOwned`] or
+/// [`AppendRefused::NotPrivate`] for a file that is not the daemon's own private one;
+/// nothing is appended then. Any failure to open, write or sync it.
+pub(crate) fn append_line(path: &Path, mut line: String) -> Result<(), AppendRefused> {
+    line.push('\n');
+    if refused::is_refused(path) {
+        return Err(std::io::Error::other("a test refused this append").into());
+    }
+    let mut file = open_for_append(path)?;
+    let len = checked_length(&file)?;
+    if len == 0 {
+        sync_directory_of(path)?;
+    } else if !ends_in_newline(&file, len)? {
+        tracing::warn!(
+            offset = len,
+            log = ?path.file_name(),
+            "the last line of a log was cut short and is kept as a line of its own"
+        );
+        line.insert(0, '\n');
+    }
+    file.write_all(line.as_bytes())?;
+    sync_entry(&file, path)?;
+    Ok(())
+}
+
 fn open_for_append(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).create(true).append(true);
@@ -719,24 +754,24 @@ fn open_for_append(path: &Path) -> std::io::Result<File> {
 /// The length of the opened log, once it is known to be a regular file of the daemon's
 /// that nobody else may read.
 #[cfg(unix)]
-fn checked_length(file: &File) -> Result<u64, WriteLogError> {
+fn checked_length(file: &File) -> Result<u64, AppendRefused> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(WriteLogError::NotRegular);
+        return Err(AppendRefused::NotRegular);
     }
     if meta.uid() != nix::unistd::geteuid().as_raw() {
-        return Err(WriteLogError::NotOwned(meta.uid()));
+        return Err(AppendRefused::NotOwned(meta.uid()));
     }
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
-        return Err(WriteLogError::NotPrivate(mode));
+        return Err(AppendRefused::NotPrivate(mode));
     }
     Ok(meta.len())
 }
 
 #[cfg(not(unix))]
-fn checked_length(file: &File) -> Result<u64, WriteLogError> {
+fn checked_length(file: &File) -> Result<u64, AppendRefused> {
     Ok(file.metadata()?.len())
 }
 
@@ -1121,6 +1156,81 @@ mod tests {
         third.ended(ApplyEnd::Applied, None)?;
         let jobs: Vec<String> = log.load()?.into_iter().map(|e| e.owner.job_id).collect();
         assert_eq!(jobs, ["job-1", "job-3"]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_apply_is_told_with_the_plan_of_its_intent_when_that_was_logged_and_how_it_ended(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        let of = |plan: &str| WriteEvent::ApplyIntent {
+            plan_id: plan.into(),
+            diff_hash: "hash".into(),
+            b0: Some(point("b0")),
+        };
+        let rolled_back = log.start_apply("j1", Profile::Prod, BackupLine::Simulator)?;
+        rolled_back.record(of("first"))?;
+        rolled_back.record(WriteEvent::WriteIntent { target: target() })?;
+        rolled_back.ended(ApplyEnd::RolledBack, Some("apply"))?;
+        let applied = log.start_apply("j2", Profile::Prod, BackupLine::Simulator)?;
+        applied.record(of("second"))?;
+        applied.ended(ApplyEnd::Applied, None)?;
+        let open = log.start_apply("j3", Profile::Prod, BackupLine::Simulator)?;
+        open.record(of("first"))?;
+
+        let stamps: Vec<u64> = log
+            .load()?
+            .into_iter()
+            .filter(|entry| matches!(entry.event, WriteEvent::ApplyIntent { .. }))
+            .map(|entry| entry.at_ms)
+            .collect();
+        let told: Vec<_> = log
+            .logged_applies()?
+            .into_iter()
+            .map(|apply| {
+                (
+                    apply.owner.job_id,
+                    apply.plan_id,
+                    apply.at_ms,
+                    apply.b0.map(|b0| b0.backup_id),
+                    apply.end,
+                    apply.code,
+                )
+            })
+            .collect();
+        let b0 = || Some("b0".to_owned());
+        let stamp = |nth: usize| stamps.get(nth).copied().ok_or("an intent has no stamp");
+        assert!(stamp(0)? > 0, "{stamps:?}");
+        assert_eq!(
+            told,
+            [
+                (
+                    "j1".to_owned(),
+                    "first".to_owned(),
+                    stamp(0)?,
+                    b0(),
+                    Some(ApplyEnd::RolledBack),
+                    Some("apply".to_owned())
+                ),
+                (
+                    "j2".to_owned(),
+                    "second".to_owned(),
+                    stamp(1)?,
+                    b0(),
+                    Some(ApplyEnd::Applied),
+                    None
+                ),
+                (
+                    "j3".to_owned(),
+                    "first".to_owned(),
+                    stamp(2)?,
+                    b0(),
+                    None,
+                    None
+                ),
+            ]
+        );
         Ok(())
     }
 

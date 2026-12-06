@@ -292,6 +292,7 @@ pub struct BackupForWrite {
     profile: Profile,
     line: BackupLine,
     backup: Option<BackupMeta>,
+    label: Option<String>,
 }
 
 impl BackupForWrite {
@@ -301,6 +302,13 @@ impl BackupForWrite {
     /// there.
     pub fn backup(&self) -> Option<&BackupMeta> {
         self.backup.as_ref()
+    }
+
+    /// The label the accepted backup's file holds ([`label_in`]), read from the image
+    /// as the gate read and checked it to count the backup. `None` where the gate
+    /// accepted no backup, and for a backup whose header this tool did not generate.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
     }
 
     /// The profile of the write the gate was passed for. The backup was saved under it.
@@ -1304,23 +1312,25 @@ impl BackupStore {
         line: TransportKind,
     ) -> Result<BackupForWrite, BackupError> {
         let wanted = BackupLine::from(line);
-        let counted = self.list()?;
+        let counted = self.list_with_labels()?;
         let none_at_all = counted.is_empty();
-        let mut on_the_line: Vec<(u64, BackupMeta)> = counted
+        let mut on_the_line: Vec<(u64, BackupMeta, Option<String>)> = counted
             .into_iter()
-            .filter_map(|meta| Some((self.last_saved_on(&meta, wanted)?, meta)))
+            .filter_map(|(meta, label)| Some((self.last_saved_on(&meta, wanted)?, meta, label)))
             .collect();
-        on_the_line.sort_by_key(|(saved_at, _meta)| std::cmp::Reverse(*saved_at));
+        on_the_line.sort_by_key(|(saved_at, _meta, _label)| std::cmp::Reverse(*saved_at));
         let none_on_the_line = on_the_line.is_empty();
-        let backup = on_the_line
+        let accepted = on_the_line
             .into_iter()
-            .map(|(_saved_at, meta)| meta)
-            .find(|meta| self.was_taken_under_on(meta, profile, wanted));
-        if backup.is_some() || profile != Profile::Prod {
+            .map(|(_saved_at, meta, label)| (meta, label))
+            .find(|(meta, _label)| self.was_taken_under_on(meta, profile, wanted));
+        if accepted.is_some() || profile != Profile::Prod {
+            let (backup, label) = accepted.unzip();
             return Ok(BackupForWrite {
                 profile,
                 line: wanted,
                 backup,
+                label: label.flatten(),
             });
         }
         Err(match (none_at_all, none_on_the_line, wanted) {

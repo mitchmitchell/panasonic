@@ -1,0 +1,166 @@
+//! `apply_status` through the gateway's `DaemonClient` to a real `kxprovd`: the answer
+//! comes back whole, and each refusal comes back as the backend error the gateway has
+//! for it.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use kxprov_api::{ApplyEnd, ApplyJobState, ApprovalState, PlanId, Profile, Scope, TokenId};
+use kxprov_gw::daemon_client::DaemonClient;
+use kxprov_mock::{
+    BackendError, CallerIdentity, DaemonBackend, McpTokenIdentity, PlanChangeRequest, PlanSummary,
+    ScopeSet,
+};
+use kxprovd::test_util::{GATEWAY_SECRET, READER_SECRET, WRITER_SECRET};
+use kxtd1232::FieldKind;
+
+type TestError = Box<dyn std::error::Error>;
+type TestResult = Result<(), TestError>;
+
+const DEADLINE: Duration = Duration::from_secs(20);
+const BETWEEN_ASKS: Duration = Duration::from_millis(20);
+
+struct Running {
+    _daemon: kxprovd::Daemon,
+    _dir: tempfile::TempDir,
+    client: std::sync::Arc<DaemonClient>,
+}
+
+async fn socket_is_there(socket: &Path) -> TestResult {
+    let deadline = Instant::now() + DEADLINE;
+    while !socket.exists() {
+        if Instant::now() >= deadline {
+            return Err(format!("no daemon socket at {}", socket.display()).into());
+        }
+        tokio::time::sleep(BETWEEN_ASKS).await;
+    }
+    Ok(())
+}
+
+async fn a_gateway_on_a_daemon() -> Result<Running, TestError> {
+    let dir = tempfile::tempdir()?;
+    let uid = nix::unistd::getuid().as_raw();
+    let (daemon, socket) =
+        kxprovd::Daemon::sim_for_tests_as_gateway_profile(dir.path(), uid, Profile::Test);
+    socket_is_there(&socket).await?;
+    let client = DaemonClient::connect(&socket, GATEWAY_SECRET.to_string()).await?;
+    Ok(Running {
+        _daemon: daemon,
+        _dir: dir,
+        client,
+    })
+}
+
+fn with_the_token(token: &str, bearer: &str, scopes: ScopeSet) -> CallerIdentity {
+    CallerIdentity::Mcp(McpTokenIdentity {
+        token_id: TokenId(token.into()),
+        agent_name: token.into(),
+        scopes,
+        bearer: bearer.into(),
+    })
+}
+
+fn a_writer() -> CallerIdentity {
+    with_the_token(
+        "writer",
+        WRITER_SECRET,
+        ScopeSet::empty()
+            .with(Scope::Read)
+            .with(Scope::Plan)
+            .with(Scope::Write),
+    )
+}
+
+fn a_reader() -> CallerIdentity {
+    with_the_token("reader", READER_SECRET, ScopeSet::empty().with(Scope::Read))
+}
+
+async fn planned(running: &Running) -> Result<PlanSummary, BackendError> {
+    running
+        .client
+        .plan_change(
+            &a_writer(),
+            PlanChangeRequest {
+                table: FieldKind::CidName.table(),
+                record: 2,
+                field: FieldKind::CidName.to_string(),
+                new_value: "CHANGED".into(),
+                base_bytes: vec![],
+                new_bytes: vec![],
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn the_status_of_a_plan_comes_through_the_gateway_before_its_apply_and_after_it() -> TestResult
+{
+    let running = a_gateway_on_a_daemon().await?;
+    let plan = planned(&running).await?;
+
+    let untouched = running
+        .client
+        .apply_status(&a_reader(), plan.plan_id.clone())
+        .await?;
+    assert_eq!(untouched.plan.plan_id, plan.plan_id);
+    assert_eq!(untouched.plan.diff_hash, plan.diff_hash);
+    assert_eq!(untouched.gates.profile, Profile::Test);
+    assert_eq!(untouched.gates.refused_by, None);
+    assert_eq!(untouched.approval.state, ApprovalState::None);
+    assert_eq!(untouched.job, None);
+
+    let job = running
+        .client
+        .apply_plan(&a_writer(), plan.plan_id.clone(), plan.diff_hash.clone())
+        .await?;
+    let deadline = Instant::now() + DEADLINE;
+    let ended = loop {
+        let status = running
+            .client
+            .apply_status(&a_reader(), plan.plan_id.clone())
+            .await?;
+        match status.job {
+            Some(told) if told.state == ApplyJobState::Ended => break told,
+            still if Instant::now() >= deadline => {
+                return Err(format!("the apply was not told as ended: {still:?}").into())
+            }
+            _ => tokio::time::sleep(BETWEEN_ASKS).await,
+        }
+    };
+    assert_eq!(ended.job_id, job.job_id.0);
+    assert_eq!(ended.end, Some(ApplyEnd::Applied));
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_refusal_of_the_daemon_comes_back_as_the_backend_error_for_it() -> TestResult {
+    let running = a_gateway_on_a_daemon().await?;
+    let plan = planned(&running).await?;
+
+    let unknown = running
+        .client
+        .apply_status(&a_reader(), PlanId("0".repeat(32)))
+        .await;
+    assert!(
+        matches!(unknown, Err(BackendError::PlanNotFound)),
+        "{unknown:?}"
+    );
+    for not_an_id in [&plan.plan_id.0[..8], "../outside"] {
+        let refused = running
+            .client
+            .apply_status(&a_reader(), PlanId(not_an_id.to_owned()))
+            .await;
+        assert!(
+            matches!(refused, Err(BackendError::BadRequest("plan_id"))),
+            "{not_an_id:?}: {refused:?}"
+        );
+    }
+    let with_a_bearer_the_daemon_does_not_know =
+        with_the_token("reader", "not-a-token", ScopeSet::empty().with(Scope::Read));
+    let refused = running
+        .client
+        .apply_status(&with_a_bearer_the_daemon_does_not_know, plan.plan_id)
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    Ok(())
+}

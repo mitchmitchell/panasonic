@@ -294,6 +294,11 @@ pub enum RequestBody {
     ApplyPlan {
         params: ApplyPlanParams,
     },
+    /// Asks where a plan stands and how its latest apply went. It reads nothing from
+    /// the unit and changes nothing.
+    ApplyStatus {
+        params: crate::ApplyStatusParams,
+    },
     Unlock {
         params: UnlockParams,
     },
@@ -329,6 +334,7 @@ impl RequestBody {
             | RequestBody::ReadFields { .. }
             | RequestBody::ListBackups
             | RequestBody::Whoami
+            | RequestBody::ApplyStatus { .. }
             | RequestBody::SmdrQuery { .. }
             | RequestBody::SmdrStatus
             | RequestBody::SmdrSubscribe { .. } => false,
@@ -386,6 +392,7 @@ pub enum ResponseResult {
     BackupNow(BackupNowResult),
     Job(JobRef),
     ApplyApprovalRequired(ApplyApprovalRequiredResult),
+    ApplyStatus(crate::ApplyStatusResult),
     Unlock(UnlockResult),
     Whoami(WhoamiResult),
     SmdrPage(crate::SmdrPage),

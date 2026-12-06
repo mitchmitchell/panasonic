@@ -1,0 +1,432 @@
+//! The end of every apply job, one line each, appended and never rewritten.
+//!
+//! The write log holds an apply from its intent on. A job that is refused before its
+//! intent (at a gate, at its approval, or because its token was revoked while it waited)
+//! leaves nothing there. This file holds the end of every apply job, those included, so
+//! that `apply_status` can say how the latest apply of a plan went.
+//!
+//! An entry says which job, which plan, how it ended and the code it reported. It holds
+//! no bytes of a field, no frame, no token and no session.
+
+use std::path::{Path, PathBuf};
+
+use kxprov_api::bounded_read::{read_regular_file_not_a_link, ReadRefused};
+use kxprov_api::{ApplyEnd, BackupLine, DiffHash, PlanId, Profile};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::write_log::{append_line, AppendRefused};
+
+/// The file's name in the daemon's data directory.
+pub const APPLY_AUDIT_FILE: &str = "apply-audit.jsonl";
+
+/// The most of the file that is read. An entry is some 250 bytes, so this holds the ends
+/// of about sixteen thousand apply jobs. A longer file is not read at all: it is still
+/// appended to, and `apply_status` says that the audit could not be read until the file
+/// is moved aside.
+pub const APPLY_AUDIT_READ_LIMIT: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ApplyAuditError {
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("the apply audit was not appended to: {0}")]
+    Append(#[from] AppendRefused),
+    #[error("the apply audit was not read: {0}")]
+    Read(#[source] ReadRefused),
+    #[error("line {line} of the apply audit is not text: {cause}")]
+    NotText {
+        /// The line, counted from one.
+        line: usize,
+        #[source]
+        cause: std::str::Utf8Error,
+    },
+}
+
+/// How one apply job ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyJobEnded {
+    pub at_ms: u64,
+    /// The job's id. Job ids start again when the daemon does, so [`Self::apply_id`]
+    /// and not this ties an entry to the write log.
+    pub job_id: String,
+    pub plan_id: PlanId,
+    pub diff_hash: DiffHash,
+    pub profile: Profile,
+    pub line: BackupLine,
+    pub end: ApplyEnd,
+    /// The code the job reported, for one that did not simply apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The id the write log gave the apply. Absent for a job that ended before its
+    /// intent was logged: the write log holds nothing of such a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_id: Option<String>,
+}
+
+pub struct ApplyAudit {
+    path: PathBuf,
+}
+
+impl ApplyAudit {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            path: data_dir.join(APPLY_AUDIT_FILE),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Appends `entry` as one line and syncs the file, as the write log is appended to
+    /// (`write_log::append_line`): the file is the daemon's alone, a link at its place is not
+    /// followed, and a last line that was cut short is left as a line of its own, so
+    /// that this entry is whole and the file stays readable.
+    ///
+    /// # Errors
+    ///
+    /// [`ApplyAuditError::Append`] with why nothing was appended.
+    pub fn append(&self, entry: &ApplyJobEnded) -> Result<(), ApplyAuditError> {
+        Ok(append_line(&self.path, serde_json::to_string(entry)?)?)
+    }
+
+    /// Every entry, oldest first. A line that was cut short is skipped with a warning,
+    /// wherever it is, as the write log skips one. Such a line can be in the middle:
+    /// the daemon stopped during an append, and the next append left the fragment on a
+    /// line of its own. Each line is read by itself, so a line that is not an entry
+    /// spoils no other. No more than
+    /// [`APPLY_AUDIT_READ_LIMIT`] bytes are read, and only of a regular file that is
+    /// not a link.
+    ///
+    /// # Errors
+    ///
+    /// [`ApplyAuditError::Read`] where the file is there and was not read: it is not a
+    /// regular file, it is longer than the limit, or the read failed.
+    /// [`ApplyAuditError::NotText`] or [`ApplyAuditError::Json`] where a whole line of
+    /// it is not an entry.
+    pub fn load(&self) -> Result<Vec<ApplyJobEnded>, ApplyAuditError> {
+        let bytes = match read_regular_file_not_a_link(&self.path, APPLY_AUDIT_READ_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(ReadRefused::Unreadable(none)) if none.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new())
+            }
+            Err(refused) => return Err(ApplyAuditError::Read(refused)),
+        };
+        let mut entries = Vec::new();
+        for (at, bytes) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            let line = match std::str::from_utf8(bytes) {
+                Ok(line) => line,
+                Err(cut_short) if cut_short.error_len().is_none() => {
+                    tracing::warn!(
+                        line = at + 1,
+                        "apply audit: skipping a line cut short in the middle of a character"
+                    );
+                    continue;
+                }
+                Err(cause) => {
+                    return Err(ApplyAuditError::NotText {
+                        line: at + 1,
+                        cause,
+                    })
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str(line) {
+                Ok(entry) => entries.push(entry),
+                Err(cut_short) if cut_short.is_eof() => {
+                    tracing::warn!(line = at + 1, "apply audit: skipping a line cut short");
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The end of the latest apply job of the plan `plan_id`, if any of its jobs has
+    /// ended.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApplyAudit::load`].
+    pub fn latest_of(&self, plan_id: &PlanId) -> Result<Option<ApplyJobEnded>, ApplyAuditError> {
+        Ok(self
+            .load()?
+            .into_iter()
+            .rev()
+            .find(|ended| ended.plan_id == *plan_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn plan(id: &str) -> PlanId {
+        PlanId(id.to_owned())
+    }
+
+    fn ended(job_id: &str, plan_id: &str, end: ApplyEnd) -> ApplyJobEnded {
+        ApplyJobEnded {
+            at_ms: 1,
+            job_id: job_id.to_owned(),
+            plan_id: plan(plan_id),
+            diff_hash: DiffHash("d".to_owned()),
+            profile: Profile::Sim,
+            line: BackupLine::Simulator,
+            end,
+            code: None,
+            apply_id: None,
+        }
+    }
+
+    #[test]
+    fn entries_come_back_in_the_order_they_were_appended() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        assert_eq!(audit.load()?, Vec::new(), "no file is no entries");
+
+        let first = ended("j1", "a", ApplyEnd::NothingSent);
+        let second = ApplyJobEnded {
+            code: Some("gate".to_owned()),
+            apply_id: Some("f00d".to_owned()),
+            ..ended("j2", "b", ApplyEnd::RolledBack)
+        };
+        audit.append(&first)?;
+        audit.append(&second)?;
+        assert_eq!(audit.load()?, vec![first.clone(), second.clone()]);
+        assert_eq!(ApplyAudit::new(dir.path()).load()?, vec![first, second]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_latest_end_of_a_plan_is_its_own_and_the_last_appended() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        assert_eq!(audit.latest_of(&plan("a"))?, None);
+
+        audit.append(&ended("j1", "a", ApplyEnd::NothingSent))?;
+        audit.append(&ended("j2", "b", ApplyEnd::Applied))?;
+        audit.append(&ended("j3", "a", ApplyEnd::Applied))?;
+        audit.append(&ended("j4", "b", ApplyEnd::MayHaveSent))?;
+        assert_eq!(
+            audit.latest_of(&plan("a"))?,
+            Some(ended("j3", "a", ApplyEnd::Applied))
+        );
+        assert_eq!(
+            audit.latest_of(&plan("b"))?,
+            Some(ended("j4", "b", ApplyEnd::MayHaveSent))
+        );
+        assert_eq!(audit.latest_of(&plan("c"))?, None);
+        assert_eq!(audit.latest_of(&plan(""))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_is_one_line_with_nothing_but_its_fields() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        audit.append(&ended("j1", "a", ApplyEnd::NothingSent))?;
+        audit.append(&ApplyJobEnded {
+            code: Some("locked".to_owned()),
+            apply_id: Some("f00d".to_owned()),
+            ..ended("j2", "a", ApplyEnd::MayHaveSent)
+        })?;
+        assert_eq!(
+            std::fs::read_to_string(audit.path())?,
+            concat!(
+                r#"{"at_ms":1,"job_id":"j1","plan_id":"a","diff_hash":"d","profile":"sim","#,
+                r#""line":"simulator","end":"nothing_sent"}"#,
+                "\n",
+                r#"{"at_ms":1,"job_id":"j2","plan_id":"a","diff_hash":"d","profile":"sim","#,
+                r#""line":"simulator","end":"may_have_sent","code":"locked","apply_id":"f00d"}"#,
+                "\n",
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_appended_after_a_tail_cut_short_is_whole_and_the_audit_still_reads() -> TestResult {
+        const CUT_SHORT: &str = r#"{"at_ms":2,"job_id":"j2","pl"#;
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        let before = ended("j1", "a", ApplyEnd::Applied);
+        audit.append(&before)?;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(audit.path())?
+            .write_all(CUT_SHORT.as_bytes())?;
+        assert_eq!(
+            audit.load()?,
+            vec![before.clone()],
+            "a last line cut short is skipped"
+        );
+
+        let after = ended("j3", "a", ApplyEnd::NothingSent);
+        audit.append(&after)?;
+        audit.append(&after)?;
+
+        let text = std::fs::read_to_string(audit.path())?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert_eq!(
+            lines.get(1),
+            Some(&CUT_SHORT),
+            "the fragment is kept as a line of its own"
+        );
+        assert_eq!(
+            audit.load()?,
+            vec![before, after.clone(), after.clone()],
+            "and every whole entry is still read, those after it included"
+        );
+        assert_eq!(audit.latest_of(&plan("a"))?, Some(after));
+        Ok(())
+    }
+
+    #[test]
+    fn a_whole_line_that_is_no_entry_is_an_error_and_so_is_a_file_that_is_not_text() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        audit.append(&ended("j1", "a", ApplyEnd::Applied))?;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(audit.path())?;
+        file.write_all(b"{\"at_ms\":\"not a time\"}\n")?;
+        assert!(matches!(audit.load(), Err(ApplyAuditError::Json(_))));
+        assert!(audit.latest_of(&plan("a")).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_that_is_not_text_is_an_error_that_says_which_line() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        audit.append(&ended("j1", "a", ApplyEnd::Applied))?;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(audit.path())?
+            .write_all(&[b'{', 0xff, b'}', b'\n'])?;
+        audit.append(&ended("j2", "a", ApplyEnd::Applied))?;
+
+        let unread = audit.load();
+        assert!(
+            matches!(
+                &unread,
+                Err(ApplyAuditError::NotText { line: 2, cause }) if cause.valid_up_to() == 1
+            ),
+            "{unread:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_cut_short_in_the_middle_of_a_character_is_skipped_like_any_cut_short_line(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        let before = ended("j1", "a", ApplyEnd::Applied);
+        audit.append(&before)?;
+        let half_a_character = "{\"at_ms\":2,\"job_id\":\"j\u{e9}".as_bytes();
+        let (cut, _the_rest_of_it) = half_a_character.split_at(half_a_character.len() - 1);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(audit.path())?
+            .write_all(cut)?;
+        assert_eq!(audit.load()?, vec![before.clone()]);
+
+        let after = ended("j3", "a", ApplyEnd::NothingSent);
+        audit.append(&after)?;
+        assert_eq!(audit.load()?, vec![before, after]);
+        Ok(())
+    }
+
+    #[test]
+    fn no_more_than_the_limit_is_read_and_a_longer_file_is_refused_whole() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        let only = ended("j1", "a", ApplyEnd::Applied);
+        audit.append(&only)?;
+        let so_far = usize::try_from(std::fs::metadata(audit.path())?.len())?;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(audit.path())?;
+        file.write_all(&vec![b'\n'; APPLY_AUDIT_READ_LIMIT - so_far])?;
+        assert_eq!(
+            audit.load()?,
+            vec![only.clone()],
+            "a file of exactly the limit is read"
+        );
+
+        file.write_all(b"\n")?;
+        let refused = audit.load();
+        assert!(
+            matches!(
+                refused,
+                Err(ApplyAuditError::Read(ReadRefused::TooLong {
+                    limit: APPLY_AUDIT_READ_LIMIT
+                }))
+            ),
+            "{refused:?}"
+        );
+        audit.append(&only)?;
+        assert!(
+            audit.load().is_err(),
+            "it is still appended to, and still not read"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_the_daemons_alone_and_a_link_at_its_place_is_neither_written_nor_read(
+    ) -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        let entry = ended("j1", "a", ApplyEnd::Applied);
+        audit.append(&entry)?;
+        let mode = std::fs::metadata(audit.path())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let as_it_was = std::fs::read(audit.path())?;
+        std::fs::set_permissions(audit.path(), std::fs::Permissions::from_mode(0o644))?;
+        let refused = audit.append(&entry);
+        assert!(
+            matches!(
+                refused,
+                Err(ApplyAuditError::Append(AppendRefused::NotPrivate(0o644)))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read(audit.path())?, as_it_was);
+
+        let elsewhere = tempfile::tempdir()?;
+        let target = elsewhere.path().join("target");
+        std::fs::write(&target, serde_json::to_string(&entry)?)?;
+        let as_it_was = std::fs::read(&target)?;
+        let linked = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(&target, linked.path().join(APPLY_AUDIT_FILE))?;
+        let through_a_link = ApplyAudit::new(linked.path());
+        assert!(through_a_link.append(&entry).is_err());
+        assert_eq!(
+            std::fs::read(&target)?,
+            as_it_was,
+            "nothing was written through it"
+        );
+        let read = through_a_link.load();
+        assert!(
+            matches!(read, Err(ApplyAuditError::Read(ReadRefused::NotAFile))),
+            "nothing is read through it: {read:?}"
+        );
+        Ok(())
+    }
+}

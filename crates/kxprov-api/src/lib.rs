@@ -3,6 +3,7 @@
 //! v2.3: per-plan [`Approval`] (no daemon-wide arm), immutable plans tied to [`TokenId`],
 //! [`PlanId`] + [`DiffHash`] + [`Profile`]; daemon enforces scope from SO_PEERCRED.
 
+mod apply_status;
 pub mod bounded_read;
 mod client;
 mod ids;
@@ -15,6 +16,11 @@ mod surface;
 mod tokens;
 mod types;
 
+pub use apply_status::{
+    is_plan_id, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApplyStatusParams,
+    ApplyStatusResult, ApprovalState, ApprovalStatus, B0Backup, B0Expected, B0Refusal, GateRefusal,
+    PlanStatus, PLAN_ID_HEX_DIGITS,
+};
 pub use client::{ApiClient, ApiError, SmdrEventStream};
 pub use ids::{Approval, DiffHash, PlanId, Profile, TokenId};
 pub use paths::{

@@ -30,6 +30,23 @@ pub fn audit_append_nonblocking(audit: &AuditLog, entry: AuditEntry) {
     let _ = audit.append(&entry);
 }
 
+/// The apply job has ended as it has, whether or not that could be written down. An
+/// entry that is not written is said in the log, and `apply_status` then tells of that
+/// job only what the write log holds of it.
+pub fn apply_audit_append_best_effort(
+    audit: &crate::apply_audit::ApplyAudit,
+    entry: &crate::apply_audit::ApplyJobEnded,
+) {
+    if let Err(e) = audit.append(entry) {
+        tracing::error!(
+            error = %e,
+            job_id = %entry.job_id,
+            end = ?entry.end,
+            "the end of an apply job was not written to the apply audit"
+        );
+    }
+}
+
 /// Persist `alert_sent` after the warn line; status polling stays best-effort if disk fails.
 pub fn mark_locked_alert_sent_best_effort(locked: &LockedStore) {
     let _ = locked.mark_alert_sent();
