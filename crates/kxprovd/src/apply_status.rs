@@ -49,9 +49,6 @@ pub(crate) async fn apply_status(
     params: &ApplyStatusParams,
     locked: bool,
 ) -> Result<ApplyStatusResult, ApiErrorBody> {
-    if !kxprov_api::is_plan_id(params.plan_id.as_str()) {
-        return Err(crate::api::not_a_plan_id());
-    }
     let plan = state.plans.get(&params.plan_id).map_err(|e| match e {
         PlanError::NotFound => refusal("plan", "plan not found"),
         unread => {
@@ -287,7 +284,12 @@ mod tests {
     use super::*;
     use crate::write_log::{ApplyOwner, RestorePoint};
 
-    const PLAN: &str = "0123456789abcdef0123456789abcdef";
+    fn the_plan() -> PlanId {
+        PlanId::from_bytes([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ])
+    }
 
     fn logged(job_id: &str, apply_id: &str, at_ms: u64, b0: Option<&str>) -> LoggedApply {
         LoggedApply {
@@ -297,7 +299,7 @@ mod tests {
                 profile: Profile::Prod,
                 line: BackupLine::Simulator,
             },
-            plan_id: PLAN.to_owned(),
+            plan_id: the_plan().as_str().to_owned(),
             at_ms,
             b0: b0.map(|backup_id| RestorePoint {
                 backup_id: backup_id.to_owned(),
@@ -316,7 +318,7 @@ mod tests {
         ApplyJobEnded {
             at_ms,
             job_id: job_id.to_owned(),
-            plan_id: PlanId(PLAN.to_owned()),
+            plan_id: the_plan(),
             diff_hash: DiffHash("d".repeat(64)),
             profile: Profile::Prod,
             line: BackupLine::Simulator,

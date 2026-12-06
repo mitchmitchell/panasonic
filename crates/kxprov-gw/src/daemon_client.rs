@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kxprov_api::{
-    ApiClient, ApiError, ApplyApprovalRequiredResult, ApplyPlanAwaitingStatus, ApplyStatusParams,
-    ApplyStatusResult, Approval, BackupNowParams, DiffHash, FieldKindWire, JobRef, PlanId, Profile,
-    RequestAuth, RequestBody, ResponseResult, StatusResponse,
+    ApiClient, ApiError, ApplyStatusParams, ApplyStatusResult, Approval, BackupNowParams, DiffHash,
+    FieldKindWire, JobRef, PlanId, Profile, RequestAuth, RequestBody, ResponseResult,
+    StatusResponse,
 };
 use kxprov_mock::{
     ApplyJob, BackendError, BackupInfo, BackupList, BackupNowRequest, CallerIdentity,
@@ -113,11 +113,6 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
     match code {
         "forbidden" | "scope" => BackendError::ForbiddenScope,
         kxprov_api::BAD_NOTE => BackendError::BadNote,
-        "approval_required" => BackendError::ApprovalRequired(ApplyApprovalRequiredResult {
-            plan_id: PlanId(String::new()),
-            diff_hash: DiffHash(String::new()),
-            status: ApplyPlanAwaitingStatus::ApprovalRequired,
-        }),
         "not_found" if lower.contains("plan") => BackendError::PlanNotFound,
         "plan" if lower == "plan not found" => BackendError::PlanNotFound,
         "invalid_plan_id" => BackendError::BadRequest("plan_id"),
@@ -300,7 +295,7 @@ impl DaemonBackend for DaemonClient {
         };
         let summary = if r.diff.is_empty() {
             let label = kxtd1232::tables::spec(table).map_or(record, |s| s.index_to_label(record));
-            format!("Plan {} (table {table}, record {label})", r.plan_id.0)
+            format!("Plan {} (table {table}, record {label})", r.plan_id)
         } else {
             r.diff.join("; ")
         };
@@ -503,6 +498,14 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_named_by_no_plan_id_is_a_bad_request_for_the_plan_id() {
+        assert!(matches!(
+            map_remote_error("invalid_plan_id", "whatever the daemon says of it"),
+            BackendError::BadRequest("plan_id")
+        ));
+    }
+
+    #[test]
     fn mutating_requests_are_classified() {
         assert!(!RequestBody::Status.is_mutating());
         assert!(!RequestBody::ListBackups.is_mutating());
@@ -521,7 +524,7 @@ mod tests {
         .is_mutating());
         assert!(RequestBody::ApplyPlan {
             params: ApplyPlanParams {
-                plan_id: PlanId("p".into()),
+                plan_id: PlanId::from_bytes([1; 16]),
                 diff_hash: DiffHash("h".into()),
             },
         }
@@ -652,7 +655,11 @@ mod tests {
             bearer: "b".into(),
         });
         let apply_err = client
-            .apply_plan(&caller, PlanId("plan".into()), DiffHash("hash".into()))
+            .apply_plan(
+                &caller,
+                PlanId::from_bytes([1; 16]),
+                DiffHash("hash".into()),
+            )
             .await;
         assert!(apply_err.is_err(), "expected I/O error after dropped read");
         assert_eq!(requests.load(Ordering::SeqCst), 1, "single mutating send");

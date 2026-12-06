@@ -275,7 +275,7 @@ fn apply_with_no_plan_behind(
         &fx.plans,
         ApplyJob {
             job_id: "job-test",
-            plan_id: &PlanId("0".repeat(32)),
+            plan_id: &PlanId::from_bytes([0; 16]),
             diff_hash: &DiffHash("0".repeat(64)),
             token: &TokenId("t".into()),
             backup: gate,

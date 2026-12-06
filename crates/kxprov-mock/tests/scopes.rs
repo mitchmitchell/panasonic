@@ -62,7 +62,7 @@ async fn submit_for_plan(daemon: &MockDaemon, plan: &kxprov_mock::PlanSummary, p
     daemon
         .submit_approval(
             &approver(),
-            &plan.plan_id.0,
+            plan.plan_id.as_str(),
             plan.diff_hash.clone(),
             profile,
         )
@@ -149,7 +149,7 @@ async fn submit_approval_accepts_eight_hex_prefix() {
     let _ = daemon
         .apply_plan(&comms(), plan.plan_id.clone(), plan.diff_hash.clone())
         .await;
-    let prefix = &plan.plan_id.0[..8];
+    let prefix = &plan.plan_id.as_str()[..8];
     daemon
         .submit_approval(&approver(), prefix, plan.diff_hash.clone(), Profile::Prod)
         .await
@@ -164,7 +164,7 @@ async fn submit_rejects_diff_hash_mismatch() {
         daemon
             .submit_approval(
                 &approver(),
-                &plan.plan_id.0,
+                plan.plan_id.as_str(),
                 DiffHash("0000000000000000000000000000000000000000000000000000000000000000".into()),
                 Profile::Prod,
             )
@@ -181,7 +181,7 @@ async fn submit_rejects_profile_mismatch() {
         daemon
             .submit_approval(
                 &approver(),
-                &plan.plan_id.0,
+                plan.plan_id.as_str(),
                 plan.diff_hash.clone(),
                 Profile::Test,
             )
@@ -230,7 +230,7 @@ async fn approver_cannot_approve_own_plan() {
         daemon
             .submit_approval(
                 &approver_same,
-                &plan.plan_id.0,
+                plan.plan_id.as_str(),
                 plan.diff_hash,
                 Profile::Prod,
             )
@@ -247,7 +247,7 @@ async fn write_scope_cannot_submit_approval() {
         daemon
             .submit_approval(
                 &comms(),
-                &plan.plan_id.0,
+                plan.plan_id.as_str(),
                 plan.diff_hash.clone(),
                 Profile::Prod,
             )
@@ -318,7 +318,12 @@ async fn web_created_plan_can_receive_mcp_approval() {
         .await
         .expect("plan");
     daemon
-        .submit_approval(&approver(), &plan.plan_id.0, plan.diff_hash, Profile::Prod)
+        .submit_approval(
+            &approver(),
+            plan.plan_id.as_str(),
+            plan.diff_hash,
+            Profile::Prod,
+        )
         .await
         .expect("web plan approvable");
 }
@@ -346,14 +351,24 @@ async fn submit_approval_rate_limit() {
             .apply_plan(&comms(), plan.plan_id.clone(), plan.diff_hash.clone())
             .await;
         daemon
-            .submit_approval(&approver(), &plan.plan_id.0, plan.diff_hash, Profile::Prod)
+            .submit_approval(
+                &approver(),
+                plan.plan_id.as_str(),
+                plan.diff_hash,
+                Profile::Prod,
+            )
             .await
             .expect("submit");
     }
     let plan = sample_plan(&daemon).await;
     assert!(matches!(
         daemon
-            .submit_approval(&approver(), &plan.plan_id.0, plan.diff_hash, Profile::Prod,)
+            .submit_approval(
+                &approver(),
+                plan.plan_id.as_str(),
+                plan.diff_hash,
+                Profile::Prod,
+            )
             .await,
         Err(BackendError::ApprovalRateLimited)
     ));

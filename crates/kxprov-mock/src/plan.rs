@@ -5,12 +5,14 @@ use time::OffsetDateTime;
 use crate::error::BackendError;
 use crate::types::PlanChangeRequest;
 
+/// The plan id a person or a tool wrote: 32 hex digits, taken in either case and with
+/// space around them, and given in the lower case a [`PlanId`] is in.
 pub fn plan_id_from_hex(hex_str: &str) -> Result<PlanId, BackendError> {
-    let trimmed = hex_str.trim();
-    if trimmed.len() != 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(BackendError::BadRequest("plan_id"));
-    }
-    Ok(PlanId(trimmed.to_ascii_lowercase()))
+    hex_str
+        .trim()
+        .to_ascii_lowercase()
+        .parse()
+        .map_err(|kxprov_api::NotAPlanId| BackendError::BadRequest("plan_id"))
 }
 
 pub fn diff_hash_from_hex(hex_str: &str) -> Result<DiffHash, BackendError> {

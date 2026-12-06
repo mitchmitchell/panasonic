@@ -72,16 +72,10 @@ async fn handle_conn(
         if n == 0 {
             break;
         }
-        let env: RequestEnvelope = match serde_json::from_str(line.trim()) {
+        let env = match kxprov_api::read_request(line.trim()) {
             Ok(v) => v,
-            Err(e) => {
-                let resp = Response {
-                    id: "0".into(),
-                    ok: false,
-                    result: None,
-                    error: Some(api_err("bad_request", &e.to_string())),
-                };
-                write_response(&mut write_half, &resp).await?;
+            Err(refused) => {
+                write_response(&mut write_half, &the_answer_to_a_line_not_taken(&refused)).await?;
                 continue;
             }
         };
@@ -198,13 +192,34 @@ fn api_err(code: &str, message: &str) -> ApiErrorBody {
 }
 
 /// The refusal of a request that names a plan by anything but a whole plan id
-/// ([`kxprov_api::is_plan_id`]). It is given before the name is used to look for a file,
-/// so it is the same whatever is at the path the name would have made.
-pub(crate) fn not_a_plan_id() -> ApiErrorBody {
+/// ([`kxprov_api::PlanId`]). It is given where the request is read, before any handler
+/// has it, so it is the same whatever is at the path the name would have made.
+fn not_a_plan_id() -> ApiErrorBody {
     api_err(
         "invalid_plan_id",
         "plan_id must be the plan's whole id: 32 hex digits in lower case",
     )
+}
+
+/// The id a refusal is sent under where the line it answers gave none that could be
+/// read.
+const NO_REQUEST_ID: &str = "0";
+
+/// What the daemon answers to a line it did not take as a request
+/// ([`kxprov_api::read_request`]). A line that is no envelope has no id to answer
+/// under and is answered under [`NO_REQUEST_ID`]. Every other refusal is answered under
+/// the request's own id: `invalid_plan_id` for a plan named by something that is not a
+/// plan id, and `bad_request` with what did not read for anything else.
+fn the_answer_to_a_line_not_taken(refused: &kxprov_api::RequestRefused) -> Response {
+    let error = match refused {
+        kxprov_api::RequestRefused::PlanId { .. } => not_a_plan_id(),
+        kxprov_api::RequestRefused::Envelope(cause)
+        | kxprov_api::RequestRefused::Request { cause, .. } => {
+            api_err("bad_request", &cause.to_string())
+        }
+        other => api_err("bad_request", &other.to_string()),
+    };
+    err_response(refused.id().unwrap_or(NO_REQUEST_ID).to_owned(), error)
 }
 
 /// The most of a gateway's audit tag that reaches the log, in bytes.
@@ -884,9 +899,6 @@ async fn apply_plan(
         };
         return Err(api_err(code, message));
     }
-    if !kxprov_api::is_plan_id(params.plan_id.as_str()) {
-        return Err(not_a_plan_id());
-    }
     state
         .plans
         .verify_for_apply(&params.plan_id, &params.diff_hash, profile, &token, now)
@@ -1103,7 +1115,7 @@ mod apply_plan_tests {
     fn rollback_enqueue_fail_surfaces_release_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let book = ApprovalBook::new(tmp.path());
-        let plan_id = kxprov_api::PlanId("p".into());
+        let plan_id = kxprov_api::PlanId::from_bytes([1; 16]);
         let diff = kxprov_api::DiffHash("d".into());
         book.submit(
             plan_id.clone(),
@@ -1236,7 +1248,7 @@ mod apply_plan_tests {
         apply_plan(
             &state,
             &ApplyPlanParams {
-                plan_id: kxprov_api::PlanId("0".repeat(32)),
+                plan_id: kxprov_api::PlanId::from_bytes([0; 16]),
                 diff_hash: kxprov_api::DiffHash("unknown".into()),
             },
             TokenId("writer".into()),
@@ -1586,7 +1598,7 @@ mod smdr_dispatch_tests {
                 audit: None,
                 body: RequestBody::ApplyPlan {
                     params: kxprov_api::ApplyPlanParams {
-                        plan_id: kxprov_api::PlanId("p".into()),
+                        plan_id: kxprov_api::PlanId::from_bytes([1; 16]),
                         diff_hash: kxprov_api::DiffHash("d".into()),
                     },
                 },

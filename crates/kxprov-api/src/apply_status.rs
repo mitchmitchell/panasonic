@@ -9,19 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BackupLine, DiffHash, PlanId, Profile};
 
-/// A plan id is this many hexadecimal digits.
-pub const PLAN_ID_HEX_DIGITS: usize = 32;
-
-/// Whether `text` is a plan id as the daemon writes one: [`PLAN_ID_HEX_DIGITS`]
-/// hexadecimal digits, in lower case. A request that names a plan by anything else is
-/// refused before the name is used to look for a file.
-pub fn is_plan_id(text: &str) -> bool {
-    text.len() == PLAN_ID_HEX_DIGITS
-        && text
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyStatusParams {
     /// The plan's whole id. A prefix is not taken.

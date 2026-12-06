@@ -1099,7 +1099,7 @@ mod prod_gate_tests {
     async fn apply_job_approval_gate_blocks_without_consumed() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = test_worker_ctx(&tmp, false);
-        let plan_id = kxprov_api::PlanId("p1".into());
+        let plan_id = kxprov_api::PlanId::from_bytes([1; 16]);
         let diff = kxprov_api::DiffHash("d".into());
         let outcome =
             apply_job_approval_gate(&ctx, Profile::Prod, &plan_id, &diff).expect("blocked");
@@ -1494,7 +1494,7 @@ mod apply_outcome_tests {
         for profile in EVERY_PROFILE {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
-            let no_such_plan = (PlanId("0".repeat(32)), DiffHash("0".repeat(64)));
+            let no_such_plan = (PlanId::from_bytes([0; 16]), DiffHash("0".repeat(64)));
             let approval = approved(&ctx, &no_such_plan).await?;
 
             let outcome = apply(&ctx, &no_such_plan, approval).await;
@@ -2408,7 +2408,7 @@ mod apply_outcome_tests {
         for profile in EVERY_PROFILE {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
-            let no_such_plan = (PlanId("0".repeat(32)), DiffHash("0".repeat(64)));
+            let no_such_plan = (PlanId::from_bytes([0; 16]), DiffHash("0".repeat(64)));
             let approval = approved(&ctx, &no_such_plan).await?;
             let b0 = ctx.backups.list()?.first().map(|meta| RestorePoint {
                 backup_id: meta.id.clone(),
@@ -2707,7 +2707,7 @@ mod apply_outcome_tests {
         for profile in EVERY_PROFILE {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
-            let no_such_plan = (PlanId("0".repeat(32)), DiffHash("0".repeat(64)));
+            let no_such_plan = (PlanId::from_bytes([0; 16]), DiffHash("0".repeat(64)));
             let approval = approved(&ctx, &no_such_plan).await?;
 
             let outcome = apply(&ctx, &no_such_plan, approval).await;
@@ -2880,7 +2880,7 @@ mod apply_outcome_tests {
         ] {
             let tmp = tempfile::tempdir()?;
             let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
-            let plan = (PlanId("a".repeat(32)), DiffHash("d".repeat(64)));
+            let plan = (PlanId::from_bytes([0xaa; 16]), DiffHash("d".repeat(64)));
             let turned_away = |outcome: &JobOutcome| matches!(outcome, JobOutcome::Err { code: told, .. } if told == code);
 
             let waiting = waiting_for_the_worker(&tmp, &ctx, &plan, token).await?;
@@ -2950,7 +2950,7 @@ mod apply_outcome_tests {
     async fn an_apply_waits_as_queued_until_the_worker_turns_it_away() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
-        let plan = (PlanId("a".repeat(32)), DiffHash("d".repeat(64)));
+        let plan = (PlanId::from_bytes([0xaa; 16]), DiffHash("d".repeat(64)));
         let token_file = tmp.path().join("tokens.json");
         crate::test_util::write_integration_tokens(&token_file);
         let tokens = crate::tokens::TokenStore::load_insecure(token_file)?;

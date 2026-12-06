@@ -12,20 +12,87 @@ pub enum Profile {
 use std::fmt;
 use std::str::FromStr;
 
-/// 128-bit random plan identifier (hex).
+/// A plan id is this many hexadecimal digits.
+pub const PLAN_ID_HEX_DIGITS: usize = 32;
+
+/// Whether `text` is a plan id as the daemon writes one: [`PLAN_ID_HEX_DIGITS`]
+/// hexadecimal digits, in lower case.
+pub fn is_plan_id(text: &str) -> bool {
+    text.len() == PLAN_ID_HEX_DIGITS
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A plan's id: 128 random bits as [`PLAN_ID_HEX_DIGITS`] hexadecimal digits in lower
+/// case.
+///
+/// It is only ever made from such a string ([`is_plan_id`]), also where it is read off
+/// the wire or out of a file, so whatever holds a `PlanId` may use it as a file name.
+/// A string that is anything else does not parse, and [`NotAPlanId`] says so.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PlanId(pub String);
+#[serde(try_from = "String", into = "String")]
+pub struct PlanId(String);
+
+/// A string that is not a plan id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotAPlanId;
+
+impl fmt::Display for NotAPlanId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a plan id is {PLAN_ID_HEX_DIGITS} hex digits in lower case"
+        )
+    }
+}
+
+impl std::error::Error for NotAPlanId {}
 
 impl PlanId {
     pub fn new_random() -> Result<Self, getrandom::Error> {
         let mut b = [0u8; 16];
         getrandom::fill(&mut b)?;
-        Ok(Self(hex::encode(b)))
+        Ok(Self::from_bytes(b))
+    }
+
+    /// The id that is these 128 bits.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(hex::encode(bytes))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl FromStr for PlanId {
+    type Err = NotAPlanId;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if is_plan_id(text) {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(NotAPlanId)
+        }
+    }
+}
+
+impl TryFrom<String> for PlanId {
+    type Error = NotAPlanId;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        if is_plan_id(&text) {
+            Ok(Self(text))
+        } else {
+            Err(NotAPlanId)
+        }
+    }
+}
+
+impl From<PlanId> for String {
+    fn from(id: PlanId) -> Self {
+        id.0
     }
 }
 

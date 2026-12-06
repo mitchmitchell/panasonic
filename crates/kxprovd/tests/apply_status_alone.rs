@@ -81,11 +81,14 @@ async fn applying(api: &mut ApiClient, plan: &PlanChangeResult) -> Result<String
     }
 }
 
-async fn asked(api: &mut ApiClient, plan_id: &str) -> Result<ResponseResult, kxprov_api::ApiError> {
+async fn asked(
+    api: &mut ApiClient,
+    plan_id: &PlanId,
+) -> Result<ResponseResult, kxprov_api::ApiError> {
     api.call_auth(
         RequestBody::ApplyStatus {
             params: ApplyStatusParams {
-                plan_id: PlanId(plan_id.to_owned()),
+                plan_id: plan_id.clone(),
             },
         },
         Some(common::bearer_auth(common::READER_SECRET)),
@@ -97,7 +100,7 @@ async fn status_of(
     api: &mut ApiClient,
     plan: &PlanChangeResult,
 ) -> Result<ApplyStatusResult, TestError> {
-    match asked(api, plan.plan_id.as_str()).await? {
+    match asked(api, &plan.plan_id).await? {
         ResponseResult::ApplyStatus(status) => Ok(status),
         other => Err(format!("not a status: {other:?}").into()),
     }
@@ -222,6 +225,7 @@ fn files_under(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, TestError> {
 /// file under `root` changed while it did.
 async fn asking_left_it_as_it_was(
     api: &mut ApiClient,
+    sock: &Path,
     root: &Path,
     plan: &PlanChangeResult,
 ) -> TestResult {
@@ -229,11 +233,23 @@ async fn asking_left_it_as_it_was(
     let files_before = files_under(root)?;
     for _ in 0..TIMES_ASKED {
         status_of(api, plan).await?;
-        for refused in [&"0".repeat(32), "../outside"] {
-            let answer = asked(api, refused).await;
-            if answer.is_ok() {
-                return Err(format!("{refused:?} was answered: {answer:?}").into());
-            }
+        let for_no_such_plan = asked(api, &PlanId::from_bytes([0; 16])).await;
+        if for_no_such_plan.is_ok() {
+            return Err(
+                format!("a plan that is not there was answered: {for_no_such_plan:?}").into(),
+            );
+        }
+        let not_an_id = common::request_line(
+            "1",
+            common::READER_SECRET,
+            "apply_status",
+            serde_json::json!({ "plan_id": "../outside" }),
+        );
+        let for_no_plan_id = common::answer_to_the_line(sock, &not_an_id).await?;
+        if for_no_plan_id.ok {
+            return Err(
+                format!("a name that is no plan id was answered: {for_no_plan_id:?}").into(),
+            );
         }
     }
     let files_after = files_under(root)?;
@@ -273,7 +289,7 @@ async fn asking_opens_no_line_and_changes_no_file_before_an_apply_or_after_one()
         !sim_open_holders().is_empty(),
         "the plan was made by opening the line, so an opening is counted"
     );
-    asking_left_it_as_it_was(&mut api, root.path(), &plan).await?;
+    asking_left_it_as_it_was(&mut api, &sock, root.path(), &plan).await?;
 
     let mut approver = ApiClient::connect(&sock).await?;
     approver
@@ -288,7 +304,7 @@ async fn asking_opens_no_line_and_changes_no_file_before_an_apply_or_after_one()
             Some(common::bearer_auth(common::APPROVER_SECRET)),
         )
         .await?;
-    asking_left_it_as_it_was(&mut api, root.path(), &plan).await?;
+    asking_left_it_as_it_was(&mut api, &sock, root.path(), &plan).await?;
     assert!(
         matches!(
             status_of(&mut api, &plan).await?.approval.state,
@@ -299,7 +315,7 @@ async fn asking_opens_no_line_and_changes_no_file_before_an_apply_or_after_one()
 
     let refused_job = applying(&mut api, &plan).await?;
     once_ended(&mut api, &plan, &refused_job).await?;
-    asking_left_it_as_it_was(&mut api, root.path(), &plan).await?;
+    asking_left_it_as_it_was(&mut api, &sock, root.path(), &plan).await?;
 
     api.call_auth(
         RequestBody::BackupNow {
@@ -318,6 +334,6 @@ async fn asking_opens_no_line_and_changes_no_file_before_an_apply_or_after_one()
     };
     let applied = once_ended(&mut api, &plan, &job_id).await?;
     assert_eq!(applied.job.and_then(|job| job.end), Some(ApplyEnd::Applied));
-    asking_left_it_as_it_was(&mut api, root.path(), &plan).await?;
+    asking_left_it_as_it_was(&mut api, &sock, root.path(), &plan).await?;
     Ok(())
 }

@@ -14,6 +14,13 @@ use serde_json::{json, Value};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const PLAN: &str = "0123456789abcdef0123456789abcdef";
+
+fn the_plan() -> PlanId {
+    PlanId::from_bytes([
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef,
+    ])
+}
 const DIFF: &str = "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface";
 
 fn asking() -> RequestEnvelope {
@@ -23,7 +30,7 @@ fn asking() -> RequestEnvelope {
         audit: None,
         body: RequestBody::ApplyStatus {
             params: ApplyStatusParams {
-                plan_id: PlanId(PLAN.into()),
+                plan_id: the_plan(),
             },
         },
     }
@@ -34,7 +41,7 @@ fn asking() -> RequestEnvelope {
 fn untouched() -> ApplyStatusResult {
     ApplyStatusResult {
         plan: PlanStatus {
-            plan_id: PlanId(PLAN.into()),
+            plan_id: the_plan(),
             diff_hash: DiffHash(DIFF.into()),
             profile: Profile::Test,
             expires_at_ms: 1_700_000_900_000,
@@ -424,7 +431,7 @@ fn the_replies_an_apply_already_had_are_still_read_as_what_they_are() -> TestRes
         ok: true,
         result: Some(ResponseResult::ApplyApprovalRequired(
             ApplyApprovalRequiredResult {
-                plan_id: PlanId(PLAN.into()),
+                plan_id: the_plan(),
                 diff_hash: DiffHash(DIFF.into()),
                 status: ApplyPlanAwaitingStatus::ApprovalRequired,
             },

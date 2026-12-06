@@ -34,7 +34,7 @@ async fn plan_immutable_and_token_bound() {
     else {
         panic!("plan");
     };
-    assert_eq!(p.plan_id.0.len(), 32);
+    assert_eq!(p.plan_id.as_str().len(), 32);
     let ResponseResult::PlanChange(p2) = c
         .call_auth(
             RequestBody::PlanChange {

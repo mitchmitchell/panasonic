@@ -139,22 +139,12 @@ async fn each_refusal_of_the_daemon_comes_back_as_the_backend_error_for_it() -> 
 
     let unknown = running
         .client
-        .apply_status(&a_reader(), PlanId("0".repeat(32)))
+        .apply_status(&a_reader(), PlanId::from_bytes([0; 16]))
         .await;
     assert!(
         matches!(unknown, Err(BackendError::PlanNotFound)),
         "{unknown:?}"
     );
-    for not_an_id in [&plan.plan_id.0[..8], "../outside"] {
-        let refused = running
-            .client
-            .apply_status(&a_reader(), PlanId(not_an_id.to_owned()))
-            .await;
-        assert!(
-            matches!(refused, Err(BackendError::BadRequest("plan_id"))),
-            "{not_an_id:?}: {refused:?}"
-        );
-    }
     let with_a_bearer_the_daemon_does_not_know =
         with_the_token("reader", "not-a-token", ScopeSet::empty().with(Scope::Read));
     let refused = running

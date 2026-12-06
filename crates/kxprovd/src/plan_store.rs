@@ -113,19 +113,14 @@ impl PlanStore {
 
     /// The plan `id`, read from its file.
     ///
-    /// The id becomes part of a path, so it is checked first: only a whole plan id
-    /// ([`kxprov_api::is_plan_id`]) is looked for. Any other string is refused whatever
-    /// file it would have named.
+    /// The id becomes the name of a file. A [`PlanId`] is 32 hex digits and nothing
+    /// else, whoever made it, so the file is one in the plans directory.
     ///
     /// # Errors
     ///
-    /// [`PlanError::InvalidRef`] for a string that is not a plan id, before any file is
-    /// looked for. [`PlanError::NotFound`] where there is no such plan. The file's own
-    /// failures, and [`PlanError::IdMismatch`] for a file that holds another plan.
+    /// [`PlanError::NotFound`] where there is no such plan. The file's own failures,
+    /// and [`PlanError::IdMismatch`] for a file that holds another plan.
     pub fn get(&self, id: &PlanId) -> Result<PlanRecord, PlanError> {
-        if !kxprov_api::is_plan_id(id.as_str()) {
-            return Err(PlanError::InvalidRef);
-        }
         let path = self.path(id);
         if !path.exists() {
             return Err(PlanError::NotFound);
@@ -193,8 +188,9 @@ impl PlanStore {
             if !name.ends_with(".json") {
                 continue;
             }
-            let id = name.trim_end_matches(".json");
-            ids.push(PlanId(id.to_string()));
+            if let Ok(id) = name.trim_end_matches(".json").parse() {
+                ids.push(id);
+            }
         }
         Ok(ids)
     }
@@ -202,8 +198,7 @@ impl PlanStore {
     /// Resolve full plan id or 8-hex prefix (v2.7 F1).
     pub fn resolve_plan_ref(&self, plan_ref: &str) -> Result<PlanId, PlanError> {
         let plan_ref = plan_ref.trim();
-        if plan_ref.len() == 32 && plan_ref.chars().all(|c| c.is_ascii_hexdigit()) {
-            let id = PlanId(plan_ref.to_ascii_lowercase());
+        if let Ok(id) = plan_ref.to_ascii_lowercase().parse::<PlanId>() {
             self.get(&id)?;
             return Ok(id);
         }
@@ -313,58 +308,78 @@ mod resolve_tests {
     use super::*;
     use kxprov_api::TokenId;
 
-    #[test]
-    fn only_a_whole_plan_id_is_looked_for_whatever_file_another_name_would_reach(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let plans = dir.path().join("plans");
-        let store = PlanStore::new(plans.clone())?;
+    fn a_stored_plan(store: &PlanStore) -> Result<PlanRecord, PlanError> {
         let snap = PlanSnapshot {
             table: 0x24,
             record_size: 34,
             writes: Vec::new(),
             diff: Vec::new(),
         };
-        let stored = store.put(Profile::Test, &TokenId("writer".into()), &snap, 1_000)?;
-        assert_eq!(store.get(&stored.id)?.id, stored.id);
+        store.put(Profile::Test, &TokenId("writer".into()), &snap, 1_000)
+    }
 
-        let outside = PlanId("../outside".into());
-        let planted = PlanRecord {
-            id: outside.clone(),
-            ..stored.clone()
-        };
+    #[test]
+    fn a_reference_that_is_no_plan_id_and_no_prefix_of_one_is_refused(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = PlanStore::new(dir.path().join("plans"))?;
+        let stored = a_stored_plan(&store)?;
         std::fs::write(
             dir.path().join("outside.json"),
-            serde_json::to_vec_pretty(&planted)?,
+            serde_json::to_vec_pretty(&stored)?,
         )?;
         let whole = stored.id.as_str();
-        for not_an_id in [
-            outside.as_str(),
+
+        for not_a_reference in [
+            "../outside",
             "../nothing-there",
             "",
-            &whole[..8],
-            &whole.to_ascii_uppercase(),
+            &whole[..7],
+            &whole[..9],
             &format!("{whole}/"),
             &format!("./{whole}"),
         ] {
-            let refused = store.get(&PlanId(not_an_id.to_owned()));
+            let refused = store.resolve_plan_ref(not_a_reference);
             assert!(
                 matches!(refused, Err(PlanError::InvalidRef)),
-                "{not_an_id:?}: {refused:?}"
+                "{not_a_reference:?}: {refused:?}"
             );
         }
-        let for_an_apply = store.verify_for_apply(
-            &outside,
-            &planted.diff_hash,
-            Profile::Test,
-            &planted.creator_token,
-            1_001,
-        );
-        assert!(
-            matches!(for_an_apply, Err(PlanError::InvalidRef)),
-            "a record put outside the plans directory under a matching id is no plan: \
-             {for_an_apply:?}"
-        );
+        for a_reference in [
+            whole,
+            &whole.to_ascii_uppercase(),
+            &whole[..8],
+            &format!(" {whole}\n"),
+        ] {
+            assert_eq!(
+                store.resolve_plan_ref(a_reference)?,
+                stored.id,
+                "{a_reference:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_among_the_plans_that_no_plan_id_names_is_not_a_plan(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let plans = dir.path().join("plans");
+        let store = PlanStore::new(plans.clone())?;
+        let stored = a_stored_plan(&store)?;
+        let prefix = &stored.id.as_str()[..8];
+        for not_named_by_an_id in [
+            format!("{prefix}.json"),
+            format!("{prefix}-copy.json"),
+            format!("{}.json", stored.id.as_str().to_ascii_uppercase()),
+        ] {
+            std::fs::write(
+                plans.join(not_named_by_an_id),
+                serde_json::to_vec_pretty(&stored)?,
+            )?;
+        }
+
+        assert_eq!(store.resolve_plan_ref(prefix)?, stored.id);
         Ok(())
     }
 
@@ -372,12 +387,12 @@ mod resolve_tests {
     fn ambiguous_prefix_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let store = PlanStore::new(dir.path().to_path_buf()).unwrap();
-        for id in [
-            "aaaaaaaa11111111111111111111111",
-            "aaaaaaaa22222222222222222222222",
-        ] {
+        for rest in [0x11, 0x22] {
+            let mut bytes = [rest; 16];
+            bytes[..4].fill(0xaa);
+            let id = PlanId::from_bytes(bytes);
             let rec = PlanRecord {
-                id: PlanId(id.into()),
+                id: id.clone(),
                 diff_hash: DiffHash("00".into()),
                 profile: Profile::Sim,
                 creator_token: TokenId("w".into()),

@@ -115,7 +115,7 @@ async fn gateway_service_token_can_plan_not_apply_approve_or_set_mode() {
         .call_auth(
             RequestBody::SubmitApproval {
                 params: kxprov_api::SubmitApprovalParams {
-                    plan_id: plan.plan_id.0.clone(),
+                    plan_id: plan.plan_id.as_str().to_owned(),
                     diff_hash: plan.diff_hash.clone(),
                     profile: Profile::Sim,
                 },

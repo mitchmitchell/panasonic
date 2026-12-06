@@ -372,9 +372,9 @@ mod tests {
     use crate::rate_limit::QUEUE_DEPTH_MAX;
     use kxprov_api::ReadFieldsParams;
 
-    fn apply_of(plan: &str) -> JobKind {
+    fn apply_of(plan: &PlanId) -> JobKind {
         JobKind::ApplyPlan(ApplyRequest {
-            plan_id: PlanId(plan.to_owned()),
+            plan_id: plan.clone(),
             diff_hash: DiffHash("d".repeat(64)),
             token_id: TokenId("writer".into()),
             approval: None,
@@ -395,10 +395,13 @@ mod tests {
     ) -> Result<(), QueueError> {
         let (tx, _rx) = mpsc::channel(64);
         let q = JobQueue::new(tx);
-        let (a, b) = (PlanId("a".into()), PlanId("b".into()));
+        let (a, b) = (
+            PlanId::from_bytes([0xaa; 16]),
+            PlanId::from_bytes([0xbb; 16]),
+        );
         assert_eq!(q.live_apply_of(&a).await, None);
 
-        let of_a = queued(&q, apply_of("a")).await?;
+        let of_a = queued(&q, apply_of(&a)).await?;
         let waiting = Some(LiveApply {
             job_id: of_a.clone(),
             running: false,
@@ -416,7 +419,7 @@ mod tests {
             })
         );
 
-        let of_b = queued(&q, apply_of("b")).await?;
+        let of_b = queued(&q, apply_of(&b)).await?;
         q.set_state(&of_a, JobState::Failed).await;
         assert_eq!(q.live_apply_of(&a).await, None, "it ended");
         assert_eq!(
@@ -441,9 +444,9 @@ mod tests {
     ) -> Result<(), QueueError> {
         let (tx, _rx) = mpsc::channel(64);
         let q = JobQueue::new(tx);
-        let a = PlanId("a".into());
-        let first = queued(&q, apply_of("a")).await?;
-        let second = queued(&q, apply_of("a")).await?;
+        let a = PlanId::from_bytes([0xaa; 16]);
+        let first = queued(&q, apply_of(&a)).await?;
+        let second = queued(&q, apply_of(&a)).await?;
         assert_ne!(first, second);
         assert_eq!(
             q.live_apply_of(&a).await.map(|live| live.job_id),
@@ -478,8 +481,9 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
         drop(rx);
         let q = JobQueue::new(tx);
-        assert_eq!(queued(&q, apply_of("a")).await, Err(QueueError::Shutdown));
-        assert_eq!(q.live_apply_of(&PlanId("a".into())).await, None);
+        let a = PlanId::from_bytes([0xaa; 16]);
+        assert_eq!(queued(&q, apply_of(&a)).await, Err(QueueError::Shutdown));
+        assert_eq!(q.live_apply_of(&a).await, None);
         assert!(q.applies.lock().await.is_empty());
     }
 

@@ -205,7 +205,7 @@ fn apply_plan_result(
     mode: OperationalMode,
 ) {
     tpl.show_plan = true;
-    tpl.plan_id_hex = summary.plan_id.0.clone();
+    tpl.plan_id_hex = summary.plan_id.as_str().to_owned();
     tpl.diff_hash_hex = summary.diff_hash.0.clone();
     tpl.plan_summary = summary.summary.clone();
     tpl.plan_table = summary.table;
@@ -214,7 +214,7 @@ fn apply_plan_result(
     tpl.plan_old_value = display_value(&summary.old_value);
     tpl.plan_new_value = display_value(&summary.new_value);
     if shows_production_plan_hint(profile, mode) {
-        tpl.plan_id_prefix = summary.plan_id.0.chars().take(8).collect();
+        tpl.plan_id_prefix = summary.plan_id.as_str().chars().take(8).collect();
         tpl.plan_expires_at_iso = summary.expires_at.clone();
         tpl.plan_expires_at_chicago = expiry::format_expiry_chicago(&summary.expires_at);
         tpl.plan_expires_at_ms = expiry::expiry_unix_ms(&summary.expires_at)

@@ -10,6 +10,7 @@ mod ids;
 mod paths;
 mod plan_hash;
 mod protocol;
+mod read_request;
 mod smdr;
 mod smdr_relay;
 mod surface;
@@ -17,14 +18,13 @@ mod tokens;
 mod types;
 
 pub use apply_status::{
-    is_plan_id, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApplyStatusParams,
-    ApplyStatusResult, ApprovalState, ApprovalStatus, B0Backup, B0Expected, B0Refusal, GateRefusal,
-    PlanStatus, PLAN_ID_HEX_DIGITS,
+    ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApplyStatusParams, ApplyStatusResult,
+    ApprovalState, ApprovalStatus, B0Backup, B0Expected, B0Refusal, GateRefusal, PlanStatus,
 };
 pub use client::{ApiClient, ApiError, SmdrEventStream};
 pub use ids::{
-    Approval, DiffHash, NotASessionHash, PlanId, Profile, SessionHash, TokenId,
-    SESSION_HASH_HEX_DIGITS, SESSION_HASH_SHOWN_HEX_DIGITS,
+    is_plan_id, Approval, DiffHash, NotAPlanId, NotASessionHash, PlanId, Profile, SessionHash,
+    TokenId, PLAN_ID_HEX_DIGITS, SESSION_HASH_HEX_DIGITS, SESSION_HASH_SHOWN_HEX_DIGITS,
 };
 pub use paths::{
     goliath_dir, mode_counter_path, production_layout, profile_data_dir, profile_dir_name,
@@ -34,6 +34,7 @@ pub use paths::{
 };
 pub use plan_hash::{diff_hash, CanonicalPlan, CanonicalWrite};
 pub use protocol::*;
+pub use read_request::{read_request, RequestRefused};
 pub use smdr::{
     CallDirection, CtsStatus, DownReason, GapWindow, PortModeView, QueryLimit, SmdrAlert,
     SmdrAlertKind, SmdrAlertState, SmdrApiError, SmdrCallView, SmdrCounters, SmdrCursor, SmdrPage,

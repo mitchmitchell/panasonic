@@ -1,5 +1,6 @@
-//! `apply_plan` and the name of a plan: only a whole plan id is ever looked for, so a
-//! record put anywhere but among the plans is never applied.
+//! `apply_plan` and the name of a plan: a request that names a plan by anything but a
+//! whole plan id is refused where it is read, under its own id, so a record put anywhere
+//! but among the plans is never applied.
 
 mod common;
 
@@ -8,6 +9,8 @@ use kxprov_api::{
     PlanChangeParams, PlanChangeResult, PlanId, Profile, ReadFieldsParams, RequestBody,
     ResponseResult,
 };
+use serde_json::json;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
@@ -41,21 +44,45 @@ async fn planned(api: &mut ApiClient) -> Result<PlanChangeResult, TestError> {
     }
 }
 
-async fn apply_named(
+async fn apply(
     api: &mut ApiClient,
-    name: &str,
+    plan_id: &PlanId,
     diff_hash: &DiffHash,
 ) -> Result<ResponseResult, ApiError> {
     api.call_auth(
         RequestBody::ApplyPlan {
             params: ApplyPlanParams {
-                plan_id: PlanId(name.to_owned()),
+                plan_id: plan_id.clone(),
                 diff_hash: diff_hash.clone(),
             },
         },
         writer(),
     )
     .await
+}
+
+/// The id an answer comes under, and the code and the message of its refusal.
+type Answered = (String, Option<(String, String)>);
+
+/// What the daemon answers to an `apply_plan` that names its plan by `name`, sent as a
+/// line under the id `id`. The typed client cannot name a plan by anything but an id.
+async fn apply_named(
+    sock: &Path,
+    id: &str,
+    name: serde_json::Value,
+    diff_hash: &DiffHash,
+) -> Result<Answered, TestError> {
+    let line = common::request_line(
+        id,
+        common::WRITER_SECRET,
+        "apply_plan",
+        json!({ "plan_id": name, "diff_hash": diff_hash }),
+    );
+    let answer = common::answer_to_the_line(sock, &line).await?;
+    Ok((
+        answer.id,
+        answer.error.map(|error| (error.code, error.message)),
+    ))
 }
 
 async fn name_on_the_unit(api: &mut ApiClient) -> Result<String, TestError> {
@@ -80,13 +107,6 @@ async fn name_on_the_unit(api: &mut ApiClient) -> Result<String, TestError> {
     }
 }
 
-fn refusal(answer: &Result<ResponseResult, ApiError>) -> Option<(String, String)> {
-    match answer {
-        Err(ApiError::Remote { code, message }) => Some((code.clone(), message.clone())),
-        _ => None,
-    }
-}
-
 #[tokio::test]
 async fn a_plan_record_put_outside_the_plans_directory_is_never_applied() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -107,35 +127,74 @@ async fn a_plan_record_put_outside_the_plans_directory_is_never_applied() -> Tes
         serde_json::to_vec_pretty(&planted)?,
     )?;
 
-    let for_the_planted_record = refusal(&apply_named(&mut api, outside, &plan.diff_hash).await);
+    let not_a_plan_id = Some((
+        "invalid_plan_id".to_owned(),
+        "plan_id must be the plan's whole id: 32 hex digits in lower case".to_owned(),
+    ));
+    let for_the_planted_record =
+        apply_named(&sock, "request-1", json!(outside), &plan.diff_hash).await?;
     assert_eq!(
-        for_the_planted_record
-            .as_ref()
-            .map(|(code, _)| code.as_str()),
-        Some("invalid_plan_id"),
+        for_the_planted_record,
+        ("request-1".to_owned(), not_a_plan_id.clone()),
         "the record names itself by the string that was sent, and is still no plan"
     );
-    let for_nothing_there =
-        refusal(&apply_named(&mut api, "../nothing-there", &plan.diff_hash).await);
+    let for_nothing_there = apply_named(
+        &sock,
+        "request-1",
+        json!("../nothing-there"),
+        &plan.diff_hash,
+    )
+    .await?;
     assert_eq!(
         for_nothing_there, for_the_planted_record,
         "the refusal says nothing of what is at the path"
     );
-    let in_upper_case = whole.to_ascii_uppercase();
-    for not_an_id in ["", &whole[..8], in_upper_case.as_str()] {
-        let answer = apply_named(&mut api, not_an_id, &plan.diff_hash).await;
+    for not_an_id in [
+        json!(""),
+        json!(&whole[..8]),
+        json!(whole.to_ascii_uppercase()),
+        json!(7),
+        json!(null),
+    ] {
+        let answered = apply_named(&sock, "request-2", not_an_id.clone(), &plan.diff_hash).await?;
         assert_eq!(
-            refusal(&answer),
-            for_the_planted_record,
-            "{not_an_id:?}: {answer:?}"
+            answered,
+            ("request-2".to_owned(), not_a_plan_id.clone()),
+            "{not_an_id:?}"
         );
     }
+
+    let with_no_diff_hash = common::request_line(
+        "request-3",
+        common::WRITER_SECRET,
+        "apply_plan",
+        json!({ "plan_id": whole }),
+    );
+    let answer = common::answer_to_the_line(&sock, &with_no_diff_hash).await?;
+    assert_eq!(answer.id, "request-3", "{answer:?}");
+    assert_eq!(
+        answer.error.map(|error| error.code).as_deref(),
+        Some("bad_request"),
+        "params that do not read are not a plan id that does not"
+    );
+    let with_no_id = format!(
+        r#"{{"method":"apply_plan","params":{{"plan_id":"{outside}","diff_hash":"{}"}}}}"#,
+        plan.diff_hash.as_str()
+    );
+    let answer = common::answer_to_the_line(&sock, &with_no_id).await?;
+    assert_eq!(answer.id, "0", "{answer:?}");
+    assert_eq!(
+        answer.error.map(|error| error.code).as_deref(),
+        Some("bad_request"),
+        "a line with no id to answer under"
+    );
+
     for _ in 0..4 {
         assert_ne!(name_on_the_unit(&mut api).await?, CHANGED);
         tokio::time::sleep(BETWEEN_ASKS).await;
     }
 
-    let by_its_id = apply_named(&mut api, whole, &plan.diff_hash).await;
+    let by_its_id = apply(&mut api, &plan.plan_id, &plan.diff_hash).await;
     assert!(
         matches!(by_its_id, Ok(ResponseResult::Job(_))),
         "the plan itself still applies: {by_its_id:?}"
