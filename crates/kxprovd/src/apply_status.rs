@@ -326,6 +326,7 @@ mod tests {
             end,
             code: None,
             apply_id: apply_id.map(str::to_owned),
+            by: None,
         }
     }
 

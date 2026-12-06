@@ -22,6 +22,8 @@ fn a_b1_digest_pins_nothing_even_in_the_apply_it_is_logged_with() -> TestResult 
     apply.record(WriteEvent::ApplyIntent {
         plan_id: "p".into(),
         diff_hash: "d".into(),
+        by: None,
+        approved_by: None,
         b0: Some(RestorePoint {
             backup_id: "aaaaaaaaaaaaaaaa".into(),
             sha256: SHA.into(),
@@ -51,6 +53,8 @@ fn logged_applies_lists_a_repeated_frame_once() -> TestResult {
     apply.record(WriteEvent::ApplyIntent {
         plan_id: "p".into(),
         diff_hash: "d".into(),
+        by: None,
+        approved_by: None,
         b0: None,
     })?;
     apply.record(WriteEvent::WriteIntent { target: target() })?;

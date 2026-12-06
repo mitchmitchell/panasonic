@@ -10,6 +10,7 @@ use crate::journal::{Journal, JournalEntry};
 use crate::locked::LockedStore;
 use crate::mode::write_approval_required;
 use crate::plan_store::{PlanSnapshot, PlanStore};
+use crate::principal::RecordedPrincipal;
 use crate::queue::{field_kind_wire, ApplyRequest, JobKind, JobOutcome, JobRequest, JobState};
 use crate::restore::{plan_restore, RestoreDone, RestoreRequest};
 use crate::time::now_ms;
@@ -526,6 +527,7 @@ async fn run_apply_job(ctx: &WorkerCtx, job_id: &str, request: ApplyRequest) -> 
         end: ApplyEnd::NothingSent,
         code: None,
         apply_id: logged_as,
+        by: Some((&request.by()).into()),
     };
     let outcome = match ended {
         Ok((end, outcome)) => {
@@ -563,6 +565,7 @@ async fn audit_apply_not_run(ctx: &WorkerCtx, job_id: &str, kind: &JobKind, code
             end: ApplyEnd::NothingSent,
             code: Some(code.to_owned()),
             apply_id: None,
+            by: Some((&request.by()).into()),
         },
     );
 }
@@ -724,6 +727,8 @@ fn begin_apply<'a>(
         plan_id: request.plan_id.as_str().to_string(),
         diff_hash: request.diff_hash.0.clone(),
         b0: b0.clone(),
+        by: Some((&request.by()).into()),
+        approved_by: request.approved_by().map(RecordedPrincipal::from),
     })
     .map_err(|e| NothingSent::because("write_log", format!("apply intent not logged: {e}")))?;
     Ok(BegunApply { log, backup, b0 })
@@ -1247,6 +1252,7 @@ mod apply_outcome_tests {
     use crate::config::TransportKind;
     use crate::journal::JournalEntry;
     use crate::plan_store::{PlanSnapshot, StoredWrite};
+    use crate::principal::{Principal, RecordedPrincipal};
     use crate::queue::ApplyRequest;
     use crate::restore::{report_b1, B1Refused, RestoreRequest, RestoreScope};
     use crate::time::now_ms;
@@ -2096,10 +2102,18 @@ mod apply_outcome_tests {
             .collect::<Result<_, std::num::TryFromIntError>>()?)
     }
 
-    fn intent_of(plan: &Plan, b0: Option<RestorePoint>) -> WriteEvent {
+    fn recorded(token: &str) -> RecordedPrincipal {
+        RecordedPrincipal::from(&Principal::Token(TokenId(token.into())))
+    }
+
+    /// The intent of an apply of `plan` by the writer, which on prod the approver
+    /// approved ([`approved`]), and which no one had to approve on another profile.
+    fn intent_of(plan: &Plan, profile: Profile, b0: Option<RestorePoint>) -> WriteEvent {
         WriteEvent::ApplyIntent {
             plan_id: plan.0.as_str().to_string(),
             diff_hash: plan.1 .0.clone(),
+            by: Some(recorded("writer")),
+            approved_by: (profile == Profile::Prod).then(|| recorded("approver")),
             b0,
         }
     }
@@ -2148,7 +2162,7 @@ mod apply_outcome_tests {
                 profile,
                 line: BackupLine::Simulator,
             };
-            let mut expected = vec![intent_of(&plan, Some(b0))];
+            let mut expected = vec![intent_of(&plan, profile, Some(b0))];
             for target in &targets {
                 expected.push(WriteEvent::WriteIntent { target: *target });
                 expected.push(WriteEvent::WriteVerified { target: *target });
@@ -2427,7 +2441,7 @@ mod apply_outcome_tests {
             assert_eq!(
                 logged_for_the_apply(&ctx)?,
                 [
-                    intent_of(&no_such_plan, b0),
+                    intent_of(&no_such_plan, profile, b0),
                     ended(ApplyEnd::NothingSent, Some("apply")),
                 ],
                 "{profile:?}"
@@ -2526,6 +2540,7 @@ mod apply_outcome_tests {
             end,
             code: code.map(str::to_owned),
             apply_id: logged_as(ctx)?,
+            by: Some(recorded("writer")),
         }])
     }
 
@@ -3066,6 +3081,8 @@ mod apply_outcome_tests {
         earlier.record(WriteEvent::ApplyIntent {
             plan_id: "earlier".into(),
             diff_hash: "earlier".into(),
+            by: None,
+            approved_by: None,
             b0: None,
         })?;
         let plan = planned(&ctx).await?;
@@ -3108,6 +3125,8 @@ mod apply_outcome_tests {
             earlier.record(WriteEvent::ApplyIntent {
                 plan_id: "earlier".into(),
                 diff_hash: "earlier".into(),
+                by: None,
+                approved_by: None,
                 b0: None,
             })?;
             earlier.record(WriteEvent::WriteIntent {
@@ -3464,6 +3483,8 @@ mod apply_outcome_tests {
         cut.record(WriteEvent::ApplyIntent {
             plan_id: "p".into(),
             diff_hash: "d".into(),
+            by: None,
+            approved_by: None,
             b0: None,
         })?;
         cut.record(WriteEvent::WriteIntent { target: targets[0] })?;
@@ -4240,6 +4261,8 @@ mod apply_outcome_tests {
         apply.record(WriteEvent::ApplyIntent {
             plan_id: "p".into(),
             diff_hash: "d".into(),
+            by: None,
+            approved_by: None,
             b0,
         })?;
         apply.record(WriteEvent::WriteIntent { target })?;
@@ -4519,6 +4542,8 @@ mod apply_outcome_tests {
             apply.record(WriteEvent::ApplyIntent {
                 plan_id: "p".into(),
                 diff_hash: "d".into(),
+                by: None,
+                approved_by: None,
                 b0: Some(RestorePoint::of(&b0, Profile::Prod, the_line_of(&b0)?)),
             })?;
             if !open {

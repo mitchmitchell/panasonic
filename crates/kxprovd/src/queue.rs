@@ -57,6 +57,20 @@ pub struct ApplyRequest {
     pub approval: Option<crate::approval::ConsumedApproval>,
 }
 
+impl ApplyRequest {
+    /// Who this apply is by: the token it was asked for under.
+    pub fn by(&self) -> crate::principal::Principal {
+        crate::principal::Principal::Token(self.token_id.clone())
+    }
+
+    /// Who approved this apply, where it was let through on an approval.
+    pub fn approved_by(&self) -> Option<&crate::principal::Principal> {
+        self.approval
+            .as_ref()
+            .map(crate::approval::ConsumedApproval::approved_by)
+    }
+}
+
 impl JobKind {
     pub fn label(&self) -> &'static str {
         match self {

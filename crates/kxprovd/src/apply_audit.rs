@@ -15,6 +15,7 @@ use kxprov_api::{ApplyEnd, BackupLine, DiffHash, PlanId, Profile};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::principal::RecordedPrincipal;
 use crate::write_log::{append_line, AppendRefused};
 
 /// The file's name in the daemon's data directory.
@@ -63,6 +64,9 @@ pub struct ApplyJobEnded {
     /// intent was logged: the write log holds nothing of such a job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply_id: Option<String>,
+    /// Who the apply was by. Absent in an entry written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<RecordedPrincipal>,
 }
 
 pub struct ApplyAudit {
@@ -183,6 +187,7 @@ mod tests {
             end,
             code: None,
             apply_id: None,
+            by: None,
         }
     }
 
@@ -248,6 +253,44 @@ mod tests {
                 r#""code":"locked","apply_id":"f00d"}"#,
                 "\n",
             )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_says_who_the_apply_was_by_and_one_written_before_that_reads_with_no_one(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        let by_the_writer = ApplyJobEnded {
+            by: Some(RecordedPrincipal::from(
+                &crate::principal::Principal::Token(kxprov_api::TokenId("writer".into())),
+            )),
+            ..ended("j2", 0xa, ApplyEnd::Applied)
+        };
+        std::fs::write(
+            audit.path(),
+            concat!(
+                r#"{"at_ms":1,"job_id":"j1","plan_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","#,
+                r#""diff_hash":"d","profile":"sim","line":"simulator","end":"nothing_sent"}"#,
+                "\n",
+            ),
+        )?;
+        std::fs::set_permissions(
+            audit.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )?;
+        audit.append(&by_the_writer)?;
+
+        let text = std::fs::read_to_string(audit.path())?;
+        let appended = text.lines().last().ok_or("nothing was appended")?;
+        assert!(
+            appended.ends_with(r#""end":"applied","by":"token:writer"}"#),
+            "{appended}"
+        );
+        assert_eq!(
+            audit.load()?,
+            [ended("j1", 0xa, ApplyEnd::NothingSent), by_the_writer]
         );
         Ok(())
     }

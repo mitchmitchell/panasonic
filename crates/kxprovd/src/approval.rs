@@ -1,5 +1,6 @@
 //! Per-plan approvals via submit_approval (v2.6 F1).
 
+use crate::principal::Principal;
 use kxprov_api::{Approval, DiffHash, PlanId, Profile, TokenId};
 use kxprov_api::{APPROVAL_SUBMIT_LIMIT_DAY, APPROVAL_SUBMIT_LIMIT_HOUR, APPROVAL_TTL_SECS};
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,14 @@ pub struct ConsumedApproval {
     plan_id: PlanId,
     diff_hash: DiffHash,
     profile: Profile,
+    approved_by: Principal,
+}
+
+impl ConsumedApproval {
+    /// Who gave the approval this lease spent.
+    pub fn approved_by(&self) -> &Principal {
+        &self.approved_by
+    }
 }
 
 pub struct ApprovalBook {
@@ -174,12 +183,14 @@ impl ApprovalBook {
             return Err(ApprovalError::Expired);
         }
         a.consumed = true;
+        let approved_by = Principal::Token(a.approver_token.clone());
         self.save(&store)?;
         Ok(ConsumedApproval {
             item_index: idx,
             plan_id: plan_id.clone(),
             diff_hash: diff_hash.clone(),
             profile,
+            approved_by,
         })
     }
 
@@ -308,6 +319,45 @@ mod tests {
         assert!(!book.has_active(&plan_id, &diff, Profile::Prod, 0));
         book.release_consumed(lease).unwrap();
         assert!(book.has_active(&plan_id, &diff, Profile::Prod, 0));
+    }
+
+    #[test]
+    fn the_lease_of_a_spent_approval_names_who_gave_that_approval(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let book = ApprovalBook::new(dir.path());
+        let writer = TokenId("writer".into());
+        let diff = DiffHash("d".into());
+        let (one, another) = (PlanId::from_bytes([1; 16]), PlanId::from_bytes([2; 16]));
+        book.submit(
+            one.clone(),
+            diff.clone(),
+            Profile::Prod,
+            &writer,
+            TokenId("approver".into()),
+            1_000,
+        )?;
+        book.submit(
+            another.clone(),
+            diff.clone(),
+            Profile::Prod,
+            &writer,
+            TokenId("approver-of-another".into()),
+            1_000,
+        )?;
+
+        let of_another = book.consume(&another, &diff, Profile::Prod, 1_001)?;
+        let of_one = book.consume(&one, &diff, Profile::Prod, 1_001)?;
+
+        assert_eq!(
+            of_one.approved_by(),
+            &Principal::Token(TokenId("approver".into()))
+        );
+        assert_eq!(
+            of_another.approved_by(),
+            &Principal::Token(TokenId("approver-of-another".into()))
+        );
+        Ok(())
     }
 
     #[test]
@@ -490,6 +540,7 @@ mod tests {
                 plan_id,
                 diff_hash,
                 profile,
+                approved_by: Principal::Token(TokenId("approver".into())),
             };
             let said = format!("{for_something_else:?}");
             let refused = book.release_consumed(for_something_else);
@@ -509,6 +560,7 @@ mod tests {
             plan_id: second.clone(),
             diff_hash: other_diff.clone(),
             profile: Profile::Prod,
+            approved_by: Principal::Token(TokenId("approver".into())),
         };
         let refused = book.release_consumed(of_a_row_that_is_not_spent);
         assert!(

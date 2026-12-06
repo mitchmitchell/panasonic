@@ -25,6 +25,7 @@ pub mod peer;
 pub mod plan_live;
 pub mod plan_store;
 pub mod port;
+pub mod principal;
 /// The lease journal file format, readable without reaching the port itself.
 pub use port::journal as lease_journal;
 pub mod queue;

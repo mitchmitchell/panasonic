@@ -486,6 +486,8 @@ mod tests {
         apply.record(WriteEvent::ApplyIntent {
             plan_id: "plan".into(),
             diff_hash: "hash".into(),
+            by: None,
+            approved_by: None,
             b0: None,
         })?;
         if wrote {
