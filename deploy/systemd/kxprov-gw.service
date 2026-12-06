@@ -17,7 +17,6 @@ UMask=0077
 EnvironmentFile=-/etc/kx-provision/gateway.env
 LoadCredential=gateway-daemon.bearer:/etc/kx-provision/secrets/gateway-daemon.bearer
 LoadCredential=mcp-tokens.toml:/etc/kx-provision/secrets/mcp-tokens.toml
-LoadCredential=admin-password.hash:/etc/kx-provision/secrets/admin-password.hash
 LoadCredential=lan.key:/etc/kx-provision/tls/lan.key
 ExecStart=/usr/bin/kxprov-gw --config /etc/kx-provision/gateway.toml
 Restart=on-failure
