@@ -18,6 +18,7 @@ pub mod end_recorded;
 pub mod epoch_store;
 pub mod gates;
 pub mod goliath;
+pub mod grants;
 pub mod job_principal;
 pub mod journal;
 pub mod lock;
