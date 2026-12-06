@@ -357,6 +357,20 @@ mod tests {
                 "{mode:o}: {refused:?}"
             );
         }
+        let set_uid = a_file(dir.path(), A_HASH.as_bytes(), 0o4600)?;
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&set_uid)?.mode() & 0o7777,
+                0o4600,
+                "the test's file has the set-user-id bit"
+            );
+        }
+        let refused = AdminHash::read(&set_uid);
+        assert!(
+            matches!(refused, Err(NoAdminHash::Mode { mode: 0o4600 })),
+            "a mode is the two it may be with no other bit set: {refused:?}"
+        );
         let path = a_file(dir.path(), A_HASH.as_bytes(), 0o600)?;
         let refused = AdminHash::read_as(&path, me().wrapping_add(1), None);
         assert!(

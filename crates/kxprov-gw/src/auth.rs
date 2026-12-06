@@ -606,6 +606,13 @@ token_sha256_hex = "020202020202020202020202020202020202020202020202020202020202
         kxprovd::test_util::replace_file_by_rename(&path, b"", 0o600)?;
         assert!(!admin.verify("the password"), "an empty file");
         assert!(!admin.verify(""), "an empty file and an empty password");
+        let with_an_empty_file = AdminPassword::from_file(&path).map(|_| ());
+        assert!(
+            with_an_empty_file
+                .as_ref()
+                .is_err_and(|refused| refused.to_string().contains("empty")),
+            "a gateway nobody could sign in to does not start: {with_an_empty_file:?}"
+        );
         kxprovd::test_util::replace_file_by_rename(&path, b"not a hash", 0o600)?;
         assert!(!admin.verify("the password"), "a file with no hash in it");
         assert!(!admin.verify("not a hash"));
