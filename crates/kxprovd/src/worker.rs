@@ -108,8 +108,9 @@ fn refused_for_its_token(
 
 /// Turns away a job the worker will not run. The end of an apply is audited, the job
 /// leaves the queue as failed, its token's place in the queue is given back, and its
-/// caller is told. Every way of turning a job away comes through here, so that none of
-/// them can leave one of the four out.
+/// caller is told. Every refusal before a job runs comes through here, so that none of
+/// them can leave one of the four out. A job refused once it runs, at a gate of its
+/// own, is audited where it is refused.
 async fn turn_away(
     ctx: &WorkerCtx,
     queue_jobs: &crate::queue::JobQueue,
@@ -2775,19 +2776,63 @@ mod apply_outcome_tests {
         Unreadable,
     }
 
-    /// Queues a read and an apply of `plan` under the writer's token, lets `token`
-    /// happen to it, and gives what the worker told each of the two.
-    async fn told_by_the_worker(
+    /// A queue with a worker on it, and the writer's jobs that wait in it: one apply
+    /// and as many reads as fill the token's place in the queue to its limit.
+    struct Waiting {
+        queue: Arc<crate::queue::JobQueue>,
+        worker: tokio::task::JoinHandle<()>,
+        /// The id the queue gave the apply.
+        apply_job: String,
+        /// What the worker will tell each job, the apply first.
+        outcomes: Vec<tokio::sync::oneshot::Receiver<JobOutcome>>,
+    }
+
+    fn a_read() -> crate::queue::JobKind {
+        crate::queue::JobKind::ReadFields {
+            params: kxprov_api::ReadFieldsParams {
+                kind: FieldKindWire::CidName,
+                first: 0,
+                count: 1,
+            },
+        }
+    }
+
+    async fn queued_as_the_writer(
+        queue: &crate::queue::JobQueue,
+        kind: crate::queue::JobKind,
+    ) -> Result<(String, tokio::sync::oneshot::Receiver<JobOutcome>), TestError> {
+        let as_the_writer = Some(crate::job_principal::JobPrincipal::Token(writer()));
+        queue
+            .enqueue_or_hand_back(kind, as_the_writer, now_ms())
+            .await
+            .map_err(|refused| format!("not queued: {:?}", refused.error).into())
+    }
+
+    /// Queues an apply of `plan` and reads under the writer's token, as the API queues
+    /// them, until the token is at its limit. Then `token` happens to the token, and
+    /// only then is a worker put on the queue.
+    async fn waiting_for_the_worker(
         tmp: &tempfile::TempDir,
         ctx: &Arc<WorkerCtx>,
         plan: &Plan,
         token: Token,
-    ) -> Result<[JobOutcome; 2], TestError> {
+    ) -> Result<Waiting, TestError> {
         let token_file = tmp.path().join("tokens.json");
         crate::test_util::write_integration_tokens(&token_file);
         let tokens = crate::tokens::TokenStore::load_insecure(token_file.clone())?;
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let queue = Arc::new(crate::queue::JobQueue::new(tx.clone()));
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let queue = Arc::new(crate::queue::JobQueue::new(tx));
+        let an_apply = crate::queue::JobKind::ApplyPlan(ApplyRequest {
+            plan_id: plan.0.clone(),
+            diff_hash: plan.1.clone(),
+            token_id: writer(),
+            approval: None,
+        });
+        let (apply_job, told_the_apply) = queued_as_the_writer(&queue, an_apply).await?;
+        let mut outcomes = vec![told_the_apply];
+        for _ in 1..crate::rate_limit::QUEUE_DEPTH_MAX {
+            outcomes.push(queued_as_the_writer(&queue, a_read()).await?.1);
+        }
         match token {
             Token::Reissued => queue.bump_token_epoch(&writer()),
             Token::Unreadable => {
@@ -2799,47 +2844,24 @@ mod apply_outcome_tests {
                 }
             }
         }
-        let queued = |id: &str, kind| {
-            let (reply, outcome) = tokio::sync::oneshot::channel();
-            let request = crate::queue::JobRequest {
-                id: id.to_owned(),
-                kind,
-                principal: Some(crate::job_principal::JobPrincipal::Token(writer())),
-                token_epoch: 0,
-                reply,
-            };
-            (request, outcome)
-        };
-        let (a_read, read_outcome) = queued(
-            "job-read",
-            crate::queue::JobKind::ReadFields {
-                params: kxprov_api::ReadFieldsParams {
-                    kind: FieldKindWire::CidName,
-                    first: 0,
-                    count: 1,
-                },
-            },
-        );
-        let (an_apply, apply_outcome) = queued(
-            APPLY_JOB,
-            crate::queue::JobKind::ApplyPlan(ApplyRequest {
-                plan_id: plan.0.clone(),
-                diff_hash: plan.1.clone(),
-                token_id: writer(),
-                approval: None,
-            }),
-        );
-        let worker = tokio::spawn(super::run_worker(rx, Arc::clone(ctx), queue, tokens));
-        tx.send(a_read).await.map_err(|_| "the worker is gone")?;
-        tx.send(an_apply).await.map_err(|_| "the worker is gone")?;
-        let told = [read_outcome.await?, apply_outcome.await?];
-        worker.abort();
-        Ok(told)
+        let worker = tokio::spawn(super::run_worker(
+            rx,
+            Arc::clone(ctx),
+            Arc::clone(&queue),
+            tokens,
+        ));
+        Ok(Waiting {
+            queue,
+            worker,
+            apply_job,
+            outcomes,
+        })
     }
 
     #[tokio::test]
-    async fn an_apply_the_worker_turns_away_for_its_token_is_audited_and_a_read_is_not(
+    async fn a_job_the_worker_turns_away_for_its_token_is_audited_failed_and_gives_its_place_back(
     ) -> TestResult {
+        let at_its_limit = usize::try_from(crate::rate_limit::QUEUE_DEPTH_MAX)?;
         for (token, code) in [
             (Token::Reissued, "token_revoked"),
             (Token::Unreadable, "token"),
@@ -2847,32 +2869,112 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
             let plan = (PlanId("a".repeat(32)), DiffHash("d".repeat(64)));
+            let turned_away = |outcome: &JobOutcome| matches!(outcome, JobOutcome::Err { code: told, .. } if told == code);
 
-            for outcome in told_by_the_worker(&tmp, &ctx, &plan, token).await? {
-                assert!(
-                    matches!(&outcome, JobOutcome::Err { code: told, .. } if told == code),
-                    "{code}: {outcome:?}"
-                );
+            let waiting = waiting_for_the_worker(&tmp, &ctx, &plan, token).await?;
+            let queue = &waiting.queue;
+            assert_eq!(waiting.outcomes.len(), at_its_limit, "{code}");
+            let as_the_writer = Some(crate::job_principal::JobPrincipal::Token(writer()));
+            let one_more = queue.enqueue(a_read(), as_the_writer, now_ms()).await;
+            assert!(
+                matches!(one_more, Err(crate::queue::QueueError::RateLimit)),
+                "{code}: the token is at its limit while its jobs wait"
+            );
+
+            for told in waiting.outcomes {
+                let outcome = told.await?;
+                assert!(turned_away(&outcome), "{code}: {outcome:?}");
             }
 
+            let mut the_applys_one_end = the_one_end(
+                &ctx,
+                &plan,
+                Profile::Test,
+                ApplyEnd::NothingSent,
+                Some(code),
+            )?;
+            for end in &mut the_applys_one_end {
+                end.job_id.clone_from(&waiting.apply_job);
+            }
             assert_eq!(
                 audited(&ctx)?,
-                the_one_end(
-                    &ctx,
-                    &plan,
-                    Profile::Test,
-                    ApplyEnd::NothingSent,
-                    Some(code)
-                )?,
-                "{code}: the apply left its one end, with no apply id, and the read, which \
-                 is no apply, left none"
+                the_applys_one_end,
+                "{code}: the apply left its one end, with no apply id, and the reads, which \
+                 are no applies, left none"
             );
             assert_eq!(
                 logged_as(&ctx)?,
                 None,
                 "{code}: it never reached the write log"
             );
+            assert_eq!(
+                queue.live_apply_of(&plan.0).await,
+                None,
+                "{code}: the plan has no apply waiting any more"
+            );
+            assert!(
+                queue.jobs.lock().await.is_empty(),
+                "{code}: every job that was turned away has left the queue"
+            );
+
+            let mut again = Vec::new();
+            for nth in 0..at_its_limit {
+                let (_, told) = queued_as_the_writer(queue, a_read())
+                    .await
+                    .map_err(|refused| {
+                        format!("{code}: place {nth} was not given back: {refused}")
+                    })?;
+                again.push(told);
+            }
+            for told in again {
+                told.await?;
+            }
+            waiting.worker.abort();
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_waits_as_queued_until_the_worker_turns_it_away() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
+        let plan = (PlanId("a".repeat(32)), DiffHash("d".repeat(64)));
+        let token_file = tmp.path().join("tokens.json");
+        crate::test_util::write_integration_tokens(&token_file);
+        let tokens = crate::tokens::TokenStore::load_insecure(token_file)?;
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let queue = Arc::new(crate::queue::JobQueue::new(tx));
+        let an_apply = crate::queue::JobKind::ApplyPlan(ApplyRequest {
+            plan_id: plan.0.clone(),
+            diff_hash: plan.1.clone(),
+            token_id: writer(),
+            approval: None,
+        });
+        let (apply_job, told) = queued_as_the_writer(&queue, an_apply).await?;
+        assert_eq!(
+            queue.live_apply_of(&plan.0).await,
+            Some(crate::queue::LiveApply {
+                job_id: apply_job,
+                running: false,
+            }),
+            "the entry the worker has to take away is there"
+        );
+        queue.bump_token_epoch(&writer());
+
+        let worker = tokio::spawn(super::run_worker(
+            rx,
+            Arc::clone(&ctx),
+            Arc::clone(&queue),
+            tokens,
+        ));
+        let outcome = told.await?;
+        worker.abort();
+
+        assert!(
+            failed_as(&outcome, "token_revoked", "revoked"),
+            "{outcome:?}"
+        );
+        assert_eq!(queue.live_apply_of(&plan.0).await, None);
         Ok(())
     }
 
