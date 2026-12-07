@@ -44,6 +44,7 @@ pub mod smdr_health;
 pub mod smdr_loop;
 pub mod smdr_reader;
 pub mod smdr_store;
+pub mod step_up_limit;
 #[cfg(test)]
 mod test_chain;
 #[cfg(test)]
