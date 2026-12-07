@@ -339,10 +339,12 @@ impl JobQueue {
 
     /// The job `id` has ended, and leaves the queue.
     ///
-    /// A job leaves only by handing over [`EndRecorded`]: what an apply has to leave
-    /// on record of its end is on record before the queue stops holding the job. That
-    /// order is what lets `apply_status` take a plan with no job in the queue as one
-    /// whose records are whole.
+    /// A job leaves only by handing over [`EndRecorded`]: the end of an apply has been
+    /// handed to its records before the queue stops holding the job. That order is
+    /// what lets `apply_status` take a plan with no job in the queue as one whose
+    /// records are as whole as they will be. It does not say that the audit took the
+    /// entry: a write to the audit that fails is logged and stops nothing, and such an
+    /// apply is told from the write log alone.
     pub async fn finish(&self, id: &str, _recorded: EndRecorded) {
         #[cfg(test)]
         if let Some(watching) = self

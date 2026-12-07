@@ -1,14 +1,15 @@
 //! What a job hands the queue to leave it.
 //!
-//! `apply_status` takes a plan with no job in the queue as one whose records are
-//! whole. That holds only while a job leaves the queue after what it had to leave on
-//! record of its end is on record. So a job leaves only by handing the queue an
+//! `apply_status` takes a plan with no job in the queue as one whose records are as
+//! whole as they will be. That holds only while a job leaves the queue after its end
+//! has been handed to its records. So a job leaves only by handing the queue an
 //! [`EndRecorded`] ([`crate::queue::JobQueue::finish`]), and this module is the only
 //! place one is made:
 //!
 //! - an apply's is made by what gives the end of an apply job to the apply audit, once
 //!   it has ([`the_end_of_an_apply_job_recorded`]). By then the write log has the end
-//!   of whatever that job began there;
+//!   of whatever that job began there. It is made whether or not the audit took the
+//!   entry: a write to the audit that fails is logged and stops nothing;
 //! - a job of any other kind has no end to record and is given one for the asking
 //!   ([`EndRecorded::unless_an_apply`]), which an apply is not.
 
@@ -16,7 +17,12 @@ use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
 use crate::queue::{ApplyRequest, JobKind};
 use crate::write_log::WriteLog;
 
-/// That what a job had to leave on record of its end is on record.
+/// That a job's end has been handed to its records.
+///
+/// For an apply it says this much and no more: the end of the job was given to the
+/// apply audit, and if the audit did not take it, that was logged. A write to the
+/// audit that fails stops nothing, so an apply whose entry was not written has one of
+/// these all the same, and is told from the write log alone, as far as it got there.
 #[must_use = "a job leaves the queue only by handing this to JobQueue::finish"]
 #[derive(Debug)]
 pub struct EndRecorded(());

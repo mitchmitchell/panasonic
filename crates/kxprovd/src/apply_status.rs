@@ -45,6 +45,9 @@ fn refusal(code: &str, message: &str) -> ApiErrorBody {
 /// `write_log` or `apply_audit` where that record cannot be read: a status that left
 /// out an approval, or how the latest apply went, would pass for one of a plan that was
 /// never approved or never applied. The cause of a failed read is logged and not sent.
+/// `apply_status_busy` where apply jobs of the plan kept changing while its records
+/// were read ([`the_latest_job`]): nothing is wrong, and the same request may be sent
+/// again.
 pub(crate) async fn apply_status(
     state: &ApiState,
     params: &ApplyStatusParams,
@@ -193,9 +196,11 @@ const READINGS_MAX: usize = 3;
 /// say are of one moment, and that is told. Where they differ, the records are read
 /// again, [`READINGS_MAX`] times at the most.
 ///
-/// At that bound, with the plan's jobs still changing, what is told is what the last
-/// reading has: the job the queue held when it was last asked, or else the latest end
-/// in the records last read. That answer may already be a job behind.
+/// At that bound, with the plan's jobs still changing, nothing is told
+/// ([`Latest::StillChanging`]). What the last reading has is of no one moment: a job
+/// that waited when the audit was read and has ended since would be left out, and the
+/// apply before it told as the latest, which was so at no time. The caller is refused
+/// and may ask again.
 ///
 /// Within a reading the audit is read before the write log. Every apply an entry of
 /// the audit names, by its own id or as the apply it came after, was in the write log
@@ -209,23 +214,44 @@ async fn the_latest_job<E, Q>(
     ask_the_queue: impl Fn() -> Q,
     read_the_audit: impl Fn() -> Result<Vec<ApplyJobEnded>, E>,
     read_the_write_log: impl Fn() -> Result<Vec<LoggedApply>, E>,
-) -> Result<Option<ApplyJobStatus>, E>
+) -> Result<Latest, E>
 where
     Q: std::future::Future<Output = PlanInQueue>,
 {
-    let mut reading = 1;
-    loop {
+    for _ in 0..READINGS_MAX {
         let before = ask_the_queue().await;
         let audited = read_the_audit();
         let logged = read_the_write_log()?;
         let after = ask_the_queue().await;
-        if before.changes == after.changes || reading == READINGS_MAX {
-            return match after.live {
-                Some(live) => Ok(Some(not_ended(live, &logged))),
-                None => Ok(ended_last(plan_id, &audited?, &logged)),
-            };
+        if before.changes == after.changes {
+            return Ok(Latest::Told(match after.live {
+                Some(live) => Some(not_ended(live, &logged)),
+                None => ended_last(plan_id, &audited?, &logged),
+            }));
         }
-        reading += 1;
+    }
+    Ok(Latest::StillChanging)
+}
+
+/// What [`the_latest_job`] came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Latest {
+    /// The plan's latest apply as it stood at one moment, or that it has had none.
+    Told(Option<ApplyJobStatus>),
+    /// Apply jobs of the plan came, began or ended during every reading, so no reading
+    /// was of one moment.
+    StillChanging,
+}
+
+/// What the caller is told: the latest apply, or the refusal `apply_status_busy` where
+/// the plan would not hold still to be read.
+fn told_or_refused(latest: Latest) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
+    match latest {
+        Latest::Told(job) => Ok(job),
+        Latest::StillChanging => Err(refusal(
+            kxprov_api::APPLY_STATUS_BUSY,
+            "the plan's apply changed while its status was read; ask again",
+        )),
     }
 }
 
@@ -256,6 +282,7 @@ async fn latest_job(
         },
     )
     .await
+    .and_then(told_or_refused)
 }
 
 /// An apply job that waits or runs. Once it has logged its intent, the backup that
@@ -789,7 +816,16 @@ mod tests {
             self.moments.get(now).or(self.moments.last())
         }
 
+        /// What is told, as the caller would have it: `Err(STILL_CHANGING)` where the
+        /// plan would not hold still.
         async fn told(&self) -> Result<Option<ApplyJobStatus>, &'static str> {
+            match self.latest().await? {
+                Latest::Told(job) => Ok(job),
+                Latest::StillChanging => Err(STILL_CHANGING),
+            }
+        }
+
+        async fn latest(&self) -> Result<Latest, &'static str> {
             let nothing = PlanInQueue {
                 live: None,
                 changes: 0,
@@ -826,6 +862,8 @@ mod tests {
     }
 
     const ONE_READING: [&str; 4] = ["queue", "audit", "write log", "queue"];
+
+    const STILL_CHANGING: &str = "the plan would not hold still";
 
     fn readings(count: usize) -> Vec<&'static str> {
         ONE_READING.repeat(count)
@@ -952,7 +990,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn where_the_plan_changes_at_every_reading_the_last_of_three_is_told(
+    async fn where_the_plan_changes_at_every_one_of_three_readings_nothing_is_told(
     ) -> Result<(), String> {
         let (w, w_ended, x, x_ended) = w_and_x();
         let y = logged("y", "ay", 60, None);
@@ -969,14 +1007,11 @@ mod tests {
         );
         moments.extend([at(2), at(2), at(2), y_waits]);
         let with_a_job_at_the_end = Moments::of(moments.clone());
-        let told = with_a_job_at_the_end
-            .told()
-            .await?
-            .ok_or("nothing is told")?;
         assert_eq!(
-            (told.job_id.as_str(), told.state),
-            ("y", ApplyJobState::Queued),
-            "the job the queue held when it was last asked"
+            with_a_job_at_the_end.latest().await,
+            Ok(Latest::StillChanging),
+            "the count moved at each of three readings. The queue held a job when it was \
+             last asked, and the records were read before that job came"
         );
         assert_eq!(with_a_job_at_the_end.asked(), readings(3));
 
@@ -990,18 +1025,36 @@ mod tests {
             *last = x_ended_at_the_end;
         }
         let with_none_at_the_end = Moments::of(moments);
-        let told = with_none_at_the_end
-            .told()
-            .await?
-            .ok_or("nothing is told")?;
         assert_eq!(
-            (told.job_id.as_str(), told.state),
-            ("w", ApplyJobState::Ended),
-            "the latest end in the records last read, which were read before X ended: \
-             at the bound the answer may be a job behind"
+            with_none_at_the_end.latest().await,
+            Ok(Latest::StillChanging),
+            "the queue held no job when it was last asked, and the records were read \
+             before X ended. To tell W from them would be to tell what was so at no time"
         );
         assert_eq!(with_none_at_the_end.asked(), readings(3));
         Ok(())
+    }
+
+    #[test]
+    fn a_plan_that_would_not_hold_still_is_refused_with_a_code_of_its_own() {
+        let (_, w_ended, _, _) = w_and_x();
+        assert_eq!(told_or_refused(Latest::Told(None)), Ok(None));
+        let w = ended_last(&the_plan(), &[w_ended], &[]);
+        assert!(w.is_some());
+        assert_eq!(told_or_refused(Latest::Told(w.clone())), Ok(w));
+
+        let refused = told_or_refused(Latest::StillChanging);
+        assert_eq!(
+            refused
+                .as_ref()
+                .err()
+                .map(|e| (e.code.as_str(), e.message.as_str())),
+            Some((
+                "apply_status_busy",
+                "the plan's apply changed while its status was read; ask again"
+            ))
+        );
+        assert_eq!(kxprov_api::APPLY_STATUS_BUSY, "apply_status_busy");
     }
 
     #[tokio::test]
