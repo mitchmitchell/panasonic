@@ -3,7 +3,7 @@ use kxprov_mock::{CallerIdentity, ReadOnlyPbxClient};
 
 async fn try_apply(client: ReadOnlyPbxClient, caller: CallerIdentity) {
     client
-        .apply_plan(&caller, PlanId("p".into()), DiffHash("d".into()))
+        .apply_plan(&caller, PlanId::from_bytes([1; 16]), DiffHash("d".into()))
         .await
         .unwrap();
 }

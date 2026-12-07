@@ -49,6 +49,7 @@ pub async fn plan_change_hold_if_armed() {
 pub fn default_tokens_file() -> TokensFile {
     TokensFile {
         approver_token_id: TokenId("approver".into()),
+        gateway_token_id: None,
         tokens: vec![
             TokenEntry {
                 id: TokenId("reader".into()),
@@ -87,6 +88,24 @@ pub fn default_tokens_file() -> TokensFile {
             },
         ],
     }
+}
+
+/// Writes the tokens the tests use to `path`, with the writer's token revoked or not.
+///
+/// # Errors
+///
+/// As [`crate::tokens::TokenStore::write_test_file`].
+pub fn write_tokens_with_the_writer_revoked(
+    path: &Path,
+    revoked: bool,
+) -> Result<(), crate::tokens::TokenError> {
+    let mut file = default_tokens_file();
+    for token in &mut file.tokens {
+        if token.id.as_str() == "writer" {
+            token.revoked = revoked;
+        }
+    }
+    crate::tokens::TokenStore::write_test_file(path, &file)
 }
 
 pub fn write_integration_tokens(path: &Path) {

@@ -275,7 +275,7 @@ fn apply_with_no_plan_behind(
         &fx.plans,
         ApplyJob {
             job_id: "job-test",
-            plan_id: &PlanId("0".repeat(32)),
+            plan_id: &PlanId::from_bytes([0; 16]),
             diff_hash: &DiffHash("0".repeat(64)),
             token: &TokenId("t".into()),
             backup: gate,
@@ -1615,6 +1615,8 @@ fn a_logged_apply_that_recorded(log: &WriteLog, b0: RestorePoint) -> Result<Stri
     apply.record(WriteEvent::ApplyIntent {
         plan_id: "p".into(),
         diff_hash: "d".into(),
+        by: None,
+        approved_by: None,
         b0: Some(b0),
     })?;
     let target = a_writable_frame()?;

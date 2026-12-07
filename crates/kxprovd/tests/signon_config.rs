@@ -121,7 +121,7 @@ fn apply_is_refused_on_the_serial_transport_before_any_io() -> Result<(), Box<dy
             &plans,
             ApplyJob {
                 job_id: "job-test",
-                plan_id: &PlanId("0".repeat(32)),
+                plan_id: &PlanId::from_bytes([0; 16]),
                 diff_hash: &DiffHash("0".repeat(64)),
                 token: &TokenId("t".into()),
                 backup: &no_backup_asked_for,

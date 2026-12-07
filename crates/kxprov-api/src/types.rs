@@ -251,6 +251,15 @@ impl BackupNowParams {
 /// was taken, and none was queued.
 pub const BAD_NOTE: &str = "bad_note";
 
+/// The error code of a request that names a plan the daemon does not hold. A plan that
+/// is held and could not be read is another code, so a caller tells the two apart by
+/// the code and never by the words of the message.
+pub const PLAN_NOT_FOUND: &str = "plan_not_found";
+
+/// The error code of a request that names a plan by something that is not a plan id,
+/// or, for an approval, by something that is neither a plan id nor a prefix of one.
+pub const INVALID_PLAN_ID: &str = "invalid_plan_id";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyPlanParams {
     pub plan_id: PlanId,

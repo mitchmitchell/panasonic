@@ -14,6 +14,7 @@ use kxprovd::config::{Config, TransportKind};
 use kxprovd::locked::LockedStore;
 use kxprovd::test_util::GATEWAY_SECRET;
 use kxprovd::transition::TransitionBlockStore;
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -175,18 +176,33 @@ async fn taken_with_a_note(api: &mut ApiClient) -> Result<BackupInfo, TestError>
 
 async fn asked_as(
     api: &mut ApiClient,
-    plan_id: &str,
+    plan_id: &PlanId,
     auth: Option<kxprov_api::RequestAuth>,
 ) -> Result<ResponseResult, ApiError> {
     api.call_auth(
         RequestBody::ApplyStatus {
             params: ApplyStatusParams {
-                plan_id: PlanId(plan_id.to_owned()),
+                plan_id: plan_id.clone(),
             },
         },
         auth,
     )
     .await
+}
+
+/// What the daemon answers to an `apply_status` whose params are `params`, sent as a
+/// line under the id `id`: the id the answer comes under, and its error.
+async fn answered_to_the_params(
+    sock: &Path,
+    id: &str,
+    params: serde_json::Value,
+) -> Result<(String, Option<(String, String)>), TestError> {
+    let line = common::request_line(id, common::WRITER_SECRET, "apply_status", params);
+    let answer = common::answer_to_the_line(sock, &line).await?;
+    Ok((
+        answer.id,
+        answer.error.map(|error| (error.code, error.message)),
+    ))
 }
 
 /// The status of `plan`, asked for with the reader's token: read is all it takes.
@@ -195,7 +211,7 @@ async fn status_of(
     plan: &PlanChangeResult,
 ) -> Result<ApplyStatusResult, TestError> {
     let reader = Some(common::bearer_auth(common::READER_SECRET));
-    match asked_as(api, plan.plan_id.as_str(), reader).await? {
+    match asked_as(api, &plan.plan_id, reader).await? {
         ResponseResult::ApplyStatus(status) => Ok(status),
         other => Err(format!("not a status: {other:?}").into()),
     }
@@ -404,34 +420,76 @@ async fn a_name_that_is_not_a_whole_plan_id_is_refused_and_an_unknown_plan_is_no
     let mut on_test = daemon_on(Profile::Test).await?;
     let outside = on_test.root.path().join("outside.json");
     std::fs::write(&outside, b"{}")?;
-    let api = &mut on_test.api;
-    let plan = planned(api).await?;
+    let plan = planned(&mut on_test.api).await?;
+    let sock = on_test.sock.clone();
     let whole = plan.plan_id.as_str();
     let up_and_out = format!("../../{}", "outside");
     let prefix = &whole[..8];
     let in_upper_case = whole.to_ascii_uppercase();
+    let not_a_plan_id = Some((
+        "invalid_plan_id".to_owned(),
+        "plan_id must be the plan's whole id: 32 hex digits in lower case".to_owned(),
+    ));
 
-    for not_an_id in ["", prefix, in_upper_case.as_str(), up_and_out.as_str(), "."] {
-        let answer = asked_as(api, not_an_id, writer()).await;
+    for not_an_id in [
+        json!(""),
+        json!(prefix),
+        json!(in_upper_case),
+        json!(up_and_out),
+        json!("."),
+        json!(7),
+        json!(null),
+        json!([whole]),
+    ] {
+        let answered =
+            answered_to_the_params(&sock, "request-7", json!({ "plan_id": not_an_id })).await?;
         assert_eq!(
-            refused_with(&answer).map(|(code, _)| code),
-            Some("invalid_plan_id"),
-            "{not_an_id:?}: {answer:?}"
+            answered,
+            ("request-7".to_owned(), not_a_plan_id.clone()),
+            "{not_an_id:?}"
         );
     }
 
-    let unknown = asked_as(api, &"0".repeat(32), writer()).await;
+    let with_no_plan_id = answered_to_the_params(&sock, "request-8", json!({})).await?;
+    assert_eq!(with_no_plan_id.0, "request-8");
+    let refused_as = |answered: &(String, Option<(String, String)>)| {
+        answered.1.as_ref().map(|(code, _)| code.clone())
+    };
+    assert_eq!(
+        refused_as(&with_no_plan_id).as_deref(),
+        Some("bad_request"),
+        "{with_no_plan_id:?}"
+    );
+
+    for no_envelope in [
+        r#"{"method":"apply_status","params":{"plan_id":"../../outside"}}"#.to_owned(),
+        r#"{"id":7,"method":"apply_status","params":{"plan_id":"../../outside"}}"#.to_owned(),
+        "not json".to_owned(),
+    ] {
+        let answer = common::answer_to_the_line(&sock, &no_envelope).await?;
+        assert_eq!(answer.id, "0", "{no_envelope}");
+        assert_eq!(
+            answer.error.map(|error| error.code).as_deref(),
+            Some("bad_request"),
+            "{no_envelope}"
+        );
+    }
+
+    let api = &mut on_test.api;
+    let no_such_plan = PlanId::from_bytes([0; 16]);
+    let unknown = asked_as(api, &no_such_plan, writer()).await;
     assert_eq!(
         refused_with(&unknown),
-        Some(("plan", "plan not found")),
+        Some(("plan_not_found", "plan not found")),
         "{unknown:?}"
     );
     let root = on_test.root.path().display().to_string();
-    for answer in [
-        asked_as(api, &up_and_out, writer()).await,
-        asked_as(api, &"0".repeat(32), writer()).await,
+    let for_a_name_that_is_no_id =
+        answered_to_the_params(&sock, "request-9", json!({ "plan_id": up_and_out })).await?;
+    for said in [
+        format!("{for_a_name_that_is_no_id:?}"),
+        format!("{:?}", asked_as(api, &no_such_plan, writer()).await),
     ] {
-        let said = format!("{answer:?}");
         assert!(!said.contains(&root), "a refusal names no path: {said}");
         assert!(!said.contains(".json"), "a refusal names no file: {said}");
     }
@@ -449,7 +507,7 @@ async fn a_plan_file_that_does_not_read_is_told_as_that_and_no_more() -> TestRes
     assert!(stored.is_file(), "{}", stored.display());
     std::fs::write(&stored, b"not json")?;
 
-    let answer = asked_as(&mut on_test.api, plan.plan_id.as_str(), writer()).await;
+    let answer = asked_as(&mut on_test.api, &plan.plan_id, writer()).await;
     assert_eq!(
         refused_with(&answer),
         Some(("plan", "the plan could not be read")),
@@ -481,7 +539,7 @@ async fn a_record_of_applies_that_does_not_read_is_an_error_and_not_a_plan_with_
         assert!(file.is_file(), "the apply left {}", file.display());
         std::fs::write(&file, b"not json\n")?;
 
-        let answer = asked_as(&mut on_test.api, plan.plan_id.as_str(), writer()).await;
+        let answer = asked_as(&mut on_test.api, &plan.plan_id, writer()).await;
         assert_eq!(
             refused_with(&answer),
             Some((code, message)),
@@ -570,7 +628,7 @@ async fn an_approval_book_that_does_not_read_is_an_error_and_not_a_plan_with_no_
     assert!(book.is_file(), "the approval left {}", book.display());
     std::fs::write(&book, b"not json")?;
 
-    let answer = asked_as(&mut on_prod.api, plan.plan_id.as_str(), writer()).await;
+    let answer = asked_as(&mut on_prod.api, &plan.plan_id, writer()).await;
     assert_eq!(
         refused_with(&answer),
         Some(("approvals", "the approval book could not be read")),
@@ -594,7 +652,7 @@ async fn the_gateway_peer_needs_a_bearer_and_any_token_with_read_is_enough() -> 
     }
     let mut api = ApiClient::connect(&sock).await?;
     let plan = planned(&mut api).await?;
-    let id = plan.plan_id.as_str();
+    let id = &plan.plan_id;
 
     let with_none = asked_as(&mut api, id, None).await;
     assert_eq!(
@@ -686,6 +744,27 @@ async fn a_reply_holds_no_secret_no_token_no_path_and_no_byte_of_the_change() ->
         &once_ended(api, &plan, &job_id).await?,
     )?);
     assert_eq!(name_on_the_unit(api).await?, CHANGED);
+
+    let records = resolve_profile_data_dir(on_prod.root.path(), Profile::Prod);
+    for (record, names) in [
+        (
+            "write-log.jsonl",
+            [
+                r#""by":"token:writer""#,
+                r#""approved_by":"token:approver""#,
+            ]
+            .as_slice(),
+        ),
+        ("apply-audit.jsonl", [r#""by":"token:writer""#].as_slice()),
+    ] {
+        let held = std::fs::read_to_string(records.join(record))?;
+        for name in names {
+            assert!(
+                held.contains(name),
+                "{record} is where a token is named, and it does not say {name}"
+            );
+        }
+    }
 
     for reply in &replies {
         for (what, never) in [

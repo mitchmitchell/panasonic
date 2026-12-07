@@ -144,7 +144,7 @@ impl MockDaemon {
     }
 
     fn plan_key(id: &PlanId) -> String {
-        id.0.clone()
+        id.as_str().to_owned()
     }
 
     fn simulated_value(kind: FieldKind, record: u16) -> String {
@@ -418,7 +418,7 @@ impl DaemonBackend for MockDaemon {
             consumed: false,
         };
         inner.plan_approvals.insert(
-            approval.plan_id.0.clone(),
+            approval.plan_id.as_str().to_owned(),
             StoredApproval {
                 approval: approval.clone(),
             },
@@ -500,9 +500,6 @@ impl DaemonBackend for MockDaemon {
         plan_id: PlanId,
     ) -> Result<ApplyStatusResult, BackendError> {
         Self::require_scope(caller, Scope::Read)?;
-        if !kxprov_api::is_plan_id(plan_id.as_str()) {
-            return Err(BackendError::BadRequest("plan_id"));
-        }
         let inner = self.inner.read().await;
         let plan = inner
             .plans
@@ -751,6 +748,6 @@ mod tests {
         );
         let resolved =
             MockDaemon::resolve_plan_id(&plans, "AABBCCDD").expect("uppercase prefix resolves");
-        assert_eq!(resolved.0, key);
+        assert_eq!(resolved.as_str(), key);
     }
 }

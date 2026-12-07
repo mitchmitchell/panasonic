@@ -17,7 +17,6 @@ use kxprov_gw::daemon_client::DaemonClient;
 use kxprov_mock::DaemonBackend;
 use kxprovd::test_util::{ingest_smdr_bytes, synthetic_smdr_bytes, GATEWAY_SECRET};
 use tower::ServiceExt;
-use tower_sessions::{MemoryStore, SessionManagerLayer};
 
 const RSS_BUDGET_KIB: u64 = 20 * 1024;
 const CALLS: usize = 2_000;
@@ -61,7 +60,7 @@ async fn reader_plus_four_sse_clients_stay_within_the_rss_budget_on_the_sim() {
             Duration::from_secs(300),
         )),
     };
-    let app = kxprov_web::router(state).layer(SessionManagerLayer::new(MemoryStore::default()));
+    let app = support::for_one_session(kxprov_web::router(state)).await;
 
     let seen = Arc::new(AtomicUsize::new(0));
     let mut readers = Vec::new();

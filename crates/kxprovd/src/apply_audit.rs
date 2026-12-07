@@ -15,6 +15,7 @@ use kxprov_api::{ApplyEnd, BackupLine, DiffHash, PlanId, Profile};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::principal::RecordedPrincipal;
 use crate::write_log::{append_line, AppendRefused};
 
 /// The file's name in the daemon's data directory.
@@ -63,6 +64,9 @@ pub struct ApplyJobEnded {
     /// intent was logged: the write log holds nothing of such a job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply_id: Option<String>,
+    /// Who the apply was by. Absent in an entry written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<RecordedPrincipal>,
 }
 
 pub struct ApplyAudit {
@@ -168,11 +172,11 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn plan(id: &str) -> PlanId {
-        PlanId(id.to_owned())
+    fn plan(named: u8) -> PlanId {
+        PlanId::from_bytes([named; 16])
     }
 
-    fn ended(job_id: &str, plan_id: &str, end: ApplyEnd) -> ApplyJobEnded {
+    fn ended(job_id: &str, plan_id: u8, end: ApplyEnd) -> ApplyJobEnded {
         ApplyJobEnded {
             at_ms: 1,
             job_id: job_id.to_owned(),
@@ -183,6 +187,7 @@ mod tests {
             end,
             code: None,
             apply_id: None,
+            by: None,
         }
     }
 
@@ -192,11 +197,11 @@ mod tests {
         let audit = ApplyAudit::new(dir.path());
         assert_eq!(audit.load()?, Vec::new(), "no file is no entries");
 
-        let first = ended("j1", "a", ApplyEnd::NothingSent);
+        let first = ended("j1", 0xa, ApplyEnd::NothingSent);
         let second = ApplyJobEnded {
             code: Some("gate".to_owned()),
             apply_id: Some("f00d".to_owned()),
-            ..ended("j2", "b", ApplyEnd::RolledBack)
+            ..ended("j2", 0xb, ApplyEnd::RolledBack)
         };
         audit.append(&first)?;
         audit.append(&second)?;
@@ -209,22 +214,21 @@ mod tests {
     fn the_latest_end_of_a_plan_is_its_own_and_the_last_appended() -> TestResult {
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
-        assert_eq!(audit.latest_of(&plan("a"))?, None);
+        assert_eq!(audit.latest_of(&plan(0xa))?, None);
 
-        audit.append(&ended("j1", "a", ApplyEnd::NothingSent))?;
-        audit.append(&ended("j2", "b", ApplyEnd::Applied))?;
-        audit.append(&ended("j3", "a", ApplyEnd::Applied))?;
-        audit.append(&ended("j4", "b", ApplyEnd::MayHaveSent))?;
+        audit.append(&ended("j1", 0xa, ApplyEnd::NothingSent))?;
+        audit.append(&ended("j2", 0xb, ApplyEnd::Applied))?;
+        audit.append(&ended("j3", 0xa, ApplyEnd::Applied))?;
+        audit.append(&ended("j4", 0xb, ApplyEnd::MayHaveSent))?;
         assert_eq!(
-            audit.latest_of(&plan("a"))?,
-            Some(ended("j3", "a", ApplyEnd::Applied))
+            audit.latest_of(&plan(0xa))?,
+            Some(ended("j3", 0xa, ApplyEnd::Applied))
         );
         assert_eq!(
-            audit.latest_of(&plan("b"))?,
-            Some(ended("j4", "b", ApplyEnd::MayHaveSent))
+            audit.latest_of(&plan(0xb))?,
+            Some(ended("j4", 0xb, ApplyEnd::MayHaveSent))
         );
-        assert_eq!(audit.latest_of(&plan("c"))?, None);
-        assert_eq!(audit.latest_of(&plan(""))?, None);
+        assert_eq!(audit.latest_of(&plan(0xc))?, None);
         Ok(())
     }
 
@@ -232,22 +236,61 @@ mod tests {
     fn an_entry_is_one_line_with_nothing_but_its_fields() -> TestResult {
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
-        audit.append(&ended("j1", "a", ApplyEnd::NothingSent))?;
+        audit.append(&ended("j1", 0xa, ApplyEnd::NothingSent))?;
         audit.append(&ApplyJobEnded {
             code: Some("locked".to_owned()),
             apply_id: Some("f00d".to_owned()),
-            ..ended("j2", "a", ApplyEnd::MayHaveSent)
+            ..ended("j2", 0xa, ApplyEnd::MayHaveSent)
         })?;
         assert_eq!(
             std::fs::read_to_string(audit.path())?,
             concat!(
-                r#"{"at_ms":1,"job_id":"j1","plan_id":"a","diff_hash":"d","profile":"sim","#,
-                r#""line":"simulator","end":"nothing_sent"}"#,
+                r#"{"at_ms":1,"job_id":"j1","plan_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","#,
+                r#""diff_hash":"d","profile":"sim","line":"simulator","end":"nothing_sent"}"#,
                 "\n",
-                r#"{"at_ms":1,"job_id":"j2","plan_id":"a","diff_hash":"d","profile":"sim","#,
-                r#""line":"simulator","end":"may_have_sent","code":"locked","apply_id":"f00d"}"#,
+                r#"{"at_ms":1,"job_id":"j2","plan_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","#,
+                r#""diff_hash":"d","profile":"sim","line":"simulator","end":"may_have_sent","#,
+                r#""code":"locked","apply_id":"f00d"}"#,
                 "\n",
             )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_says_who_the_apply_was_by_and_one_written_before_that_reads_with_no_one(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        let by_the_writer = ApplyJobEnded {
+            by: Some(RecordedPrincipal::from(
+                &crate::principal::Principal::Token(kxprov_api::TokenId("writer".into())),
+            )),
+            ..ended("j2", 0xa, ApplyEnd::Applied)
+        };
+        std::fs::write(
+            audit.path(),
+            concat!(
+                r#"{"at_ms":1,"job_id":"j1","plan_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","#,
+                r#""diff_hash":"d","profile":"sim","line":"simulator","end":"nothing_sent"}"#,
+                "\n",
+            ),
+        )?;
+        std::fs::set_permissions(
+            audit.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )?;
+        audit.append(&by_the_writer)?;
+
+        let text = std::fs::read_to_string(audit.path())?;
+        let appended = text.lines().last().ok_or("nothing was appended")?;
+        assert!(
+            appended.ends_with(r#""end":"applied","by":"token:writer"}"#),
+            "{appended}"
+        );
+        assert_eq!(
+            audit.load()?,
+            [ended("j1", 0xa, ApplyEnd::NothingSent), by_the_writer]
         );
         Ok(())
     }
@@ -257,7 +300,7 @@ mod tests {
         const CUT_SHORT: &str = r#"{"at_ms":2,"job_id":"j2","pl"#;
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
-        let before = ended("j1", "a", ApplyEnd::Applied);
+        let before = ended("j1", 0xa, ApplyEnd::Applied);
         audit.append(&before)?;
         std::fs::OpenOptions::new()
             .append(true)
@@ -269,7 +312,7 @@ mod tests {
             "a last line cut short is skipped"
         );
 
-        let after = ended("j3", "a", ApplyEnd::NothingSent);
+        let after = ended("j3", 0xa, ApplyEnd::NothingSent);
         audit.append(&after)?;
         audit.append(&after)?;
 
@@ -286,7 +329,7 @@ mod tests {
             vec![before, after.clone(), after.clone()],
             "and every whole entry is still read, those after it included"
         );
-        assert_eq!(audit.latest_of(&plan("a"))?, Some(after));
+        assert_eq!(audit.latest_of(&plan(0xa))?, Some(after));
         Ok(())
     }
 
@@ -294,13 +337,13 @@ mod tests {
     fn a_whole_line_that_is_no_entry_is_an_error_and_so_is_a_file_that_is_not_text() -> TestResult {
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
-        audit.append(&ended("j1", "a", ApplyEnd::Applied))?;
+        audit.append(&ended("j1", 0xa, ApplyEnd::Applied))?;
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(audit.path())?;
         file.write_all(b"{\"at_ms\":\"not a time\"}\n")?;
         assert!(matches!(audit.load(), Err(ApplyAuditError::Json(_))));
-        assert!(audit.latest_of(&plan("a")).is_err());
+        assert!(audit.latest_of(&plan(0xa)).is_err());
 
         Ok(())
     }
@@ -309,12 +352,12 @@ mod tests {
     fn a_line_that_is_not_text_is_an_error_that_says_which_line() -> TestResult {
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
-        audit.append(&ended("j1", "a", ApplyEnd::Applied))?;
+        audit.append(&ended("j1", 0xa, ApplyEnd::Applied))?;
         std::fs::OpenOptions::new()
             .append(true)
             .open(audit.path())?
             .write_all(&[b'{', 0xff, b'}', b'\n'])?;
-        audit.append(&ended("j2", "a", ApplyEnd::Applied))?;
+        audit.append(&ended("j2", 0xa, ApplyEnd::Applied))?;
 
         let unread = audit.load();
         assert!(
@@ -332,7 +375,7 @@ mod tests {
     ) -> TestResult {
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
-        let before = ended("j1", "a", ApplyEnd::Applied);
+        let before = ended("j1", 0xa, ApplyEnd::Applied);
         audit.append(&before)?;
         let half_a_character = "{\"at_ms\":2,\"job_id\":\"j\u{e9}".as_bytes();
         let (cut, _the_rest_of_it) = half_a_character.split_at(half_a_character.len() - 1);
@@ -342,7 +385,7 @@ mod tests {
             .write_all(cut)?;
         assert_eq!(audit.load()?, vec![before.clone()]);
 
-        let after = ended("j3", "a", ApplyEnd::NothingSent);
+        let after = ended("j3", 0xa, ApplyEnd::NothingSent);
         audit.append(&after)?;
         assert_eq!(audit.load()?, vec![before, after]);
         Ok(())
@@ -352,7 +395,7 @@ mod tests {
     fn no_more_than_the_limit_is_read_and_a_longer_file_is_refused_whole() -> TestResult {
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
-        let only = ended("j1", "a", ApplyEnd::Applied);
+        let only = ended("j1", 0xa, ApplyEnd::Applied);
         audit.append(&only)?;
         let so_far = usize::try_from(std::fs::metadata(audit.path())?.len())?;
         let mut file = std::fs::OpenOptions::new()
@@ -392,7 +435,7 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
-        let entry = ended("j1", "a", ApplyEnd::Applied);
+        let entry = ended("j1", 0xa, ApplyEnd::Applied);
         audit.append(&entry)?;
         let mode = std::fs::metadata(audit.path())?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use kxprov_api::{
-    is_plan_id, ApplyApprovalRequiredResult, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus,
+    ApplyApprovalRequiredResult, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus,
     ApplyPlanAwaitingStatus, ApplyStatusParams, ApplyStatusResult, ApprovalState, ApprovalStatus,
     B0Backup, B0Expected, B0Refusal, BackupLine, DiffHash, GateRefusal, JobRef, PlanId, PlanStatus,
     Profile, RequestBody, RequestEnvelope, Response, ResponseResult,
@@ -14,6 +14,13 @@ use serde_json::{json, Value};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const PLAN: &str = "0123456789abcdef0123456789abcdef";
+
+fn the_plan() -> PlanId {
+    PlanId::from_bytes([
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef,
+    ])
+}
 const DIFF: &str = "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface";
 
 fn asking() -> RequestEnvelope {
@@ -23,7 +30,7 @@ fn asking() -> RequestEnvelope {
         audit: None,
         body: RequestBody::ApplyStatus {
             params: ApplyStatusParams {
-                plan_id: PlanId(PLAN.into()),
+                plan_id: the_plan(),
             },
         },
     }
@@ -34,7 +41,7 @@ fn asking() -> RequestEnvelope {
 fn untouched() -> ApplyStatusResult {
     ApplyStatusResult {
         plan: PlanStatus {
-            plan_id: PlanId(PLAN.into()),
+            plan_id: the_plan(),
             diff_hash: DiffHash(DIFF.into()),
             profile: Profile::Test,
             expires_at_ms: 1_700_000_900_000,
@@ -153,6 +160,7 @@ fn a_request_that_names_no_plan_is_not_a_request() {
 
 #[test]
 fn a_plan_id_is_thirty_two_hex_digits_in_lower_case_and_nothing_else() {
+    let is_plan_id = |text: &str| text.parse::<kxprov_api::PlanId>().is_ok();
     assert!(is_plan_id(PLAN));
     assert!(is_plan_id("ffffffffffffffffffffffffffffffff"));
     for not_one in [
@@ -424,7 +432,7 @@ fn the_replies_an_apply_already_had_are_still_read_as_what_they_are() -> TestRes
         ok: true,
         result: Some(ResponseResult::ApplyApprovalRequired(
             ApplyApprovalRequiredResult {
-                plan_id: PlanId(PLAN.into()),
+                plan_id: the_plan(),
                 diff_hash: DiffHash(DIFF.into()),
                 status: ApplyPlanAwaitingStatus::ApprovalRequired,
             },

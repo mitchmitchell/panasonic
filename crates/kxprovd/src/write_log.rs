@@ -22,6 +22,7 @@
 //! next start and before the next apply.
 
 use crate::backup::{BackupDigests, BackupMeta};
+use crate::principal::RecordedPrincipal;
 use kxprov_api::{BackupLine, Profile};
 use kxtd1232::frame::MAX_WRITE_PAYLOAD;
 use kxtd1232::plan::ChunkWrite;
@@ -160,10 +161,18 @@ pub use kxprov_api::ApplyEnd;
 pub enum WriteEvent {
     /// An apply has passed its gates and is about to start. `b0` is the backup the
     /// gate accepted for it, `None` only off the prod profile when there was none.
+    ///
+    /// `by` is who the apply is by, and `approved_by` who approved it where the profile
+    /// asked for an approval. Both are absent in an intent logged before they were
+    /// recorded, and such an intent reads as before.
     ApplyIntent {
         plan_id: String,
         diff_hash: String,
         b0: Option<RestorePoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<RecordedPrincipal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_by: Option<RecordedPrincipal>,
     },
     /// The write is about to be sent.
     WriteIntent { target: WriteTarget },
@@ -956,6 +965,7 @@ mod tests {
         WriteEvent, WriteLog, WriteLogError, WriteTarget, WRITE_LOG_FILE,
     };
     use crate::backup::BackupDigests;
+    use crate::principal::RecordedPrincipal;
     use kxprov_api::{BackupLine, Profile};
     use kxtd1232::plan::ChunkWrite;
     use std::os::unix::fs::PermissionsExt;
@@ -975,8 +985,111 @@ mod tests {
         WriteEvent::ApplyIntent {
             plan_id: "plan".into(),
             diff_hash: "hash".into(),
+            by: None,
+            approved_by: None,
             b0: None,
         }
+    }
+
+    fn recorded(token: &str) -> RecordedPrincipal {
+        RecordedPrincipal::from(&crate::principal::Principal::Token(kxprov_api::TokenId(
+            token.into(),
+        )))
+    }
+
+    fn the_one_line(log: &WriteLog) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let text = std::fs::read_to_string(log.path())?;
+        match text.lines().collect::<Vec<_>>().as_slice() {
+            [line] => Ok(serde_json::from_str(line)?),
+            lines => Err(format!("not one line: {lines:?}").into()),
+        }
+    }
+
+    #[test]
+    fn an_intent_says_who_the_apply_is_by_and_who_approved_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        let named = WriteEvent::ApplyIntent {
+            plan_id: "plan".into(),
+            diff_hash: "hash".into(),
+            b0: None,
+            by: Some(recorded("writer")),
+            approved_by: Some(recorded("approver")),
+        };
+        log.start_apply("j1", Profile::Prod, BackupLine::Simulator)?
+            .record(named.clone())?;
+
+        let line = the_one_line(&log)?;
+        assert_eq!(line["kind"], "apply_intent");
+        assert_eq!(line["by"], "token:writer");
+        assert_eq!(line["approved_by"], "token:approver");
+        let read: Vec<WriteEvent> = log.load()?.into_iter().map(|entry| entry.event).collect();
+        assert_eq!(read, [named]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_intent_logged_before_anyone_was_named_reads_and_one_that_names_no_one_writes_no_name(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        log.start_apply("j1", Profile::Test, BackupLine::Simulator)?
+            .record(intent())?;
+
+        let line = the_one_line(&log)?;
+        let fields = line.as_object().ok_or("the line is no object")?;
+        assert!(!fields.contains_key("by"), "{line}");
+        assert!(!fields.contains_key("approved_by"), "{line}");
+        let read: Vec<WriteEvent> = log.load()?.into_iter().map(|entry| entry.event).collect();
+        assert_eq!(read, [intent()]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_intent_that_names_a_kind_of_principal_this_daemon_does_not_know_still_reads() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        let apply = log.start_apply("j1", Profile::Prod, BackupLine::Simulator)?;
+        apply.record(WriteEvent::ApplyIntent {
+            plan_id: "plan".into(),
+            diff_hash: "hash".into(),
+            b0: Some(point("b0")),
+            by: Some(recorded("writer")),
+            approved_by: Some(recorded("approver")),
+        })?;
+        let as_logged = std::fs::read_to_string(log.path())?;
+        let of_a_later_daemon = as_logged
+            .replace("token:writer", "some_later_kind:0123456789abcdef#89abcdef")
+            .replace(
+                "token:approver",
+                "some_later_kind:fedcba9876543210#01234567",
+            );
+        assert_ne!(of_a_later_daemon, as_logged);
+        std::fs::write(log.path(), &of_a_later_daemon)?;
+
+        let applies = log.logged_applies()?;
+        assert_eq!(applies.len(), 1, "{applies:?}");
+        assert_eq!(
+            applies[0].b0.as_ref().map(|b0| b0.backup_id.as_str()),
+            Some("b0")
+        );
+        match log.load()?.into_iter().map(|entry| entry.event).next() {
+            Some(WriteEvent::ApplyIntent {
+                by, approved_by, ..
+            }) => {
+                assert_eq!(
+                    by.as_ref().map(RecordedPrincipal::as_str),
+                    Some("some_later_kind:0123456789abcdef#89abcdef")
+                );
+                assert_eq!(
+                    approved_by.as_ref().map(RecordedPrincipal::as_str),
+                    Some("some_later_kind:fedcba9876543210#01234567")
+                );
+            }
+            other => return Err(format!("not an intent: {other:?}").into()),
+        }
+        Ok(())
     }
 
     #[test]
@@ -1167,6 +1280,8 @@ mod tests {
         let of = |plan: &str| WriteEvent::ApplyIntent {
             plan_id: plan.into(),
             diff_hash: "hash".into(),
+            by: None,
+            approved_by: None,
             b0: Some(point("b0")),
         };
         let rolled_back = log.start_apply("j1", Profile::Prod, BackupLine::Simulator)?;
@@ -1649,6 +1764,8 @@ mod tests {
         apply.record(WriteEvent::ApplyIntent {
             plan_id: "p".into(),
             diff_hash: "d".into(),
+            by: None,
+            approved_by: None,
             b0: Some(point(b0)),
         })?;
         apply.record(WriteEvent::WriteIntent { target: target() })?;
@@ -1753,6 +1870,8 @@ mod tests {
         apply.record(WriteEvent::ApplyIntent {
             plan_id: "p".into(),
             diff_hash: "d".into(),
+            by: None,
+            approved_by: None,
             b0: None,
         })?;
         apply.record(WriteEvent::RollbackIntent {

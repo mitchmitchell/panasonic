@@ -147,7 +147,7 @@ async fn on_prod_the_gate_and_the_approval_are_told_as_the_mock_applies_them() -
     let given = daemon
         .submit_approval(
             &an_approver(),
-            &plan.plan_id.0,
+            plan.plan_id.as_str(),
             plan.diff_hash.clone(),
             Profile::Prod,
         )
@@ -186,18 +186,23 @@ async fn it_takes_read_and_a_whole_plan_id_and_tells_one_plan_nothing_of_another
         "{refused:?}"
     );
 
-    let whole = plan.plan_id.0.as_str();
-    for not_an_id in ["", &whole[..8], &whole.to_ascii_uppercase(), "../outside"] {
-        let refused = daemon
-            .apply_status(&a_reader(), PlanId(not_an_id.to_owned()))
-            .await;
+    let whole = plan.plan_id.as_str();
+    for not_an_id in ["", &whole[..8], &format!("{whole}0"), "../outside"] {
+        let refused = kxprov_mock::plan_id_from_hex(not_an_id);
         assert!(
             matches!(refused, Err(BackendError::BadRequest("plan_id"))),
             "{not_an_id:?}: {refused:?}"
         );
     }
+    for as_a_person_writes_it in [whole.to_ascii_uppercase(), format!(" {whole}\n")] {
+        assert_eq!(
+            kxprov_mock::plan_id_from_hex(&as_a_person_writes_it)?,
+            plan.plan_id,
+            "{as_a_person_writes_it:?}"
+        );
+    }
     let unknown = daemon
-        .apply_status(&a_reader(), PlanId("0".repeat(32)))
+        .apply_status(&a_reader(), PlanId::from_bytes([0; 16]))
         .await;
     assert!(
         matches!(unknown, Err(BackendError::PlanNotFound)),

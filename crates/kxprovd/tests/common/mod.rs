@@ -181,3 +181,32 @@ pub async fn submit_test_approval(
         .await
         .expect("submit approval");
 }
+
+/// What the daemon at `sock` answers to `line`, sent as it is on a connection of its
+/// own. For a request the typed client cannot make, and for the id an answer comes
+/// under, which the typed client does not show.
+pub async fn answer_to_the_line(
+    sock: &Path,
+    line: &str,
+) -> Result<kxprov_api::Response, Box<dyn std::error::Error + Send + Sync>> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (read, mut write) = tokio::net::UnixStream::connect(sock).await?.into_split();
+    write.write_all(line.as_bytes()).await?;
+    write.write_all(b"\n").await?;
+    let mut answer = String::new();
+    BufReader::new(read).read_line(&mut answer).await?;
+    Ok(serde_json::from_str(&answer)?)
+}
+
+/// A request line as a client would send it: `method` with `params`, under the id
+/// `id` and the bearer `secret`.
+pub fn request_line(id: &str, secret: &str, method: &str, params: serde_json::Value) -> String {
+    serde_json::json!({
+        "id": id,
+        "auth": { "bearer": secret },
+        "method": method,
+        "params": params,
+    })
+    .to_string()
+}

@@ -17,7 +17,7 @@ fn apply_success_body_is_job_id_only() {
 #[test]
 fn apply_approval_required_body_shape() {
     let body = ApplyApprovalRequiredResult {
-        plan_id: PlanId("00000000000000000000000000000001".into()),
+        plan_id: PlanId::from_bytes(1u128.to_be_bytes()),
         diff_hash: DiffHash(
             "0101010101010101010101010101010101010101010101010101010101010101".into(),
         ),

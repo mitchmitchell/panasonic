@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kxprov_api::{
-    ApiClient, ApiError, ApplyApprovalRequiredResult, ApplyPlanAwaitingStatus, ApplyStatusParams,
-    ApplyStatusResult, Approval, BackupNowParams, DiffHash, FieldKindWire, JobRef, PlanId, Profile,
-    RequestAuth, RequestBody, ResponseResult, StatusResponse,
+    ApiClient, ApiError, ApplyStatusParams, ApplyStatusResult, Approval, BackupNowParams, DiffHash,
+    FieldKindWire, JobRef, PlanId, Profile, RequestAuth, RequestBody, ResponseResult,
+    StatusResponse,
 };
 use kxprov_mock::{
     ApplyJob, BackendError, BackupInfo, BackupList, BackupNowRequest, CallerIdentity,
@@ -86,7 +86,7 @@ fn daemon_auth(caller: &CallerIdentity, gateway_bearer: &str) -> (RequestAuth, O
             RequestAuth {
                 bearer: gateway_bearer.to_string(),
             },
-            Some(format!("web-session:{}", w.session_key)),
+            Some(format!("web-session:{}", w.session_hash().shown())),
         ),
         CallerIdentity::Mcp(t) => (
             RequestAuth {
@@ -113,14 +113,8 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
     match code {
         "forbidden" | "scope" => BackendError::ForbiddenScope,
         kxprov_api::BAD_NOTE => BackendError::BadNote,
-        "approval_required" => BackendError::ApprovalRequired(ApplyApprovalRequiredResult {
-            plan_id: PlanId(String::new()),
-            diff_hash: DiffHash(String::new()),
-            status: ApplyPlanAwaitingStatus::ApprovalRequired,
-        }),
-        "not_found" if lower.contains("plan") => BackendError::PlanNotFound,
-        "plan" if lower == "plan not found" => BackendError::PlanNotFound,
-        "invalid_plan_id" => BackendError::BadRequest("plan_id"),
+        kxprov_api::PLAN_NOT_FOUND => BackendError::PlanNotFound,
+        kxprov_api::INVALID_PLAN_ID => BackendError::BadRequest("plan_id"),
         "not_found" if lower.contains("job") => BackendError::JobNotFound,
         "expired" => BackendError::PlanExpired,
         "rate_limited" => BackendError::ApprovalRateLimited,
@@ -300,7 +294,7 @@ impl DaemonBackend for DaemonClient {
         };
         let summary = if r.diff.is_empty() {
             let label = kxtd1232::tables::spec(table).map_or(record, |s| s.index_to_label(record));
-            format!("Plan {} (table {table}, record {label})", r.plan_id.0)
+            format!("Plan {} (table {table}, record {label})", r.plan_id)
         } else {
             r.diff.join("; ")
         };
@@ -462,6 +456,31 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn a_web_caller_is_named_to_the_daemon_by_its_session_hash_and_never_by_its_session_id() {
+        const SESSION_ID: &str = "pB3nY0c7mK1xQe9tZr5uWg";
+        let hash = kxprov_api::SessionHash::of_session_id(SESSION_ID);
+        let caller =
+            CallerIdentity::Web(kxprov_mock::WebSessionIdentity::of_session_id(SESSION_ID));
+
+        let (auth, audit) = daemon_auth(&caller, "the-gateway-bearer");
+
+        assert_eq!(auth.bearer, "the-gateway-bearer");
+        assert_eq!(audit, Some(format!("web-session:{}", hash.shown())));
+        assert_eq!(
+            hash.shown().len(),
+            kxprov_api::SESSION_HASH_SHOWN_HEX_DIGITS
+        );
+        for told in [
+            audit.unwrap_or_default(),
+            caller.rate_limit_key(),
+            caller.plan_requester_token().0,
+        ] {
+            assert_eq!(told, format!("web-session:{}", hash.shown()));
+            assert!(!told.contains(SESSION_ID), "{told}");
+        }
+    }
+
+    #[test]
     fn transport_and_protocol_job_errors_map_to_pbx_errors() {
         assert!(matches!(
             map_remote_error("transport", "No such file or directory"),
@@ -474,6 +493,34 @@ mod tests {
         assert!(matches!(
             map_remote_error("range", "record range out of bounds"),
             BackendError::BadRequest("daemon")
+        ));
+    }
+
+    #[test]
+    fn a_plan_the_daemon_does_not_hold_is_known_by_its_code_and_not_by_the_message() {
+        for message in ["plan not found", "worded in some other way", ""] {
+            assert!(
+                matches!(
+                    map_remote_error(kxprov_api::PLAN_NOT_FOUND, message),
+                    BackendError::PlanNotFound
+                ),
+                "{message:?}"
+            );
+        }
+        for another_code in ["plan", "not_found", "bad_request"] {
+            let mapped = map_remote_error(another_code, "plan not found");
+            assert!(
+                !matches!(mapped, BackendError::PlanNotFound),
+                "{another_code}: {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_named_by_no_plan_id_is_a_bad_request_for_the_plan_id() {
+        assert!(matches!(
+            map_remote_error("invalid_plan_id", "whatever the daemon says of it"),
+            BackendError::BadRequest("plan_id")
         ));
     }
 
@@ -496,7 +543,7 @@ mod tests {
         .is_mutating());
         assert!(RequestBody::ApplyPlan {
             params: ApplyPlanParams {
-                plan_id: PlanId("p".into()),
+                plan_id: PlanId::from_bytes([1; 16]),
                 diff_hash: DiffHash("h".into()),
             },
         }
@@ -627,7 +674,11 @@ mod tests {
             bearer: "b".into(),
         });
         let apply_err = client
-            .apply_plan(&caller, PlanId("plan".into()), DiffHash("hash".into()))
+            .apply_plan(
+                &caller,
+                PlanId::from_bytes([1; 16]),
+                DiffHash("hash".into()),
+            )
             .await;
         assert!(apply_err.is_err(), "expected I/O error after dropped read");
         assert_eq!(requests.load(Ordering::SeqCst), 1, "single mutating send");

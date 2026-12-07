@@ -17,9 +17,9 @@ use kxprov_gw::daemon_client::DaemonClient;
 use kxprov_mock::{CallerIdentity, DaemonBackend, WebSessionIdentity};
 use kxprovd::test_util::{ingest_smdr_bytes, smdr_fixture, GATEWAY_SECRET};
 use tower::ServiceExt;
-use tower_sessions::{MemoryStore, SessionManagerLayer};
 
 const WRONG_SECRET: &str = "pii-capture-wrong-gateway-secret-7b1c";
+const SESSION_ID: &str = "sess-pii-3f9a1c7e5b2d";
 const CALLER_DATA: [&str; 4] = ["5551230000", "5559870000", "DOE JOHN", "SMITH JANE"];
 
 #[derive(Clone, Default)]
@@ -74,9 +74,7 @@ async fn gateway_call_log_paths_never_log_caller_data_at_info_or_secrets_at_any_
     let client = DaemonClient::connect(&sock, GATEWAY_SECRET.to_string())
         .await
         .unwrap();
-    let caller = CallerIdentity::Web(WebSessionIdentity {
-        session_key: "sess-pii".into(),
-    });
+    let caller = CallerIdentity::Web(WebSessionIdentity::of_session_id(SESSION_ID));
     let mut live = client.smdr_subscribe(&caller, None).await.unwrap();
 
     let live_bus = daemon.smdr_live();
@@ -116,7 +114,7 @@ async fn gateway_call_log_paths_never_log_caller_data_at_info_or_secrets_at_any_
             Duration::from_secs(300),
         )),
     };
-    let app = kxprov_web::router(state).layer(SessionManagerLayer::new(MemoryStore::default()));
+    let app = support::for_one_session(kxprov_web::router(state)).await;
     assert!(get(&app, "/calls").await.contains(CALLER_DATA[1]));
     assert!(get(&app, "/calls/status").await.contains("port_mode"));
     let csv = get(&app, "/calls/export.csv").await;
@@ -136,8 +134,13 @@ async fn gateway_call_log_paths_never_log_caller_data_at_info_or_secrets_at_any_
         text.contains("gateway audit"),
         "the capture missed the daemon threads"
     );
+    let session = kxprov_api::SessionHash::of_session_id(SESSION_ID);
+    assert!(
+        text.contains(&format!("web-session:{}", session.shown())),
+        "the daemon is told which session asked, by its hash"
+    );
     for line in text.lines() {
-        for secret in [GATEWAY_SECRET, WRONG_SECRET] {
+        for secret in [GATEWAY_SECRET, WRONG_SECRET, SESSION_ID] {
             assert!(!line.contains(secret), "secret in log: {line}");
         }
         if [" INFO ", " WARN ", " ERROR "]

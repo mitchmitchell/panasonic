@@ -1,5 +1,6 @@
 //! Per-plan approvals via submit_approval (v2.6 F1).
 
+use crate::principal::Principal;
 use kxprov_api::{Approval, DiffHash, PlanId, Profile, TokenId};
 use kxprov_api::{APPROVAL_SUBMIT_LIMIT_DAY, APPROVAL_SUBMIT_LIMIT_HOUR, APPROVAL_TTL_SECS};
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,14 @@ pub struct ConsumedApproval {
     plan_id: PlanId,
     diff_hash: DiffHash,
     profile: Profile,
+    approved_by: Principal,
+}
+
+impl ConsumedApproval {
+    /// Who gave the approval this lease spent.
+    pub fn approved_by(&self) -> &Principal {
+        &self.approved_by
+    }
 }
 
 pub struct ApprovalBook {
@@ -174,12 +183,14 @@ impl ApprovalBook {
             return Err(ApprovalError::Expired);
         }
         a.consumed = true;
+        let approved_by = Principal::Token(a.approver_token.clone());
         self.save(&store)?;
         Ok(ConsumedApproval {
             item_index: idx,
             plan_id: plan_id.clone(),
             diff_hash: diff_hash.clone(),
             profile,
+            approved_by,
         })
     }
 
@@ -293,7 +304,7 @@ mod tests {
     fn consume_then_release_restores_active() {
         let dir = tempfile::tempdir().unwrap();
         let book = ApprovalBook::new(dir.path());
-        let plan_id = PlanId("p".into());
+        let plan_id = PlanId::from_bytes([1; 16]);
         let diff = DiffHash("d".into());
         book.submit(
             plan_id.clone(),
@@ -311,6 +322,45 @@ mod tests {
     }
 
     #[test]
+    fn the_lease_of_a_spent_approval_names_who_gave_that_approval(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let book = ApprovalBook::new(dir.path());
+        let writer = TokenId("writer".into());
+        let diff = DiffHash("d".into());
+        let (one, another) = (PlanId::from_bytes([1; 16]), PlanId::from_bytes([2; 16]));
+        book.submit(
+            one.clone(),
+            diff.clone(),
+            Profile::Prod,
+            &writer,
+            TokenId("approver".into()),
+            1_000,
+        )?;
+        book.submit(
+            another.clone(),
+            diff.clone(),
+            Profile::Prod,
+            &writer,
+            TokenId("approver-of-another".into()),
+            1_000,
+        )?;
+
+        let of_another = book.consume(&another, &diff, Profile::Prod, 1_001)?;
+        let of_one = book.consume(&one, &diff, Profile::Prod, 1_001)?;
+
+        assert_eq!(
+            of_one.approved_by(),
+            &Principal::Token(TokenId("approver".into()))
+        );
+        assert_eq!(
+            of_another.approved_by(),
+            &Principal::Token(TokenId("approver-of-another".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn where_an_approval_stands_is_told_for_its_own_plan_and_asking_spends_nothing(
     ) -> Result<(), Box<dyn std::error::Error>> {
         use kxprov_api::ApprovalState;
@@ -318,7 +368,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let book = ApprovalBook::new(dir.path());
         let writer = TokenId("writer".into());
-        let (plan, diff) = (PlanId("p".into()), DiffHash("d".into()));
+        let (plan, diff) = (PlanId::from_bytes([1; 16]), DiffHash("d".into()));
         let stands = |now_ms| book.state_of(&plan, &diff, Profile::Prod, now_ms);
         assert_eq!(stands(0)?, ApprovalState::None, "no book is no approval");
 
@@ -343,7 +393,7 @@ mod tests {
             "it has run out at the time it names"
         );
         for (other_plan, other_diff, other_profile) in [
-            (PlanId("q".into()), diff.clone(), Profile::Prod),
+            (PlanId::from_bytes([2; 16]), diff.clone(), Profile::Prod),
             (plan.clone(), DiffHash("e".into()), Profile::Prod),
             (plan.clone(), diff.clone(), Profile::Test),
         ] {
@@ -386,7 +436,7 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let book = ApprovalBook::new(dir.path());
-        let (plan, diff) = (PlanId("p".into()), DiffHash("d".into()));
+        let (plan, diff) = (PlanId::from_bytes([1; 16]), DiffHash("d".into()));
         let given_at = |now_ms| {
             book.submit(
                 plan.clone(),
@@ -425,7 +475,7 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let book = ApprovalBook::new(dir.path());
-        let (plan, diff) = (PlanId("p".into()), DiffHash("d".into()));
+        let (plan, diff) = (PlanId::from_bytes([1; 16]), DiffHash("d".into()));
         for given_at in [1_000, 2_000] {
             book.submit(
                 plan.clone(),
@@ -457,8 +507,8 @@ mod tests {
         let book = ApprovalBook::new(dir.path());
         let writer = TokenId("writer".into());
         let approver = || TokenId("approver".into());
-        let (first, its_diff) = (PlanId("first".into()), DiffHash("d1".into()));
-        let (second, other_diff) = (PlanId("second".into()), DiffHash("d2".into()));
+        let (first, its_diff) = (PlanId::from_bytes([1; 16]), DiffHash("d1".into()));
+        let (second, other_diff) = (PlanId::from_bytes([2; 16]), DiffHash("d2".into()));
         book.submit(
             first.clone(),
             its_diff.clone(),
@@ -490,6 +540,7 @@ mod tests {
                 plan_id,
                 diff_hash,
                 profile,
+                approved_by: Principal::Token(TokenId("approver".into())),
             };
             let said = format!("{for_something_else:?}");
             let refused = book.release_consumed(for_something_else);
@@ -509,6 +560,7 @@ mod tests {
             plan_id: second.clone(),
             diff_hash: other_diff.clone(),
             profile: Profile::Prod,
+            approved_by: Principal::Token(TokenId("approver".into())),
         };
         let refused = book.release_consumed(of_a_row_that_is_not_spent);
         assert!(
@@ -526,7 +578,7 @@ mod tests {
     fn release_restores_only_the_leased_row_when_older_consumed_exists() {
         let dir = tempfile::tempdir().unwrap();
         let book = ApprovalBook::new(dir.path());
-        let plan_id = PlanId("p".into());
+        let plan_id = PlanId::from_bytes([1; 16]);
         let diff = DiffHash("d".into());
         book.submit(
             plan_id.clone(),
@@ -565,7 +617,7 @@ mod tests {
     fn double_consume_fails() {
         let dir = tempfile::tempdir().unwrap();
         let book = ApprovalBook::new(dir.path());
-        let plan_id = PlanId("p".into());
+        let plan_id = PlanId::from_bytes([1; 16]);
         let diff = DiffHash("d".into());
         book.submit(
             plan_id.clone(),
@@ -599,7 +651,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let book = Arc::new(ApprovalBook::new(dir.path()));
-        let plan_id = PlanId("p".into());
+        let plan_id = PlanId::from_bytes([1; 16]);
         let diff = DiffHash("d".into());
         book.submit(
             plan_id.clone(),
@@ -654,7 +706,7 @@ mod tests {
         let book = ApprovalBook::new(dir.path());
         let err = book
             .submit(
-                PlanId("p".into()),
+                PlanId::from_bytes([1; 16]),
                 DiffHash("d".into()),
                 Profile::Sim,
                 &TokenId("writer".into()),

@@ -262,6 +262,48 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
     daemon logs the cause. The reply never carries it.
   - *The daemon is upgraded before the gateway.* An earlier daemon does not know the
     request and refuses it.
+- **The daemon's records say who an apply was by, and some refusals have a code of
+  their own.** Nobody can do anything with this version that they could not do before
+  it. It prepares the apply from the web page. Five things follow.
+  - *`tokens.json` may name the gateway's token.* The key is `gateway_token_id`, and it
+    is optional. Nothing reads it yet: the apply from the web page will be asked under
+    that token and no other. Without the key the daemon starts and runs as before, and
+    logs one warning when it starts that a web apply is off (`no_gateway_token`). Name
+    the token once, as root: `kxprov token set-gateway <id>`. The token must be in the
+    file and not revoked, it must not be the approver, and it must hold neither `write`
+    nor `approve`. A file that names any other token does not load, and on a reload it
+    is not applied: requests under a bearer are refused until the file is put right,
+    as for any tokens file that fails its checks. Revoking the gateway's token, or
+    taking it out of the file, is always a valid file. The name then counts as no
+    name, and the daemon says so in its log once. An earlier daemon ignores the key.
+    An earlier `kxprov token rotate` writes the file back without it, which turns a
+    web apply off and never on; run `set-gateway` again after it.
+  - *The write log and the apply audit name tokens.* The intent of an apply in
+    `write-log.jsonl` gains `by`, and `approved_by` where the profile asked for an
+    approval. The end of an apply job in `apply-audit.jsonl` gains `by`. Each is
+    written as `token:<id>`. Lines written before this have none and read as they did.
+    Both files are the daemon's alone, mode 0600, and `apply_status` tells nothing of
+    either field.
+  - *A plan the daemon does not hold is `plan_not_found`.* `apply_plan`, `apply_status`
+    and `submit_approval` answered a plan that was not there with the code `plan` and
+    the message "plan not found". The code is now `plan_not_found`. `plan` is left for
+    a plan the daemon holds and does not give: it does not read, it has run out, or
+    its hash or its token is another. A client that told the two apart by the message
+    goes by the code. The gateway of this version does. An earlier gateway in front of
+    this daemon shows a plan that is not there as an error of the daemon until it is
+    upgraded, so upgrade the daemon and then the gateway in one sitting.
+  - *A request that is refused is answered under its own id.* A request that names a
+    plan by something that is not a plan id (32 hex digits in lower case) is
+    `invalid_plan_id`. `apply_status` answered so already. `apply_plan` looked for a
+    file by that name and answered `plan`. Any other request that does not read, such
+    as a method this daemon does not know or params that are not that method's, is
+    `bad_request` under the id the request came with, where it was answered under the
+    id `"0"`. Only a line with no id that can be read is still answered under `"0"`.
+  - *The daemon's log names a web session by a hash, and takes less on trust.* For a
+    request from the web page the gateway sends `web-session:` and the first 16 hex
+    digits of a hash of the session id as its audit tag, never the session id itself.
+    The daemon logs any audit tag with control characters and line ends taken out and
+    cut to 128 bytes, and the line says `whole=false` where that changed it.
 - **Each profile needs a backups directory of its own.** `backups` in a profile's data
   directory may be a link. The daemon does not start, and `kxprovd --check-config`
   fails, if two profiles' `backups` lead to the same directory, or if one is a link

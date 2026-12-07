@@ -39,8 +39,9 @@ fn refusal(code: &str, message: &str) -> ApiErrorBody {
 ///
 /// # Errors
 ///
-/// `invalid_plan_id` for a name that is not a whole plan id, before anything is looked
-/// up by it. `plan` where there is no such plan or it cannot be read. `approvals`,
+/// `plan_not_found` where the daemon holds no such plan, and `plan` where it holds one
+/// that cannot be read. A name that is not a whole plan id never gets here: the request
+/// is refused as `invalid_plan_id` where it is read. `approvals`,
 /// `write_log` or `apply_audit` where that record cannot be read: a status that left
 /// out an approval, or how the latest apply went, would pass for one of a plan that was
 /// never approved or never applied. The cause of a failed read is logged and not sent.
@@ -49,14 +50,8 @@ pub(crate) async fn apply_status(
     params: &ApplyStatusParams,
     locked: bool,
 ) -> Result<ApplyStatusResult, ApiErrorBody> {
-    if !kxprov_api::is_plan_id(params.plan_id.as_str()) {
-        return Err(refusal(
-            "invalid_plan_id",
-            "plan_id must be the plan's whole id: 32 hex digits in lower case",
-        ));
-    }
     let plan = state.plans.get(&params.plan_id).map_err(|e| match e {
-        PlanError::NotFound => refusal("plan", "plan not found"),
+        PlanError::NotFound => refusal(kxprov_api::PLAN_NOT_FOUND, "plan not found"),
         unread => {
             tracing::warn!(error = %unread, "apply_status: the plan could not be read");
             refusal("plan", "the plan could not be read")
@@ -290,7 +285,12 @@ mod tests {
     use super::*;
     use crate::write_log::{ApplyOwner, RestorePoint};
 
-    const PLAN: &str = "0123456789abcdef0123456789abcdef";
+    fn the_plan() -> PlanId {
+        PlanId::from_bytes([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ])
+    }
 
     fn logged(job_id: &str, apply_id: &str, at_ms: u64, b0: Option<&str>) -> LoggedApply {
         LoggedApply {
@@ -300,7 +300,7 @@ mod tests {
                 profile: Profile::Prod,
                 line: BackupLine::Simulator,
             },
-            plan_id: PLAN.to_owned(),
+            plan_id: the_plan().as_str().to_owned(),
             at_ms,
             b0: b0.map(|backup_id| RestorePoint {
                 backup_id: backup_id.to_owned(),
@@ -319,13 +319,14 @@ mod tests {
         ApplyJobEnded {
             at_ms,
             job_id: job_id.to_owned(),
-            plan_id: PlanId(PLAN.to_owned()),
+            plan_id: the_plan(),
             diff_hash: DiffHash("d".repeat(64)),
             profile: Profile::Prod,
             line: BackupLine::Simulator,
             end,
             code: None,
             apply_id: apply_id.map(str::to_owned),
+            by: None,
         }
     }
 

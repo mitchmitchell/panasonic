@@ -72,16 +72,10 @@ async fn handle_conn(
         if n == 0 {
             break;
         }
-        let env: RequestEnvelope = match serde_json::from_str(line.trim()) {
+        let env = match kxprov_api::read_request(line.trim()) {
             Ok(v) => v,
-            Err(e) => {
-                let resp = Response {
-                    id: "0".into(),
-                    ok: false,
-                    result: None,
-                    error: Some(api_err("bad_request", &e.to_string())),
-                };
-                write_response(&mut write_half, &resp).await?;
+            Err(refused) => {
+                write_response(&mut write_half, &the_answer_to_a_line_not_taken(&refused)).await?;
                 continue;
             }
         };
@@ -197,14 +191,91 @@ fn api_err(code: &str, message: &str) -> ApiErrorBody {
     }
 }
 
+/// The refusal of a request that names a plan by anything but a whole plan id
+/// ([`kxprov_api::PlanId`]). It is given where the request is read, before any handler
+/// has it, so it is the same whatever is at the path the name would have made.
+fn not_a_plan_id() -> ApiErrorBody {
+    api_err(
+        kxprov_api::INVALID_PLAN_ID,
+        "plan_id must be the plan's whole id: 32 hex digits in lower case",
+    )
+}
+
+/// What a request is told of a plan the store did not give it:
+/// [`kxprov_api::PLAN_NOT_FOUND`] for a plan the daemon does not hold, and `plan` with
+/// the store's own words for a plan it holds and will not give.
+fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
+    match refused {
+        crate::plan_store::PlanError::NotFound => {
+            api_err(kxprov_api::PLAN_NOT_FOUND, "plan not found")
+        }
+        other => api_err("plan", &other.to_string()),
+    }
+}
+
+/// The id a refusal is sent under where the line it answers gave none that could be
+/// read.
+const NO_REQUEST_ID: &str = "0";
+
+/// What the daemon answers to a line it did not take as a request
+/// ([`kxprov_api::read_request`]). A line that is no envelope has no id to answer
+/// under and is answered under [`NO_REQUEST_ID`]. Every other refusal is answered under
+/// the request's own id: `invalid_plan_id` for a plan named by something that is not a
+/// plan id, and `bad_request` with what did not read for anything else.
+fn the_answer_to_a_line_not_taken(refused: &kxprov_api::RequestRefused) -> Response {
+    let error = match refused {
+        kxprov_api::RequestRefused::PlanId { .. } => not_a_plan_id(),
+        kxprov_api::RequestRefused::Envelope(cause)
+        | kxprov_api::RequestRefused::Request { cause, .. } => {
+            api_err("bad_request", &cause.to_string())
+        }
+        other => api_err("bad_request", &other.to_string()),
+    };
+    err_response(refused.id().unwrap_or(NO_REQUEST_ID).to_owned(), error)
+}
+
+/// The most of a gateway's audit tag that reaches the log, in bytes.
+const AUDIT_TAG_LOGGED_BYTES: usize = 128;
+
+/// A gateway's audit tag as it is logged. The tag is whatever the peer sent, so it is
+/// not written to the log as it came: every control character is taken out, and every
+/// whitespace character but the plain space, so that nothing in it can end a log line
+/// and begin another, and what is left is cut to [`AUDIT_TAG_LOGGED_BYTES`] at a
+/// character boundary.
+fn audit_tag_as_logged(tag: &str) -> String {
+    let mut logged = String::new();
+    let kept = tag
+        .chars()
+        .filter(|c| *c == ' ' || !(c.is_control() || c.is_whitespace()));
+    for c in kept {
+        if logged.len() + c.len_utf8() > AUDIT_TAG_LOGGED_BYTES {
+            break;
+        }
+        logged.push(c);
+    }
+    logged
+}
+
+/// Logs the tag a gateway sent with a request, as [`audit_tag_as_logged`] gives it.
+/// The tag names the gateway's caller to whoever reads the log and authorizes nothing.
+/// `whole` is false where the tag was cut or had characters taken out.
+fn log_the_audit_tag(tag: &str) {
+    let audit = audit_tag_as_logged(tag);
+    tracing::info!(
+        %audit,
+        whole = audit == tag,
+        "gateway audit (not used for authorization)"
+    );
+}
+
 async fn dispatch(
     state: &ApiState,
     cred: crate::peer::PeerCred,
     env: &RequestEnvelope,
 ) -> Response {
     let id = env.id.clone();
-    if let Some(ref audit) = env.audit {
-        tracing::info!(%audit, "gateway audit (not used for authorization)");
+    if let Some(tag) = &env.audit {
+        log_the_audit_tag(tag);
     }
     let role = state.peer_policy.role(cred);
     let lock_in_force = state.locked.in_force();
@@ -730,15 +801,12 @@ async fn submit_approval(
                 api_err("ambiguous_prefix", "plan prefix matches more than one plan")
             }
             crate::plan_store::PlanError::InvalidRef => api_err(
-                "invalid_plan_id",
+                kxprov_api::INVALID_PLAN_ID,
                 "plan_id must be 32-hex id or 8-hex prefix",
             ),
-            _ => api_err("plan", &e.to_string()),
+            other => plan_refused(&other),
         })?;
-    let rec = state
-        .plans
-        .get(&plan_id)
-        .map_err(|e| api_err("plan", &e.to_string()))?;
+    let rec = state.plans.get(&plan_id).map_err(|e| plan_refused(&e))?;
     if rec.diff_hash != params.diff_hash {
         return Err(api_err("plan", "diff hash mismatch"));
     }
@@ -843,7 +911,7 @@ async fn apply_plan(
     state
         .plans
         .verify_for_apply(&params.plan_id, &params.diff_hash, profile, &token, now)
-        .map_err(|e| api_err("plan", &e.to_string()))?;
+        .map_err(|e| plan_refused(&e))?;
 
     verify_live_diff_hash(
         &state.config,
@@ -1056,7 +1124,7 @@ mod apply_plan_tests {
     fn rollback_enqueue_fail_surfaces_release_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let book = ApprovalBook::new(tmp.path());
-        let plan_id = kxprov_api::PlanId("p".into());
+        let plan_id = kxprov_api::PlanId::from_bytes([1; 16]);
         let diff = kxprov_api::DiffHash("d".into());
         book.submit(
             plan_id.clone(),
@@ -1189,7 +1257,7 @@ mod apply_plan_tests {
         apply_plan(
             &state,
             &ApplyPlanParams {
-                plan_id: kxprov_api::PlanId("unknown".into()),
+                plan_id: kxprov_api::PlanId::from_bytes([0; 16]),
                 diff_hash: kxprov_api::DiffHash("unknown".into()),
             },
             TokenId("writer".into()),
@@ -1213,7 +1281,7 @@ mod apply_plan_tests {
     async fn apply_plan_live_writes_gate_skips_non_prod_profiles_on_sim_transport() {
         for profile in [Profile::Test, Profile::Sim] {
             let err = apply_plan_error_on(crate::config::TransportKind::Sim, profile, false).await;
-            assert_eq!(err.code, "plan", "{profile:?}");
+            assert_eq!(err.code, kxprov_api::PLAN_NOT_FOUND, "{profile:?}");
         }
     }
 
@@ -1222,7 +1290,7 @@ mod apply_plan_tests {
         for profile in [Profile::Test, Profile::Sim] {
             let err =
                 apply_plan_error_on(crate::config::TransportKind::Serial, profile, true).await;
-            assert_eq!(err.code, "plan", "{profile:?}");
+            assert_eq!(err.code, kxprov_api::PLAN_NOT_FOUND, "{profile:?}");
         }
     }
 
@@ -1330,6 +1398,7 @@ mod unbuilt_sim_trigger_tests {
         let cfg = Config::sim_test(data.clone(), data.join("kxprovd.sock"), 1000);
         let tokens = TokensFile {
             approver_token_id: TokenId("approver".into()),
+            gateway_token_id: None,
             tokens: vec![TokenEntry {
                 id: TokenId("approver".into()),
                 secret_hash: hash_bearer_secret("approver-secret"),
@@ -1459,6 +1528,7 @@ mod smdr_dispatch_tests {
         let cfg = Config::sim_test(data.clone(), data.join("kxprovd.sock"), 1000);
         let tokens = TokensFile {
             approver_token_id: TokenId("approver".into()),
+            gateway_token_id: None,
             tokens: vec![
                 entry("approver", vec![Scope::Read, Scope::Approve]),
                 entry("bots", vec![Scope::Read, Scope::CallLog]),
@@ -1512,6 +1582,7 @@ mod smdr_dispatch_tests {
             let mut st = state(&tmp);
             let tokens = TokensFile {
                 approver_token_id: TokenId("approver".into()),
+                gateway_token_id: None,
                 tokens: vec![
                     entry("approver", vec![Scope::Read, Scope::Approve]),
                     entry(
@@ -1536,7 +1607,7 @@ mod smdr_dispatch_tests {
                 audit: None,
                 body: RequestBody::ApplyPlan {
                     params: kxprov_api::ApplyPlanParams {
-                        plan_id: kxprov_api::PlanId("p".into()),
+                        plan_id: kxprov_api::PlanId::from_bytes([1; 16]),
                         diff_hash: kxprov_api::DiffHash("d".into()),
                     },
                 },
@@ -2063,5 +2134,72 @@ mod smdr_dispatch_tests {
         }
         assert_eq!(format!("{:?}", st.port.mode()), mode_before);
         assert_eq!(listing(tmp.path()), before);
+    }
+}
+
+#[cfg(test)]
+mod audit_tag_tests {
+    use super::{audit_tag_as_logged, log_the_audit_tag, AUDIT_TAG_LOGGED_BYTES};
+    use crate::test_log::logged;
+
+    #[test]
+    fn a_tag_of_plain_text_is_logged_as_it_came() {
+        for tag in ["web-session:0123456789abcdef", "mcp token 7", ""] {
+            assert_eq!(audit_tag_as_logged(tag), tag);
+        }
+        let ((), log) = logged(|| log_the_audit_tag("web-session:0123456789abcdef"));
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("audit=web-session:0123456789abcdef"), "{log}");
+        assert!(log.contains("whole=true"), "{log}");
+    }
+
+    #[test]
+    fn a_tag_cannot_begin_a_log_line_of_its_own() {
+        let forged = "x\n2026-12-05T00:00:00Z  INFO kxprovd: apply approved by root";
+        for line_end in [
+            "\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}", "\u{b}", "\u{c}",
+        ] {
+            let tag = forged.replace('\n', line_end);
+
+            let ((), log) = logged(|| log_the_audit_tag(&tag));
+
+            assert_eq!(log.lines().count(), 1, "{line_end:?}: {log}");
+            assert_eq!(log.matches('\n').count(), 1, "{line_end:?}: {log}");
+            assert!(
+                log.contains("audit=x2026-12-05T00:00:00Z"),
+                "{line_end:?}: {log}"
+            );
+            assert!(log.contains("whole=false"), "{line_end:?}: {log}");
+        }
+    }
+
+    #[test]
+    fn control_characters_are_taken_out_and_a_plain_space_is_kept() {
+        assert_eq!(
+            audit_tag_as_logged("a\u{0}b\u{1b}[2Jc\u{7f}d\te f"),
+            "ab[2Jcde f"
+        );
+    }
+
+    #[test]
+    fn a_long_tag_is_cut_at_a_character_boundary_within_the_limit() {
+        let at_the_limit = "a".repeat(AUDIT_TAG_LOGGED_BYTES);
+        assert_eq!(audit_tag_as_logged(&at_the_limit), at_the_limit);
+        assert_eq!(
+            audit_tag_as_logged(&format!("{at_the_limit}b")),
+            at_the_limit
+        );
+
+        let two_bytes_each = "\u{e9}".repeat(AUDIT_TAG_LOGGED_BYTES);
+        let cut = audit_tag_as_logged(&format!("a{two_bytes_each}"));
+        assert_eq!(cut.len(), AUDIT_TAG_LOGGED_BYTES - 1);
+        assert_eq!(cut.chars().count(), 1 + (AUDIT_TAG_LOGGED_BYTES - 1) / 2);
+
+        let stripped_first = format!("{}{at_the_limit}", "\n".repeat(4096));
+        assert_eq!(audit_tag_as_logged(&stripped_first), at_the_limit);
+
+        let ((), log) = logged(|| log_the_audit_tag(&"a".repeat(100_000)));
+        assert!(log.len() < AUDIT_TAG_LOGGED_BYTES + 200, "{}", log.len());
+        assert!(log.contains("whole=false"), "{log}");
     }
 }

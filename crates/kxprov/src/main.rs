@@ -400,12 +400,7 @@ fn token_admin(cli: &Cli) -> Result<(), CliError> {
     };
     match cmd {
         TokenCommand::Rotate { id, tokens_path } => {
-            let mut file: kxprov_api::TokensFile = if tokens_path.exists() {
-                let raw = std::fs::read(tokens_path).map_err(|e| CliError::Usage(e.to_string()))?;
-                serde_json::from_slice(&raw).map_err(|e| CliError::Usage(e.to_string()))?
-            } else {
-                return Err(CliError::Usage("tokens file missing".into()));
-            };
+            let mut file = read_tokens_file(tokens_path)?;
             let entry = file
                 .tokens
                 .iter_mut()
@@ -416,17 +411,65 @@ fn token_admin(cli: &Cli) -> Result<(), CliError> {
             let bearer = hex::encode(secret_bytes);
             entry.secret_hash = kxprov_api::hash_bearer_secret(&bearer);
             entry.revoked = false;
-            let data =
-                serde_json::to_vec_pretty(&file).map_err(|e| CliError::Usage(e.to_string()))?;
-            atomic_write_tokens(tokens_path, &data).map_err(|e| CliError::Usage(e.to_string()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(tokens_path, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| CliError::Usage(e.to_string()))?;
-            }
+            kxprov_api::validate_tokens_file(&file)
+                .map_err(|refused| CliError::Usage(why_the_tokens_file_is_refused(&refused)))?;
+            write_tokens_file(tokens_path, &file)?;
             println!("rotated token {id}; new bearer (store securely):\n{bearer}");
             Ok(())
+        }
+        TokenCommand::SetGateway { id, tokens_path } => {
+            let mut file = read_tokens_file(tokens_path)?;
+            match file.tokens.iter().find(|token| token.id.as_str() == id) {
+                None => return Err(CliError::Usage(format!("token id {id} not found"))),
+                Some(token) if token.revoked => {
+                    return Err(CliError::Usage(format!("token id {id} is revoked")));
+                }
+                Some(_) => {}
+            }
+            file.gateway_token_id = Some(kxprov_api::TokenId(id.clone()));
+            kxprov_api::validate_tokens_file(&file)
+                .map_err(|refused| CliError::Usage(why_the_tokens_file_is_refused(&refused)))?;
+            write_tokens_file(tokens_path, &file)?;
+            println!("the gateway token is {id}");
+            Ok(())
+        }
+    }
+}
+
+fn read_tokens_file(tokens_path: &std::path::Path) -> Result<kxprov_api::TokensFile, CliError> {
+    if !tokens_path.exists() {
+        return Err(CliError::Usage("tokens file missing".into()));
+    }
+    let raw = std::fs::read(tokens_path).map_err(|e| CliError::Usage(e.to_string()))?;
+    serde_json::from_slice(&raw).map_err(|e| CliError::Usage(e.to_string()))
+}
+
+fn write_tokens_file(
+    tokens_path: &std::path::Path,
+    file: &kxprov_api::TokensFile,
+) -> Result<(), CliError> {
+    let data = serde_json::to_vec_pretty(file).map_err(|e| CliError::Usage(e.to_string()))?;
+    atomic_write_tokens(tokens_path, &data).map_err(|e| CliError::Usage(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tokens_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| CliError::Usage(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn why_the_tokens_file_is_refused(refused: &kxprov_api::TokenValidationError) -> String {
+    match refused {
+        kxprov_api::TokenValidationError::ApproverMustNotHoldPlanOrWrite => {
+            "the approver token must not hold plan or write".into()
+        }
+        kxprov_api::TokenValidationError::ReservedTokenId => "that token id is reserved".into(),
+        kxprov_api::TokenValidationError::GatewayIsTheApprover => {
+            "the gateway token must not be the approver token".into()
+        }
+        kxprov_api::TokenValidationError::GatewayMustNotHoldWriteOrApprove => {
+            "the gateway token must not hold write or approve".into()
         }
     }
 }

@@ -17,7 +17,6 @@ use kxprov_mock::MockDaemon;
 use kxprov_web::{LoginRateLimiter, WebState};
 use support::TestVerifier;
 use tower::ServiceExt;
-use tower_sessions::{MemoryStore, SessionManagerLayer};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -38,7 +37,7 @@ fn call(id: i64) -> SmdrCallView {
     }
 }
 
-fn app(mock: Arc<MockDaemon>) -> Router {
+async fn app(mock: Arc<MockDaemon>) -> Router {
     let state = WebState {
         call_streams: Default::default(),
         backend: mock,
@@ -49,7 +48,7 @@ fn app(mock: Arc<MockDaemon>) -> Router {
             Duration::from_secs(300),
         )),
     };
-    kxprov_web::router(state).layer(SessionManagerLayer::new(MemoryStore::default()))
+    support::for_one_session(kxprov_web::router(state)).await
 }
 
 async fn open(app: &Router, uri: &str, last_event_id: Option<&str>) -> axum::response::Response {
@@ -81,7 +80,7 @@ async fn read_until(body: &mut Body, needle: &str) -> String {
 #[tokio::test]
 async fn new_calls_arrive_as_sse_call_events_with_ids() {
     let mock = Arc::new(MockDaemon::new());
-    let app = app(Arc::clone(&mock));
+    let app = app(Arc::clone(&mock)).await;
     let resp = open(&app, "/calls/stream", None).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(resp.headers()["content-type"]
@@ -101,7 +100,7 @@ async fn since_id_and_last_event_id_replay_missed_calls() {
     for id in 1..=3 {
         mock.test_add_call(0, call(id)).await;
     }
-    let app = app(Arc::clone(&mock));
+    let app = app(Arc::clone(&mock)).await;
     let mut body = open(&app, "/calls/stream?since_id=1", None)
         .await
         .into_body();
@@ -121,7 +120,7 @@ async fn a_reconnect_resumes_from_last_event_id_not_the_page_start() {
     for id in 1..=4 {
         mock.test_add_call(0, call(id)).await;
     }
-    let app = app(Arc::clone(&mock));
+    let app = app(Arc::clone(&mock)).await;
     let mut body = open(&app, "/calls/stream?since_id=1", Some("3"))
         .await
         .into_body();
@@ -136,7 +135,7 @@ async fn a_reconnect_resumes_from_last_event_id_not_the_page_start() {
 async fn heartbeat_is_an_sse_comment() {
     let mock = Arc::new(MockDaemon::new());
     mock.test_set_heartbeat(Duration::from_millis(20)).await;
-    let app = app(Arc::clone(&mock));
+    let app = app(Arc::clone(&mock)).await;
     let mut body = open(&app, "/calls/stream", None).await.into_body();
     read_until(&mut body, ": heartbeat").await;
 }
@@ -144,7 +143,7 @@ async fn heartbeat_is_an_sse_comment() {
 #[tokio::test]
 async fn a_slow_reader_gets_lagged_instead_of_blocking_ingest() {
     let mock = Arc::new(MockDaemon::new());
-    let app = app(Arc::clone(&mock));
+    let app = app(Arc::clone(&mock)).await;
     let mut body = open(&app, "/calls/stream", None).await.into_body();
     tokio::time::timeout(WAIT, async {
         for id in 1..=600 {
@@ -158,9 +157,35 @@ async fn a_slow_reader_gets_lagged_instead_of_blocking_ingest() {
 }
 
 #[tokio::test]
+async fn each_session_has_its_own_four_streams() {
+    let state = WebState {
+        call_streams: Default::default(),
+        backend: Arc::new(MockDaemon::new()),
+        admin: Arc::new(TestVerifier),
+        login_limiter: Arc::new(LoginRateLimiter::new(
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+        )),
+    };
+    let one = support::for_one_session(kxprov_web::router(state.clone())).await;
+    let another = support::for_one_session(kxprov_web::router(state)).await;
+    let mut held = Vec::new();
+    for session in [&one, &another] {
+        for _ in 0..SMDR_STREAMS_PER_SESSION {
+            let resp = open(session, "/calls/stream", None).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            held.push(resp);
+        }
+        let over = open(session, "/calls/stream", None).await;
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+}
+
+#[tokio::test]
 async fn a_session_gets_four_streams_then_429_until_one_closes() {
     let mock = Arc::new(MockDaemon::new());
-    let app = app(mock);
+    let app = app(mock).await;
     let mut held = Vec::new();
     for _ in 0..SMDR_STREAMS_PER_SESSION {
         let resp = open(&app, "/calls/stream", None).await;
@@ -181,7 +206,7 @@ async fn status_route_returns_the_banner_state_as_json() {
         job_id: "job-42".into(),
     })
     .await;
-    let app = app(Arc::clone(&mock));
+    let app = app(Arc::clone(&mock)).await;
     let resp = open(&app, "/calls/status", None).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -194,7 +219,7 @@ async fn status_route_returns_the_banner_state_as_json() {
 async fn newest_unfiltered_page_loads_the_live_script_and_filtered_pages_do_not() {
     let mock = Arc::new(MockDaemon::new());
     mock.test_add_call(0, call(1)).await;
-    let app = app(mock);
+    let app = app(mock).await;
     let page = |uri: &'static str| {
         let app = app.clone();
         async move {
@@ -228,7 +253,7 @@ async fn banner_names_every_port_state_and_paused_still_serves_history() {
     use kxprov_api::DownReason;
     let mock = Arc::new(MockDaemon::new());
     add_dated(&mock, call(1)).await;
-    let app = app(Arc::clone(&mock));
+    let app = app(Arc::clone(&mock)).await;
     let cases = [
         (PortModeView::Listening, "Listening"),
         (
@@ -264,10 +289,53 @@ async fn disabled_port_hides_history_and_says_port_disabled() {
     let mock = Arc::new(MockDaemon::new());
     add_dated(&mock, call(1)).await;
     mock.test_set_port_mode(PortModeView::Disabled).await;
-    let app = app(Arc::clone(&mock));
+    let app = app(Arc::clone(&mock)).await;
     let (_, html) = page_body(&app, "/calls?from=2026-10-01&to=2026-10-31").await;
     assert!(html.contains(">Port disabled</p>"), "{html}");
     assert!(!html.contains("5550001"), "{html}");
     let stream = open(&app, "/calls/stream", None).await;
     assert_ne!(stream.status(), StatusCode::OK);
+}
+
+/// Every `GET` that asks the daemon, with no cookie. The export is asked with a dated
+/// range, so that the answer is for the session and not for a filter that does not
+/// read.
+///
+/// The three `POST` handlers (`/read`, `/plan`, `/api/plan`) are not here: each checks
+/// the form's CSRF token first, and a session that has a token to check has been saved
+/// and has an id. A request with no cookie is refused there, before it is asked who it
+/// is from. Their own refusal of a session with no id is asked of them as functions, in
+/// the crate's `caller_tests`.
+#[tokio::test]
+async fn a_request_whose_session_has_no_id_is_answered_401_on_every_page_that_asks_the_daemon() {
+    use tower_sessions::{MemoryStore, SessionManagerLayer};
+    let state = WebState {
+        call_streams: Default::default(),
+        backend: Arc::new(MockDaemon::new()),
+        admin: Arc::new(TestVerifier),
+        login_limiter: Arc::new(LoginRateLimiter::new(
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+        )),
+    };
+    let with_no_cookie =
+        kxprov_web::router(state).layer(SessionManagerLayer::new(MemoryStore::default()));
+
+    for page in [
+        "/",
+        "/status",
+        "/calls",
+        "/calls/status",
+        "/calls/stream",
+        "/calls/export.csv?from=2026-10-20&to=2026-10-20",
+    ] {
+        let resp = open(&with_no_cookie, page, None).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{page}: a request that sends no session cookie has a session with no id, and \
+             is no one's"
+        );
+    }
 }
