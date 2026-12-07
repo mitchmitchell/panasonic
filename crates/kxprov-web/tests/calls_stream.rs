@@ -271,6 +271,14 @@ async fn disabled_port_hides_history_and_says_port_disabled() {
     assert_ne!(stream.status(), StatusCode::OK);
 }
 
+/// Every `GET` that asks the daemon, with no cookie. The export is asked with a dated
+/// range, so that the answer is for the session and not for a filter that does not
+/// read.
+///
+/// The three `POST` handlers (`/read`, `/plan`, `/api/plan`) are not here: each checks
+/// the form's CSRF token first, and a session that has a token to check has been saved
+/// and has an id. A request with no cookie is refused there, before it is asked who it
+/// is from.
 #[tokio::test]
 async fn a_request_whose_session_has_no_id_is_answered_401_on_every_page_that_asks_the_daemon() {
     use tower_sessions::{MemoryStore, SessionManagerLayer};
@@ -287,7 +295,14 @@ async fn a_request_whose_session_has_no_id_is_answered_401_on_every_page_that_as
     let with_no_cookie =
         kxprov_web::router(state).layer(SessionManagerLayer::new(MemoryStore::default()));
 
-    for page in ["/", "/status", "/calls", "/calls/status", "/calls/stream"] {
+    for page in [
+        "/",
+        "/status",
+        "/calls",
+        "/calls/status",
+        "/calls/stream",
+        "/calls/export.csv?from=2026-10-20&to=2026-10-20",
+    ] {
         let resp = open(&with_no_cookie, page, None).await;
         assert_eq!(
             resp.status(),
