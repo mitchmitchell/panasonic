@@ -169,9 +169,13 @@ impl ApplyAudit {
     /// said in the log and the entry is appended with no `after` all the same: what the
     /// audit could not learn does not stop it from recording the end.
     ///
+    /// The entry is appended as one line and the file is synced, as the write log is
+    /// appended to: a link at the file's place is not followed, and a last line that
+    /// was cut short is left as a line of its own.
+    ///
     /// # Errors
     ///
-    /// As [`ApplyAudit::append`].
+    /// [`ApplyAuditError::Append`] with why nothing was appended.
     pub fn append_placed(
         &self,
         write_log: &WriteLog,

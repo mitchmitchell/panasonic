@@ -13,6 +13,7 @@ mod caller_id;
 pub mod config;
 pub mod deadline;
 pub mod discard;
+pub mod end_recorded;
 pub mod epoch_store;
 pub mod gates;
 pub mod goliath;

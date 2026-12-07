@@ -108,7 +108,7 @@ async fn turn_away(
     job: JobRequest,
     refused: TurnedAway,
 ) {
-    let recorded = audit_apply_not_run(ctx, &job.id, &job.kind, refused.code).await;
+    let recorded = audit_apply_not_run(ctx, &job.id, job.kind, refused.code).await;
     queue_jobs.finish(&job.id, recorded).await;
     queue_jobs.release_token(job.principal.as_ref()).await;
     crate::discard::send_job_outcome_best_effort(
@@ -125,7 +125,7 @@ async fn execute_job(
     ctx: &WorkerCtx,
     job_id: &str,
     kind: JobKind,
-) -> (JobOutcome, crate::queue::EndRecorded) {
+) -> (JobOutcome, crate::end_recorded::EndRecorded) {
     let label = kind.label();
     let (outcome, recorded) = execute_job_inner(ctx, job_id, kind).await;
     if let JobOutcome::Err { code, message } = &outcome {
@@ -152,7 +152,13 @@ async fn execute_job_inner(
     ctx: &WorkerCtx,
     job_id: &str,
     kind: JobKind,
-) -> (JobOutcome, crate::queue::EndRecorded) {
+) -> (JobOutcome, crate::end_recorded::EndRecorded) {
+    let (kind, recorded) = match crate::end_recorded::EndRecorded::unless_an_apply(kind) {
+        crate::end_recorded::Parted::NoApply(kind, recorded) => (kind, recorded),
+        crate::end_recorded::Parted::AnApply(request) => {
+            return run_apply_job(ctx, job_id, request).await
+        }
+    };
     let outcome = match kind {
         JobKind::ApplyPlan(request) => return run_apply_job(ctx, job_id, request).await,
         JobKind::ReadFields { params } => run_read(ctx, job_id, params).await,
@@ -163,7 +169,7 @@ async fn execute_job_inner(
         } => run_backup(ctx, job_id, operational_mode, &label).await,
         JobKind::Restore(request) => run_restore_job(ctx, job_id, &request).await,
     };
-    (outcome, crate::queue::EndRecorded::nothing_to_record())
+    (outcome, recorded)
 }
 
 fn open_client(
@@ -516,7 +522,7 @@ async fn run_apply_job(
     ctx: &WorkerCtx,
     job_id: &str,
     request: ApplyRequest,
-) -> (JobOutcome, crate::queue::EndRecorded) {
+) -> (JobOutcome, crate::end_recorded::EndRecorded) {
     let profile = *ctx.profile.read().await;
     let begun = begin_apply(ctx, job_id, profile, &request);
     let logged_as = begun
@@ -547,7 +553,7 @@ async fn run_apply_job(
     if let JobOutcome::Err { code, .. } = &outcome {
         audited.code = Some(code.clone());
     }
-    let recorded = crate::discard::the_end_of_an_apply_job_recorded(
+    let recorded = crate::end_recorded::the_end_of_an_apply_job_recorded(
         &ApplyAudit::new(&ctx.config.data_dir),
         &ctx.write_log,
         audited,
@@ -562,13 +568,14 @@ async fn run_apply_job(
 async fn audit_apply_not_run(
     ctx: &WorkerCtx,
     job_id: &str,
-    kind: &JobKind,
+    kind: JobKind,
     code: &str,
-) -> crate::queue::EndRecorded {
-    let JobKind::ApplyPlan(request) = kind else {
-        return crate::queue::EndRecorded::nothing_to_record();
+) -> crate::end_recorded::EndRecorded {
+    let request = match crate::end_recorded::EndRecorded::unless_an_apply(kind) {
+        crate::end_recorded::Parted::NoApply(_, recorded) => return recorded,
+        crate::end_recorded::Parted::AnApply(request) => request,
     };
-    crate::discard::the_end_of_an_apply_job_recorded(
+    crate::end_recorded::the_end_of_an_apply_job_recorded(
         &ApplyAudit::new(&ctx.config.data_dir),
         &ctx.write_log,
         ApplyJobEnded {
@@ -3142,12 +3149,12 @@ mod apply_outcome_tests {
                 "{code}: it never reached the write log"
             );
             assert_eq!(
-                queue.live_apply_of(&plan.0).await,
+                queue.plan_in_queue(&plan.0).await.live,
                 None,
                 "{code}: the plan has no apply waiting any more"
             );
             assert!(
-                queue.jobs.lock().await.is_empty(),
+                queue.is_idle().await,
                 "{code}: every job that was turned away has left the queue"
             );
 
@@ -3175,7 +3182,7 @@ mod apply_outcome_tests {
         let waiting = with_an_apply_waiting(&tmp, &plan).await?;
         let queue = Arc::clone(&waiting.queue);
         assert_eq!(
-            queue.live_apply_of(&plan.0).await,
+            queue.plan_in_queue(&plan.0).await.live,
             Some(crate::queue::LiveApply {
                 job_id: waiting.apply_job.clone(),
                 running: false,
@@ -3192,7 +3199,7 @@ mod apply_outcome_tests {
             failed_as(&outcome, "token_revoked", "revoked"),
             "{outcome:?}"
         );
-        assert_eq!(queue.live_apply_of(&plan.0).await, None);
+        assert_eq!(queue.plan_in_queue(&plan.0).await.live, None);
         Ok(())
     }
 

@@ -1,3 +1,4 @@
+use crate::end_recorded::EndRecorded;
 use crate::job_principal::JobPrincipal;
 use crate::rate_limit::{RateLimitError, TokenRateState};
 use kxprov_api::{DiffHash, FieldKindWire, PlanChangeParams, PlanId, ReadFieldsParams, TokenId};
@@ -169,31 +170,6 @@ pub enum JobOutcome {
 pub const ROOT_RATE_KEY: &str = "root";
 pub const ROOT_RESERVED_SLOTS: u32 = crate::rate_limit::QUEUE_DEPTH_MAX;
 
-/// What a job that has ended hands the queue to leave it ([`JobQueue::finish`]): that
-/// what it had to leave on record of its end is on record.
-///
-/// It is made in two places and nowhere else. An apply's is made by what writes the
-/// end of an apply job to the apply audit, once it has
-/// ([`crate::discard::the_end_of_an_apply_job_recorded`]); by then the write log has
-/// the end of whatever that job began there. A job of any other kind has no end to
-/// record, and says so ([`EndRecorded::nothing_to_record`]).
-#[must_use = "a job leaves the queue only by handing this to JobQueue::finish"]
-#[derive(Debug)]
-pub struct EndRecorded(());
-
-impl EndRecorded {
-    /// For a job that is no apply. It has no end to record.
-    pub fn nothing_to_record() -> Self {
-        Self(())
-    }
-
-    /// For an apply job whose end has just been given to the apply audit. Only what
-    /// gives it there may call this.
-    pub(crate) fn in_the_apply_audit() -> Self {
-        Self(())
-    }
-}
-
 /// What a test has the queue call with the id of each job as that job leaves.
 #[cfg(test)]
 pub(crate) type WatchingAJobLeave = Box<dyn Fn(&str) + Send + Sync>;
@@ -201,7 +177,7 @@ pub(crate) type WatchingAJobLeave = Box<dyn Fn(&str) + Send + Sync>;
 pub struct JobQueue {
     tx: mpsc::Sender<JobRequest>,
     non_root_slots: u32,
-    pub jobs: Mutex<HashMap<String, JobState>>,
+    jobs: Mutex<HashMap<String, JobState>>,
     /// What is kept of the apply jobs of plans. It is what lets a caller be told that a
     /// plan's apply waits or runs. Where both locks are held, `jobs` is taken first.
     applies: Mutex<Applies>,
@@ -367,8 +343,7 @@ impl JobQueue {
     /// on record of its end is on record before the queue stops holding the job. That
     /// order is what lets `apply_status` take a plan with no job in the queue as one
     /// whose records are whole.
-    pub async fn finish(&self, id: &str, recorded: EndRecorded) {
-        let EndRecorded(()) = recorded;
+    pub async fn finish(&self, id: &str, _recorded: EndRecorded) {
         #[cfg(test)]
         if let Some(watching) = self
             .as_a_job_leaves
@@ -404,13 +379,6 @@ impl JobQueue {
                 .copied()
                 .unwrap_or_default(),
         }
-    }
-
-    /// The apply job of the plan `plan_id` that is waiting or running. `None` once the
-    /// latest apply taken for the plan has ended, and for a plan no apply was taken for
-    /// since the daemon started. It only reads.
-    pub async fn live_apply_of(&self, plan_id: &PlanId) -> Option<LiveApply> {
-        self.plan_in_queue(plan_id).await.live
     }
 
     pub async fn depth(&self) -> u32 {
@@ -525,20 +493,28 @@ mod tests {
             PlanId::from_bytes([0xaa; 16]),
             PlanId::from_bytes([0xbb; 16]),
         );
-        assert_eq!(q.live_apply_of(&a).await, None);
+        assert_eq!(q.plan_in_queue(&a).await.live, None);
 
         let of_a = queued(&q, apply_of(&a)).await?;
         let waiting = Some(LiveApply {
             job_id: of_a.clone(),
             running: false,
         });
-        assert_eq!(q.live_apply_of(&a).await, waiting);
-        assert_eq!(q.live_apply_of(&a).await, waiting, "asking changes nothing");
-        assert_eq!(q.live_apply_of(&b).await, None, "another plan has none");
+        assert_eq!(q.plan_in_queue(&a).await.live, waiting);
+        assert_eq!(
+            q.plan_in_queue(&a).await.live,
+            waiting,
+            "asking changes nothing"
+        );
+        assert_eq!(
+            q.plan_in_queue(&b).await.live,
+            None,
+            "another plan has none"
+        );
 
         q.taken_up(&of_a).await;
         assert_eq!(
-            q.live_apply_of(&a).await,
+            q.plan_in_queue(&a).await.live,
             Some(LiveApply {
                 job_id: of_a.clone(),
                 running: true,
@@ -546,18 +522,18 @@ mod tests {
         );
 
         let of_b = queued(&q, apply_of(&b)).await?;
-        q.finish(&of_a, EndRecorded::nothing_to_record()).await;
-        assert_eq!(q.live_apply_of(&a).await, None, "it ended");
+        q.finish(&of_a, EndRecorded::in_a_test()).await;
+        assert_eq!(q.plan_in_queue(&a).await.live, None, "it ended");
         assert_eq!(
-            q.live_apply_of(&b).await,
+            q.plan_in_queue(&b).await.live,
             Some(LiveApply {
                 job_id: of_b.clone(),
                 running: false,
             }),
             "the end of one plan's apply takes nothing from another's"
         );
-        q.finish(&of_b, EndRecorded::nothing_to_record()).await;
-        assert_eq!(q.live_apply_of(&b).await, None);
+        q.finish(&of_b, EndRecorded::in_a_test()).await;
+        assert_eq!(q.plan_in_queue(&b).await.live, None);
         let applies = q.applies.lock().await;
         assert!(
             applies.told.is_empty() && applies.plan_of.is_empty(),
@@ -576,12 +552,12 @@ mod tests {
         let second = queued(&q, apply_of(&a)).await?;
         assert_ne!(first, second);
         assert_eq!(
-            q.live_apply_of(&a).await.map(|live| live.job_id),
+            q.plan_in_queue(&a).await.live.map(|live| live.job_id),
             Some(second.clone())
         );
-        q.finish(&first, EndRecorded::nothing_to_record()).await;
+        q.finish(&first, EndRecorded::in_a_test()).await;
         assert_eq!(
-            q.live_apply_of(&a).await.map(|live| live.job_id),
+            q.plan_in_queue(&a).await.live.map(|live| live.job_id),
             Some(second),
             "the end of the earlier one leaves the later one told"
         );
@@ -633,7 +609,7 @@ mod tests {
         );
         q.taken_up(&of_a).await;
         assert_eq!(q.plan_in_queue(&a).await, seen(Some((&of_a, true)), 2));
-        q.finish(&of_a, EndRecorded::nothing_to_record()).await;
+        q.finish(&of_a, EndRecorded::in_a_test()).await;
         assert_eq!(
             q.plan_in_queue(&a).await,
             seen(None, 3),
@@ -657,7 +633,7 @@ mod tests {
         )
         .await?;
         q.taken_up(&a_read).await;
-        q.finish(&a_read, EndRecorded::nothing_to_record()).await;
+        q.finish(&a_read, EndRecorded::in_a_test()).await;
         assert_eq!(q.plan_in_queue(&a).await, seen(None, 3));
         assert_eq!(
             q.plan_in_queue(&b).await,
@@ -668,7 +644,7 @@ mod tests {
         let first = queued(&q, apply_of(&b)).await?;
         let second = queued(&q, apply_of(&b)).await?;
         assert_eq!(q.plan_in_queue(&b).await, seen(Some((&second, false)), 2));
-        q.finish(&first, EndRecorded::nothing_to_record()).await;
+        q.finish(&first, EndRecorded::in_a_test()).await;
         assert_eq!(
             q.plan_in_queue(&b).await,
             seen(Some((&second, false)), 3),
@@ -702,7 +678,7 @@ mod tests {
         let q = JobQueue::new(tx);
         let a = PlanId::from_bytes([0xaa; 16]);
         assert_eq!(queued(&q, apply_of(&a)).await, Err(QueueError::Shutdown));
-        assert_eq!(q.live_apply_of(&a).await, None);
+        assert_eq!(q.plan_in_queue(&a).await.live, None);
         {
             let applies = q.applies.lock().await;
             assert!(applies.told.is_empty() && applies.plan_of.is_empty());
