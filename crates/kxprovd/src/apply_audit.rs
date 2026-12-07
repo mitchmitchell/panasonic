@@ -102,7 +102,7 @@ impl ApplyAudit {
     /// # Errors
     ///
     /// [`ApplyAuditError::Append`] with why nothing was appended.
-    pub fn append(&self, entry: &ApplyJobEnded) -> Result<(), ApplyAuditError> {
+    fn append(&self, entry: &ApplyJobEnded) -> Result<(), ApplyAuditError> {
         Ok(append_line(&self.path, serde_json::to_string(entry)?)?)
     }
 

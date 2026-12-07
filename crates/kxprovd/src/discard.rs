@@ -49,6 +49,21 @@ pub fn apply_audit_append_best_effort(
     }
 }
 
+/// Gives the end of an apply job to the apply audit, as
+/// [`apply_audit_append_best_effort`] does, and gives what the job then leaves the
+/// queue with. This is the one place an apply job's [`EndRecorded`] is made, so a job
+/// cannot leave the queue before its end has been given to the audit.
+///
+/// [`EndRecorded`]: crate::queue::EndRecorded
+pub fn the_end_of_an_apply_job_recorded(
+    audit: &crate::apply_audit::ApplyAudit,
+    write_log: &crate::write_log::WriteLog,
+    entry: crate::apply_audit::ApplyJobEnded,
+) -> crate::queue::EndRecorded {
+    apply_audit_append_best_effort(audit, write_log, entry);
+    crate::queue::EndRecorded::in_the_apply_audit()
+}
+
 /// Persist `alert_sent` after the warn line; status polling stays best-effort if disk fails.
 pub fn mark_locked_alert_sent_best_effort(locked: &LockedStore) {
     let _ = locked.mark_alert_sent();

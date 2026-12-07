@@ -11,7 +11,7 @@ use crate::locked::LockedStore;
 use crate::mode::write_approval_required;
 use crate::plan_store::{PlanSnapshot, PlanStore};
 use crate::principal::RecordedPrincipal;
-use crate::queue::{field_kind_wire, ApplyRequest, JobKind, JobOutcome, JobRequest, JobState};
+use crate::queue::{field_kind_wire, ApplyRequest, JobKind, JobOutcome, JobRequest};
 use crate::restore::{plan_restore, RestoreDone, RestoreRequest};
 use crate::time::now_ms;
 use crate::tokens::TokenStore;
@@ -56,19 +56,9 @@ pub async fn run_worker(
             turn_away(&ctx, &queue_jobs, job, refused).await;
             continue;
         }
-        queue_jobs.set_state(&job.id, JobState::Running).await;
-        let outcome = execute_job(&ctx, &job.id, job.kind).await;
-        let failed = matches!(&outcome, JobOutcome::Err { .. });
-        queue_jobs
-            .set_state(
-                &job.id,
-                if failed {
-                    JobState::Failed
-                } else {
-                    JobState::Done
-                },
-            )
-            .await;
+        queue_jobs.taken_up(&job.id).await;
+        let (outcome, recorded) = execute_job(&ctx, &job.id, job.kind).await;
+        queue_jobs.finish(&job.id, recorded).await;
         queue_jobs.release_token(job.principal.as_ref()).await;
         crate::discard::send_job_outcome_best_effort(job.reply, outcome);
     }
@@ -118,8 +108,8 @@ async fn turn_away(
     job: JobRequest,
     refused: TurnedAway,
 ) {
-    audit_apply_not_run(ctx, &job.id, &job.kind, refused.code).await;
-    queue_jobs.set_state(&job.id, JobState::Failed).await;
+    let recorded = audit_apply_not_run(ctx, &job.id, &job.kind, refused.code).await;
+    queue_jobs.finish(&job.id, recorded).await;
     queue_jobs.release_token(job.principal.as_ref()).await;
     crate::discard::send_job_outcome_best_effort(
         job.reply,
@@ -130,13 +120,18 @@ async fn turn_away(
     );
 }
 
-async fn execute_job(ctx: &WorkerCtx, job_id: &str, kind: JobKind) -> JobOutcome {
+/// Runs the job, and gives how it ended with what it leaves the queue with.
+async fn execute_job(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    kind: JobKind,
+) -> (JobOutcome, crate::queue::EndRecorded) {
     let label = kind.label();
-    let outcome = execute_job_inner(ctx, job_id, kind).await;
+    let (outcome, recorded) = execute_job_inner(ctx, job_id, kind).await;
     if let JobOutcome::Err { code, message } = &outcome {
         log_job_failure(job_id, label, code, message);
     }
-    outcome
+    (outcome, recorded)
 }
 
 pub(crate) fn log_job_failure(job_id: &str, label: &str, code: &str, message: &str) {
@@ -153,17 +148,22 @@ pub(crate) fn log_pbx_error(e: &kxtd1232::Error) {
     tracing::warn!(error_kind = e.kind(), "pbx error");
 }
 
-async fn execute_job_inner(ctx: &WorkerCtx, job_id: &str, kind: JobKind) -> JobOutcome {
-    match kind {
+async fn execute_job_inner(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    kind: JobKind,
+) -> (JobOutcome, crate::queue::EndRecorded) {
+    let outcome = match kind {
+        JobKind::ApplyPlan(request) => return run_apply_job(ctx, job_id, request).await,
         JobKind::ReadFields { params } => run_read(ctx, job_id, params).await,
         JobKind::PlanChange { params, token_id } => run_plan(ctx, job_id, params, token_id).await,
         JobKind::BackupNow {
             operational_mode,
             label,
         } => run_backup(ctx, job_id, operational_mode, &label).await,
-        JobKind::ApplyPlan(request) => run_apply_job(ctx, job_id, request).await,
         JobKind::Restore(request) => run_restore_job(ctx, job_id, &request).await,
-    }
+    };
+    (outcome, crate::queue::EndRecorded::nothing_to_record())
 }
 
 fn open_client(
@@ -509,7 +509,14 @@ impl NothingSent {
     }
 }
 
-async fn run_apply_job(ctx: &WorkerCtx, job_id: &str, request: ApplyRequest) -> JobOutcome {
+/// Runs an apply job to its end, and gives how it ended with what it leaves the queue
+/// with: its end is given to the apply audit last of all, after whatever it began in
+/// the write log has its end there.
+async fn run_apply_job(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    request: ApplyRequest,
+) -> (JobOutcome, crate::queue::EndRecorded) {
     let profile = *ctx.profile.read().await;
     let begun = begin_apply(ctx, job_id, profile, &request);
     let logged_as = begun
@@ -540,22 +547,28 @@ async fn run_apply_job(ctx: &WorkerCtx, job_id: &str, request: ApplyRequest) -> 
     if let JobOutcome::Err { code, .. } = &outcome {
         audited.code = Some(code.clone());
     }
-    crate::discard::apply_audit_append_best_effort(
+    let recorded = crate::discard::the_end_of_an_apply_job_recorded(
         &ApplyAudit::new(&ctx.config.data_dir),
         &ctx.write_log,
         audited,
     );
-    outcome
+    (outcome, recorded)
 }
 
 /// Records the end of an apply job that the worker turned away before it ran, with the
 /// code it is turned away with. Nothing of it was sent, and nothing of it is in the
-/// write log. A job of any other kind is not an apply and leaves no entry.
-async fn audit_apply_not_run(ctx: &WorkerCtx, job_id: &str, kind: &JobKind, code: &str) {
+/// write log. A job of any other kind is not an apply and leaves no entry. Either way
+/// it gives what the job leaves the queue with.
+async fn audit_apply_not_run(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    kind: &JobKind,
+    code: &str,
+) -> crate::queue::EndRecorded {
     let JobKind::ApplyPlan(request) = kind else {
-        return;
+        return crate::queue::EndRecorded::nothing_to_record();
     };
-    crate::discard::apply_audit_append_best_effort(
+    crate::discard::the_end_of_an_apply_job_recorded(
         &ApplyAudit::new(&ctx.config.data_dir),
         &ctx.write_log,
         ApplyJobEnded {
@@ -571,7 +584,7 @@ async fn audit_apply_not_run(ctx: &WorkerCtx, job_id: &str, kind: &JobKind, code
             after: None,
             by: Some((&request.by()).into()),
         },
-    );
+    )
 }
 
 async fn run_restore_job(ctx: &WorkerCtx, job_id: &str, request: &RestoreRequest) -> JobOutcome {
@@ -1404,7 +1417,7 @@ mod apply_outcome_tests {
             token_id: writer(),
             approval,
         };
-        run_apply_job(ctx, APPLY_JOB, request).await
+        run_apply_job(ctx, APPLY_JOB, request).await.0
     }
 
     fn failed_as(outcome: &JobOutcome, as_code: &str, saying: &str) -> bool {
@@ -2921,6 +2934,118 @@ mod apply_outcome_tests {
         })
     }
 
+    /// What the records held of a job at the moment it left the queue.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AsItLeft {
+        job_id: String,
+        /// Whether the apply audit held an end of the job.
+        ended_in_the_audit: bool,
+        /// Whether the write log held an apply of the job with no end.
+        open_in_the_write_log: bool,
+    }
+
+    /// Has the queue note what is on record of each job as that job leaves it.
+    fn noting_what_is_on_record_as_a_job_leaves(
+        queue: &crate::queue::JobQueue,
+        ctx: &Arc<WorkerCtx>,
+    ) -> Arc<std::sync::Mutex<Vec<AsItLeft>>> {
+        let noted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (notes, ctx) = (Arc::clone(&noted), Arc::clone(ctx));
+        let note = move |job_id: &str| {
+            let ended_in_the_audit =
+                audited(&ctx).is_ok_and(|ends| ends.iter().any(|ended| ended.job_id == job_id));
+            let open_in_the_write_log = ctx
+                .write_log
+                .open_applies()
+                .map_or(true, |open| open.iter().any(|o| o.owner.job_id == job_id));
+            notes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(AsItLeft {
+                    job_id: job_id.to_owned(),
+                    ended_in_the_audit,
+                    open_in_the_write_log,
+                });
+        };
+        *queue
+            .as_a_job_leaves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(note));
+        noted
+    }
+
+    fn what_was_noted(noted: &std::sync::Mutex<Vec<AsItLeft>>) -> Vec<AsItLeft> {
+        noted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `apply_status` takes a plan with no job in the queue as one whose records are
+    /// whole. That holds only while a job leaves the queue after its end is on record.
+    #[tokio::test]
+    async fn an_apply_that_ran_leaves_the_queue_only_once_both_records_hold_its_end() -> TestResult
+    {
+        let tmp = tempfile::tempdir()?;
+        let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
+        let plan = planned(&ctx).await?;
+        let waiting = with_an_apply_waiting(&tmp, &plan).await?;
+        let apply_job = waiting.apply_job.clone();
+        let noted = noting_what_is_on_record_as_a_job_leaves(&waiting.queue, &ctx);
+
+        let (worker, told_the_apply) = waiting.worked(&ctx);
+        let outcome = told_the_apply.await?;
+        worker.abort();
+        assert!(
+            matches!(outcome, JobOutcome::ApplyPlan { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            ctx.write_log
+                .logged_applies()?
+                .iter()
+                .any(|apply| apply.owner.job_id == apply_job && apply.end.is_some()),
+            "the job began an apply in the write log and ended it there"
+        );
+        assert_eq!(
+            what_was_noted(&noted),
+            [AsItLeft {
+                job_id: apply_job,
+                ended_in_the_audit: true,
+                open_in_the_write_log: false,
+            }],
+            "as it left the queue, the audit held its end and the write log held nothing \
+             of it open"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_is_turned_away_leaves_the_queue_only_once_the_audit_holds_its_end(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
+        let plan = (PlanId::from_bytes([0xaa; 16]), DiffHash("d".repeat(64)));
+        let waiting = with_an_apply_waiting(&tmp, &plan).await?;
+        let apply_job = waiting.apply_job.clone();
+        let noted = noting_what_is_on_record_as_a_job_leaves(&waiting.queue, &ctx);
+        waiting.queue.bump_token_epoch(&writer());
+
+        let (worker, told_the_apply) = waiting.worked(&ctx);
+        let outcome = told_the_apply.await?;
+        worker.abort();
+        assert!(failed_as(&outcome, "token_revoked", ""), "{outcome:?}");
+        assert_eq!(
+            what_was_noted(&noted),
+            [AsItLeft {
+                job_id: apply_job,
+                ended_in_the_audit: true,
+                open_in_the_write_log: false,
+            }]
+        );
+        Ok(())
+    }
+
     /// Waits until the worker has answered each of these jobs, whatever it told them.
     /// A job queued after its token was reissued carries the new epoch and runs. One
     /// queued under a token store that cannot say is turned away. Either way nothing
@@ -3083,7 +3208,7 @@ mod apply_outcome_tests {
             token_id: writer(),
             approval,
         };
-        run_apply_job(ctx, job_id, request).await
+        run_apply_job(ctx, job_id, request).await.0
     }
 
     #[tokio::test]

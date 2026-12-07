@@ -23,7 +23,7 @@ use crate::config::TransportKind;
 use crate::gates::{prod_write_gate, ProdWriteGate};
 use crate::mode::write_approval_required;
 use crate::plan_store::PlanError;
-use crate::queue::LiveApply;
+use crate::queue::{LiveApply, PlanInQueue};
 use crate::time::now_ms;
 use crate::write_log::{LoggedApply, WriteLog};
 
@@ -180,54 +180,53 @@ fn why_no_backup(refused: &BackupError) -> B0Refusal {
 }
 
 /// How many times the records are read for one answer, at the most.
-const READINGS_MAX: usize = 2;
+const READINGS_MAX: usize = 3;
 
-/// The latest apply of the plan, from the three places that know of one: the apply
-/// audit, the write log and the queue. They are asked in that order, and the order is
-/// what keeps the answer right while jobs come and go.
+/// The latest apply of the plan, from the three places that know of one: the queue,
+/// the apply audit and the write log.
 ///
-/// - **The audit before the write log.** Every apply an entry of the audit names, by
-///   its own id or as the apply it came after, was in the write log before that entry
-///   was written. So a write log read after the audit holds every apply the audit
-///   names. Read the other way round, an apply that began and ended between the reads
-///   would be named by the audit and missing from the write log, and its end would be
-///   placed before every apply.
-/// - **The write log before the queue.** An apply the write log holds open is of a job
-///   that was in the queue when it logged its intent, and the queue, asked after,
-///   still holds that job unless it has ended since. Asked before, a job that came
-///   and logged its intent in between would be an open apply with no job, and would be
-///   told as ended, with no end.
-/// - **Once more**, where what would be told is an open apply and the queue holds no
-///   job of the plan: its job ended after the write log was read, and by now the
-///   records hold its end. An apply that stays open, as one does that was cut off and
-///   is not yet closed, is told after [`READINGS_MAX`] readings as it is: ended, with
-///   no end.
+/// No two of them can be read at one instant, and a job of the plan may come, begin or
+/// end between any two reads. So the queue is asked twice, before the records are read
+/// and after, and it says each time how many changes it has seen for the plan
+/// ([`PlanInQueue::changes`]). Where the two counts are equal, no apply job of the
+/// plan came, began or ended in between: what the queue holds and what the records
+/// say are of one moment, and that is told. Where they differ, the records are read
+/// again, [`READINGS_MAX`] times at the most.
+///
+/// At that bound, with the plan's jobs still changing, what is told is what the last
+/// reading has: the job the queue held when it was last asked, or else the latest end
+/// in the records last read. That answer may already be a job behind.
+///
+/// Within a reading the audit is read before the write log. Every apply an entry of
+/// the audit names, by its own id or as the apply it came after, was in the write log
+/// before that entry was written, so a write log read after the audit holds every
+/// apply the audit names.
 ///
 /// A write log that does not read refuses. An audit that does not read refuses only
 /// where no job of the plan waits or runs, since a job that does is told without it.
 async fn the_latest_job<E, Q>(
     plan_id: &PlanId,
+    ask_the_queue: impl Fn() -> Q,
     read_the_audit: impl Fn() -> Result<Vec<ApplyJobEnded>, E>,
     read_the_write_log: impl Fn() -> Result<Vec<LoggedApply>, E>,
-    ask_the_queue: impl Fn() -> Q,
 ) -> Result<Option<ApplyJobStatus>, E>
 where
-    Q: std::future::Future<Output = Option<LiveApply>>,
+    Q: std::future::Future<Output = PlanInQueue>,
 {
-    let mut told = None;
-    for _ in 0..READINGS_MAX {
+    let mut reading = 1;
+    loop {
+        let before = ask_the_queue().await;
         let audited = read_the_audit();
         let logged = read_the_write_log()?;
-        if let Some(live) = ask_the_queue().await {
-            return Ok(Some(not_ended(live, &logged)));
+        let after = ask_the_queue().await;
+        if before.changes == after.changes || reading == READINGS_MAX {
+            return match after.live {
+                Some(live) => Ok(Some(not_ended(live, &logged))),
+                None => Ok(ended_last(plan_id, &audited?, &logged)),
+            };
         }
-        told = ended_last(plan_id, &audited?, &logged);
-        let is_an_open_apply = told.as_ref().is_some_and(|job| job.end.is_none());
-        if !is_an_open_apply {
-            break;
-        }
+        reading += 1;
     }
-    Ok(told)
 }
 
 /// The latest apply of the plan: the job that is waiting or running, or else the one
@@ -238,6 +237,7 @@ async fn latest_job(
 ) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
     the_latest_job(
         plan_id,
+        || state.queue.plan_in_queue(plan_id),
         || {
             ApplyAudit::new(&state.config.data_dir)
                 .of_plan(plan_id)
@@ -254,7 +254,6 @@ async fn latest_job(
                     refusal("write_log", "the write log could not be read")
                 })
         },
-        || state.queue.live_apply_of(plan_id),
     )
     .await
 }
@@ -737,48 +736,75 @@ mod tests {
         );
     }
 
-    /// The three places as they are at each moment. Each time one of them is asked is
-    /// one moment, and it answers with what it holds at that moment; past the last
-    /// moment scripted, each goes on answering what it held at the last.
+    /// The three places as they are at one moment.
+    #[derive(Clone)]
+    struct Moment {
+        queue: PlanInQueue,
+        audit: Result<Vec<ApplyJobEnded>, &'static str>,
+        write_log: Result<Vec<LoggedApply>, &'static str>,
+    }
+
+    impl Moment {
+        fn of(
+            live: Option<LiveApply>,
+            changes: u64,
+            audit: &[&ApplyJobEnded],
+            write_log: &[&LoggedApply],
+        ) -> Self {
+            Self {
+                queue: PlanInQueue { live, changes },
+                audit: Ok(audit.iter().copied().cloned().collect()),
+                write_log: Ok(write_log.iter().copied().cloned().collect()),
+            }
+        }
+    }
+
+    /// The moments a test lets pass, in order. Each time one of the three places is
+    /// asked, it answers with what it holds at the moment that has come, and the next
+    /// moment comes. Past the last moment, each goes on answering what it held then.
     struct Moments {
+        moments: Vec<Moment>,
         now: std::cell::Cell<usize>,
-        audit: Vec<Result<Vec<ApplyJobEnded>, &'static str>>,
-        write_log: Vec<Result<Vec<LoggedApply>, &'static str>>,
-        queue: Vec<Option<LiveApply>>,
         asked: std::cell::RefCell<Vec<&'static str>>,
     }
 
     impl Moments {
-        fn of(
-            audit: Vec<Result<Vec<ApplyJobEnded>, &'static str>>,
-            write_log: Vec<Result<Vec<LoggedApply>, &'static str>>,
-            queue: Vec<Option<LiveApply>>,
-        ) -> Self {
+        fn of(moments: Vec<Moment>) -> Self {
             Self {
+                moments,
                 now: std::cell::Cell::new(0),
-                audit,
-                write_log,
-                queue,
                 asked: std::cell::RefCell::new(Vec::new()),
             }
         }
 
-        fn at<T: Clone>(&self, who: &'static str, held: &[T]) -> Option<T> {
+        /// The same moment, however often it is asked.
+        fn still(moment: Moment) -> Self {
+            Self::of(vec![moment])
+        }
+
+        fn at(&self, who: &'static str) -> Option<&Moment> {
             let now = self.now.get();
             self.now.set(now + 1);
             self.asked.borrow_mut().push(who);
-            held.get(now).or(held.last()).cloned()
+            self.moments.get(now).or(self.moments.last())
         }
 
         async fn told(&self) -> Result<Option<ApplyJobStatus>, &'static str> {
+            let nothing = PlanInQueue {
+                live: None,
+                changes: 0,
+            };
             the_latest_job(
                 &the_plan(),
-                || self.at("audit", &self.audit).unwrap_or(Ok(Vec::new())),
-                || {
-                    self.at("write log", &self.write_log)
-                        .unwrap_or(Ok(Vec::new()))
+                || async {
+                    self.at("queue")
+                        .map_or(nothing.clone(), |m| m.queue.clone())
                 },
-                || async { self.at("queue", &self.queue).flatten() },
+                || self.at("audit").map_or(Ok(Vec::new()), |m| m.audit.clone()),
+                || {
+                    self.at("write log")
+                        .map_or(Ok(Vec::new()), |m| m.write_log.clone())
+                },
             )
             .await
         }
@@ -788,7 +814,8 @@ mod tests {
         }
     }
 
-    /// W ended long ago and is in both records. X is the job the tests let come and go.
+    /// W ended long ago and is in both records. X is the job the tests let come and go:
+    /// its intent, and its end in the audit.
     fn w_and_x() -> (LoggedApply, ApplyJobEnded, LoggedApply, ApplyJobEnded) {
         (
             closed(logged("w", "aw", 10, None), ApplyEnd::Applied),
@@ -798,110 +825,182 @@ mod tests {
         )
     }
 
-    const ONE_READING: [&str; 3] = ["audit", "write log", "queue"];
+    const ONE_READING: [&str; 4] = ["queue", "audit", "write log", "queue"];
+
+    fn readings(count: usize) -> Vec<&'static str> {
+        ONE_READING.repeat(count)
+    }
 
     #[tokio::test]
-    async fn an_apply_that_began_and_ended_between_the_reads_of_the_audit_and_the_write_log_is_told(
-    ) -> Result<(), String> {
+    async fn with_nothing_changing_the_records_are_read_once_and_told() -> Result<(), String> {
         let (w, w_ended, x, x_ended) = w_and_x();
         let x = closed(x, ApplyEnd::Applied);
-        let moments = Moments::of(
-            vec![Ok(vec![w_ended.clone()]), Ok(vec![w_ended, x_ended])],
-            vec![Ok(vec![w.clone()]), Ok(vec![w, x])],
-            vec![None],
+        let quiet = Moments::still(Moment::of(None, 6, &[&w_ended, &x_ended], &[&w, &x]));
+        let told = quiet.told().await?.ok_or("nothing is told")?;
+        assert_eq!(
+            (told.job_id.as_str(), told.state, told.end),
+            ("x", ApplyJobState::Ended, Some(ApplyEnd::Applied))
         );
+        assert_eq!(quiet.asked(), readings(1));
+
+        let none = Moments::still(Moment::of(None, 0, &[], &[]));
+        assert_eq!(none.told().await?, None);
+        assert_eq!(none.asked(), readings(1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_job_that_waited_when_the_queue_was_first_asked_and_was_gone_when_it_was_asked_again_is_told(
+    ) -> Result<(), String> {
+        let (w, w_ended, _, _) = w_and_x();
+        let x_turned_away = refused("x", 45, Some("aw"));
+        let waiting = Moment::of(Some(live("x", false)), 1, &[&w_ended], &[&w]);
+        let gone = Moment::of(None, 2, &[&w_ended, &x_turned_away], &[&w]);
+        let moments = Moments::of(vec![waiting.clone(), waiting.clone(), waiting, gone]);
+        let told = moments.told().await?.ok_or("nothing is told")?;
+        assert_eq!(
+            (told.job_id.as_str(), told.state, told.end),
+            ("x", ApplyJobState::Ended, Some(ApplyEnd::NothingSent)),
+            "X waited while the records were read, so they hold nothing of it, and it was \
+             turned away before the queue was asked again. The count moved, so the records \
+             are read again. Told from the first reading, the latest would be W."
+        );
+        assert_eq!(moments.asked(), readings(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_whole_life_passed_while_the_records_were_read_is_told(
+    ) -> Result<(), String> {
+        let (w, w_ended, x, x_ended) = w_and_x();
+        let before_x = Moment::of(None, 4, &[&w_ended], &[&w]);
+        let after_x = Moment::of(
+            None,
+            7,
+            &[&w_ended, &x_ended],
+            &[&w, &closed(x, ApplyEnd::Applied)],
+        );
+        let moments = Moments::of(vec![before_x.clone(), before_x.clone(), before_x, after_x]);
         let told = moments.told().await?.ok_or("nothing is told")?;
         assert_eq!(
             (told.job_id.as_str(), told.state, told.end),
             ("x", ApplyJobState::Ended, Some(ApplyEnd::Applied)),
-            "X is in the write log that was read and not in the audit read before it, so \
-             it is told from the write log. Read the other way round, the audit would \
-             name an apply the write log read before it does not hold, and W would be told."
+            "the queue held no job of the plan both times it was asked, and still a job \
+             came and went between: only the count says so"
         );
-        assert_eq!(moments.asked(), ONE_READING);
+        assert_eq!(moments.asked(), readings(2));
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_job_that_came_and_logged_its_intent_before_the_write_log_was_read_is_told_as_running(
+    async fn a_job_that_came_while_the_records_were_read_is_told_as_it_stands_at_the_next_reading(
     ) -> Result<(), String> {
         let (w, w_ended, x, _) = w_and_x();
-        let moments = Moments::of(
-            vec![Ok(vec![w_ended])],
-            vec![Ok(vec![w.clone()]), Ok(vec![w, x])],
-            vec![None, None, Some(live("x", true))],
-        );
+        let before_x = Moment::of(None, 4, &[&w_ended], &[&w]);
+        let x_runs = Moment::of(Some(live("x", true)), 6, &[&w_ended], &[&w, &x]);
+        let moments = Moments::of(vec![before_x.clone(), before_x.clone(), before_x, x_runs]);
         let told = moments.told().await?.ok_or("nothing is told")?;
         assert_eq!(
             (told.job_id.as_str(), told.state, told.end),
-            ("x", ApplyJobState::Running, None),
-            "the queue is asked after the write log is read. Asked before, when it held no \
-             job, X would be an open apply with no job and be told as ended"
+            ("x", ApplyJobState::Running, None)
         );
         assert!(
             told.b0_recorded.is_some(),
-            "with the backup its intent recorded"
+            "with the backup its intent recorded, from the write log read while it ran"
         );
-        assert_eq!(moments.asked(), ONE_READING);
+        assert_eq!(moments.asked(), readings(2));
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_job_that_ended_after_the_write_log_was_read_is_read_again_and_told_with_its_end(
-    ) -> Result<(), String> {
-        let (w, w_ended, x, x_ended) = w_and_x();
-        let moments = Moments::of(
-            vec![
-                Ok(vec![w_ended.clone()]),
-                Ok(vec![w_ended.clone()]),
-                Ok(vec![w_ended.clone()]),
-                Ok(vec![w_ended, x_ended]),
-            ],
-            vec![
-                Ok(vec![w.clone()]),
-                Ok(vec![w.clone(), x.clone()]),
-                Ok(vec![w.clone(), x.clone()]),
-                Ok(vec![w.clone(), x.clone()]),
-                Ok(vec![w, closed(x, ApplyEnd::Applied)]),
-            ],
-            vec![None],
-        );
-        let told = moments.told().await?.ok_or("nothing is told")?;
-        assert_eq!(
-            (told.job_id.as_str(), told.state, told.end, told.code),
-            ("x", ApplyJobState::Ended, Some(ApplyEnd::Applied), None),
-            "X was open in the write log first read and its job was gone from the queue: \
-             it had ended since, and the second reading has its end"
-        );
-        assert_eq!(
-            moments.asked(),
-            [ONE_READING, ONE_READING].concat(),
-            "two readings, each in the one order"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_apply_that_stays_open_is_told_as_ended_with_no_end_after_two_readings(
+    async fn an_apply_that_was_cut_off_and_is_not_yet_closed_is_told_as_ended_with_no_end(
     ) -> Result<(), String> {
         let (w, w_ended, x, _) = w_and_x();
-        let moments = Moments::of(vec![Ok(vec![w_ended])], vec![Ok(vec![w, x])], vec![None]);
+        let cut_off = Moments::still(Moment::of(None, 0, &[&w_ended], &[&w, &x]));
+        let told = cut_off.told().await?.ok_or("nothing is told")?;
+        assert_eq!(
+            (told.job_id.as_str(), told.state, told.end),
+            ("x", ApplyJobState::Ended, None)
+        );
+        assert_eq!(
+            cut_off.asked(),
+            readings(1),
+            "nothing changed in the queue, so the records are whole as they are"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn within_a_reading_the_audit_is_read_before_the_write_log() -> Result<(), String> {
+        let (w, w_ended, x, x_ended) = w_and_x();
+        let x = closed(x, ApplyEnd::Applied);
+        let before_x = Moment::of(None, 4, &[&w_ended], &[&w]);
+        let after_x = Moment::of(None, 4, &[&w_ended, &x_ended], &[&w, &x]);
+        let moments = Moments::of(vec![before_x.clone(), before_x, after_x]);
         let told = moments.told().await?.ok_or("nothing is told")?;
         assert_eq!(
             (told.job_id.as_str(), told.state, told.end),
-            ("x", ApplyJobState::Ended, None),
-            "an apply that was cut off and is not yet closed"
+            ("x", ApplyJobState::Ended, Some(ApplyEnd::Applied)),
+            "the records gained X between the two reads and the queue counted nothing, \
+             as when what an earlier run left open is closed. X is in the write log that \
+             was read and not in the audit read before it, so it is told from the write \
+             log. Read the other way round, the audit would name an apply the write log \
+             read before it does not hold, and W would be told."
         );
-        assert_eq!(READINGS_MAX, 2);
-        assert_eq!(moments.asked(), [ONE_READING, ONE_READING].concat());
+        assert_eq!(moments.asked(), readings(1));
+        Ok(())
+    }
 
-        let none = Moments::of(vec![Ok(Vec::new())], vec![Ok(Vec::new())], vec![None]);
-        assert_eq!(none.told().await?, None);
-        assert_eq!(
-            none.asked(),
-            ONE_READING,
-            "with nothing to tell, nothing is read again"
+    #[tokio::test]
+    async fn where_the_plan_changes_at_every_reading_the_last_of_three_is_told(
+    ) -> Result<(), String> {
+        let (w, w_ended, x, x_ended) = w_and_x();
+        let y = logged("y", "ay", 60, None);
+        let at = |changes: u64| Moment::of(None, changes, &[&w_ended], &[&w]);
+        let mut moments = Vec::new();
+        for reading in 0..2 {
+            moments.extend([at(reading), at(reading), at(reading), at(reading + 1)]);
+        }
+        let y_waits = Moment::of(
+            Some(live("y", false)),
+            9,
+            &[&w_ended, &x_ended],
+            &[&w, &closed(x.clone(), ApplyEnd::Applied)],
         );
+        moments.extend([at(2), at(2), at(2), y_waits]);
+        let with_a_job_at_the_end = Moments::of(moments.clone());
+        let told = with_a_job_at_the_end
+            .told()
+            .await?
+            .ok_or("nothing is told")?;
+        assert_eq!(
+            (told.job_id.as_str(), told.state),
+            ("y", ApplyJobState::Queued),
+            "the job the queue held when it was last asked"
+        );
+        assert_eq!(with_a_job_at_the_end.asked(), readings(3));
+
+        let x_ended_at_the_end = Moment::of(
+            None,
+            9,
+            &[&w_ended, &x_ended],
+            &[&w, &closed(x, ApplyEnd::Applied), &y],
+        );
+        if let Some(last) = moments.last_mut() {
+            *last = x_ended_at_the_end;
+        }
+        let with_none_at_the_end = Moments::of(moments);
+        let told = with_none_at_the_end
+            .told()
+            .await?
+            .ok_or("nothing is told")?;
+        assert_eq!(
+            (told.job_id.as_str(), told.state),
+            ("w", ApplyJobState::Ended),
+            "the latest end in the records last read, which were read before X ended: \
+             at the bound the answer may be a job behind"
+        );
+        assert_eq!(with_none_at_the_end.asked(), readings(3));
         Ok(())
     }
 
@@ -909,11 +1008,12 @@ mod tests {
     async fn an_audit_that_does_not_read_refuses_only_where_no_job_waits_or_runs() {
         let (w, _, x, _) = w_and_x();
         let no_audit = "the audit does not read";
-        let with_a_job = Moments::of(
-            vec![Err(no_audit)],
-            vec![Ok(vec![w.clone(), x.clone()])],
-            vec![Some(live("x", false))],
-        );
+        let unread = |live: Option<LiveApply>| Moment {
+            queue: PlanInQueue { live, changes: 3 },
+            audit: Err(no_audit),
+            write_log: Ok(vec![w.clone(), x.clone()]),
+        };
+        let with_a_job = Moments::still(unread(Some(live("x", false))));
         assert_eq!(
             with_a_job
                 .told()
@@ -922,22 +1022,26 @@ mod tests {
             Ok(Some(("x".to_owned(), ApplyJobState::Queued))),
             "a job that waits is told without the audit"
         );
+        assert_eq!(with_a_job.asked(), readings(1));
 
-        let with_no_job = Moments::of(vec![Err(no_audit)], vec![Ok(vec![w, x])], vec![None]);
+        let with_no_job = Moments::still(unread(None));
         assert_eq!(with_no_job.told().await, Err(no_audit));
-        assert_eq!(with_no_job.asked(), ONE_READING);
+        assert_eq!(with_no_job.asked(), readings(1));
 
-        let no_write_log = Moments::of(
-            vec![Ok(Vec::new())],
-            vec![Err("the write log does not read")],
-            vec![Some(live("x", true))],
-        );
+        let no_write_log = Moments::still(Moment {
+            queue: PlanInQueue {
+                live: Some(live("x", true)),
+                changes: 3,
+            },
+            audit: Ok(Vec::new()),
+            write_log: Err("the write log does not read"),
+        });
         assert_eq!(
             no_write_log.told().await,
             Err("the write log does not read"),
             "a write log that does not read refuses, whatever the queue holds"
         );
-        assert_eq!(no_write_log.asked(), ["audit", "write log"]);
+        assert_eq!(no_write_log.asked(), ["queue", "audit", "write log"]);
     }
 
     #[test]

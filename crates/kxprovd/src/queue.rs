@@ -16,8 +16,6 @@ pub fn next_job_id() -> String {
 pub enum JobState {
     Queued,
     Running,
-    Done,
-    Failed,
 }
 
 /// An apply job that has not ended.
@@ -26,6 +24,65 @@ pub struct LiveApply {
     pub job_id: String,
     /// Whether the worker has taken it up. Until then it waits in the queue.
     pub running: bool,
+}
+
+/// What the queue holds of one plan at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanInQueue {
+    /// The plan's apply job that is waiting or running, if one is.
+    pub live: Option<LiveApply>,
+    /// How many times an apply job of the plan has come into the queue, been taken up
+    /// by the worker, or left, since the daemon started. It only grows, and it stays
+    /// when the jobs have left. Two answers with the same count have nothing between
+    /// them: no apply job of the plan came, began or ended.
+    pub changes: u64,
+}
+
+/// What the queue keeps of the apply jobs of plans. One lock holds all of it, so that
+/// what is told of a plan and the count of its changes are always of one moment.
+#[derive(Default)]
+struct Applies {
+    /// The apply job of each plan that is waiting or running, by plan id: the latest
+    /// one taken for the plan. An entry goes when its job ends. A job that could not be
+    /// queued takes away its own entry and no other: another request for the same plan
+    /// may have put its job there in between.
+    told: HashMap<String, String>,
+    /// The plan of every apply job that has not left the queue, by job id.
+    plan_of: HashMap<String, String>,
+    /// [`PlanInQueue::changes`] of each plan, by plan id.
+    changes: HashMap<String, u64>,
+}
+
+impl Applies {
+    fn came(&mut self, plan_id: &str, job_id: &str) {
+        self.told.insert(plan_id.to_owned(), job_id.to_owned());
+        self.plan_of.insert(job_id.to_owned(), plan_id.to_owned());
+        self.changed(plan_id);
+    }
+
+    /// Counts a change for the plan of the job `job_id`, if that job is an apply.
+    fn changed_for_the_job(&mut self, job_id: &str) {
+        if let Some(plan_id) = self.plan_of.get(job_id).cloned() {
+            self.changed(&plan_id);
+        }
+    }
+
+    /// Takes the job `job_id` out. If it is an apply, that is a change for its plan,
+    /// and the plan is told of it no more unless a later job of the plan took its
+    /// place.
+    fn left(&mut self, job_id: &str) {
+        if let Some(plan_id) = self.plan_of.remove(job_id) {
+            if self.told.get(&plan_id).map(String::as_str) == Some(job_id) {
+                self.told.remove(&plan_id);
+            }
+            self.changed(&plan_id);
+        }
+    }
+
+    fn changed(&mut self, plan_id: &str) {
+        let changes = self.changes.entry(plan_id.to_owned()).or_default();
+        *changes = changes.saturating_add(1);
+    }
 }
 
 #[derive(Debug)]
@@ -112,16 +169,45 @@ pub enum JobOutcome {
 pub const ROOT_RATE_KEY: &str = "root";
 pub const ROOT_RESERVED_SLOTS: u32 = crate::rate_limit::QUEUE_DEPTH_MAX;
 
+/// What a job that has ended hands the queue to leave it ([`JobQueue::finish`]): that
+/// what it had to leave on record of its end is on record.
+///
+/// It is made in two places and nowhere else. An apply's is made by what writes the
+/// end of an apply job to the apply audit, once it has
+/// ([`crate::discard::the_end_of_an_apply_job_recorded`]); by then the write log has
+/// the end of whatever that job began there. A job of any other kind has no end to
+/// record, and says so ([`EndRecorded::nothing_to_record`]).
+#[must_use = "a job leaves the queue only by handing this to JobQueue::finish"]
+#[derive(Debug)]
+pub struct EndRecorded(());
+
+impl EndRecorded {
+    /// For a job that is no apply. It has no end to record.
+    pub fn nothing_to_record() -> Self {
+        Self(())
+    }
+
+    /// For an apply job whose end has just been given to the apply audit. Only what
+    /// gives it there may call this.
+    pub(crate) fn in_the_apply_audit() -> Self {
+        Self(())
+    }
+}
+
+/// What a test has the queue call with the id of each job as that job leaves.
+#[cfg(test)]
+pub(crate) type WatchingAJobLeave = Box<dyn Fn(&str) + Send + Sync>;
+
 pub struct JobQueue {
     tx: mpsc::Sender<JobRequest>,
     non_root_slots: u32,
     pub jobs: Mutex<HashMap<String, JobState>>,
-    /// The apply job of each plan that is waiting or running, by plan id. It is what
-    /// lets a caller be told so. An entry goes when its job ends. A job that could not
-    /// be queued takes away its own entry and no other: another request for the same
-    /// plan may have put its job there in between. Where both locks are held, `jobs` is
-    /// taken first.
-    applies: Mutex<HashMap<String, String>>,
+    /// What is kept of the apply jobs of plans. It is what lets a caller be told that a
+    /// plan's apply waits or runs. Where both locks are held, `jobs` is taken first.
+    applies: Mutex<Applies>,
+    /// Called with the id of each job as it leaves the queue, before it has left.
+    #[cfg(test)]
+    pub(crate) as_a_job_leaves: StdMutex<Option<WatchingAJobLeave>>,
     token_rates: Mutex<HashMap<String, TokenRateState>>,
     /// Bumped when a token is revoked or reactivated (rotate); jobs with older epochs fail.
     token_epochs: StdMutex<HashMap<String, u64>>,
@@ -134,7 +220,9 @@ impl JobQueue {
             non_root_slots: capacity.saturating_sub(ROOT_RESERVED_SLOTS),
             tx,
             jobs: Mutex::new(HashMap::new()),
-            applies: Mutex::new(HashMap::new()),
+            applies: Mutex::new(Applies::default()),
+            #[cfg(test)]
+            as_a_job_leaves: StdMutex::new(None),
             token_rates: Mutex::new(HashMap::new()),
             token_epochs: StdMutex::new(HashMap::new()),
         }
@@ -221,8 +309,8 @@ impl JobQueue {
         {
             let mut jobs = self.jobs.lock().await;
             jobs.insert(id.clone(), JobState::Queued);
-            if let Some(plan_id) = applies_plan.clone() {
-                self.applies.lock().await.insert(plan_id, id.clone());
+            if let Some(plan_id) = &applies_plan {
+                self.applies.lock().await.came(plan_id, &id);
             }
         }
         let sent = self
@@ -246,12 +334,7 @@ impl JobQueue {
             }
             let mut jobs = self.jobs.lock().await;
             jobs.remove(&id);
-            if let Some(plan_id) = applies_plan {
-                let mut applies = self.applies.lock().await;
-                if applies.get(&plan_id) == Some(&id) {
-                    applies.remove(&plan_id);
-                }
-            }
+            self.applies.lock().await.left(&id);
             return Err(NotQueued {
                 error: QueueError::Shutdown,
                 kind: not_sent.kind,
@@ -271,13 +354,55 @@ impl JobQueue {
         }
     }
 
-    pub async fn set_state(&self, id: &str, state: JobState) {
+    /// The worker has taken the job `id` up.
+    pub async fn taken_up(&self, id: &str) {
         let mut jobs = self.jobs.lock().await;
-        if matches!(state, JobState::Done | JobState::Failed) {
-            jobs.remove(id);
-            self.applies.lock().await.retain(|_, job_id| job_id != id);
-        } else {
-            jobs.insert(id.to_string(), state);
+        jobs.insert(id.to_string(), JobState::Running);
+        self.applies.lock().await.changed_for_the_job(id);
+    }
+
+    /// The job `id` has ended, and leaves the queue.
+    ///
+    /// A job leaves only by handing over [`EndRecorded`]: what an apply has to leave
+    /// on record of its end is on record before the queue stops holding the job. That
+    /// order is what lets `apply_status` take a plan with no job in the queue as one
+    /// whose records are whole.
+    pub async fn finish(&self, id: &str, recorded: EndRecorded) {
+        let EndRecorded(()) = recorded;
+        #[cfg(test)]
+        if let Some(watching) = self
+            .as_a_job_leaves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            watching(id);
+        }
+        let mut jobs = self.jobs.lock().await;
+        jobs.remove(id);
+        self.applies.lock().await.left(id);
+    }
+
+    /// What the queue holds of the plan `plan_id` now. It only reads.
+    pub async fn plan_in_queue(&self, plan_id: &PlanId) -> PlanInQueue {
+        let jobs = self.jobs.lock().await;
+        let applies = self.applies.lock().await;
+        let live = applies.told.get(plan_id.as_str()).and_then(|job_id| {
+            jobs.get(job_id).map(|state| LiveApply {
+                job_id: job_id.clone(),
+                running: match state {
+                    JobState::Queued => false,
+                    JobState::Running => true,
+                },
+            })
+        });
+        PlanInQueue {
+            live,
+            changes: applies
+                .changes
+                .get(plan_id.as_str())
+                .copied()
+                .unwrap_or_default(),
         }
     }
 
@@ -285,20 +410,7 @@ impl JobQueue {
     /// latest apply taken for the plan has ended, and for a plan no apply was taken for
     /// since the daemon started. It only reads.
     pub async fn live_apply_of(&self, plan_id: &PlanId) -> Option<LiveApply> {
-        let jobs = self.jobs.lock().await;
-        let applies = self.applies.lock().await;
-        let job_id = applies.get(plan_id.as_str())?;
-        match jobs.get(job_id)? {
-            JobState::Queued => Some(LiveApply {
-                job_id: job_id.clone(),
-                running: false,
-            }),
-            JobState::Running => Some(LiveApply {
-                job_id: job_id.clone(),
-                running: true,
-            }),
-            JobState::Done | JobState::Failed => None,
-        }
+        self.plan_in_queue(plan_id).await.live
     }
 
     pub async fn depth(&self) -> u32 {
@@ -424,7 +536,7 @@ mod tests {
         assert_eq!(q.live_apply_of(&a).await, waiting, "asking changes nothing");
         assert_eq!(q.live_apply_of(&b).await, None, "another plan has none");
 
-        q.set_state(&of_a, JobState::Running).await;
+        q.taken_up(&of_a).await;
         assert_eq!(
             q.live_apply_of(&a).await,
             Some(LiveApply {
@@ -434,7 +546,7 @@ mod tests {
         );
 
         let of_b = queued(&q, apply_of(&b)).await?;
-        q.set_state(&of_a, JobState::Failed).await;
+        q.finish(&of_a, EndRecorded::nothing_to_record()).await;
         assert_eq!(q.live_apply_of(&a).await, None, "it ended");
         assert_eq!(
             q.live_apply_of(&b).await,
@@ -444,11 +556,12 @@ mod tests {
             }),
             "the end of one plan's apply takes nothing from another's"
         );
-        q.set_state(&of_b, JobState::Done).await;
+        q.finish(&of_b, EndRecorded::nothing_to_record()).await;
         assert_eq!(q.live_apply_of(&b).await, None);
+        let applies = q.applies.lock().await;
         assert!(
-            q.applies.lock().await.is_empty(),
-            "nothing is kept of either"
+            applies.told.is_empty() && applies.plan_of.is_empty(),
+            "no job of either is kept"
         );
         Ok(())
     }
@@ -466,7 +579,7 @@ mod tests {
             q.live_apply_of(&a).await.map(|live| live.job_id),
             Some(second.clone())
         );
-        q.set_state(&first, JobState::Failed).await;
+        q.finish(&first, EndRecorded::nothing_to_record()).await;
         assert_eq!(
             q.live_apply_of(&a).await.map(|live| live.job_id),
             Some(second),
@@ -486,8 +599,100 @@ mod tests {
             },
         )
         .await?;
-        assert!(q.applies.lock().await.is_empty());
+        {
+            let applies = q.applies.lock().await;
+            assert!(applies.told.is_empty() && applies.plan_of.is_empty());
+        }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_changes_of_a_plan_are_counted_as_its_apply_comes_is_taken_up_and_leaves(
+    ) -> Result<(), QueueError> {
+        let (tx, _rx) = mpsc::channel(64);
+        let q = JobQueue::new(tx);
+        let (a, b) = (
+            PlanId::from_bytes([0xaa; 16]),
+            PlanId::from_bytes([0xbb; 16]),
+        );
+        let seen = |live: Option<(&str, bool)>, changes: u64| PlanInQueue {
+            live: live.map(|(job_id, running)| LiveApply {
+                job_id: job_id.to_owned(),
+                running,
+            }),
+            changes,
+        };
+        assert_eq!(q.plan_in_queue(&a).await, seen(None, 0));
+
+        let of_a = queued(&q, apply_of(&a)).await?;
+        assert_eq!(q.plan_in_queue(&a).await, seen(Some((&of_a, false)), 1));
+        assert_eq!(
+            q.plan_in_queue(&a).await,
+            seen(Some((&of_a, false)), 1),
+            "asking changes nothing"
+        );
+        q.taken_up(&of_a).await;
+        assert_eq!(q.plan_in_queue(&a).await, seen(Some((&of_a, true)), 2));
+        q.finish(&of_a, EndRecorded::nothing_to_record()).await;
+        assert_eq!(
+            q.plan_in_queue(&a).await,
+            seen(None, 3),
+            "the count stays when the job has left"
+        );
+        assert_eq!(
+            q.plan_in_queue(&b).await,
+            seen(None, 0),
+            "another plan's count is its own"
+        );
+
+        let a_read = queued(
+            &q,
+            JobKind::ReadFields {
+                params: ReadFieldsParams {
+                    kind: FieldKindWire::CidName,
+                    first: 0,
+                    count: 1,
+                },
+            },
+        )
+        .await?;
+        q.taken_up(&a_read).await;
+        q.finish(&a_read, EndRecorded::nothing_to_record()).await;
+        assert_eq!(q.plan_in_queue(&a).await, seen(None, 3));
+        assert_eq!(
+            q.plan_in_queue(&b).await,
+            seen(None, 0),
+            "a job that is no apply changes no plan's count"
+        );
+
+        let first = queued(&q, apply_of(&b)).await?;
+        let second = queued(&q, apply_of(&b)).await?;
+        assert_eq!(q.plan_in_queue(&b).await, seen(Some((&second, false)), 2));
+        q.finish(&first, EndRecorded::nothing_to_record()).await;
+        assert_eq!(
+            q.plan_in_queue(&b).await,
+            seen(Some((&second, false)), 3),
+            "the earlier job's leaving is a change for the plan, though the later is told"
+        );
+        assert_eq!(q.plan_in_queue(&a).await, seen(None, 3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_could_not_be_queued_came_and_left() {
+        let (tx, rx) = mpsc::channel(64);
+        drop(rx);
+        let q = JobQueue::new(tx);
+        let a = PlanId::from_bytes([0xaa; 16]);
+        assert_eq!(queued(&q, apply_of(&a)).await, Err(QueueError::Shutdown));
+        assert_eq!(
+            q.plan_in_queue(&a).await,
+            PlanInQueue {
+                live: None,
+                changes: 2
+            },
+            "it was in the queue for a moment, and whoever asked then was told of it"
+        );
     }
 
     #[tokio::test]
@@ -498,7 +703,10 @@ mod tests {
         let a = PlanId::from_bytes([0xaa; 16]);
         assert_eq!(queued(&q, apply_of(&a)).await, Err(QueueError::Shutdown));
         assert_eq!(q.live_apply_of(&a).await, None);
-        assert!(q.applies.lock().await.is_empty());
+        {
+            let applies = q.applies.lock().await;
+            assert!(applies.told.is_empty() && applies.plan_of.is_empty());
+        }
     }
 
     #[tokio::test]
