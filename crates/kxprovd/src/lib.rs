@@ -44,6 +44,7 @@ pub mod smdr_health;
 pub mod smdr_loop;
 pub mod smdr_reader;
 pub mod smdr_store;
+pub mod step_up;
 pub mod step_up_limit;
 #[cfg(test)]
 mod test_chain;
@@ -320,6 +321,10 @@ impl Daemon {
             goliath,
             mode,
             transition,
+            step_up: step_up::StepUp::open(
+                config.admin_password_hash_file.clone(),
+                &config.data_dir,
+            ),
         });
 
         let prepared_socket =
@@ -461,6 +466,21 @@ impl Daemon {
         config: Config,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         test_util::write_integration_tokens(&config.tokens_path);
+        Self::start_test(config)
+    }
+
+    /// A daemon started on `config`, with `tokens` as its `tokens.json` in place of the
+    /// tokens the tests use.
+    ///
+    /// # Errors
+    ///
+    /// Whatever stopped the tokens from being written or the daemon from starting.
+    #[cfg(feature = "test-util")]
+    pub fn try_for_tests_with_tokens(
+        config: Config,
+        tokens: &kxprov_api::TokensFile,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        TokenStore::write_test_file(&config.tokens_path, tokens)?;
         Self::start_test(config)
     }
 

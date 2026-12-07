@@ -44,6 +44,8 @@ pub struct ApiState {
     pub goliath: crate::goliath::GoliathQueue,
     pub mode: ModeStore,
     pub transition: crate::transition::TransitionBlockStore,
+    /// Grants, the password gate and the count of wrong passwords of the step-up.
+    pub step_up: crate::step_up::StepUp,
 }
 
 pub async fn serve(listener: UnixListener, state: Arc<ApiState>) -> std::io::Result<()> {
@@ -184,7 +186,7 @@ where
     }
 }
 
-fn api_err(code: &str, message: &str) -> ApiErrorBody {
+pub(crate) fn api_err(code: &str, message: &str) -> ApiErrorBody {
     ApiErrorBody {
         code: code.into(),
         message: message.into(),
@@ -195,7 +197,7 @@ fn api_err(code: &str, message: &str) -> ApiErrorBody {
 /// The refusal of a step-up, and of a request that carries a grant, where this daemon
 /// gives no grants. A request with a grant is allowed by its grant or not at all: it
 /// is never passed on to be allowed by its token's scope.
-fn step_up_unavailable() -> ApiErrorBody {
+pub(crate) fn step_up_unavailable() -> ApiErrorBody {
     api_err(
         kxprov_api::STEP_UP_UNAVAILABLE,
         "web apply is off at this daemon",
@@ -215,7 +217,7 @@ fn not_a_plan_id() -> ApiErrorBody {
 /// What a request is told of a plan the store did not give it:
 /// [`kxprov_api::PLAN_NOT_FOUND`] for a plan the daemon does not hold, and `plan` with
 /// the store's own words for a plan it holds and will not give.
-fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
+pub(crate) fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
     match refused {
         crate::plan_store::PlanError::NotFound => {
             api_err(kxprov_api::PLAN_NOT_FOUND, "plan not found")
@@ -411,7 +413,10 @@ async fn dispatch(
                 .map(ResponseResult::ApplyStatus)
         }
         RequestBody::Unlock { params } => unlock(state, cred, params.clone()).await,
-        RequestBody::StepUp { .. } | RequestBody::StepUpReset => Err(step_up_unavailable()),
+        RequestBody::StepUp { params } => {
+            crate::step_up::step_up(state, role, &env.auth, params).await
+        }
+        RequestBody::StepUpReset => Err(step_up_unavailable()),
         RequestBody::Whoami => whoami(state, role, &env.auth).await,
         RequestBody::SmdrQuery { params } => {
             if let Err(e) = require_access(state, cred, role, &env.auth, Scope::CallLog) {
@@ -577,7 +582,7 @@ fn verify_bearer(
         .map_err(token_error_to_api)
 }
 
-fn token_error_to_api(e: TokenError) -> ApiErrorBody {
+pub(crate) fn token_error_to_api(e: TokenError) -> ApiErrorBody {
     match e {
         TokenError::Unauthorized | TokenError::Revoked | TokenError::Expired => {
             api_err("unauthorized", "invalid bearer")
@@ -787,7 +792,12 @@ async fn status_snapshot(
         locked_alert,
         queue_depth: state.queue.depth().await,
         active_job: state.queue.active().await,
-        web_apply: None,
+        web_apply: Some(match state.tokens.gateway_token() {
+            Ok(gateway) => state.step_up.web_apply(&gateway),
+            Err(_) => kxprov_api::WebApply::Off {
+                reason: kxprov_api::WebApplyOff::NoGatewayToken,
+            },
+        }),
     }
 }
 
@@ -1155,6 +1165,10 @@ mod apply_plan_tests {
             goliath: GoliathQueue::new(data.join("goliath")).unwrap(),
             mode: ModeStore::new(&data, Profile::Prod),
             transition: crate::transition::TransitionBlockStore::new(&data),
+            step_up: crate::step_up::StepUp::open(
+                tmp.path().join("admin-password.hash"),
+                tmp.path(),
+            ),
         }
     }
 
@@ -1475,6 +1489,10 @@ mod unbuilt_sim_trigger_tests {
             goliath: GoliathQueue::new(data.join("goliath")).unwrap(),
             mode: ModeStore::new(&data, Profile::Sim),
             transition: crate::transition::TransitionBlockStore::new(&data),
+            step_up: crate::step_up::StepUp::open(
+                tmp.path().join("admin-password.hash"),
+                tmp.path(),
+            ),
         }
     }
 
@@ -1607,6 +1625,10 @@ mod smdr_dispatch_tests {
             goliath: GoliathQueue::new(data.join("goliath")).unwrap(),
             mode: ModeStore::new(&data, Profile::Sim),
             transition: crate::transition::TransitionBlockStore::new(&data),
+            step_up: crate::step_up::StepUp::open(
+                tmp.path().join("admin-password.hash"),
+                tmp.path(),
+            ),
         }
     }
 

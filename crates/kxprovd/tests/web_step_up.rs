@@ -1,0 +1,374 @@
+//! The step-up through the daemon, from a peer that is the gateway: who may ask, what
+//! is checked before the password is, what a right and a wrong password come to, what
+//! status says of a web apply, and what the audit holds.
+
+mod common;
+
+use kxprov_api::{
+    ApiClient, ApiError, DiffHash, FieldKindWire, PlanChangeParams, PlanChangeResult, Profile,
+    RequestAuth, RequestBody, ResponseResult, SessionHash, StepUpParams, StepUpPassword,
+    StepUpPurpose, StepUpResult, TokenId, WebApply, WebApplyOff,
+};
+use kxprovd::config::Config;
+use kxprovd::test_util::{default_tokens_file, GATEWAY_SECRET, WRITER_SECRET};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+type TestError = Box<dyn std::error::Error + Send + Sync>;
+type TestResult = Result<(), TestError>;
+
+const PASSWORD: &str = "the web login password";
+const WRONG: &str = "not the web login password";
+
+struct Running {
+    _daemon: kxprovd::Daemon,
+    _root: tempfile::TempDir,
+    data_dir: PathBuf,
+    api: ApiClient,
+}
+
+/// How the test daemon is set up.
+struct Setup {
+    gateway_named: bool,
+    hash: bool,
+}
+
+const AS_IT_SHOULD_BE: Setup = Setup {
+    gateway_named: true,
+    hash: true,
+};
+
+fn hash_of(password: &str) -> Result<String, TestError> {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let cheap = argon2::Params::new(16, 1, 1, None).map_err(|e| e.to_string())?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, cheap);
+    let salt = SaltString::encode_b64(b"a salt for tests").map_err(|e| e.to_string())?;
+    Ok(argon
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| e.to_string())?
+        .to_string())
+}
+
+fn write_the_hash(path: &Path, password: &str) -> TestResult {
+    std::fs::write(path, hash_of(password)?)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// A daemon on the simulator, where the peer that connects is the gateway.
+async fn daemon(setup: Setup) -> Result<Running, TestError> {
+    let root = tempfile::tempdir()?;
+    let uid = nix::unistd::getuid().as_raw();
+    let config = Config::sim_test_gateway_caller(
+        root.path().to_path_buf(),
+        root.path().join("kxprovd.sock"),
+        uid,
+    );
+    let mut tokens = default_tokens_file();
+    if setup.gateway_named {
+        tokens.gateway_token_id = Some(TokenId("gateway".into()));
+    }
+    if setup.hash {
+        write_the_hash(&config.admin_password_hash_file, PASSWORD)?;
+    }
+    let sock = config.socket_path.clone();
+    let data_dir = config.data_dir.clone();
+    let daemon = kxprovd::Daemon::try_for_tests_with_tokens(config, &tokens)?;
+    common::wait_daemon_api_ready(&sock).await;
+    let api = ApiClient::connect(&sock).await?;
+    Ok(Running {
+        _daemon: daemon,
+        _root: root,
+        data_dir,
+        api,
+    })
+}
+
+fn the_gateway() -> Option<RequestAuth> {
+    Some(common::bearer_auth(GATEWAY_SECRET))
+}
+
+fn the_writer() -> Option<RequestAuth> {
+    Some(common::bearer_auth(WRITER_SECRET))
+}
+
+async fn planned_by(
+    api: &mut ApiClient,
+    by: Option<RequestAuth>,
+) -> Result<PlanChangeResult, TestError> {
+    let planned = api
+        .call_auth(
+            RequestBody::PlanChange {
+                params: PlanChangeParams {
+                    kind: FieldKindWire::CidName,
+                    index: 2,
+                    value: "STEPPED".into(),
+                },
+            },
+            by,
+        )
+        .await?;
+    match planned {
+        ResponseResult::PlanChange(plan) => Ok(plan),
+        other => Err(format!("not a plan: {other:?}").into()),
+    }
+}
+
+fn asked(
+    plan: &PlanChangeResult,
+    purpose: StepUpPurpose,
+    password: &str,
+    session: &str,
+) -> StepUpParams {
+    StepUpParams {
+        plan_id: plan.plan_id.clone(),
+        diff_hash: plan.diff_hash.clone(),
+        profile: Profile::Sim,
+        purpose,
+        password: StepUpPassword::new(password),
+        session: SessionHash::of_session_id(session),
+    }
+}
+
+async fn step_up(
+    api: &mut ApiClient,
+    params: StepUpParams,
+    by: Option<RequestAuth>,
+) -> Result<StepUpResult, ApiError> {
+    match api.call_auth(RequestBody::StepUp { params }, by).await? {
+        ResponseResult::StepUp(granted) => Ok(granted),
+        other => Err(ApiError::Io(std::io::Error::other(format!(
+            "not a step-up: {other:?}"
+        )))),
+    }
+}
+
+/// The code and the wait of a refusal, or why it was no refusal.
+fn refused(answer: Result<StepUpResult, ApiError>) -> Result<(String, Option<u64>), TestError> {
+    match answer {
+        Err(ApiError::Remote {
+            code,
+            retry_after_secs,
+            ..
+        }) => Ok((code, retry_after_secs)),
+        other => Err(format!("not refused: {other:?}").into()),
+    }
+}
+
+async fn web_apply(api: &mut ApiClient) -> Result<Option<WebApply>, TestError> {
+    match api.call(RequestBody::Status).await? {
+        ResponseResult::Status(status) => Ok(status.web_apply),
+        other => Err(format!("not a status: {other:?}").into()),
+    }
+}
+
+fn the_audit(data_dir: &Path) -> Result<String, TestError> {
+    Ok(std::fs::read_to_string(data_dir.join("audit.jsonl")).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn the_right_password_gets_a_grant_for_two_minutes_and_the_audit_holds_no_secret(
+) -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    assert_eq!(web_apply(&mut running.api).await?, Some(WebApply::On));
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+
+    let granted = step_up(
+        &mut running.api,
+        asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    let grant = granted.grant.expose().to_owned();
+    assert_eq!(granted.expires_in_secs, 120);
+    assert_eq!(grant.len(), 64);
+    assert!(grant
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+
+    let audit = the_audit(&running.data_dir)?;
+    assert!(audit.contains("step_up_granted"), "{audit}");
+    assert!(audit.contains("purpose=apply"), "{audit}");
+    assert!(audit.contains(plan.plan_id.as_str()), "{audit}");
+    assert!(
+        audit.contains(SessionHash::of_session_id("s1").shown()),
+        "{audit}"
+    );
+    assert!(audit.contains("grant="), "{audit}");
+    for secret in [grant.as_str(), &grant[..16], PASSWORD] {
+        assert!(!audit.contains(secret), "the audit holds a secret");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_password_is_refused_and_five_of_them_refuse_the_session_and_not_another(
+) -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    for nth in 0..5 {
+        let answer = step_up(
+            &mut running.api,
+            asked(&plan, StepUpPurpose::Apply, WRONG, "guessing"),
+            the_gateway(),
+        )
+        .await;
+        assert_eq!(
+            refused(answer)?,
+            (kxprov_api::WRONG_PASSWORD.to_owned(), None),
+            "{nth}"
+        );
+    }
+    let (code, wait) = refused(
+        step_up(
+            &mut running.api,
+            asked(&plan, StepUpPurpose::Apply, PASSWORD, "guessing"),
+            the_gateway(),
+        )
+        .await,
+    )?;
+    assert_eq!(code, kxprov_api::RATE_LIMITED);
+    assert!(
+        wait.is_some_and(|secs| secs > 0 && secs <= 15 * 60),
+        "{wait:?}"
+    );
+
+    step_up(
+        &mut running.api,
+        asked(&plan, StepUpPurpose::Apply, PASSWORD, "another"),
+        the_gateway(),
+    )
+    .await?;
+    let audit = the_audit(&running.data_dir)?;
+    assert_eq!(audit.matches("reason=wrong_password").count(), 5, "{audit}");
+    assert_eq!(audit.matches("reason=rate_limited").count(), 1, "{audit}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_gateway_token_may_step_up() -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let by_the_writer = step_up(
+        &mut running.api,
+        asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_writer(),
+    )
+    .await;
+    assert_eq!(refused(by_the_writer)?.0, "forbidden");
+    let by_no_one = step_up(
+        &mut running.api,
+        asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        None,
+    )
+    .await;
+    assert_eq!(refused(by_no_one)?.0, "token_required");
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_no_gateway_token_named_a_step_up_is_unavailable_and_status_says_why() -> TestResult {
+    let mut running = daemon(Setup {
+        gateway_named: false,
+        hash: true,
+    })
+    .await?;
+    assert_eq!(
+        web_apply(&mut running.api).await?,
+        Some(WebApply::Off {
+            reason: WebApplyOff::NoGatewayToken
+        })
+    );
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let answer = step_up(
+        &mut running.api,
+        asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await;
+    assert_eq!(refused(answer)?.0, kxprov_api::STEP_UP_UNAVAILABLE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_no_web_login_hash_a_step_up_is_unavailable_and_is_not_a_wrong_password() -> TestResult
+{
+    let mut running = daemon(Setup {
+        gateway_named: true,
+        hash: false,
+    })
+    .await?;
+    assert_eq!(
+        web_apply(&mut running.api).await?,
+        Some(WebApply::Off {
+            reason: WebApplyOff::NoAdminHash
+        })
+    );
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    for nth in 0..6 {
+        let answer = step_up(
+            &mut running.api,
+            asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
+            the_gateway(),
+        )
+        .await;
+        assert_eq!(
+            refused(answer)?,
+            (kxprov_api::STEP_UP_UNAVAILABLE.to_owned(), None),
+            "{nth}: never rate limited, since nothing was counted"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_web_apply_of_a_plan_the_web_did_not_make_is_refused_before_the_password() -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_writer()).await?;
+    for nth in 0..6 {
+        let answer = step_up(
+            &mut running.api,
+            asked(&plan, StepUpPurpose::Apply, WRONG, "s1"),
+            the_gateway(),
+        )
+        .await;
+        assert_eq!(refused(answer)?.0, "forbidden", "{nth}");
+    }
+    step_up(
+        &mut running.api,
+        asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    let audit = the_audit(&running.data_dir)?;
+    assert!(!audit.contains("wrong_password"), "{audit}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_step_up_for_another_hash_or_profile_or_no_plan_is_refused_before_the_password(
+) -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let mut another_hash = asked(&plan, StepUpPurpose::Apply, WRONG, "s1");
+    another_hash.diff_hash = DiffHash("0".repeat(64));
+    assert_eq!(
+        refused(step_up(&mut running.api, another_hash, the_gateway()).await)?.0,
+        "plan"
+    );
+    let mut another_profile = asked(&plan, StepUpPurpose::Apply, WRONG, "s1");
+    another_profile.profile = Profile::Prod;
+    assert_eq!(
+        refused(step_up(&mut running.api, another_profile, the_gateway()).await)?.0,
+        "profile"
+    );
+    let mut no_plan = asked(&plan, StepUpPurpose::Apply, WRONG, "s1");
+    no_plan.plan_id = kxprov_api::PlanId::from_bytes([9; 16]);
+    assert_eq!(
+        refused(step_up(&mut running.api, no_plan, the_gateway()).await)?.0,
+        kxprov_api::PLAN_NOT_FOUND
+    );
+    let audit = the_audit(&running.data_dir)?;
+    assert!(!audit.contains("wrong_password"), "{audit}");
+    Ok(())
+}

@@ -1,0 +1,426 @@
+//! The step-up: the web login password checked again, by the daemon, for one act of a
+//! web session on one plan, and the grant a right password gets.
+//!
+//! What is checked, in this order, before the password is:
+//!
+//! 1. The peer is the gateway, and its bearer is the token `tokens.json` names as the
+//!    gateway's (`gateway_token_id`). Where the file names none, or names one that is
+//!    revoked or gone, a step-up is [`kxprov_api::STEP_UP_UNAVAILABLE`].
+//! 2. The plan is held, has not expired, has not been applied, and has the hash and the
+//!    profile the request names, which is the daemon's profile. A grant to apply is
+//!    only for a plan the gateway's token made: a web apply is of web plans only. A
+//!    grant to approve has no such rule.
+//! 3. The session may try ([`StepUpLimiter::may_try`]).
+//!
+//! The password is then checked in the [`PasswordGate`], one at a time, and the limiter
+//! is asked again inside the turn, so that no more wrong passwords are counted for a
+//! session or for all than the limits allow. Only a wrong password is counted. Nothing
+//! that is refused before the password is checked costs an argon2 hash.
+//!
+//! Every outcome is audited: what was asked, of which plan, from which session, and how
+//! it ended, with the grant's id where one was given. Never the password, the grant or
+//! its hash. A session that is refused because of the limits is audited once a minute
+//! at the most, with a count of the refusals that were not.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use kxprov_api::{
+    ApiErrorBody, GatewayToken, RequestAuth, ResponseResult, SessionHash, StepUpParams,
+    StepUpPurpose, StepUpResult, TokenId, WebApply, WebApplyOff,
+};
+
+use crate::admin_hash::{AdminHash, NoAdminHash};
+use crate::api::{api_err, plan_refused, step_up_unavailable, token_error_to_api, ApiState};
+use crate::audit::{AuditEntry, AuditKind, AuditLog};
+use crate::grants::{Binding, GrantStore, NotGranted, Purpose, GRANT_LIFETIME};
+use crate::password_gate::{check_now, Checked, PasswordGate, Turn};
+use crate::peer::PeerRole;
+use crate::plan_store::PlanError;
+use crate::step_up_limit::{RateLimited, SetOff, StepUpLimiter};
+use crate::time::now_ms;
+
+/// The least time between two audit entries of one session refused by the limits.
+pub const REFUSALS_AUDITED_EVERY: Duration = Duration::from_secs(60);
+
+/// What the daemon keeps for step-ups: the grants it gave, the gate the password is
+/// checked in, the count of wrong passwords, and where the web login hash is.
+pub struct StepUp {
+    grants: GrantStore,
+    gate: PasswordGate,
+    limiter: Arc<StepUpLimiter>,
+    hash_file: PathBuf,
+    audit: AuditLog,
+    refusals: Mutex<HashMap<SessionHash, Coalesced>>,
+    hash_was_missing: AtomicBool,
+}
+
+/// The refusals of one session by the limits since its last audit entry.
+struct Coalesced {
+    audited_at: Instant,
+    suppressed: u64,
+}
+
+/// How a step-up ended, as the audit has it.
+enum Ended<'a> {
+    Granted(&'a str),
+    Refused(&'a str),
+}
+
+/// What a turn of the gate came to.
+enum InTurn {
+    Limited(RateLimited),
+    Checked(Checked, SetOff),
+}
+
+impl StepUp {
+    /// The step-up of a daemon whose web login hash is at `hash_file` and whose data
+    /// directory is `data_dir`, with no grants and the latch as it is on file.
+    pub fn open(hash_file: PathBuf, data_dir: &Path) -> Self {
+        let step_up = Self {
+            grants: GrantStore::new(),
+            gate: PasswordGate::new(),
+            limiter: Arc::new(StepUpLimiter::open(data_dir)),
+            hash_file,
+            audit: AuditLog::new(data_dir),
+            refusals: Mutex::new(HashMap::new()),
+            hash_was_missing: AtomicBool::new(false),
+        };
+        step_up.note_the_hash(AdminHash::read(&step_up.hash_file).err().as_ref());
+        step_up
+    }
+
+    /// The grants this daemon holds.
+    pub fn grants(&self) -> &GrantStore {
+        &self.grants
+    }
+
+    /// The count of wrong passwords and the latch.
+    pub fn limiter(&self) -> &StepUpLimiter {
+        &self.limiter
+    }
+
+    /// Whether a web apply can be had now, and if not, the first reason it cannot:
+    /// no gateway token, then no web login hash, then the latch.
+    pub fn web_apply(&self, gateway: &GatewayToken) -> WebApply {
+        let off = |reason| WebApply::Off { reason };
+        if !matches!(gateway, GatewayToken::Named(_)) {
+            return off(WebApplyOff::NoGatewayToken);
+        }
+        if AdminHash::read(&self.hash_file).is_err() {
+            return off(WebApplyOff::NoAdminHash);
+        }
+        if self.limiter.latched() {
+            return off(WebApplyOff::StepUpLatched);
+        }
+        WebApply::On
+    }
+
+    /// Logs a warning when the web login hash goes from readable to not, and an info
+    /// line when it comes back: once each time it changes, and not at every step-up.
+    fn note_the_hash(&self, missing: Option<&NoAdminHash>) {
+        let was_missing = self
+            .hash_was_missing
+            .swap(missing.is_some(), Ordering::SeqCst);
+        match (was_missing, missing) {
+            (false, Some(why)) => tracing::warn!(
+                reason = "no_admin_hash",
+                error = %why,
+                "the web login hash cannot be used: a web apply is off"
+            ),
+            (true, None) => tracing::info!("the web login hash can be used again"),
+            _ => {}
+        }
+    }
+
+    fn audited(&self, params: &StepUpParams, ended: Ended<'_>, suppressed: u64) {
+        let purpose = purpose_word(params.purpose);
+        let (kind, how) = match ended {
+            Ended::Granted(grant_id) => (AuditKind::StepUpGranted, format!("grant={grant_id}")),
+            Ended::Refused(code) => (AuditKind::StepUpRefused, format!("reason={code}")),
+        };
+        let mut detail = format!(
+            "purpose={purpose} plan={} session={} {how}",
+            params.plan_id.as_str(),
+            params.session.shown()
+        );
+        if suppressed > 0 {
+            detail.push_str(&format!(" suppressed={suppressed}"));
+        }
+        let entry = AuditEntry {
+            at_ms: now_ms(),
+            kind,
+            detail,
+        };
+        if let Err(why) = self.audit.append(&entry) {
+            tracing::error!(error = %why, "a step-up could not be audited");
+        }
+    }
+
+    /// Audits a refusal by the limits, unless the session's last one was audited less
+    /// than [`REFUSALS_AUDITED_EVERY`] ago, in which case it is only counted, and the
+    /// count goes with the next entry.
+    fn audited_limited(&self, params: &StepUpParams, now: Instant) {
+        let suppressed = {
+            let mut refusals = self
+                .refusals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            refusals.retain(|_, seen| now.duration_since(seen.audited_at) < REFUSALS_AUDITED_EVERY);
+            match refusals.get_mut(&params.session) {
+                Some(seen) => {
+                    seen.suppressed = seen.suppressed.saturating_add(1);
+                    return;
+                }
+                None => {
+                    refusals.insert(
+                        params.session.clone(),
+                        Coalesced {
+                            audited_at: now,
+                            suppressed: 0,
+                        },
+                    );
+                    0
+                }
+            }
+        };
+        self.audited(params, Ended::Refused(kxprov_api::RATE_LIMITED), suppressed);
+    }
+}
+
+fn purpose_word(purpose: StepUpPurpose) -> &'static str {
+    match purpose {
+        StepUpPurpose::Approve => "approve",
+        StepUpPurpose::Apply => "apply",
+    }
+}
+
+/// The purpose of a grant, as the wire names it.
+pub fn purpose_of(purpose: StepUpPurpose) -> Purpose {
+    match purpose {
+        StepUpPurpose::Approve => Purpose::Approve,
+        StepUpPurpose::Apply => Purpose::Apply,
+    }
+}
+
+fn rate_limited(limited: RateLimited) -> ApiErrorBody {
+    ApiErrorBody {
+        retry_after_secs: Some(limited.retry_after_secs),
+        ..api_err(
+            kxprov_api::RATE_LIMITED,
+            "too many wrong passwords: wait before trying again",
+        )
+    }
+}
+
+/// The gateway's token, where the bearer of `auth` is it, from a gateway peer.
+///
+/// # Errors
+///
+/// `forbidden` for a peer that is not the gateway, or a bearer that is not the
+/// gateway's token; the token store's refusal for a bearer it does not take;
+/// [`kxprov_api::STEP_UP_UNAVAILABLE`] where `tokens.json` names no usable gateway
+/// token.
+pub fn the_gateway_bearer(
+    state: &ApiState,
+    role: PeerRole,
+    auth: &Option<RequestAuth>,
+) -> Result<TokenId, ApiErrorBody> {
+    if role != PeerRole::Gateway {
+        return Err(api_err("forbidden", "only the gateway may ask for this"));
+    }
+    let auth = auth
+        .as_ref()
+        .ok_or_else(|| api_err("token_required", "bearer required"))?;
+    let bearer = state
+        .tokens
+        .verify_bearer_identity(&auth.bearer, now_ms())
+        .map_err(token_error_to_api)?;
+    match state.tokens.gateway_token().map_err(token_error_to_api)? {
+        GatewayToken::Named(id) if id == bearer.id => Ok(id),
+        GatewayToken::Named(_) => Err(api_err(
+            "forbidden",
+            "only the gateway's own token may ask for this",
+        )),
+        GatewayToken::NotNamed | GatewayToken::Revoked(_) | GatewayToken::Gone(_) => {
+            Err(step_up_unavailable())
+        }
+    }
+}
+
+/// The plan rules of a step-up, checked before the password is.
+async fn the_plan_may_be_stepped_up(
+    state: &ApiState,
+    params: &StepUpParams,
+    gateway: &TokenId,
+) -> Result<(), ApiErrorBody> {
+    let plan = state
+        .plans
+        .get(&params.plan_id)
+        .map_err(|e| plan_refused(&e))?;
+    let daemon_profile = *state.profile.read().await;
+    let refused = if now_ms() >= plan.expires_at_ms {
+        Some(PlanError::Expired)
+    } else if plan.applied_at_ms.is_some() {
+        Some(PlanError::AlreadyApplied)
+    } else if plan.diff_hash != params.diff_hash {
+        Some(PlanError::DiffMismatch)
+    } else if plan.profile != params.profile || params.profile != daemon_profile {
+        return Err(api_err(
+            "profile",
+            "the plan is not of the profile asked for, or not of this daemon's",
+        ));
+    } else if params.purpose == StepUpPurpose::Apply && plan.creator_token != *gateway {
+        return Err(api_err(
+            "forbidden",
+            "a web apply is only of a plan the web made",
+        ));
+    } else {
+        None
+    };
+    refused.map_or(Ok(()), |e| Err(plan_refused(&e)))
+}
+
+/// Answers a step-up.
+///
+/// # Errors
+///
+/// What [`the_gateway_bearer`] and the plan rules refuse, before the password is
+/// checked; [`kxprov_api::RATE_LIMITED`] with `retry_after_secs`;
+/// [`kxprov_api::BUSY`] where the gate is full or the grants are;
+/// [`kxprov_api::STEP_UP_UNAVAILABLE`] where there is no web login hash to check
+/// against; [`kxprov_api::WRONG_PASSWORD`].
+pub async fn step_up(
+    state: &ApiState,
+    role: PeerRole,
+    auth: &Option<RequestAuth>,
+    params: &StepUpParams,
+) -> Result<ResponseResult, ApiErrorBody> {
+    let gateway = the_gateway_bearer(state, role, auth)?;
+    let step_up = &state.step_up;
+    if let Err(refused) = the_plan_may_be_stepped_up(state, params, &gateway).await {
+        step_up.audited(params, Ended::Refused(&refused.code), 0);
+        return Err(refused);
+    }
+    if let Err(limited) = step_up.limiter.may_try(&params.session, Instant::now()) {
+        step_up.audited_limited(params, Instant::now());
+        return Err(rate_limited(limited));
+    }
+
+    let limiter = Arc::clone(&step_up.limiter);
+    let hash_file = step_up.hash_file.clone();
+    let password = params.password.clone();
+    let session = params.session.clone();
+    let turn = step_up
+        .gate
+        .in_turn(move || {
+            if let Err(limited) = limiter.may_try(&session, Instant::now()) {
+                return InTurn::Limited(limited);
+            }
+            let checked = check_now(&hash_file, password.expose());
+            let set_off = match &checked {
+                Checked::Wrong => limiter.wrong(&session, Instant::now(), now_ms()),
+                Checked::Right => {
+                    limiter.right(&session);
+                    SetOff::default()
+                }
+                Checked::NoHash(_) => SetOff::default(),
+            };
+            InTurn::Checked(checked, set_off)
+        })
+        .await;
+
+    let checked = match turn {
+        Turn::Done(InTurn::Checked(checked, set_off)) => {
+            alert_what_was_set_off(set_off);
+            checked
+        }
+        Turn::Done(InTurn::Limited(limited)) => {
+            step_up.audited_limited(params, Instant::now());
+            return Err(rate_limited(limited));
+        }
+        Turn::Busy => {
+            step_up.audited(params, Ended::Refused(kxprov_api::BUSY), 0);
+            return Err(api_err(
+                kxprov_api::BUSY,
+                "passwords are being checked: try again in a moment",
+            ));
+        }
+        Turn::Failed => {
+            step_up.audited(params, Ended::Refused("internal"), 0);
+            return Err(api_err("internal", "the password could not be checked"));
+        }
+    };
+
+    match checked {
+        Checked::NoHash(why) => {
+            step_up.note_the_hash(Some(&why));
+            step_up.audited(params, Ended::Refused(kxprov_api::STEP_UP_UNAVAILABLE), 0);
+            Err(step_up_unavailable())
+        }
+        Checked::Wrong => {
+            step_up.note_the_hash(None);
+            step_up.audited(params, Ended::Refused(kxprov_api::WRONG_PASSWORD), 0);
+            Err(api_err(
+                kxprov_api::WRONG_PASSWORD,
+                "that is not the web login password",
+            ))
+        }
+        Checked::Right => {
+            step_up.note_the_hash(None);
+            grant(state, params)
+        }
+    }
+}
+
+fn grant(state: &ApiState, params: &StepUpParams) -> Result<ResponseResult, ApiErrorBody> {
+    let step_up = &state.step_up;
+    let binding = Binding {
+        purpose: purpose_of(params.purpose),
+        session: params.session.clone(),
+        plan_id: params.plan_id.clone(),
+        diff_hash: params.diff_hash.clone(),
+        profile: params.profile,
+    };
+    match step_up.grants.grant(binding, Instant::now()) {
+        Ok((grant, id)) => {
+            step_up.audited(params, Ended::Granted(id.as_str()), 0);
+            Ok(ResponseResult::StepUp(StepUpResult {
+                grant: kxprov_api::GrantToken::new(grant.expose()),
+                expires_in_secs: GRANT_LIFETIME.as_secs(),
+            }))
+        }
+        Err(NotGranted::TooManyOutstanding) => {
+            step_up.audited(params, Ended::Refused(kxprov_api::BUSY), 0);
+            Err(api_err(
+                kxprov_api::BUSY,
+                "too many grants are outstanding: try again when one is used or ends",
+            ))
+        }
+        Err(NotGranted::NoRandom(why)) => {
+            tracing::error!(error = %why, "no random bytes for a step-up grant");
+            step_up.audited(params, Ended::Refused("internal"), 0);
+            Err(api_err("internal", "no grant could be made"))
+        }
+    }
+}
+
+/// Tells Mitch, at once, when wrong passwords have turned every step-up away for an
+/// hour, or have set the latch. A session that is refused for a while is not told: it
+/// is in the audit.
+fn alert_what_was_set_off(set_off: SetOff) {
+    if set_off.latch {
+        tracing::warn!(
+            alert = "step_up_latched",
+            "(Mitch) too many wrong web passwords in a day: web apply is off until `kxprov step-up reset`"
+        );
+    } else if set_off.all {
+        tracing::warn!(
+            alert = "step_up_refused_for_an_hour",
+            "(Mitch) too many wrong web passwords in an hour: web apply is off for an hour"
+        );
+    }
+}
