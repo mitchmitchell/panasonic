@@ -1,6 +1,8 @@
 //! Write-ahead journal for crash recovery (replay before any job on startup).
 
+use crate::apply_audit::ApplyAudit;
 use crate::locked::LockedStore;
+use crate::open_applies::NotClosed;
 use crate::write_log::{WriteLog, WriteLogError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -157,7 +159,9 @@ impl Journal {
     /// write gates read. Then every apply the write log holds open (an intent with no
     /// end) is given its end, whatever the journal says, since a backup commit empties
     /// the journal: one that logged a write intent is cut short and locks the daemon
-    /// first, one that did not is unterminated and locks nothing. Only after that is the
+    /// first, one that did not is unterminated and locks nothing. The end of each apply
+    /// that is closed is also put into `audit`, and a restore's is not
+    /// ([`crate::open_applies::close_all`]). Only after that is the
     /// journal closed and emptied. A lock that is already in force keeps what it says,
     /// and is made durable again before the journal goes. A lock file that cannot be read
     /// is written anew. A backup that was never finished loses its temporary file and is
@@ -170,26 +174,25 @@ impl Journal {
     /// cannot be read or an open apply cannot be closed in it. Nothing is appended to the
     /// journal and nothing is removed then, so the next start meets it all again. A
     /// daemon that cannot record LOCKED does not go on to serve unlocked.
-    pub fn replay(&self, locked: &LockedStore, write_log: &WriteLog) -> Result<(), JournalError> {
+    pub fn replay(
+        &self,
+        locked: &LockedStore,
+        write_log: &WriteLog,
+        audit: &ApplyAudit,
+    ) -> Result<(), JournalError> {
         let unfinished = Unfinished::of(&self.load()?);
         if let Some(job_id) = &unfinished.apply {
             locked
                 .lock_for_cut_short_apply(job_id, crate::time::now_ms())
                 .map_err(JournalError::LockNotRecorded)?;
         }
-        let open = write_log
-            .open_applies()
-            .map_err(JournalError::WriteLogNotReconciled)?;
-        for apply in &open {
-            if apply.locks() {
-                locked
-                    .lock_for_cut_short_apply(&apply.owner.job_id, crate::time::now_ms())
-                    .map_err(JournalError::LockNotRecorded)?;
-            }
-            write_log
-                .close(apply)
-                .map_err(JournalError::WriteLogNotReconciled)?;
-        }
+        crate::open_applies::close_all(write_log, audit, |apply| {
+            locked.lock_for_cut_short_apply(&apply.owner.job_id, crate::time::now_ms())
+        })
+        .map_err(|not_closed| match not_closed {
+            NotClosed::NotLocked(e) => JournalError::LockNotRecorded(e),
+            NotClosed::WriteLog(e) => JournalError::WriteLogNotReconciled(e),
+        })?;
         if let Some((_, temp)) = &unfinished.backup {
             let p = PathBuf::from(temp);
             if p.exists() {
@@ -207,9 +210,11 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::{Journal, JournalEntry, JournalError, Unfinished};
+    use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
     use crate::locked::LockedStore;
+    use crate::principal::{Principal, RecordedPrincipal};
     use crate::write_log::{ApplyEnd, WriteEvent, WriteLog, WriteTarget};
-    use kxprov_api::{BackupLine, Profile};
+    use kxprov_api::{BackupLine, DiffHash, PlanId, Profile, TokenId};
     use std::path::Path;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -258,7 +263,11 @@ mod tests {
         let locked = LockedStore::new(dir.path());
         assert!(!locked.load()?.locked);
 
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
 
         let state = locked.load()?;
         assert!(state.locked);
@@ -286,7 +295,11 @@ mod tests {
                 journal.append(entry)?;
             }
             let locked = LockedStore::new(dir.path());
-            journal.replay(&locked, &WriteLog::new(dir.path()))?;
+            journal.replay(
+                &locked,
+                &WriteLog::new(dir.path()),
+                &ApplyAudit::new(dir.path()),
+            )?;
             assert!(!locked.load()?.locked, "{entries:?}");
             assert!(!dir.path().join("locked.json").exists(), "{entries:?}");
         }
@@ -299,7 +312,11 @@ mod tests {
         })?;
         journal.append(&apply_started("job-2"))?;
         let locked = LockedStore::new(dir.path());
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
         assert_eq!(locked.load()?.job_id.as_deref(), Some("job-2"));
         Ok(())
     }
@@ -319,7 +336,11 @@ mod tests {
         std::fs::create_dir(dir.path().join("locked.json"))?;
         let locked = LockedStore::new(dir.path());
 
-        let refused = journal.replay(&locked, &WriteLog::new(dir.path()));
+        let refused = journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        );
 
         assert!(
             matches!(refused, Err(JournalError::LockNotRecorded(_))),
@@ -336,7 +357,11 @@ mod tests {
         );
 
         std::fs::remove_dir(dir.path().join("locked.json"))?;
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
         assert_eq!(locked.load()?.job_id.as_deref(), Some("job-2"));
         assert_eq!(journal_text(dir.path())?, "");
         assert!(!temp.exists());
@@ -353,7 +378,11 @@ mod tests {
         locked.mark_alert_sent()?;
         let before = locked.load()?;
 
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
 
         assert_eq!(
             locked.load()?,
@@ -372,14 +401,22 @@ mod tests {
         locked.set_locked("an earlier failure", Some("job-1"), 5)?;
         locked.clear()?;
         journal.append(&apply_started("job-2"))?;
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
         assert!(locked.load()?.locked);
         assert_eq!(locked.load()?.job_id.as_deref(), Some("job-2"));
 
         std::fs::write(dir.path().join("locked.json"), b"not json")?;
         assert!(locked.load().is_err());
         journal.append(&apply_started("job-3"))?;
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
         assert_eq!(locked.load()?.job_id.as_deref(), Some("job-3"));
         Ok(())
     }
@@ -397,7 +434,11 @@ mod tests {
             let before = journal_text(dir.path())?;
 
             let syncs_refused = crate::atomic_write::observed::refuse_syncs_of(dir.path());
-            let refused = journal.replay(&locked, &WriteLog::new(dir.path()));
+            let refused = journal.replay(
+                &locked,
+                &WriteLog::new(dir.path()),
+                &ApplyAudit::new(dir.path()),
+            );
             drop(syncs_refused);
 
             assert!(
@@ -411,7 +452,11 @@ mod tests {
                  short, and stays until the lock is known to be durable"
             );
 
-            journal.replay(&locked, &WriteLog::new(dir.path()))?;
+            journal.replay(
+                &locked,
+                &WriteLog::new(dir.path()),
+                &ApplyAudit::new(dir.path()),
+            )?;
             assert!(locked.load()?.locked);
             assert_eq!(journal_text(dir.path())?, "");
         }
@@ -430,7 +475,11 @@ mod tests {
         })?;
         let locked = LockedStore::new(dir.path());
 
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
 
         assert!(!temp.exists());
         assert!(!locked.load()?.locked);
@@ -476,6 +525,43 @@ mod tests {
         assert!(closed.closing_entries().is_empty());
     }
 
+    fn the_plan() -> PlanId {
+        PlanId::from_bytes([0x5a; 16])
+    }
+
+    fn the_writer() -> RecordedPrincipal {
+        RecordedPrincipal::from(&Principal::Token(TokenId("writer".into())))
+    }
+
+    /// The one entry the apply audit is to hold: the end the daemon gave the apply
+    /// `apply_id` that [`an_open_apply`] left open under `job_id`.
+    fn the_one_end(
+        dir: &Path,
+        job_id: &str,
+        apply_id: &str,
+        end: ApplyEnd,
+    ) -> Result<Vec<ApplyJobEnded>, Box<dyn std::error::Error>> {
+        let at_ms = ApplyAudit::new(dir)
+            .load()?
+            .first()
+            .map(|entry| entry.at_ms)
+            .filter(|at_ms| *at_ms > 0)
+            .ok_or("no entry with a time")?;
+        Ok(vec![ApplyJobEnded {
+            at_ms,
+            job_id: job_id.to_owned(),
+            plan_id: the_plan(),
+            diff_hash: DiffHash("hash".into()),
+            profile: Profile::Prod,
+            line: BackupLine::Serial,
+            end,
+            code: None,
+            apply_id: Some(apply_id.to_owned()),
+            after: None,
+            by: Some(the_writer()),
+        }])
+    }
+
     fn an_open_apply(
         dir: &Path,
         job_id: &str,
@@ -484,9 +570,9 @@ mod tests {
         let log = WriteLog::new(dir);
         let apply = log.start_apply(job_id, Profile::Prod, BackupLine::Serial)?;
         apply.record(WriteEvent::ApplyIntent {
-            plan_id: "plan".into(),
+            plan_id: the_plan().as_str().to_owned(),
             diff_hash: "hash".into(),
-            by: None,
+            by: Some(the_writer()),
             approved_by: None,
             b0: None,
         })?;
@@ -531,13 +617,27 @@ mod tests {
         let locked = LockedStore::new(dir.path());
         assert!(journal.load()?.is_empty(), "as after a backup commit");
 
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
 
         assert_eq!(ends_of(dir.path(), &apply_id)?, [ApplyEnd::CutShort]);
         let state = locked.load()?;
         assert!(state.locked);
         assert_eq!(state.job_id.as_deref(), Some("j1"));
+        assert_eq!(
+            ApplyAudit::new(dir.path()).load()?,
+            the_one_end(dir.path(), "j1", &apply_id, ApplyEnd::CutShort)?,
+            "the audit holds its end once, with what its intent said, and the second \
+             start added nothing"
+        );
         Ok(())
     }
 
@@ -548,11 +648,90 @@ mod tests {
         let journal = Journal::new(dir.path());
         let locked = LockedStore::new(dir.path());
 
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
 
         assert_eq!(ends_of(dir.path(), &apply_id)?, [ApplyEnd::Unterminated]);
         assert!(!locked.load()?.locked);
+        assert_eq!(
+            ApplyAudit::new(dir.path()).load()?,
+            the_one_end(dir.path(), "j1", &apply_id, ApplyEnd::Unterminated)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_restore_is_closed_and_locks_and_the_audit_holds_nothing_of_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let write_log = WriteLog::new(dir.path());
+        let restore = write_log.start_apply("j1", Profile::Prod, BackupLine::Serial)?;
+        restore.record(WriteEvent::RestoreIntent {
+            target: WriteTarget {
+                table: 0x25,
+                record: 1,
+                word: 0,
+                words: 1,
+            },
+            b0_id: "b".into(),
+        })?;
+        let journal = Journal::new(dir.path());
+        let locked = LockedStore::new(dir.path());
+        let audit = ApplyAudit::new(dir.path());
+
+        journal.replay(&locked, &write_log, &audit)?;
+
+        assert_eq!(
+            ends_of(dir.path(), restore.apply_id())?,
+            [ApplyEnd::CutShort]
+        );
+        assert!(locked.load()?.locked);
+        assert!(
+            !audit.path().exists(),
+            "a restore is no apply of a plan, and the audit is not so much as made for it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn with_the_audit_out_of_reach_an_open_apply_is_closed_and_the_start_goes_on() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let apply_id = an_open_apply(dir.path(), "job-7", true)?;
+        let journal = Journal::new(dir.path());
+        journal.append(&apply_started("job-7"))?;
+        let write_log = WriteLog::new(dir.path());
+        let locked = LockedStore::new(dir.path());
+        let audit = ApplyAudit::new(dir.path());
+        std::fs::create_dir(audit.path())?;
+
+        let (replayed, said) =
+            crate::test_log::logged(|| journal.replay(&locked, &write_log, &audit));
+
+        replayed?;
+        assert_eq!(ends_of(dir.path(), &apply_id)?, [ApplyEnd::CutShort]);
+        assert!(locked.load()?.locked);
+        assert_eq!(journal_text(dir.path())?, "", "the journal was closed");
+        assert!(audit.path().is_dir(), "and the audit has no entry");
+        assert!(
+            said.contains("ERROR") && said.contains("was not written to the apply audit"),
+            "{said}"
+        );
+        let logged = write_log.logged_applies()?;
+        assert_eq!(
+            logged
+                .iter()
+                .map(|apply| (apply.owner.apply_id.as_str(), apply.end))
+                .collect::<Vec<_>>(),
+            [(apply_id.as_str(), Some(ApplyEnd::CutShort))],
+            "what `apply_status` reads of it is in the write log"
+        );
         Ok(())
     }
 
@@ -567,7 +746,7 @@ mod tests {
         let locked = LockedStore::new(dir.path());
 
         let refused_appends = crate::write_log::refused::refuse_appends_after(write_log.path(), 0);
-        let refused = journal.replay(&locked, &write_log);
+        let refused = journal.replay(&locked, &write_log, &ApplyAudit::new(dir.path()));
         drop(refused_appends);
 
         assert!(
@@ -576,10 +755,18 @@ mod tests {
         );
         assert!(locked.load()?.locked, "the lock goes first");
         assert_eq!(journal_text(dir.path())?, before);
+        assert!(
+            !ApplyAudit::new(dir.path()).path().exists(),
+            "the audit is told of no end the write log did not take"
+        );
 
-        journal.replay(&locked, &write_log)?;
+        journal.replay(&locked, &write_log, &ApplyAudit::new(dir.path()))?;
         assert_eq!(journal_text(dir.path())?, "");
         assert_eq!(ends_of(dir.path(), &apply_id)?, [ApplyEnd::CutShort]);
+        assert_eq!(
+            ApplyAudit::new(dir.path()).load()?,
+            the_one_end(dir.path(), "job-7", &apply_id, ApplyEnd::CutShort)?
+        );
         Ok(())
     }
 
@@ -591,15 +778,24 @@ mod tests {
         std::fs::create_dir(dir.path().join("locked.json"))?;
         let locked = LockedStore::new(dir.path());
 
-        let refused = journal.replay(&locked, &WriteLog::new(dir.path()));
+        let refused = journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        );
 
         assert!(
             matches!(refused, Err(JournalError::LockNotRecorded(_))),
             "{refused:?}"
         );
         assert!(ends_of(dir.path(), &apply_id)?.is_empty());
+        assert!(!ApplyAudit::new(dir.path()).path().exists());
         std::fs::remove_dir(dir.path().join("locked.json"))?;
-        journal.replay(&locked, &WriteLog::new(dir.path()))?;
+        journal.replay(
+            &locked,
+            &WriteLog::new(dir.path()),
+            &ApplyAudit::new(dir.path()),
+        )?;
         assert_eq!(ends_of(dir.path(), &apply_id)?, [ApplyEnd::CutShort]);
         assert!(locked.load()?.locked);
         Ok(())

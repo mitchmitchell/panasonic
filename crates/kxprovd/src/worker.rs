@@ -11,7 +11,7 @@ use crate::locked::LockedStore;
 use crate::mode::write_approval_required;
 use crate::plan_store::{PlanSnapshot, PlanStore};
 use crate::principal::RecordedPrincipal;
-use crate::queue::{field_kind_wire, ApplyRequest, JobKind, JobOutcome, JobRequest, JobState};
+use crate::queue::{field_kind_wire, ApplyRequest, JobKind, JobOutcome, JobRequest};
 use crate::restore::{plan_restore, RestoreDone, RestoreRequest};
 use crate::time::now_ms;
 use crate::tokens::TokenStore;
@@ -56,19 +56,9 @@ pub async fn run_worker(
             turn_away(&ctx, &queue_jobs, job, refused).await;
             continue;
         }
-        queue_jobs.set_state(&job.id, JobState::Running).await;
-        let outcome = execute_job(&ctx, &job.id, job.kind).await;
-        let failed = matches!(&outcome, JobOutcome::Err { .. });
-        queue_jobs
-            .set_state(
-                &job.id,
-                if failed {
-                    JobState::Failed
-                } else {
-                    JobState::Done
-                },
-            )
-            .await;
+        queue_jobs.taken_up(&job.id).await;
+        let (outcome, recorded) = execute_job(&ctx, &job.id, job.kind).await;
+        queue_jobs.finish(&job.id, recorded).await;
         queue_jobs.release_token(job.principal.as_ref()).await;
         crate::discard::send_job_outcome_best_effort(job.reply, outcome);
     }
@@ -118,8 +108,8 @@ async fn turn_away(
     job: JobRequest,
     refused: TurnedAway,
 ) {
-    audit_apply_not_run(ctx, &job.id, &job.kind, refused.code).await;
-    queue_jobs.set_state(&job.id, JobState::Failed).await;
+    let recorded = audit_apply_not_run(ctx, &job.id, job.kind, refused.code).await;
+    queue_jobs.finish(&job.id, recorded).await;
     queue_jobs.release_token(job.principal.as_ref()).await;
     crate::discard::send_job_outcome_best_effort(
         job.reply,
@@ -130,13 +120,18 @@ async fn turn_away(
     );
 }
 
-async fn execute_job(ctx: &WorkerCtx, job_id: &str, kind: JobKind) -> JobOutcome {
+/// Runs the job, and gives how it ended with what it leaves the queue with.
+async fn execute_job(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    kind: JobKind,
+) -> (JobOutcome, crate::end_recorded::EndRecorded) {
     let label = kind.label();
-    let outcome = execute_job_inner(ctx, job_id, kind).await;
+    let (outcome, recorded) = execute_job_inner(ctx, job_id, kind).await;
     if let JobOutcome::Err { code, message } = &outcome {
         log_job_failure(job_id, label, code, message);
     }
-    outcome
+    (outcome, recorded)
 }
 
 pub(crate) fn log_job_failure(job_id: &str, label: &str, code: &str, message: &str) {
@@ -153,17 +148,28 @@ pub(crate) fn log_pbx_error(e: &kxtd1232::Error) {
     tracing::warn!(error_kind = e.kind(), "pbx error");
 }
 
-async fn execute_job_inner(ctx: &WorkerCtx, job_id: &str, kind: JobKind) -> JobOutcome {
-    match kind {
+async fn execute_job_inner(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    kind: JobKind,
+) -> (JobOutcome, crate::end_recorded::EndRecorded) {
+    let (kind, recorded) = match crate::end_recorded::EndRecorded::unless_an_apply(kind) {
+        crate::end_recorded::Parted::NoApply(kind, recorded) => (kind, recorded),
+        crate::end_recorded::Parted::AnApply(request) => {
+            return run_apply_job(ctx, job_id, request).await
+        }
+    };
+    let outcome = match kind {
+        JobKind::ApplyPlan(request) => return run_apply_job(ctx, job_id, request).await,
         JobKind::ReadFields { params } => run_read(ctx, job_id, params).await,
         JobKind::PlanChange { params, token_id } => run_plan(ctx, job_id, params, token_id).await,
         JobKind::BackupNow {
             operational_mode,
             label,
         } => run_backup(ctx, job_id, operational_mode, &label).await,
-        JobKind::ApplyPlan(request) => run_apply_job(ctx, job_id, request).await,
         JobKind::Restore(request) => run_restore_job(ctx, job_id, &request).await,
-    }
+    };
+    (outcome, recorded)
 }
 
 fn open_client(
@@ -509,7 +515,14 @@ impl NothingSent {
     }
 }
 
-async fn run_apply_job(ctx: &WorkerCtx, job_id: &str, request: ApplyRequest) -> JobOutcome {
+/// Runs an apply job to its end, and gives how it ended with what it leaves the queue
+/// with: its end is given to the apply audit last of all, after whatever it began in
+/// the write log has its end there.
+async fn run_apply_job(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    request: ApplyRequest,
+) -> (JobOutcome, crate::end_recorded::EndRecorded) {
     let profile = *ctx.profile.read().await;
     let begun = begin_apply(ctx, job_id, profile, &request);
     let logged_as = begun
@@ -527,6 +540,7 @@ async fn run_apply_job(ctx: &WorkerCtx, job_id: &str, request: ApplyRequest) -> 
         end: ApplyEnd::NothingSent,
         code: None,
         apply_id: logged_as,
+        after: None,
         by: Some((&request.by()).into()),
     };
     let outcome = match ended {
@@ -539,23 +553,32 @@ async fn run_apply_job(ctx: &WorkerCtx, job_id: &str, request: ApplyRequest) -> 
     if let JobOutcome::Err { code, .. } = &outcome {
         audited.code = Some(code.clone());
     }
-    crate::discard::apply_audit_append_best_effort(
+    let recorded = crate::end_recorded::the_end_of_an_apply_job_recorded(
         &ApplyAudit::new(&ctx.config.data_dir),
-        &audited,
+        &ctx.write_log,
+        audited,
     );
-    outcome
+    (outcome, recorded)
 }
 
 /// Records the end of an apply job that the worker turned away before it ran, with the
 /// code it is turned away with. Nothing of it was sent, and nothing of it is in the
-/// write log. A job of any other kind is not an apply and leaves no entry.
-async fn audit_apply_not_run(ctx: &WorkerCtx, job_id: &str, kind: &JobKind, code: &str) {
-    let JobKind::ApplyPlan(request) = kind else {
-        return;
+/// write log. A job of any other kind is not an apply and leaves no entry. Either way
+/// it gives what the job leaves the queue with.
+async fn audit_apply_not_run(
+    ctx: &WorkerCtx,
+    job_id: &str,
+    kind: JobKind,
+    code: &str,
+) -> crate::end_recorded::EndRecorded {
+    let request = match crate::end_recorded::EndRecorded::unless_an_apply(kind) {
+        crate::end_recorded::Parted::NoApply(_, recorded) => return recorded,
+        crate::end_recorded::Parted::AnApply(request) => request,
     };
-    crate::discard::apply_audit_append_best_effort(
+    crate::end_recorded::the_end_of_an_apply_job_recorded(
         &ApplyAudit::new(&ctx.config.data_dir),
-        &ApplyJobEnded {
+        &ctx.write_log,
+        ApplyJobEnded {
             at_ms: now_ms(),
             job_id: job_id.to_owned(),
             plan_id: request.plan_id.clone(),
@@ -565,9 +588,10 @@ async fn audit_apply_not_run(ctx: &WorkerCtx, job_id: &str, kind: &JobKind, code
             end: ApplyEnd::NothingSent,
             code: Some(code.to_owned()),
             apply_id: None,
+            after: None,
             by: Some((&request.by()).into()),
         },
-    );
+    )
 }
 
 async fn run_restore_job(ctx: &WorkerCtx, job_id: &str, request: &RestoreRequest) -> JobOutcome {
@@ -840,26 +864,26 @@ fn close_open_applies(ctx: &WorkerCtx, job_id: &str) -> Result<(), NothingSent> 
 /// Gives every apply and every restore the write log holds open its end, locking the
 /// daemon first for each that logged a write intent. Says whether it locked.
 fn reconcile_open_applies(ctx: &WorkerCtx) -> Result<bool, NothingSent> {
-    let unreconciled =
-        |e| NothingSent::because("write_log", format!("open applies not closed: {e}"));
-    let open = ctx.write_log.open_applies().map_err(unreconciled)?;
-    let mut locks = false;
-    for apply in &open {
-        if apply.locks() {
-            ctx.locked
-                .set_locked(
-                    "an earlier apply logged a write and no end",
-                    Some(&apply.owner.job_id),
-                    now_ms(),
-                )
-                .map_err(|e| {
-                    NothingSent::because("locked", format!("LOCKED not persisted: {e}"))
-                })?;
-            locks = true;
+    let lock_for = |apply: &crate::write_log::OpenApply| {
+        ctx.locked.set_locked(
+            "an earlier apply logged a write and no end",
+            Some(&apply.owner.job_id),
+            now_ms(),
+        )
+    };
+    crate::open_applies::close_all(
+        &ctx.write_log,
+        &ApplyAudit::new(&ctx.config.data_dir),
+        lock_for,
+    )
+    .map_err(|not_closed| match not_closed {
+        crate::open_applies::NotClosed::NotLocked(e) => {
+            NothingSent::because("locked", format!("LOCKED not persisted: {e}"))
         }
-        ctx.write_log.close(apply).map_err(unreconciled)?;
-    }
-    Ok(locks)
+        crate::open_applies::NotClosed::WriteLog(e) => {
+            NothingSent::because("write_log", format!("open applies not closed: {e}"))
+        }
+    })
 }
 
 /// Records in the write log that an apply ended as `end`, and gives what the job then
@@ -1095,7 +1119,13 @@ mod prod_gate_tests {
                 .any(|e| matches!(e, JournalEntry::ApplyAbort { .. })),
             "{journaled:?}"
         );
-        ctx.journal.replay(&ctx.locked, &ctx.write_log).unwrap();
+        ctx.journal
+            .replay(
+                &ctx.locked,
+                &ctx.write_log,
+                &ApplyAudit::new(&ctx.config.data_dir),
+            )
+            .unwrap();
         assert!(!ctx.locked.in_force().locked);
         assert!(ctx.write_log.load().unwrap().is_empty());
     }
@@ -1394,7 +1424,7 @@ mod apply_outcome_tests {
             token_id: writer(),
             approval,
         };
-        run_apply_job(ctx, APPLY_JOB, request).await
+        run_apply_job(ctx, APPLY_JOB, request).await.0
     }
 
     fn failed_as(outcome: &JobOutcome, as_code: &str, saying: &str) -> bool {
@@ -1485,7 +1515,11 @@ mod apply_outcome_tests {
     /// The daemon is unlocked, and would still be after a restart.
     fn left_unlocked(ctx: &WorkerCtx) -> Result<bool, TestError> {
         let unlocked_now = !ctx.locked.in_force().locked;
-        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+        ctx.journal.replay(
+            &ctx.locked,
+            &ctx.write_log,
+            &ApplyAudit::new(&ctx.config.data_dir),
+        )?;
         Ok(unlocked_now && !ctx.locked.in_force().locked)
     }
 
@@ -1757,7 +1791,11 @@ mod apply_outcome_tests {
                     "{profile:?} {sequence:?}: an apply that may have written keeps its \
                      approval spent"
                 );
-                ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+                ctx.journal.replay(
+                    &ctx.locked,
+                    &ctx.write_log,
+                    &ApplyAudit::new(&ctx.config.data_dir),
+                )?;
                 assert_eq!(
                     ctx.locked.in_force(),
                     lock,
@@ -2023,7 +2061,11 @@ mod apply_outcome_tests {
             );
             assert!(!ctx.locked.in_force().locked, "{profile:?}");
             assert!(ctx.journal.load()?.is_empty(), "{profile:?}");
-            ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+            ctx.journal.replay(
+                &ctx.locked,
+                &ctx.write_log,
+                &ApplyAudit::new(&ctx.config.data_dir),
+            )?;
             assert!(!ctx.locked.in_force().locked, "{profile:?}");
             assert!(write_frames_received(&ctx)? > 0, "{profile:?}");
             assert_eq!(
@@ -2197,7 +2239,11 @@ mod apply_outcome_tests {
             ctx.journal.load()?.is_empty(),
             "the backup emptied the journal"
         );
-        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+        ctx.journal.replay(
+            &ctx.locked,
+            &ctx.write_log,
+            &ApplyAudit::new(&ctx.config.data_dir),
+        )?;
         let restarted = test_worker_ctx(&tmp, false);
 
         assert_eq!(std::fs::read(restarted.write_log.path())?, logged);
@@ -2486,8 +2532,16 @@ mod apply_outcome_tests {
             ctx.journal.load()?.is_empty(),
             "the backup's commit emptied the journal"
         );
-        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
-        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+        ctx.journal.replay(
+            &ctx.locked,
+            &ctx.write_log,
+            &ApplyAudit::new(&ctx.config.data_dir),
+        )?;
+        ctx.journal.replay(
+            &ctx.locked,
+            &ctx.write_log,
+            &ApplyAudit::new(&ctx.config.data_dir),
+        )?;
         let ends: Vec<WriteEvent> = logged_for_the_apply(&ctx)?
             .into_iter()
             .filter(|event| matches!(event, WriteEvent::ApplyOutcome { .. }))
@@ -2553,6 +2607,7 @@ mod apply_outcome_tests {
             end,
             code: code.map(str::to_owned),
             apply_id: logged_as(ctx)?,
+            after: None,
             by: Some(recorded("writer")),
         }])
     }
@@ -2886,6 +2941,118 @@ mod apply_outcome_tests {
         })
     }
 
+    /// What the records held of a job at the moment it left the queue.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AsItLeft {
+        job_id: String,
+        /// Whether the apply audit held an end of the job.
+        ended_in_the_audit: bool,
+        /// Whether the write log held an apply of the job with no end.
+        open_in_the_write_log: bool,
+    }
+
+    /// Has the queue note what is on record of each job as that job leaves it.
+    fn noting_what_is_on_record_as_a_job_leaves(
+        queue: &crate::queue::JobQueue,
+        ctx: &Arc<WorkerCtx>,
+    ) -> Arc<std::sync::Mutex<Vec<AsItLeft>>> {
+        let noted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (notes, ctx) = (Arc::clone(&noted), Arc::clone(ctx));
+        let note = move |job_id: &str| {
+            let ended_in_the_audit =
+                audited(&ctx).is_ok_and(|ends| ends.iter().any(|ended| ended.job_id == job_id));
+            let open_in_the_write_log = ctx
+                .write_log
+                .open_applies()
+                .map_or(true, |open| open.iter().any(|o| o.owner.job_id == job_id));
+            notes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(AsItLeft {
+                    job_id: job_id.to_owned(),
+                    ended_in_the_audit,
+                    open_in_the_write_log,
+                });
+        };
+        *queue
+            .as_a_job_leaves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(note));
+        noted
+    }
+
+    fn what_was_noted(noted: &std::sync::Mutex<Vec<AsItLeft>>) -> Vec<AsItLeft> {
+        noted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `apply_status` takes a plan with no job in the queue as one whose records are
+    /// whole. That holds only while a job leaves the queue after its end is on record.
+    #[tokio::test]
+    async fn an_apply_that_ran_leaves_the_queue_only_once_both_records_hold_its_end() -> TestResult
+    {
+        let tmp = tempfile::tempdir()?;
+        let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
+        let plan = planned(&ctx).await?;
+        let waiting = with_an_apply_waiting(&tmp, &plan).await?;
+        let apply_job = waiting.apply_job.clone();
+        let noted = noting_what_is_on_record_as_a_job_leaves(&waiting.queue, &ctx);
+
+        let (worker, told_the_apply) = waiting.worked(&ctx);
+        let outcome = told_the_apply.await?;
+        worker.abort();
+        assert!(
+            matches!(outcome, JobOutcome::ApplyPlan { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            ctx.write_log
+                .logged_applies()?
+                .iter()
+                .any(|apply| apply.owner.job_id == apply_job && apply.end.is_some()),
+            "the job began an apply in the write log and ended it there"
+        );
+        assert_eq!(
+            what_was_noted(&noted),
+            [AsItLeft {
+                job_id: apply_job,
+                ended_in_the_audit: true,
+                open_in_the_write_log: false,
+            }],
+            "as it left the queue, the audit held its end and the write log held nothing \
+             of it open"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_that_is_turned_away_leaves_the_queue_only_once_the_audit_holds_its_end(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = Arc::new(worker_on(&tmp, Profile::Test, true).await?);
+        let plan = (PlanId::from_bytes([0xaa; 16]), DiffHash("d".repeat(64)));
+        let waiting = with_an_apply_waiting(&tmp, &plan).await?;
+        let apply_job = waiting.apply_job.clone();
+        let noted = noting_what_is_on_record_as_a_job_leaves(&waiting.queue, &ctx);
+        waiting.queue.bump_token_epoch(&writer());
+
+        let (worker, told_the_apply) = waiting.worked(&ctx);
+        let outcome = told_the_apply.await?;
+        worker.abort();
+        assert!(failed_as(&outcome, "token_revoked", ""), "{outcome:?}");
+        assert_eq!(
+            what_was_noted(&noted),
+            [AsItLeft {
+                job_id: apply_job,
+                ended_in_the_audit: true,
+                open_in_the_write_log: false,
+            }]
+        );
+        Ok(())
+    }
+
     /// Waits until the worker has answered each of these jobs, whatever it told them.
     /// A job queued after its token was reissued carries the new epoch and runs. One
     /// queued under a token store that cannot say is turned away. Either way nothing
@@ -2982,12 +3149,12 @@ mod apply_outcome_tests {
                 "{code}: it never reached the write log"
             );
             assert_eq!(
-                queue.live_apply_of(&plan.0).await,
+                queue.plan_in_queue(&plan.0).await.live,
                 None,
                 "{code}: the plan has no apply waiting any more"
             );
             assert!(
-                queue.jobs.lock().await.is_empty(),
+                queue.is_idle().await,
                 "{code}: every job that was turned away has left the queue"
             );
 
@@ -3015,7 +3182,7 @@ mod apply_outcome_tests {
         let waiting = with_an_apply_waiting(&tmp, &plan).await?;
         let queue = Arc::clone(&waiting.queue);
         assert_eq!(
-            queue.live_apply_of(&plan.0).await,
+            queue.plan_in_queue(&plan.0).await.live,
             Some(crate::queue::LiveApply {
                 job_id: waiting.apply_job.clone(),
                 running: false,
@@ -3032,7 +3199,7 @@ mod apply_outcome_tests {
             failed_as(&outcome, "token_revoked", "revoked"),
             "{outcome:?}"
         );
-        assert_eq!(queue.live_apply_of(&plan.0).await, None);
+        assert_eq!(queue.plan_in_queue(&plan.0).await.live, None);
         Ok(())
     }
 
@@ -3048,7 +3215,7 @@ mod apply_outcome_tests {
             token_id: writer(),
             approval,
         };
-        run_apply_job(ctx, job_id, request).await
+        run_apply_job(ctx, job_id, request).await.0
     }
 
     #[tokio::test]
@@ -3056,7 +3223,11 @@ mod apply_outcome_tests {
         let tmp = tempfile::tempdir()?;
         for start in 0..2 {
             let ctx = test_worker_ctx(&tmp, false);
-            ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+            ctx.journal.replay(
+                &ctx.locked,
+                &ctx.write_log,
+                &ApplyAudit::new(&ctx.config.data_dir),
+            )?;
             std::fs::create_dir_all(ctx.config.profile_data_dir())?;
             if start == 0 {
                 backup_from_an_earlier_job(&ctx).await?;
@@ -3189,6 +3360,263 @@ mod apply_outcome_tests {
         }
         Ok(())
     }
+
+    const EARLIER_JOB: &str = "job-earlier";
+
+    /// An apply of `plan` that an earlier job began and was cut off in: its intent is
+    /// in the write log, with a write intent if it `wrote`, and it has no end. Gives
+    /// the id the write log gave it.
+    fn cut_off_earlier(
+        ctx: &WorkerCtx,
+        plan: &Plan,
+        profile: Profile,
+        wrote: bool,
+    ) -> Result<String, TestError> {
+        let earlier = ctx
+            .write_log
+            .start_apply(EARLIER_JOB, profile, BackupLine::Simulator)?;
+        earlier.record(intent_of(plan, profile, None))?;
+        if wrote {
+            earlier.record(WriteEvent::WriteIntent {
+                target: WriteTarget {
+                    table: 0x25,
+                    record: 1,
+                    word: 0,
+                    words: 1,
+                },
+            })?;
+        }
+        Ok(earlier.apply_id().to_owned())
+    }
+
+    /// The entry the audit is to hold for the apply [`cut_off_earlier`] left open, once
+    /// the daemon gave it `end`.
+    fn closed_earlier(
+        plan: &Plan,
+        profile: Profile,
+        apply_id: &str,
+        end: ApplyEnd,
+        at_ms: u64,
+    ) -> ApplyJobEnded {
+        ApplyJobEnded {
+            at_ms,
+            job_id: EARLIER_JOB.to_owned(),
+            plan_id: plan.0.clone(),
+            diff_hash: plan.1.clone(),
+            profile,
+            line: BackupLine::Simulator,
+            end,
+            code: None,
+            apply_id: Some(apply_id.to_owned()),
+            after: None,
+            by: Some(recorded("writer")),
+        }
+    }
+
+    /// The entry the audit is to hold for the apply job of `plan` that [`apply`] ran.
+    fn of_the_apply_job(
+        plan: &Plan,
+        profile: Profile,
+        end: ApplyEnd,
+        code: Option<&str>,
+        at_ms: u64,
+    ) -> ApplyJobEnded {
+        ApplyJobEnded {
+            at_ms,
+            job_id: APPLY_JOB.to_owned(),
+            plan_id: plan.0.clone(),
+            diff_hash: plan.1.clone(),
+            profile,
+            line: BackupLine::Simulator,
+            end,
+            code: code.map(str::to_owned),
+            apply_id: None,
+            after: None,
+            by: Some(recorded("writer")),
+        }
+    }
+
+    /// When each entry of the audit says it was written. A time is on record for each.
+    fn times_audited(ctx: &WorkerCtx, entries: usize) -> Result<Vec<u64>, TestError> {
+        let at: Vec<u64> = audited(ctx)?.iter().map(|entry| entry.at_ms).collect();
+        if at.len() != entries || at.contains(&0) {
+            return Err(format!("not {entries} entries with a time: {:?}", audited(ctx)?).into());
+        }
+        Ok(at)
+    }
+
+    /// What `apply_status` tells as the apply of `plan` that ended last, from the two
+    /// records as they are.
+    fn told_as_ended_last(
+        ctx: &WorkerCtx,
+        plan: &Plan,
+    ) -> Result<Option<kxprov_api::ApplyJobStatus>, TestError> {
+        Ok(crate::apply_status::ended_last(
+            &plan.0,
+            &ApplyAudit::new(&ctx.config.data_dir).of_plan(&plan.0)?,
+            &ctx.write_log.logged_applies()?,
+        ))
+    }
+
+    #[tokio::test]
+    async fn an_apply_cut_off_before_it_wrote_is_audited_before_the_apply_that_follows_it(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let cut_off = cut_off_earlier(&ctx, &plan, profile, false)?;
+            let approval = approved(&ctx, &plan).await?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                matches!(outcome, JobOutcome::ApplyPlan { .. }),
+                "{profile:?}: {outcome:?}"
+            );
+            let at = times_audited(&ctx, 2)?;
+            let its_own = logged_as(&ctx)?.ok_or("the apply logged no intent")?;
+            assert_ne!(its_own, cut_off, "{profile:?}");
+            assert_eq!(
+                audited(&ctx)?,
+                [
+                    closed_earlier(&plan, profile, &cut_off, ApplyEnd::Unterminated, at[0]),
+                    ApplyJobEnded {
+                        apply_id: Some(its_own),
+                        ..of_the_apply_job(&plan, profile, ApplyEnd::Applied, None, at[1])
+                    },
+                ],
+                "{profile:?}: the one that was cut off, and then the job that closed it"
+            );
+            assert_eq!(
+                told_as_ended_last(&ctx, &plan)?.map(|job| (job.job_id, job.end)),
+                Some((APPLY_JOB.to_owned(), Some(ApplyEnd::Applied))),
+                "{profile:?}"
+            );
+            assert!(!ctx.locked.in_force().locked, "{profile:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_apply_cut_off_after_it_wrote_is_audited_and_then_the_apply_it_locked_out_is(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let cut_off = cut_off_earlier(&ctx, &plan, profile, true)?;
+            let approval = approved(&ctx, &plan).await?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                failed_as(&outcome, "locked", "an earlier apply logged a write"),
+                "{profile:?}: {outcome:?}"
+            );
+            assert_eq!(logged_as(&ctx)?, None, "{profile:?}: it logged no intent");
+            let at = times_audited(&ctx, 2)?;
+            assert_eq!(
+                audited(&ctx)?,
+                [
+                    closed_earlier(&plan, profile, &cut_off, ApplyEnd::CutShort, at[0]),
+                    ApplyJobEnded {
+                        after: Some(cut_off.clone()),
+                        ..of_the_apply_job(
+                            &plan,
+                            profile,
+                            ApplyEnd::NothingSent,
+                            Some("locked"),
+                            at[1]
+                        )
+                    },
+                ],
+                "{profile:?}: the apply that was cut short, and then the one refused for \
+                 it, placed after it"
+            );
+            assert_eq!(
+                told_as_ended_last(&ctx, &plan)?,
+                Some(kxprov_api::ApplyJobStatus {
+                    job_id: APPLY_JOB.to_owned(),
+                    state: kxprov_api::ApplyJobState::Ended,
+                    end: Some(ApplyEnd::NothingSent),
+                    code: Some("locked".to_owned()),
+                    b0_recorded: None,
+                }),
+                "{profile:?}: the latest is the job that was refused, not the apply it \
+                 was refused for"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_audit_out_of_reach_changes_nothing_of_how_an_open_apply_is_closed_or_the_job_ends(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            for wrote in [false, true] {
+                let tmp = tempfile::tempdir()?;
+                let ctx = worker_on(&tmp, profile, true).await?;
+                let in_the_audits_place = ctx
+                    .config
+                    .data_dir
+                    .join(crate::apply_audit::APPLY_AUDIT_FILE);
+                std::fs::create_dir(&in_the_audits_place)?;
+                let plan = planned(&ctx).await?;
+                let cut_off = cut_off_earlier(&ctx, &plan, profile, wrote)?;
+                let approval = approved(&ctx, &plan).await?;
+
+                let outcome = apply(&ctx, &plan, approval).await;
+
+                let closed_as = ctx
+                    .write_log
+                    .logged_applies()?
+                    .into_iter()
+                    .find(|apply| apply.owner.apply_id == cut_off)
+                    .and_then(|apply| apply.end);
+                assert!(ctx.write_log.open_applies()?.is_empty(), "{profile:?}");
+                assert!(
+                    in_the_audits_place.is_dir(),
+                    "{profile:?}: the audit took no entry"
+                );
+                std::fs::remove_dir(&in_the_audits_place)?;
+                if wrote {
+                    assert!(
+                        failed_as(&outcome, "locked", "an earlier apply logged a write"),
+                        "{profile:?}: {outcome:?}"
+                    );
+                    assert_eq!(closed_as, Some(ApplyEnd::CutShort), "{profile:?}");
+                    assert!(ctx.locked.in_force().locked, "{profile:?}");
+                    assert_eq!(logged_as(&ctx)?, None, "{profile:?}");
+                    assert_eq!(
+                        approval_is_back(&ctx, &plan),
+                        profile == Profile::Prod,
+                        "{profile:?}"
+                    );
+                    assert_eq!(
+                        told_as_ended_last(&ctx, &plan)?.map(|job| (job.job_id, job.end)),
+                        Some((EARLIER_JOB.to_owned(), Some(ApplyEnd::CutShort))),
+                        "{profile:?}: once the audit reads again and holds nothing, the \
+                         write log tells the apply"
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome, JobOutcome::ApplyPlan { .. }),
+                        "{profile:?}: {outcome:?}"
+                    );
+                    assert_eq!(closed_as, Some(ApplyEnd::Unterminated), "{profile:?}");
+                    assert!(!ctx.locked.in_force().locked, "{profile:?}");
+                    assert_eq!(
+                        told_as_ended_last(&ctx, &plan)?.map(|job| (job.job_id, job.end)),
+                        Some((APPLY_JOB.to_owned(), Some(ApplyEnd::Applied))),
+                        "{profile:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A plan of one write, stored directly so a test can choose its table and span.
     async fn a_stored_write(
         ctx: &WorkerCtx,
@@ -3508,16 +3936,12 @@ mod apply_outcome_tests {
         let tmp = tempfile::tempdir()?;
         let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
         let targets = targets_of(&ctx, &plan)?;
-        let cut =
-            ctx.write_log
-                .start_apply("job-cut-before", Profile::Prod, BackupLine::Simulator)?;
-        cut.record(WriteEvent::ApplyIntent {
-            plan_id: "p".into(),
-            diff_hash: "d".into(),
-            by: None,
-            approved_by: None,
-            b0: None,
-        })?;
+        let before_it = audited(&ctx)?;
+        let of_another_plan = (PlanId::from_bytes([0x77; 16]), DiffHash("d".into()));
+        let cut = ctx
+            .write_log
+            .start_apply(EARLIER_JOB, Profile::Prod, BackupLine::Simulator)?;
+        cut.record(intent_of(&of_another_plan, Profile::Prod, None))?;
         cut.record(WriteEvent::WriteIntent { target: targets[0] })?;
         assert!(!ctx.locked.in_force().locked);
 
@@ -3536,6 +3960,21 @@ mod apply_outcome_tests {
             "an earlier cut-short apply locks"
         );
         assert!(ctx.write_log.open_applies()?.is_empty());
+        let entries = audited(&ctx)?;
+        let (its_end, earlier) = entries.split_last().ok_or("the audit is empty")?;
+        assert_eq!(earlier, before_it, "what the audit held is as it was");
+        assert!(its_end.at_ms > 0, "{its_end:?}");
+        assert_eq!(
+            *its_end,
+            closed_earlier(
+                &of_another_plan,
+                Profile::Prod,
+                cut.apply_id(),
+                ApplyEnd::CutShort,
+                its_end.at_ms
+            ),
+            "the apply the restore closed is in the audit, and the restore is not"
+        );
         Ok(())
     }
 
@@ -4540,8 +4979,13 @@ mod apply_outcome_tests {
             .start_apply("job-cut", Profile::Prod, BackupLine::Simulator)?;
         cut.record(WriteEvent::RestoreIntent { target, b0_id })?;
         assert!(!ctx.locked.in_force().locked);
+        let audited_before = audited(&ctx)?;
 
-        ctx.journal.replay(&ctx.locked, &ctx.write_log)?;
+        ctx.journal.replay(
+            &ctx.locked,
+            &ctx.write_log,
+            &ApplyAudit::new(&ctx.config.data_dir),
+        )?;
 
         assert!(ctx.locked.in_force().locked);
         assert!(ctx.write_log.open_applies()?.is_empty());
@@ -4556,6 +5000,11 @@ mod apply_outcome_tests {
             })
             .collect();
         assert_eq!(ends, [ApplyEnd::CutShort]);
+        assert_eq!(
+            audited(&ctx)?,
+            audited_before,
+            "a restore is no apply of a plan: the audit holds what it held"
+        );
         Ok(())
     }
 

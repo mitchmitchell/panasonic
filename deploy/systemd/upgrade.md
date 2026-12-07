@@ -260,6 +260,16 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
   - *A record that cannot be read is an error, not an empty answer.* `apply_status`
     answers with the code `plan`, `approvals`, `write_log` or `apply_audit`, and the
     daemon logs the cause. The reply never carries it.
+  - *A plan whose applies will not hold still gets no answer.* The daemon reads the
+    queue and the two records one after another, and reads again if an apply job of the
+    plan came, began or ended meanwhile. If that happens three times in a row it
+    answers with the code `apply_status_busy` and tells no status, since one put
+    together from those reads could be of no one moment. Nothing is wrong, and the
+    caller asks again. The gateway knows the code, and passes it on as a refusal to
+    ask again and not as a bad request: the web app answers 503 with `Retry-After: 1`,
+    and an MCP tool answers an error whose data says `"retryable": true` and
+    `"retry_after_secs": 1`. No page and no MCP tool asks for a plan's apply status
+    yet; the page that applies a plan will be the first.
   - *The daemon is upgraded before the gateway.* An earlier daemon does not know the
     request and refuses it.
 - **The daemon's records say who an apply was by, and some refusals have a code of

@@ -348,11 +348,23 @@ fn parse_profile(raw: &str) -> Result<Profile, BackendError> {
         .map_err(|_| BackendError::BadRequest("profile"))
 }
 
+/// The error a tool answers with. A refusal the daemon gives only because what it read
+/// was changing as it read ([`BackendError::ask_again_after`]) says so in its data, as
+/// `retryable` and `retry_after_secs`, so that an agent can tell that it is to ask
+/// again. No other error has data.
+///
+/// Every error the backend gives a tool goes out with the one code,
+/// [`ErrorCode::INTERNAL_ERROR`], and that refusal does too, on purpose: the data, and
+/// not the code, says to ask again. JSON-RPC has no code for it, and an agent that goes
+/// by the code alone reads this refusal as it reads every other.
 fn api_err(err: BackendError) -> ErrorData {
+    let data = err
+        .ask_again_after()
+        .map(|wait| serde_json::json!({ "retryable": true, "retry_after_secs": wait.as_secs() }));
     ErrorData {
         code: ErrorCode::INTERNAL_ERROR,
         message: Cow::Owned(err.to_string()),
-        data: None,
+        data,
     }
 }
 
@@ -703,6 +715,32 @@ mod smdr_tool_tests {
         assert_eq!(call["raw"], "RAW LINE 1");
         for absent in ["answered", "cd", "disposition"] {
             assert!(call.get(absent).is_none(), "{absent}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod api_err_tests {
+    use super::api_err;
+    use kxprov_mock::BackendError;
+
+    #[test]
+    fn a_refusal_to_ask_again_says_so_in_its_data_and_no_other_error_has_data() {
+        let busy = api_err(BackendError::ApplyStatusBusy);
+        assert_eq!(
+            busy.data,
+            Some(serde_json::json!({ "retryable": true, "retry_after_secs": 1 }))
+        );
+        assert_eq!(
+            busy.message,
+            "the plan's apply changed while its status was read; ask again"
+        );
+        for stays in [
+            BackendError::PlanNotFound,
+            BackendError::BadRequest("daemon"),
+            BackendError::ForbiddenScope,
+        ] {
+            assert_eq!(api_err(stays.clone()).data, None, "{stays:?}");
         }
     }
 }

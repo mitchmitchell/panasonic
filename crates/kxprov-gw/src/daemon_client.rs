@@ -114,6 +114,7 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
         "forbidden" | "scope" => BackendError::ForbiddenScope,
         kxprov_api::BAD_NOTE => BackendError::BadNote,
         kxprov_api::PLAN_NOT_FOUND => BackendError::PlanNotFound,
+        kxprov_api::APPLY_STATUS_BUSY => BackendError::ApplyStatusBusy,
         kxprov_api::INVALID_PLAN_ID => BackendError::BadRequest("plan_id"),
         "not_found" if lower.contains("job") => BackendError::JobNotFound,
         "expired" => BackendError::PlanExpired,
@@ -513,6 +514,31 @@ mod tests {
                 !matches!(mapped, BackendError::PlanNotFound),
                 "{another_code}: {mapped:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_plan_that_would_not_hold_still_is_known_by_its_code_and_is_no_bad_request() {
+        for message in [
+            "the plan's apply changed while its status was read; ask again",
+            "worded in some other way",
+            "",
+        ] {
+            let mapped = map_remote_error(kxprov_api::APPLY_STATUS_BUSY, message);
+            assert_eq!(mapped, BackendError::ApplyStatusBusy, "{message:?}");
+            assert!(
+                mapped.ask_again_after().is_some(),
+                "it is a refusal the caller may send again"
+            );
+        }
+        assert_eq!(kxprov_api::APPLY_STATUS_BUSY, "apply_status_busy");
+        for another_code in ["apply_audit", "write_log", "plan", "busy", "bad_request"] {
+            let mapped = map_remote_error(
+                another_code,
+                "the plan's apply changed while its status was read; ask again",
+            );
+            assert_ne!(mapped, BackendError::ApplyStatusBusy, "{another_code}");
+            assert_eq!(mapped.ask_again_after(), None, "{another_code}");
         }
     }
 

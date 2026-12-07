@@ -25,6 +25,11 @@ pub enum BackendError {
     PlanNotFound,
     #[error("plan or approval window expired")]
     PlanExpired,
+    /// The daemon could not tell the plan's apply status because apply jobs of the plan
+    /// kept changing while it read (`apply_status_busy`). Nothing is wrong with the
+    /// request, and the same one may be sent again.
+    #[error("the plan's apply changed while its status was read; ask again")]
+    ApplyStatusBusy,
     #[error("live writes not approved")]
     LiveWritesBlocked,
     #[error("table {table} record {record} not returned by the phone system")]
@@ -44,4 +49,78 @@ pub enum BackendError {
     PbxProtocol,
     #[error("call log: {0}")]
     CallLog(kxprov_api::SmdrApiError),
+}
+
+/// How long a caller is told to wait before it sends again a request that
+/// [`BackendError::ask_again_after`] says to ask again. It is whole seconds: the web
+/// app's `Retry-After` and the MCP error's `retry_after_secs` are told in whole
+/// seconds, and a part of a second would be dropped from them.
+pub const ASK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl BackendError {
+    /// How long to wait before the same request is sent again, where the daemon refused
+    /// it only because what it read was changing as it read. So far that is
+    /// [`BackendError::ApplyStatusBusy`] alone.
+    ///
+    /// `None` for every other error. That says nothing of whether one of them would
+    /// pass in time (a rate limit does, and a serial port that is in use may): each is
+    /// answered by its own handler, as before. Every variant is named here, so that a
+    /// new one has to be placed. This is the one place that says which errors are
+    /// answered as "ask again".
+    pub fn ask_again_after(&self) -> Option<std::time::Duration> {
+        match self {
+            BackendError::ApplyStatusBusy => Some(ASK_AGAIN_AFTER),
+            BackendError::ForbiddenScope
+            | BackendError::ForbiddenAdmin
+            | BackendError::Unauthorized
+            | BackendError::ApprovalRequired(_)
+            | BackendError::InvalidApproval
+            | BackendError::ApproverMustDiffer
+            | BackendError::ApprovalRateLimited
+            | BackendError::InvalidScopeSet
+            | BackendError::AmbiguousPlanPrefix
+            | BackendError::PlanNotFound
+            | BackendError::PlanExpired
+            | BackendError::LiveWritesBlocked
+            | BackendError::RecordNotFound { .. }
+            | BackendError::JobNotFound
+            | BackendError::BadRequest(_)
+            | BackendError::BadNote
+            | BackendError::PbxTransport
+            | BackendError::PbxProtocol
+            | BackendError::CallLog(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BackendError, ASK_AGAIN_AFTER};
+
+    #[test]
+    fn only_a_plan_that_would_not_hold_still_is_one_to_ask_again() {
+        assert_eq!(
+            BackendError::ApplyStatusBusy.ask_again_after(),
+            Some(ASK_AGAIN_AFTER)
+        );
+        assert_eq!(
+            ASK_AGAIN_AFTER,
+            std::time::Duration::from_secs(1),
+            "whole seconds, since that is how the wait is told"
+        );
+        for stays in [
+            BackendError::PlanNotFound,
+            BackendError::BadRequest("daemon"),
+            BackendError::ForbiddenScope,
+            BackendError::PlanExpired,
+            BackendError::ApprovalRateLimited,
+            BackendError::PbxTransport,
+        ] {
+            assert_eq!(stays.ask_again_after(), None, "{stays:?}");
+        }
+        assert_eq!(
+            BackendError::ApplyStatusBusy.to_string(),
+            "the plan's apply changed while its status was read; ask again"
+        );
+    }
 }

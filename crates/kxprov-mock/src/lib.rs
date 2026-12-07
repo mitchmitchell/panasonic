@@ -12,7 +12,7 @@ mod types;
 mod write_gates;
 
 pub use backend::{DaemonBackend, SmdrSubscription};
-pub use error::BackendError;
+pub use error::{BackendError, ASK_AGAIN_AFTER};
 pub use identity::{CallerIdentity, McpTokenIdentity, WebSessionIdentity};
 pub use mock::{MockDaemon, APPROVAL_SUBMIT_LIMIT_PER_DAY, APPROVAL_SUBMIT_LIMIT_PER_HOUR};
 pub use plan::{canonical_diff_hash, diff_hash_from_hex, plan_id_from_hex};

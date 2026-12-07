@@ -1,6 +1,7 @@
 //! `apply_status` through the gateway's `DaemonClient` to a real `kxprovd`: the answer
 //! comes back whole, and each refusal comes back as the backend error the gateway has
-//! for it.
+//! for it. One test holds the switch that keeps the daemon's plans from holding still,
+//! which the whole test process shares, so the tests take turns.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use kxprov_mock::{
     BackendError, CallerIdentity, DaemonBackend, McpTokenIdentity, PlanChangeRequest, PlanSummary,
     ScopeSet,
 };
-use kxprovd::test_util::{GATEWAY_SECRET, READER_SECRET, WRITER_SECRET};
+use kxprovd::test_util::{PlansNeverStillGuard, GATEWAY_SECRET, READER_SECRET, WRITER_SECRET};
 use kxtd1232::FieldKind;
 
 type TestError = Box<dyn std::error::Error>;
@@ -19,6 +20,8 @@ type TestResult = Result<(), TestError>;
 
 const DEADLINE: Duration = Duration::from_secs(20);
 const BETWEEN_ASKS: Duration = Duration::from_millis(20);
+
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Running {
     _daemon: kxprovd::Daemon,
@@ -95,6 +98,7 @@ async fn planned(running: &Running) -> Result<PlanSummary, BackendError> {
 #[tokio::test]
 async fn the_status_of_a_plan_comes_through_the_gateway_before_its_apply_and_after_it() -> TestResult
 {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let running = a_gateway_on_a_daemon().await?;
     let plan = planned(&running).await?;
 
@@ -134,6 +138,7 @@ async fn the_status_of_a_plan_comes_through_the_gateway_before_its_apply_and_aft
 
 #[tokio::test]
 async fn each_refusal_of_the_daemon_comes_back_as_the_backend_error_for_it() -> TestResult {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let running = a_gateway_on_a_daemon().await?;
     let plan = planned(&running).await?;
 
@@ -152,5 +157,30 @@ async fn each_refusal_of_the_daemon_comes_back_as_the_backend_error_for_it() -> 
         .apply_status(&with_a_bearer_the_daemon_does_not_know, plan.plan_id)
         .await;
     assert!(refused.is_err(), "{refused:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plan_that_will_not_hold_still_comes_back_as_a_refusal_to_ask_again() -> TestResult {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let running = a_gateway_on_a_daemon().await?;
+    let plan = planned(&running).await?;
+
+    let never_still = PlansNeverStillGuard::arm();
+    let refused = running
+        .client
+        .apply_status(&a_reader(), plan.plan_id.clone())
+        .await;
+    drop(never_still);
+    assert!(
+        matches!(refused, Err(BackendError::ApplyStatusBusy)),
+        "{refused:?}"
+    );
+
+    let asked_again = running
+        .client
+        .apply_status(&a_reader(), plan.plan_id)
+        .await?;
+    assert_eq!(asked_again.job, None);
     Ok(())
 }

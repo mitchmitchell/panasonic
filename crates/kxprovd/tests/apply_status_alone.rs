@@ -1,7 +1,8 @@
-//! `apply_status` while an apply waits behind another job, and what asking for it leaves
-//! as it was. Both tests go by switches and counts the whole test process shares (the
-//! hold on plan changes, the list of times the simulator was opened), so they take
-//! turns.
+//! `apply_status` while an apply waits behind another job, what asking for it leaves as
+//! it was, and what it answers for a plan that will not hold still. The tests go by
+//! switches and counts the whole test process shares (the hold on plan changes, the
+//! list of times the simulator was opened, the switch that keeps plans from holding
+//! still), so they take turns.
 
 mod common;
 
@@ -10,7 +11,7 @@ use kxprov_api::{
     ApplyStatusResult, FieldKindWire, PlanChangeParams, PlanChangeResult, PlanId, Profile,
     RequestBody, ResponseResult, SubmitApprovalParams,
 };
-use kxprovd::test_util::{sim_open_holders, PlanChangeHoldGuard};
+use kxprovd::test_util::{sim_open_holders, PlanChangeHoldGuard, PlansNeverStillGuard};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -335,5 +336,38 @@ async fn asking_opens_no_line_and_changes_no_file_before_an_apply_or_after_one()
     let applied = once_ended(&mut api, &plan, &job_id).await?;
     assert_eq!(applied.job.and_then(|job| job.end), Some(ApplyEnd::Applied));
     asking_left_it_as_it_was(&mut api, &sock, root.path(), &plan).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plan_that_will_not_hold_still_is_refused_as_busy_and_is_told_once_it_does() -> TestResult
+{
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let root = tempfile::tempdir()?;
+    let (_daemon, _sock, mut api) = daemon_on(&root, Profile::Test).await?;
+    let plan = planned_as(&mut api, 2, "CHANGED").await?;
+    let before = status_of(&mut api, &plan).await?;
+
+    let never_still = PlansNeverStillGuard::arm();
+    for nth in 0..TIMES_ASKED {
+        match asked(&mut api, &plan.plan_id).await {
+            Err(kxprov_api::ApiError::Remote { code, message, .. }) => {
+                assert_eq!(code, kxprov_api::APPLY_STATUS_BUSY, "{nth}: {message}");
+                assert_eq!(
+                    message, "the plan's apply changed while its status was read; ask again",
+                    "{nth}"
+                );
+            }
+            other => return Err(format!("{nth}: not refused as busy: {other:?}").into()),
+        }
+    }
+    drop(never_still);
+
+    let after = status_of(&mut api, &plan).await?;
+    assert_eq!(
+        after, before,
+        "the same request, sent again once the plan holds still, is answered as before"
+    );
+    assert_eq!(after.job, None);
     Ok(())
 }
