@@ -25,6 +25,7 @@ pub mod lock;
 pub mod locked;
 pub mod mode;
 pub mod open_applies;
+pub mod password_gate;
 pub mod peer;
 pub mod plan_live;
 pub mod plan_store;
