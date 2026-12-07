@@ -23,6 +23,40 @@ use crate::write_log::WriteLog;
 /// apply audit, and if the audit did not take it, that was logged. A write to the
 /// audit that fails stops nothing, so an apply whose entry was not written has one of
 /// these all the same, and is told from the write log alone, as far as it got there.
+///
+/// Outside this module one cannot be made, copied, or had by default, and the one a
+/// test of the queue makes is not there to be had:
+///
+/// ```compile_fail
+/// let made = kxprovd::end_recorded::EndRecorded(());
+/// ```
+///
+/// ```compile_fail
+/// use kxprovd::end_recorded::EndRecorded;
+/// fn copied(recorded: &EndRecorded) -> EndRecorded {
+///     recorded.clone()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// let by_default = <kxprovd::end_recorded::EndRecorded as Default>::default();
+/// ```
+///
+/// ```compile_fail
+/// let as_in_a_test = kxprovd::end_recorded::EndRecorded::in_a_test();
+/// ```
+///
+/// A job that is no apply is given one for the asking, by the same names:
+///
+/// ```
+/// use kxprovd::end_recorded::{EndRecorded, Parted};
+/// fn for_the_asking(kind: kxprovd::queue::JobKind) -> Option<EndRecorded> {
+///     match EndRecorded::unless_an_apply(kind) {
+///         Parted::NoApply(_, recorded) => Some(recorded),
+///         Parted::AnApply(_) => None,
+///     }
+/// }
+/// ```
 #[must_use = "a job leaves the queue only by handing this to JobQueue::finish"]
 #[derive(Debug)]
 pub struct EndRecorded(());

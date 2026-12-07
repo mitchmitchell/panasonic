@@ -373,14 +373,15 @@ impl JobQueue {
                 },
             })
         });
-        PlanInQueue {
-            live,
-            changes: applies
-                .changes
-                .get(plan_id.as_str())
-                .copied()
-                .unwrap_or_default(),
-        }
+        let changes = applies
+            .changes
+            .get(plan_id.as_str())
+            .copied()
+            .unwrap_or_default();
+        #[cfg(feature = "test-util")]
+        let changes =
+            changes.wrapping_add(crate::test_util::changes_of_a_plan_that_never_holds_still());
+        PlanInQueue { live, changes }
     }
 
     pub async fn depth(&self) -> u32 {

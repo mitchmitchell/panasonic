@@ -1035,6 +1035,34 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_plan_that_holds_still_at_the_third_reading_is_told() -> Result<(), String> {
+        let (w, w_ended, x, x_ended) = w_and_x();
+        let at = |changes: u64| Moment::of(None, changes, &[&w_ended], &[&w]);
+        let mut moments = Vec::new();
+        for reading in 0..2 {
+            moments.extend([at(reading), at(reading), at(reading), at(reading + 1)]);
+        }
+        moments.push(Moment::of(
+            None,
+            2,
+            &[&w_ended, &x_ended],
+            &[&w, &closed(x, ApplyEnd::Applied)],
+        ));
+        let settles_at_the_third = Moments::of(moments);
+        let told = settles_at_the_third
+            .told()
+            .await?
+            .ok_or("nothing is told")?;
+        assert_eq!(
+            (told.job_id.as_str(), told.state, told.end),
+            ("x", ApplyJobState::Ended, Some(ApplyEnd::Applied)),
+            "the count moved at the first two readings and held at the third, which is told"
+        );
+        assert_eq!(settles_at_the_third.asked(), readings(3));
+        Ok(())
+    }
+
     #[test]
     fn a_plan_that_would_not_hold_still_is_refused_with_a_code_of_its_own() {
         let (_, w_ended, _, _) = w_and_x();

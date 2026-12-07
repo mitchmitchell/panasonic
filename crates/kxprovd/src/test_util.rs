@@ -1,6 +1,6 @@
 use kxprov_api::{hash_bearer_secret, Scope, TokenEntry, TokenId, TokensFile};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use tokio::sync::Notify;
 
@@ -11,6 +11,8 @@ pub const COMM_SECRET: &str = "test-comm-secret";
 pub const GATEWAY_SECRET: &str = "test-gateway-secret";
 
 static PLAN_CHANGE_HOLD: AtomicBool = AtomicBool::new(false);
+static PLANS_NEVER_STILL: AtomicBool = AtomicBool::new(false);
+static TIMES_ASKED_OF_A_PLAN_NEVER_STILL: AtomicU64 = AtomicU64::new(0);
 static SMDR_INGEST_FAIL_REMAINING: AtomicU32 = AtomicU32::new(0);
 static SMDR_INGEST_FAIL_CONSUMED: AtomicU32 = AtomicU32::new(0);
 #[cfg(all(target_os = "linux", feature = "test-util"))]
@@ -43,6 +45,39 @@ impl Drop for PlanChangeHoldGuard {
 pub async fn plan_change_hold_if_armed() {
     while PLAN_CHANGE_HOLD.load(Ordering::Acquire) {
         plan_change_hold_notify().notified().await;
+    }
+}
+
+/// While held, no plan holds still: each time the queue is asked what it holds of a
+/// plan, the plan's count of changes has moved on, as it would if applies of the plan
+/// came and went without end. It is how a test brings `apply_status` to refuse with
+/// `apply_status_busy`. The switch is the whole test process's, so tests that share a
+/// process with one that holds it take turns.
+pub struct PlansNeverStillGuard;
+
+impl PlansNeverStillGuard {
+    pub fn arm() -> Self {
+        PLANS_NEVER_STILL.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for PlansNeverStillGuard {
+    fn drop(&mut self) {
+        PLANS_NEVER_STILL.store(false, Ordering::Release);
+    }
+}
+
+/// How far a plan's count of changes is moved on from what the queue holds: nothing
+/// while no [`PlansNeverStillGuard`] is held, and one more each time this is asked
+/// while one is.
+pub(crate) fn changes_of_a_plan_that_never_holds_still() -> u64 {
+    if PLANS_NEVER_STILL.load(Ordering::Acquire) {
+        TIMES_ASKED_OF_A_PLAN_NEVER_STILL
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    } else {
+        0
     }
 }
 
