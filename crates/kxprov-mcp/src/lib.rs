@@ -352,6 +352,11 @@ fn parse_profile(raw: &str) -> Result<Profile, BackendError> {
 /// was changing as it read ([`BackendError::ask_again_after`]) says so in its data, as
 /// `retryable` and `retry_after_secs`, so that an agent can tell that it is to ask
 /// again. No other error has data.
+///
+/// Every error the backend gives a tool goes out with the one code,
+/// [`ErrorCode::INTERNAL_ERROR`], and that refusal does too, on purpose: the data, and
+/// not the code, says to ask again. JSON-RPC has no code for it, and an agent that goes
+/// by the code alone reads this refusal as it reads every other.
 fn api_err(err: BackendError) -> ErrorData {
     let data = err
         .ask_again_after()

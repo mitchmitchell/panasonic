@@ -52,7 +52,9 @@ pub enum BackendError {
 }
 
 /// How long a caller is told to wait before it sends again a request that
-/// [`BackendError::ask_again_after`] says to ask again.
+/// [`BackendError::ask_again_after`] says to ask again. It is whole seconds: the web
+/// app's `Retry-After` and the MCP error's `retry_after_secs` are told in whole
+/// seconds, and a part of a second would be dropped from them.
 pub const ASK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl BackendError {
@@ -101,7 +103,11 @@ mod tests {
             BackendError::ApplyStatusBusy.ask_again_after(),
             Some(ASK_AGAIN_AFTER)
         );
-        assert_eq!(ASK_AGAIN_AFTER.as_secs(), 1);
+        assert_eq!(
+            ASK_AGAIN_AFTER,
+            std::time::Duration::from_secs(1),
+            "whole seconds, since that is how the wait is told"
+        );
         for stays in [
             BackendError::PlanNotFound,
             BackendError::BadRequest("daemon"),

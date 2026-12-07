@@ -176,10 +176,6 @@ async fn a_plan_that_will_not_hold_still_comes_back_as_a_refusal_to_ask_again() 
         matches!(refused, Err(BackendError::ApplyStatusBusy)),
         "{refused:?}"
     );
-    assert!(
-        refused.is_err_and(|refusal| refusal.ask_again_after().is_some()),
-        "it is a refusal to ask again"
-    );
 
     let asked_again = running
         .client
