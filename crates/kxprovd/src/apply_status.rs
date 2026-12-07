@@ -179,27 +179,52 @@ fn why_no_backup(refused: &BackupError) -> B0Refusal {
     }
 }
 
+/// The two records of the applies that ended, read in the one order that keeps them
+/// consistent: the apply audit first, and the write log after it.
+///
+/// Every apply an entry of the audit names, by its own id or as the apply it came
+/// after, was in the write log before that entry was written. So a write log read
+/// after the audit holds every apply the audit names, whatever ended between the two
+/// reads. Read the other way round, an apply that began and ended between the reads
+/// would be named by the audit and missing from the write log, and its end would be
+/// placed before every apply.
+fn the_records_of_what_ended<E>(
+    read_the_audit: impl FnOnce() -> Result<Vec<ApplyJobEnded>, E>,
+    read_the_write_log: impl FnOnce() -> Result<Vec<LoggedApply>, E>,
+) -> Result<(Vec<ApplyJobEnded>, Vec<LoggedApply>), E> {
+    let audited = read_the_audit()?;
+    let logged = read_the_write_log()?;
+    Ok((audited, logged))
+}
+
 /// The latest apply of the plan: the job that is waiting or running, or else the one
 /// that ended last.
 async fn latest_job(
     state: &ApiState,
     plan_id: &PlanId,
 ) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
-    let logged = WriteLog::new(&state.config.data_dir)
-        .logged_applies()
-        .map_err(|e| {
-            tracing::warn!(error = %e, "apply_status: the write log could not be read");
-            refusal("write_log", "the write log could not be read")
-        })?;
+    let read_the_write_log = || {
+        WriteLog::new(&state.config.data_dir)
+            .logged_applies()
+            .map_err(|e| {
+                tracing::warn!(error = %e, "apply_status: the write log could not be read");
+                refusal("write_log", "the write log could not be read")
+            })
+    };
     if let Some(live) = state.queue.live_apply_of(plan_id).await {
-        return Ok(Some(not_ended(live, &logged)));
+        return Ok(Some(not_ended(live, &read_the_write_log()?)));
     }
-    let audited = ApplyAudit::new(&state.config.data_dir)
-        .of_plan(plan_id)
-        .map_err(|e| {
-            tracing::warn!(error = %e, "apply_status: the apply audit could not be read");
-            refusal("apply_audit", "the apply audit could not be read")
-        })?;
+    let (audited, logged) = the_records_of_what_ended(
+        || {
+            ApplyAudit::new(&state.config.data_dir)
+                .of_plan(plan_id)
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "apply_status: the apply audit could not be read");
+                    refusal("apply_audit", "the apply audit could not be read")
+                })
+        },
+        read_the_write_log,
+    )?;
     Ok(ended_last(plan_id, &audited, &logged))
 }
 
@@ -417,7 +442,7 @@ mod tests {
     /// round so that what was written last has the earliest. The answer has to be one.
     fn latest(audited: &[ApplyJobEnded], logged: &[LoggedApply]) -> Option<String> {
         let told = ended_last(&the_plan(), audited, logged);
-        let at_one_time = |at_ms: u64| at_ms.min(1);
+        let at_one_time = |_: u64| 1_u64;
         let turned_round = |at_ms: u64| u64::MAX - at_ms;
         for clock in [&at_one_time as &dyn Fn(u64) -> u64, &turned_round] {
             let audited: Vec<ApplyJobEnded> = audited
@@ -679,6 +704,52 @@ mod tests {
             Some("r3"),
             "of several refusals after one apply, the last in the file"
         );
+    }
+
+    /// The two records as they are at each moment: before a job began, and after it
+    /// logged its intent, ended and reached the audit. Each read sees the records of
+    /// the moment it is made, and one moment passes between any two reads.
+    #[test]
+    fn an_apply_that_began_and_ended_between_the_two_reads_is_told_and_not_placed_first(
+    ) -> Result<(), String> {
+        let w = closed(logged("w", "aw", 10, None), ApplyEnd::Applied);
+        let w_ended = audited("w", 15, ApplyEnd::Applied, Some("aw"));
+        let x = closed(logged("x", "ax", 40, None), ApplyEnd::Applied);
+        let x_ended = audited("x", 45, ApplyEnd::Applied, Some("ax"));
+        let audit_at = [vec![w_ended.clone()], vec![w_ended, x_ended]];
+        let write_log_at = [vec![w.clone()], vec![w, x]];
+
+        let moment = std::cell::Cell::new(0);
+        let the_next_moment = || {
+            let now = moment.get();
+            moment.set(now + 1);
+            now
+        };
+        let (audited, logged) = the_records_of_what_ended(
+            || audit_at.get(the_next_moment()).cloned().ok_or("no audit"),
+            || {
+                write_log_at
+                    .get(the_next_moment())
+                    .cloned()
+                    .ok_or("no write log")
+            },
+        )?;
+        assert_eq!(moment.get(), 2, "each record is read once");
+        assert_eq!(
+            latest(&audited, &logged).as_deref(),
+            Some("x"),
+            "X is in the write log that was read and has no entry in the audit that was \
+             read before it, so it is told from the write log. Read the other way round, \
+             the audit would name an apply the write log read before it does not hold."
+        );
+
+        let unread: Result<(Vec<ApplyJobEnded>, Vec<LoggedApply>), &str> =
+            the_records_of_what_ended(|| Err("the audit does not read"), || Ok(Vec::new()));
+        assert_eq!(unread.err(), Some("the audit does not read"));
+        let unread: Result<(Vec<ApplyJobEnded>, Vec<LoggedApply>), &str> =
+            the_records_of_what_ended(|| Ok(Vec::new()), || Err("the write log does not read"));
+        assert_eq!(unread.err(), Some("the write log does not read"));
+        Ok(())
     }
 
     #[test]

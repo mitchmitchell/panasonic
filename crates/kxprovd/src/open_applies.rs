@@ -13,13 +13,16 @@ use crate::write_log::{OpenApply, Opened, WriteLog, WriteLogError};
 
 /// Why not everything the write log held open was closed. What was closed before the
 /// failure stays closed, and the rest is open for the next attempt.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum NotClosed<L> {
     /// The daemon could not be locked for an apply that logged a write. That apply is
     /// still open: it is not closed while the daemon is not locked for it.
-    NotLocked(L),
+    #[error("the daemon could not be locked for an apply that logged a write")]
+    NotLocked(#[source] L),
     /// The write log could not be read, or an end could not be written to it.
-    WriteLog(WriteLogError),
+    #[error("the write log could not be read, or an end could not be written to it")]
+    WriteLog(#[source] WriteLogError),
 }
 
 /// Gives every apply and every restore the write log holds open its end, oldest first.
