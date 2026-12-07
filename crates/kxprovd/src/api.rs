@@ -228,19 +228,38 @@ fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
 /// read.
 const NO_REQUEST_ID: &str = "0";
 
+/// What is said of a line that did not read: the kind of fault, and where on the line
+/// it was found. None of the reader's own words are passed on. They can repeat what
+/// the line held, such as a string where an object was expected, and a line may hold a
+/// password or a grant.
+fn what_did_not_read(cause: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let fault = match cause.classify() {
+        Category::Syntax => "is not JSON",
+        Category::Eof => "ends before its JSON does",
+        Category::Data => "is not a request this daemon reads",
+        Category::Io => "could not be read",
+    };
+    match (cause.line(), cause.column()) {
+        (0, _) => format!("the line {fault}"),
+        (line, column) => format!("the line {fault} (line {line}, column {column})"),
+    }
+}
+
 /// What the daemon answers to a line it did not take as a request
 /// ([`kxprov_api::read_request`]). A line that is no envelope has no id to answer
 /// under and is answered under [`NO_REQUEST_ID`]. Every other refusal is answered under
 /// the request's own id: `invalid_plan_id` for a plan named by something that is not a
-/// plan id, and `bad_request` with what did not read for anything else.
+/// plan id, and `bad_request` for anything else, with what kind of fault it was and
+/// where ([`what_did_not_read`]).
 fn the_answer_to_a_line_not_taken(refused: &kxprov_api::RequestRefused) -> Response {
     let error = match refused {
         kxprov_api::RequestRefused::PlanId { .. } => not_a_plan_id(),
         kxprov_api::RequestRefused::Envelope(cause)
         | kxprov_api::RequestRefused::Request { cause, .. } => {
-            api_err("bad_request", &cause.to_string())
+            api_err("bad_request", &what_did_not_read(cause))
         }
-        other => api_err("bad_request", &other.to_string()),
+        _ => api_err("bad_request", "the line did not read as a request"),
     };
     err_response(refused.id().unwrap_or(NO_REQUEST_ID).to_owned(), error)
 }
@@ -2232,5 +2251,83 @@ mod audit_tag_tests {
         let ((), log) = logged(|| log_the_audit_tag(&"a".repeat(100_000)));
         assert!(log.len() < AUDIT_TAG_LOGGED_BYTES + 200, "{}", log.len());
         assert!(log.contains("whole=false"), "{log}");
+    }
+}
+
+#[cfg(test)]
+mod a_line_not_taken_tests {
+    use super::the_answer_to_a_line_not_taken;
+    use kxprov_api::read_request;
+
+    const PASSWORD: &str = "the-web-login-password-of-this-test";
+    const GRANT: &str = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0";
+    const PLAN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The code and the message the daemon answers to `line`, which must not read.
+    fn answered(line: &str) -> Result<(String, String, String), String> {
+        let refused = read_request(line)
+            .err()
+            .ok_or_else(|| format!("{line} reads"))?;
+        let answer = the_answer_to_a_line_not_taken(&refused);
+        let error = answer.error.ok_or("an answer with no error")?;
+        Ok((answer.id, error.code, error.message))
+    }
+
+    #[test]
+    fn what_is_said_of_a_line_that_did_not_read_repeats_nothing_the_line_held() -> Result<(), String>
+    {
+        let a_grant_that_is_a_string = format!(
+            r#"{{"id":"r1","method":"apply_plan","params":{{"plan_id":"{PLAN}","diff_hash":"dd","grant":"{GRANT}"}}}}"#
+        );
+        let a_password_where_the_act_goes = format!(
+            r#"{{"id":"r2","method":"step_up","params":{{"plan_id":"{PLAN}","diff_hash":"dd","profile":"prod","purpose":"{PASSWORD}","password":"{PASSWORD}","session":"{PASSWORD}"}}}}"#
+        );
+        let a_method_that_is_a_secret = format!(r#"{{"id":"r3","method":"{PASSWORD}"}}"#);
+        let cut_short =
+            format!(r#"{{"id":"r4","method":"step_up","params":{{"password":"{PASSWORD}"#);
+        let not_json = format!("{PASSWORD} {GRANT}");
+        for (line, id) in [
+            (&a_grant_that_is_a_string, "r1"),
+            (&a_password_where_the_act_goes, "r2"),
+            (&a_method_that_is_a_secret, "r3"),
+            (&cut_short, "0"),
+            (&not_json, "0"),
+        ] {
+            let (answered_under, code, message) = answered(line)?;
+            assert_eq!(
+                (answered_under.as_str(), code.as_str()),
+                (id, "bad_request")
+            );
+            for held in [PASSWORD, GRANT, &PASSWORD[..8], &GRANT[..8]] {
+                assert!(!message.contains(held), "{message}");
+            }
+            assert!(
+                message.starts_with("the line "),
+                "it says what kind of fault it was: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn it_says_the_kind_of_fault_and_where_on_the_line() -> Result<(), String> {
+        let (_, _, not_json) = answered("not json")?;
+        assert!(
+            not_json.starts_with("the line is not JSON (line 1, column "),
+            "{not_json}"
+        );
+        let (_, _, cut_short) = answered(r#"{"id":"r4","method":"#)?;
+        assert!(
+            cut_short.starts_with("the line ends before its JSON does (line 1, column "),
+            "{cut_short}"
+        );
+        let (id, _, no_such_request) = answered(r#"{"id":"r5","method":"no_such_request"}"#)?;
+        assert_eq!(id, "r5");
+        assert!(
+            no_such_request.starts_with("the line is not a request this daemon reads"),
+            "{no_such_request}"
+        );
+        assert!(!no_such_request.contains("no_such_request"));
+        Ok(())
     }
 }
