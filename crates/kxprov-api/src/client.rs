@@ -11,7 +11,12 @@ pub enum ApiError {
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("api {code}: {message}")]
-    Remote { code: String, message: String },
+    Remote {
+        code: String,
+        message: String,
+        /// How long the daemon says to wait, where the refusal lifts by waiting.
+        retry_after_secs: Option<u64>,
+    },
     #[error("unexpected response")]
     Unexpected,
 }
@@ -73,6 +78,7 @@ impl ApiClient {
         resp.into_result().map_err(|e| ApiError::Remote {
             code: e.code,
             message: e.message,
+            retry_after_secs: e.retry_after_secs,
         })
     }
 }

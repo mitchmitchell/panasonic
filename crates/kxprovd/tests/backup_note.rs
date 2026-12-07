@@ -148,7 +148,7 @@ async fn a_note_that_is_not_a_label_is_refused_and_no_backup_is_taken() -> TestR
         ),
     ] {
         let refused = backup_now(&mut running.client, Some(note), writer()).await;
-        let Err(ApiError::Remote { code, message }) = refused else {
+        let Err(ApiError::Remote { code, message, .. }) = refused else {
             return Err(format!("{note:?} was not refused: {refused:?}").into());
         };
         assert_eq!(code, BAD_NOTE, "{note:?}");

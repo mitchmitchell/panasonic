@@ -60,6 +60,10 @@ pub struct StatusResponse {
     pub locked_alert: Option<LockedAlertStatus>,
     pub queue_depth: u32,
     pub active_job: Option<String>,
+    /// Whether a web session can have a plan approved or applied here. A daemon from
+    /// before there was a step-up does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_apply: Option<crate::WebApply>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +121,10 @@ pub struct SubmitApprovalParams {
     pub plan_id: String,
     pub diff_hash: DiffHash,
     pub profile: Profile,
+    /// The grant of a web session's step-up for this approval. With one, the request
+    /// is allowed by the grant and by nothing else; without one, by its token's scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<crate::CarriedApprovalGrant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +272,10 @@ pub const INVALID_PLAN_ID: &str = "invalid_plan_id";
 pub struct ApplyPlanParams {
     pub plan_id: PlanId,
     pub diff_hash: DiffHash,
+    /// The grant of a web session's step-up for this apply. With one, the request is
+    /// allowed by the grant and by nothing else; without one, by its token's scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<crate::CarriedGrant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +323,13 @@ pub enum RequestBody {
     Unlock {
         params: UnlockParams,
     },
+    /// Has the web login password checked again for one act on one plan, and gives a
+    /// grant for that act. Only the gateway asks, with its own token.
+    StepUp {
+        params: crate::StepUpParams,
+    },
+    /// Lifts the step-up latch and forgets the wrong passwords counted. Root only.
+    StepUpReset,
     /// Returns token id + scopes for the presented bearer (gateway startup).
     Whoami,
     /// Read stored call records from SQLite; never touches the serial port.
@@ -352,7 +371,9 @@ impl RequestBody {
             | RequestBody::SetMode { .. }
             | RequestBody::BackupNow { .. }
             | RequestBody::ApplyPlan { .. }
-            | RequestBody::Unlock { .. } => true,
+            | RequestBody::Unlock { .. }
+            | RequestBody::StepUp { .. }
+            | RequestBody::StepUpReset => true,
             #[cfg(feature = "sim-fault-triggers")]
             RequestBody::SimTriggerBusy { .. } | RequestBody::SimTriggerGoliathCopyFail => true,
         }
@@ -407,6 +428,8 @@ pub enum ResponseResult {
     SmdrPage(crate::SmdrPage),
     SmdrStatus(crate::SmdrStatus),
     SmdrSubscribed(crate::SmdrSubscribed),
+    StepUp(crate::StepUpResult),
+    StepUpReset(crate::StepUpResetResult),
     #[cfg(feature = "sim-fault-triggers")]
     SimTrigger(SimTriggerResult),
 }
@@ -434,6 +457,10 @@ pub enum ApplyPlanAwaitingStatus {
 pub struct ApiErrorBody {
     pub code: String,
     pub message: String,
+    /// How long to wait before the same request can do better, where the refusal is
+    /// one that lifts by waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,11 +479,13 @@ impl Response {
             self.result.ok_or(ApiErrorBody {
                 code: "internal".into(),
                 message: "missing result".into(),
+                retry_after_secs: None,
             })
         } else {
             Err(self.error.unwrap_or(ApiErrorBody {
                 code: "unknown".into(),
                 message: "request failed".into(),
+                retry_after_secs: None,
             }))
         }
     }

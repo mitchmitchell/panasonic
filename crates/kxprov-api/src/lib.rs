@@ -13,6 +13,7 @@ mod protocol;
 mod read_request;
 mod smdr;
 mod smdr_relay;
+mod step_up;
 mod surface;
 mod tokens;
 mod types;
@@ -44,6 +45,11 @@ pub use smdr::{
     SMDR_HEARTBEAT_SECS, SMDR_STREAMS_PER_SESSION,
 };
 pub use smdr_relay::{spawn_smdr_relay, spawn_smdr_relay_with_alerts, SMDR_RELAY_BUFFER};
+pub use step_up::{
+    CarriedApprovalGrant, CarriedGrant, GrantToken, StepUpParams, StepUpPassword, StepUpPurpose,
+    StepUpResetResult, StepUpResult, WebApply, WebApplyOff, BUSY, GRANT_INVALID, RATE_LIMITED,
+    STEP_UP_UNAVAILABLE, WRONG_PASSWORD,
+};
 pub use surface::*;
 pub use tokens::{
     gateway_token_of, hash_bearer_secret, token_id_is_reserved, validate_tokens_file, GatewayToken,

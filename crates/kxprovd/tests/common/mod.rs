@@ -174,6 +174,7 @@ pub async fn submit_test_approval(
                     plan_id: plan_id.to_string(),
                     diff_hash,
                     profile,
+                    grant: None,
                 },
             },
             Some(bearer_auth(APPROVER_SECRET)),

@@ -188,7 +188,18 @@ fn api_err(code: &str, message: &str) -> ApiErrorBody {
     ApiErrorBody {
         code: code.into(),
         message: message.into(),
+        retry_after_secs: None,
     }
+}
+
+/// The refusal of a step-up, and of a request that carries a grant, where this daemon
+/// gives no grants. A request with a grant is allowed by its grant or not at all: it
+/// is never passed on to be allowed by its token's scope.
+fn step_up_unavailable() -> ApiErrorBody {
+    api_err(
+        kxprov_api::STEP_UP_UNAVAILABLE,
+        "web apply is off at this daemon",
+    )
 }
 
 /// The refusal of a request that names a plan by anything but a whole plan id
@@ -311,6 +322,9 @@ async fn dispatch(
             run_plan(state, params.clone(), token).await
         }
         RequestBody::SubmitApproval { params } => {
+            if params.grant.is_some() {
+                return err_response(id, step_up_unavailable());
+            }
             let approver = match require_access(state, cred, role, &env.auth, Scope::Approve) {
                 Ok(t) => t,
                 Err(e) => return err_response(id, e),
@@ -356,6 +370,9 @@ async fn dispatch(
             list_backups(state).await
         }
         RequestBody::ApplyPlan { params } => {
+            if params.grant.is_some() {
+                return err_response(id, step_up_unavailable());
+            }
             let token = match require_access(state, cred, role, &env.auth, Scope::Write) {
                 Ok(t) => t,
                 Err(e) => return err_response(id, e),
@@ -375,6 +392,7 @@ async fn dispatch(
                 .map(ResponseResult::ApplyStatus)
         }
         RequestBody::Unlock { params } => unlock(state, cred, params.clone()).await,
+        RequestBody::StepUp { .. } | RequestBody::StepUpReset => Err(step_up_unavailable()),
         RequestBody::Whoami => whoami(state, role, &env.auth).await,
         RequestBody::SmdrQuery { params } => {
             if let Err(e) = require_access(state, cred, role, &env.auth, Scope::CallLog) {
@@ -750,6 +768,7 @@ async fn status_snapshot(
         locked_alert,
         queue_depth: state.queue.depth().await,
         active_job: state.queue.active().await,
+        web_apply: None,
     }
 }
 
@@ -1192,6 +1211,7 @@ mod apply_plan_tests {
             &ApplyPlanParams {
                 plan_id: rec.id.clone(),
                 diff_hash: rec.diff_hash.clone(),
+                grant: None,
             },
             token,
             false,
@@ -1259,6 +1279,7 @@ mod apply_plan_tests {
             &ApplyPlanParams {
                 plan_id: kxprov_api::PlanId::from_bytes([0; 16]),
                 diff_hash: kxprov_api::DiffHash("unknown".into()),
+                grant: None,
             },
             TokenId("writer".into()),
             false,
@@ -1305,6 +1326,7 @@ mod apply_plan_tests {
             &ApplyPlanParams {
                 plan_id: plan_id.clone(),
                 diff_hash: diff_hash.clone(),
+                grant: None,
             },
             token.clone(),
             false,
@@ -1314,7 +1336,11 @@ mod apply_plan_tests {
         assert!(matches!(first, ResponseResult::Job(_)));
         let resp = apply_plan(
             &state,
-            &ApplyPlanParams { plan_id, diff_hash },
+            &ApplyPlanParams {
+                plan_id,
+                diff_hash,
+                grant: None,
+            },
             token,
             false,
         )
@@ -1344,7 +1370,11 @@ mod apply_plan_tests {
                 barrier.wait().await;
                 apply_plan(
                     &state,
-                    &ApplyPlanParams { plan_id, diff_hash },
+                    &ApplyPlanParams {
+                        plan_id,
+                        diff_hash,
+                        grant: None,
+                    },
                     token,
                     false,
                 )
@@ -1609,6 +1639,7 @@ mod smdr_dispatch_tests {
                     params: kxprov_api::ApplyPlanParams {
                         plan_id: kxprov_api::PlanId::from_bytes([1; 16]),
                         diff_hash: kxprov_api::DiffHash("d".into()),
+                        grant: None,
                     },
                 },
             };

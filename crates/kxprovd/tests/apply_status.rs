@@ -123,6 +123,7 @@ async fn approve(sock: &Path, plan: &PlanChangeResult) -> TestResult {
                     plan_id: plan.plan_id.as_str().to_string(),
                     diff_hash: plan.diff_hash.clone(),
                     profile: Profile::Prod,
+                    grant: None,
                 },
             },
             Some(common::bearer_auth(common::APPROVER_SECRET)),
@@ -144,6 +145,7 @@ async fn applying(api: &mut ApiClient, plan: &PlanChangeResult) -> Result<String
                     params: ApplyPlanParams {
                         plan_id: plan.plan_id.clone(),
                         diff_hash: plan.diff_hash.clone(),
+                        grant: None,
                     },
                 },
                 writer(),
@@ -249,7 +251,7 @@ fn now_ms() -> Result<u64, TestError> {
 
 fn refused_with(answer: &Result<ResponseResult, ApiError>) -> Option<(&str, &str)> {
     match answer {
-        Err(ApiError::Remote { code, message }) => Some((code.as_str(), message.as_str())),
+        Err(ApiError::Remote { code, message, .. }) => Some((code.as_str(), message.as_str())),
         _ => None,
     }
 }
@@ -606,6 +608,7 @@ async fn an_approval_that_has_run_out_is_told_as_none_and_lets_no_apply_through(
                 params: ApplyPlanParams {
                     plan_id: plan.plan_id.clone(),
                     diff_hash: plan.diff_hash.clone(),
+                    grant: None,
                 },
             },
             writer(),

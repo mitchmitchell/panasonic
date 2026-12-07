@@ -63,6 +63,7 @@ async fn test_apply_without_backup_when_not_prod() {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan.plan_id,
                     diff_hash: plan.diff_hash,
+                    grant: None,
                 },
             },
             Some(common::bearer_auth(common::WRITER_SECRET)),
@@ -136,6 +137,7 @@ async fn testing_to_production_mismatch_blocks_writes() {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan.plan_id.clone(),
                     diff_hash: plan.diff_hash.clone(),
+                    grant: None,
                 },
             },
             Some(common::bearer_auth(common::WRITER_SECRET)),

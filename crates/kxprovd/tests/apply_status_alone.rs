@@ -71,6 +71,7 @@ async fn applying(api: &mut ApiClient, plan: &PlanChangeResult) -> Result<String
                 params: ApplyPlanParams {
                     plan_id: plan.plan_id.clone(),
                     diff_hash: plan.diff_hash.clone(),
+                    grant: None,
                 },
             },
             writer(),
@@ -300,6 +301,7 @@ async fn asking_opens_no_line_and_changes_no_file_before_an_apply_or_after_one()
                     plan_id: plan.plan_id.as_str().to_string(),
                     diff_hash: plan.diff_hash.clone(),
                     profile: Profile::Prod,
+                    grant: None,
                 },
             },
             Some(common::bearer_auth(common::APPROVER_SECRET)),

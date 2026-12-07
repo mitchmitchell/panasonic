@@ -164,6 +164,7 @@ async fn daemon_apply_on_prod_profile_readback_via_read_fields() {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan.plan_id,
                     diff_hash: plan.diff_hash,
+                    grant: None,
                 },
             },
             Some(common::bearer_auth(common::WRITER_SECRET)),

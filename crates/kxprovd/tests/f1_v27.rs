@@ -132,6 +132,7 @@ async fn sim_profile_skips_approval() {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan.plan_id.clone(),
                     diff_hash: plan.diff_hash.clone(),
+                    grant: None,
                 },
             },
             Some(common::bearer_auth(common::WRITER_SECRET)),
@@ -179,6 +180,7 @@ async fn submit_approval_accepts_eight_hex_prefix() {
                     plan_id: prefix,
                     diff_hash: plan.diff_hash.clone(),
                     profile: Profile::Sim,
+                    grant: None,
                 },
             },
             Some(common::bearer_auth(common::APPROVER_SECRET)),

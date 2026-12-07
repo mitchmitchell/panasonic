@@ -78,6 +78,7 @@ async fn plan_and_apply(gw: &mut ApiClient, index: u16, value: &str) {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan.plan_id,
                     diff_hash: plan.diff_hash,
+                    grant: None,
                 },
             },
             Some(common::bearer_auth(common::WRITER_SECRET)),

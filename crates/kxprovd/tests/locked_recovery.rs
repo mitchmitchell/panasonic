@@ -66,6 +66,7 @@ async fn apply(api: &mut ApiClient, plan: &PlanChangeResult) -> Result<ResponseR
             params: ApplyPlanParams {
                 plan_id: plan.plan_id.clone(),
                 diff_hash: plan.diff_hash.clone(),
+                grant: None,
             },
         },
         Some(common::bearer_auth(common::WRITER_SECRET)),

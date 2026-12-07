@@ -50,6 +50,7 @@ async fn approve(sock: &Path, plan: &PlanChangeResult) -> TestResult {
                     plan_id: plan.plan_id.as_str().to_string(),
                     diff_hash: plan.diff_hash.clone(),
                     profile: Profile::Prod,
+                    grant: None,
                 },
             },
             Some(common::bearer_auth(common::APPROVER_SECRET)),
@@ -67,6 +68,7 @@ async fn apply(api: &mut ApiClient, plan: &PlanChangeResult) -> Result<ResponseR
             params: ApplyPlanParams {
                 plan_id: plan.plan_id.clone(),
                 diff_hash: plan.diff_hash.clone(),
+                grant: None,
             },
         },
         Some(common::bearer_auth(common::WRITER_SECRET)),

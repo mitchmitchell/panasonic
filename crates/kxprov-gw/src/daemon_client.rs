@@ -99,7 +99,7 @@ fn daemon_auth(caller: &CallerIdentity, gateway_bearer: &str) -> (RequestAuth, O
 
 fn map_api_error(err: ApiError) -> BackendError {
     match err {
-        ApiError::Remote { code, message } => map_remote_error(&code, &message),
+        ApiError::Remote { code, message, .. } => map_remote_error(&code, &message),
         ApiError::Unexpected => BackendError::BadRequest("daemon"),
         ApiError::Io(_) | ApiError::Json(_) => BackendError::BadRequest("daemon"),
     }
@@ -327,6 +327,7 @@ impl DaemonBackend for DaemonClient {
                         plan_id: plan_id_or_prefix.into(),
                         diff_hash,
                         profile,
+                        grant: None,
                     },
                 },
             )
@@ -347,7 +348,11 @@ impl DaemonBackend for DaemonClient {
             .call(
                 caller,
                 RequestBody::ApplyPlan {
-                    params: kxprov_api::ApplyPlanParams { plan_id, diff_hash },
+                    params: kxprov_api::ApplyPlanParams {
+                        plan_id,
+                        diff_hash,
+                        grant: None,
+                    },
                 },
             )
             .await?
@@ -571,6 +576,7 @@ mod tests {
             params: ApplyPlanParams {
                 plan_id: PlanId::from_bytes([1; 16]),
                 diff_hash: DiffHash("h".into()),
+                grant: None,
             },
         }
         .is_mutating());
@@ -579,6 +585,7 @@ mod tests {
                 plan_id: "p".into(),
                 diff_hash: DiffHash("h".into()),
                 profile: Profile::Sim,
+                grant: None,
             },
         }
         .is_mutating());
@@ -681,6 +688,7 @@ mod tests {
                             locked_alert: None,
                             queue_depth: 0,
                             active_job: None,
+                            web_apply: None,
                         },
                     )),
                     error: None,

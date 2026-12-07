@@ -75,6 +75,9 @@ enum NamesAPlan {
     ApplyStatus {
         params: ThePlanNamed,
     },
+    StepUp {
+        params: ThePlanNamed,
+    },
     #[serde(other)]
     AnotherRequest,
 }
@@ -88,7 +91,11 @@ struct ThePlanNamed {
 /// it gives as `plan_id` is not one.
 fn the_plan_id_refused(line: &str) -> Option<NotAPlanId> {
     let named = match serde_json::from_str::<NamesAPlan>(line) {
-        Ok(NamesAPlan::ApplyPlan { params } | NamesAPlan::ApplyStatus { params }) => params.plan_id,
+        Ok(
+            NamesAPlan::ApplyPlan { params }
+            | NamesAPlan::ApplyStatus { params }
+            | NamesAPlan::StepUp { params },
+        ) => params.plan_id,
         Ok(NamesAPlan::AnotherRequest) | Err(_) => return None,
     };
     match named {

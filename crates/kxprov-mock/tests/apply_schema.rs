@@ -41,6 +41,7 @@ fn submit_approval_params_shape() {
             "0101010101010101010101010101010101010101010101010101010101010101".into(),
         ),
         profile: Profile::Prod,
+        grant: None,
     };
     let value = serde_json::to_value(&params).unwrap();
     let obj = value.as_object().unwrap();

@@ -31,6 +31,7 @@ fn refusal(code: &str, message: &str) -> ApiErrorBody {
     ApiErrorBody {
         code: code.to_owned(),
         message: message.to_owned(),
+        retry_after_secs: None,
     }
 }
 
