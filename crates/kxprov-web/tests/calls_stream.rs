@@ -157,6 +157,32 @@ async fn a_slow_reader_gets_lagged_instead_of_blocking_ingest() {
 }
 
 #[tokio::test]
+async fn each_session_has_its_own_four_streams() {
+    let state = WebState {
+        call_streams: Default::default(),
+        backend: Arc::new(MockDaemon::new()),
+        admin: Arc::new(TestVerifier),
+        login_limiter: Arc::new(LoginRateLimiter::new(
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+        )),
+    };
+    let one = support::for_one_session(kxprov_web::router(state.clone())).await;
+    let another = support::for_one_session(kxprov_web::router(state)).await;
+    let mut held = Vec::new();
+    for session in [&one, &another] {
+        for _ in 0..SMDR_STREAMS_PER_SESSION {
+            let resp = open(session, "/calls/stream", None).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            held.push(resp);
+        }
+        let over = open(session, "/calls/stream", None).await;
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+}
+
+#[tokio::test]
 async fn a_session_gets_four_streams_then_429_until_one_closes() {
     let mock = Arc::new(MockDaemon::new());
     let app = app(mock).await;
@@ -278,7 +304,8 @@ async fn disabled_port_hides_history_and_says_port_disabled() {
 /// The three `POST` handlers (`/read`, `/plan`, `/api/plan`) are not here: each checks
 /// the form's CSRF token first, and a session that has a token to check has been saved
 /// and has an id. A request with no cookie is refused there, before it is asked who it
-/// is from.
+/// is from. Their own refusal of a session with no id is asked of them as functions, in
+/// the crate's `caller_tests`.
 #[tokio::test]
 async fn a_request_whose_session_has_no_id_is_answered_401_on_every_page_that_asks_the_daemon() {
     use tower_sessions::{MemoryStore, SessionManagerLayer};

@@ -788,6 +788,82 @@ mod caller_tests {
         Ok(())
     }
 
+    struct NoPassword;
+
+    impl super::PasswordVerifier for NoPassword {
+        fn verify(&self, _password: &str) -> bool {
+            false
+        }
+    }
+
+    fn web_state() -> super::WebState {
+        super::WebState {
+            call_streams: Default::default(),
+            backend: Arc::new(kxprov_mock::MockDaemon::new()),
+            admin: Arc::new(NoPassword),
+            login_limiter: Arc::new(super::LoginRateLimiter::new(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(300),
+            )),
+        }
+    }
+
+    /// The three `POST` handlers check the form's CSRF token before they ask who the
+    /// request is from, so through the router a session that has a token has been saved
+    /// and has an id. Called as a function, with a session that holds a token and has no
+    /// id, each of them still refuses it.
+    #[tokio::test]
+    async fn a_post_handler_refuses_a_session_with_no_id_even_when_it_holds_a_csrf_token(
+    ) -> Result<(), String> {
+        use axum::extract::{Form, State};
+        use axum::http::{header, HeaderMap, HeaderValue};
+        use axum::response::IntoResponse;
+
+        let session = session_with(None);
+        let token = crate::csrf::token_for_session(&session).await;
+        assert_eq!(session.id(), None, "the session has no id");
+        let cookie = format!("{}={token}", crate::csrf::CSRF_COOKIE_NAME);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&cookie).map_err(|e| e.to_string())?,
+        );
+
+        let read = super::read_record(
+            State(web_state()),
+            session.clone(),
+            headers.clone(),
+            Form(super::TableRecordForm {
+                table: "0x24".into(),
+                record: "0".into(),
+                _csrf: token.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(read.status(), StatusCode::UNAUTHORIZED, "/read");
+
+        let plan = super::plan_change(
+            State(web_state()),
+            session,
+            headers,
+            Form(super::PlanForm {
+                table: "0x24".into(),
+                record: "0".into(),
+                field: "name".into(),
+                new_value: "x".into(),
+                _csrf: token,
+            }),
+        )
+        .await;
+        assert_eq!(
+            plan.into_response().status(),
+            StatusCode::UNAUTHORIZED,
+            "/plan"
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_session_with_no_id_is_refused_and_is_given_no_name() -> Result<(), String> {
         let refused = match caller_from_session(&session_with(None)) {
