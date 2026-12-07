@@ -15,14 +15,20 @@ use std::str::FromStr;
 /// A plan id is this many hexadecimal digits.
 pub const PLAN_ID_HEX_DIGITS: usize = 32;
 
+/// Whether `text` is exactly `digits` hexadecimal digits, in lower case. The ids here
+/// that are written as hex are all checked by this, each with its own length.
+fn is_lower_hex_of(digits: usize, text: &str) -> bool {
+    text.len() == digits
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Whether `text` is a plan id as the daemon writes one: [`PLAN_ID_HEX_DIGITS`]
 /// hexadecimal digits, in lower case. [`PlanId`] is the one way to ask this from
 /// outside: a string is a plan id if it parses as one.
 fn is_plan_id(text: &str) -> bool {
-    text.len() == PLAN_ID_HEX_DIGITS
-        && text
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    is_lower_hex_of(PLAN_ID_HEX_DIGITS, text)
 }
 
 /// A plan's id: 128 random bits as [`PLAN_ID_HEX_DIGITS`] hexadecimal digits in lower
@@ -211,11 +217,7 @@ impl TryFrom<String> for SessionHash {
     type Error = NotASessionHash;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
-        let is_one = text.len() == SESSION_HASH_HEX_DIGITS
-            && text
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        if is_one {
+        if is_lower_hex_of(SESSION_HASH_HEX_DIGITS, &text) {
             Ok(Self(text))
         } else {
             Err(NotASessionHash)
