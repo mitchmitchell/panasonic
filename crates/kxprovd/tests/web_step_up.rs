@@ -24,6 +24,7 @@ struct Running {
     _daemon: kxprovd::Daemon,
     _root: tempfile::TempDir,
     data_dir: PathBuf,
+    tokens_path: PathBuf,
     api: ApiClient,
 }
 
@@ -105,6 +106,7 @@ async fn daemon(setup: Setup) -> Result<Running, TestError> {
     }
     let sock = config.socket_path.clone();
     let data_dir = config.data_dir.clone();
+    let tokens_path = config.tokens_path.clone();
     let daemon = kxprovd::Daemon::try_for_tests_with_tokens(config, &tokens)?;
     common::wait_daemon_api_ready(&sock).await;
     let api = ApiClient::connect(&sock).await?;
@@ -112,6 +114,7 @@ async fn daemon(setup: Setup) -> Result<Running, TestError> {
         _daemon: daemon,
         _root: root,
         data_dir,
+        tokens_path,
         api,
     })
 }
@@ -403,6 +406,11 @@ async fn a_web_apply_of_a_plan_the_web_did_not_make_is_refused_before_the_passwo
     .await?;
     let audit = the_audit(&running.data_dir)?;
     assert!(!audit.contains("wrong_password"), "{audit}");
+    assert_eq!(
+        audit.matches("reason=forbidden").count(),
+        1,
+        "six refusals for one reason in a minute are one entry: {audit}"
+    );
     Ok(())
 }
 
@@ -942,5 +950,53 @@ async fn a_grant_to_approve_is_given_back_when_the_approval_book_refuses() -> Te
             "{nth}: the book's hour is used up, and the grant is still good"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_grants_given_under_one_gateway_token_are_dropped_when_another_is_named() -> TestResult
+{
+    let mut running = daemon(ON_PROD).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let granted = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+
+    let mut tokens = default_tokens_file();
+    tokens.gateway_token_id = Some(TokenId("reader".into()));
+    kxprovd::test_util::replace_file_by_rename(
+        &running.tokens_path,
+        &serde_json::to_vec(&tokens)?,
+        0o600,
+    )?;
+    let by_the_new_gateway = running
+        .api
+        .call_auth(
+            RequestBody::SubmitApproval {
+                params: kxprov_api::SubmitApprovalParams {
+                    plan_id: plan.plan_id.as_str().to_owned(),
+                    diff_hash: plan.diff_hash.clone(),
+                    profile: Profile::Prod,
+                    grant: Some(kxprov_api::CarriedApprovalGrant {
+                        token: granted.grant.clone(),
+                        session: SessionHash::of_session_id("s1"),
+                        typed_diff_prefix: plan.diff_hash.0[..8].to_owned(),
+                    }),
+                },
+            },
+            Some(common::bearer_auth(kxprovd::test_util::READER_SECRET)),
+        )
+        .await;
+    assert_eq!(
+        code_of(by_the_new_gateway)?,
+        kxprov_api::GRANT_INVALID,
+        "a grant given under the old gateway token is not used under the new one"
+    );
+    let audit = the_audit(&running.data_dir)?;
+    assert!(audit.contains("grants_dropped"), "{audit}");
+    assert!(audit.contains("dropped=1"), "{audit}");
     Ok(())
 }

@@ -19,8 +19,9 @@
 //!
 //! Every outcome is audited: what was asked, of which plan, from which session, and how
 //! it ended, with the grant's id where one was given. Never the password, the grant or
-//! its hash. A session that is refused because of the limits is audited once a minute
-//! at the most, with a count of the refusals that were not.
+//! its hash. A session that is refused for one reason before the password is checked,
+//! or by the limits, or on a grant, is audited once a minute at the most for that
+//! reason, with a count of the refusals that were not; no count is lost.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -56,11 +57,14 @@ pub struct StepUp {
     limiter: Arc<StepUpLimiter>,
     hash_file: PathBuf,
     audit: AuditLog,
-    refusals: Mutex<HashMap<SessionHash, Coalesced>>,
+    refusals: Mutex<HashMap<(SessionHash, String), Coalesced>>,
+    /// The gateway's token as it stood when it was last looked at. Grants are given
+    /// under it, and all are dropped when it changes.
+    gateway_seen: Mutex<Option<TokenId>>,
     hash_was_missing: AtomicBool,
 }
 
-/// The refusals of one session by the limits since its last audit entry.
+/// The refusals of one session for one reason since its last audit entry.
 struct Coalesced {
     audited_at: Instant,
     suppressed: u64,
@@ -89,6 +93,7 @@ impl StepUp {
             hash_file,
             audit: AuditLog::new(data_dir),
             refusals: Mutex::new(HashMap::new()),
+            gateway_seen: Mutex::new(None),
             hash_was_missing: AtomicBool::new(false),
         };
         step_up.note_the_hash(AdminHash::read(&step_up.hash_file).err().as_ref());
@@ -108,6 +113,7 @@ impl StepUp {
     /// Whether a web apply can be had now, and if not, the first reason it cannot:
     /// no gateway token, then no web login hash, then the latch.
     pub fn web_apply(&self, gateway: &GatewayToken) -> WebApply {
+        self.as_the_gateway_now_stands(gateway);
         let off = |reason| WebApply::Off { reason };
         if !matches!(gateway, GatewayToken::Named(_)) {
             return off(WebApplyOff::NoGatewayToken);
@@ -163,7 +169,8 @@ impl StepUp {
     /// than [`REFUSALS_AUDITED_EVERY`] ago, in which case it is only counted, and the
     /// count goes with the next entry.
     fn audited_limited(&self, params: &StepUpParams, now: Instant) {
-        if let Some(suppressed) = self.to_be_audited(&params.session, now) {
+        if let Some(suppressed) = self.to_be_audited(&params.session, kxprov_api::RATE_LIMITED, now)
+        {
             self.audited(params, Ended::Refused(kxprov_api::RATE_LIMITED), suppressed);
         }
     }
@@ -177,7 +184,9 @@ impl StepUp {
         session: &SessionHash,
         why: GrantRefused,
     ) {
-        let Some(suppressed) = self.to_be_audited(session, Instant::now()) else {
+        let Some(suppressed) =
+            self.to_be_audited(session, kxprov_api::GRANT_INVALID, Instant::now())
+        else {
             return;
         };
         let act = match act {
@@ -210,34 +219,95 @@ impl StepUp {
         }
     }
 
-    /// `None` where `session` had a refusal audited less than
+    /// `None` where `session` had a refusal for `reason` audited less than
     /// [`REFUSALS_AUDITED_EVERY`] ago, which counts this one; otherwise how many were
-    /// counted and not audited since.
-    fn to_be_audited(&self, session: &SessionHash, now: Instant) -> Option<u64> {
-        let suppressed = {
+    /// counted and not audited since, which the new entry is to say.
+    ///
+    /// A count is never lost. Where another session's minute is over with refusals
+    /// counted and not audited, an entry says how many, and it is forgotten.
+    fn to_be_audited(&self, session: &SessionHash, reason: &str, now: Instant) -> Option<u64> {
+        let key = (session.clone(), reason.to_owned());
+        let (left_over, verdict) = {
             let mut refusals = self
                 .refusals
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            refusals.retain(|_, seen| now.duration_since(seen.audited_at) < REFUSALS_AUDITED_EVERY);
-            match refusals.get_mut(session) {
-                Some(seen) => {
+            let mut left_over = Vec::new();
+            refusals.retain(|other, seen| {
+                let its_minute_runs = now.duration_since(seen.audited_at) < REFUSALS_AUDITED_EVERY;
+                if *other == key || its_minute_runs {
+                    return true;
+                }
+                if seen.suppressed > 0 {
+                    left_over.push((other.clone(), seen.suppressed));
+                }
+                false
+            });
+            let verdict = match refusals.get_mut(&key) {
+                Some(seen) if now.duration_since(seen.audited_at) < REFUSALS_AUDITED_EVERY => {
                     seen.suppressed = seen.suppressed.saturating_add(1);
-                    return None;
+                    None
+                }
+                Some(seen) => {
+                    let suppressed = seen.suppressed;
+                    seen.audited_at = now;
+                    seen.suppressed = 0;
+                    Some(suppressed)
                 }
                 None => {
                     refusals.insert(
-                        session.clone(),
+                        key,
                         Coalesced {
                             audited_at: now,
                             suppressed: 0,
                         },
                     );
-                    0
+                    Some(0)
                 }
-            }
+            };
+            (left_over, verdict)
         };
-        Some(suppressed)
+        for ((session, reason), suppressed) in left_over {
+            self.append(AuditEntry {
+                at_ms: now_ms(),
+                kind: AuditKind::StepUpRefused,
+                detail: format!(
+                    "session={} reason={reason} suppressed={suppressed}",
+                    session.shown()
+                ),
+            });
+        }
+        verdict
+    }
+
+    /// Drops every grant held when the gateway's token is not the one it was when the
+    /// grants were given: revoked, gone, no longer named, or another token. A grant
+    /// given under one token is never used under another.
+    fn as_the_gateway_now_stands(&self, gateway: &GatewayToken) {
+        let named = match gateway {
+            GatewayToken::Named(id) => Some(id.clone()),
+            GatewayToken::NotNamed | GatewayToken::Revoked(_) | GatewayToken::Gone(_) => None,
+        };
+        let mut seen = self
+            .gateway_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *seen == named {
+            return;
+        }
+        if seen.is_some() {
+            let dropped = self.grants.drop_all();
+            tracing::warn!(
+                dropped,
+                "the gateway's token changed: every step-up grant is dropped"
+            );
+            self.append(AuditEntry {
+                at_ms: now_ms(),
+                kind: AuditKind::GrantsDropped,
+                detail: format!("dropped={dropped} reason=gateway_token_changed"),
+            });
+        }
+        *seen = named;
     }
 }
 
@@ -289,7 +359,9 @@ pub fn the_gateway_bearer(
         .tokens
         .verify_bearer_identity(&auth.bearer, now_ms())
         .map_err(token_error_to_api)?;
-    match state.tokens.gateway_token().map_err(token_error_to_api)? {
+    let gateway = state.tokens.gateway_token().map_err(token_error_to_api)?;
+    state.step_up.as_the_gateway_now_stands(&gateway);
+    match gateway {
         GatewayToken::Named(id) if id == bearer.id => Ok(id),
         GatewayToken::Named(_) => Err(api_err(
             "forbidden",
@@ -352,7 +424,11 @@ pub async fn step_up(
     let gateway = the_gateway_bearer(state, role, auth)?;
     let step_up = &state.step_up;
     if let Err(refused) = the_plan_may_be_stepped_up(state, params, &gateway).await {
-        step_up.audited(params, Ended::Refused(&refused.code), 0);
+        if let Some(suppressed) =
+            step_up.to_be_audited(&params.session, &refused.code, Instant::now())
+        {
+            step_up.audited(params, Ended::Refused(&refused.code), suppressed);
+        }
         return Err(refused);
     }
     if let Err(limited) = step_up.limiter.may_try(&params.session, Instant::now()) {
@@ -678,8 +754,50 @@ pub fn reset(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_the_typed_prefix_of, TYPED_PREFIX_HEX_DIGITS};
-    use kxprov_api::DiffHash;
+    use super::{is_the_typed_prefix_of, StepUp, REFUSALS_AUDITED_EVERY, TYPED_PREFIX_HEX_DIGITS};
+    use kxprov_api::{DiffHash, SessionHash};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_count_of_refusals_not_audited_is_never_lost() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let step_up = StepUp::open(dir.path().join("no hash"), dir.path());
+        let one = SessionHash::of_session_id("one");
+        let other = SessionHash::of_session_id("other");
+        let start = Instant::now();
+        let later = start + REFUSALS_AUDITED_EVERY + Duration::from_secs(1);
+
+        assert_eq!(step_up.to_be_audited(&one, "rate_limited", start), Some(0));
+        assert_eq!(step_up.to_be_audited(&one, "rate_limited", start), None);
+        assert_eq!(step_up.to_be_audited(&one, "rate_limited", start), None);
+        assert_eq!(
+            step_up.to_be_audited(&one, "grant_invalid", start),
+            Some(0),
+            "another reason is counted apart"
+        );
+        assert_eq!(
+            step_up.to_be_audited(&one, "rate_limited", later),
+            Some(2),
+            "the next entry after the minute says how many were not audited"
+        );
+
+        assert_eq!(step_up.to_be_audited(&other, "plan", start), Some(0));
+        assert_eq!(step_up.to_be_audited(&other, "plan", start), None);
+        assert_eq!(step_up.to_be_audited(&one, "rate_limited", later), None);
+        let audit = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert!(
+            audit.contains(&format!(
+                "session={} reason=plan suppressed=1",
+                other.shown()
+            )),
+            "a session whose minute is over is audited with its count when it is forgotten: {audit}"
+        );
+        assert!(
+            !audit.contains("reason=grant_invalid suppressed"),
+            "{audit}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn the_typed_prefix_is_the_first_eight_hex_digits_in_either_case_and_nothing_else() {

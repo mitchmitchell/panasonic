@@ -295,8 +295,15 @@ mod tests {
 
     /// A file at `hash` in `dir` that holds `content`, with `mode`, owned by whoever
     /// runs the test.
+    /// The file `hash` in `dir`, made anew with `content` and `mode`. One left by an
+    /// earlier call is taken away first: its mode may not let it be written, and only
+    /// root writes a file whatever its mode.
     fn a_file(dir: &Path, content: &[u8], mode: u32) -> Result<PathBuf, std::io::Error> {
         let path = dir.join("hash");
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            Ok(()) | Err(_) => {}
+        }
         std::fs::write(&path, content)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
         Ok(path)

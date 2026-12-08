@@ -168,6 +168,9 @@ pub enum WebApplyOff {
     NoAdminHash,
     /// Too many wrong passwords set the latch, and root has not lifted it.
     StepUpLatched,
+    /// The daemon cannot read its tokens file now, so it cannot say which token is
+    /// the gateway's. This is not the file naming none.
+    TokensUnavailable,
     /// A reason this build does not know, from a daemon that is newer.
     #[serde(other)]
     Unknown,

@@ -821,9 +821,12 @@ async fn status_snapshot(
         active_job: state.queue.active().await,
         web_apply: Some(match state.tokens.gateway_token() {
             Ok(gateway) => state.step_up.web_apply(&gateway),
-            Err(_) => kxprov_api::WebApply::Off {
-                reason: kxprov_api::WebApplyOff::NoGatewayToken,
-            },
+            Err(why) => {
+                tracing::warn!(error = %why, "the tokens file cannot be read: a web apply is off");
+                kxprov_api::WebApply::Off {
+                    reason: kxprov_api::WebApplyOff::TokensUnavailable,
+                }
+            }
         }),
     }
 }

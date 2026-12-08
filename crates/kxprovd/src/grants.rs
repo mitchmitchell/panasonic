@@ -110,7 +110,7 @@ pub enum NotGranted {
     /// [`GRANTS_OUTSTANDING_MAX`] grants are held, and the new one takes no one's place.
     TooManyOutstanding,
     /// The system gave no random bytes.
-    NoRandom(String),
+    NoRandom(getrandom::Error),
 }
 
 struct Held {
@@ -152,7 +152,7 @@ fn key_of(grant: &str) -> [u8; 32] {
 
 fn random_hex<const N: usize>() -> Result<String, NotGranted> {
     let mut bytes = [0u8; N];
-    getrandom::fill(&mut bytes).map_err(|e| NotGranted::NoRandom(e.to_string()))?;
+    getrandom::fill(&mut bytes).map_err(NotGranted::NoRandom)?;
     Ok(hex::encode(bytes))
 }
 
