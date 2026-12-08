@@ -336,6 +336,9 @@ pub const APPROVAL_PROFILE_MISMATCH: &str = "approval_profile_mismatch";
 /// a plan is never the one who made it.
 pub const APPROVER_MUST_DIFFER: &str = "approver_must_differ";
 
+/// The error code of a read or a plan of a record the table has not.
+pub const RANGE: &str = "range";
+
 /// The error code of a plan of a change whose value the field cannot take. No plan was
 /// made.
 pub const BAD_VALUE: &str = "bad_value";
@@ -358,14 +361,13 @@ pub const ERROR_CODES_TO_THE_GATEWAY: &[&str] = &[
     "token",
     "token_revoked",
     "bad_request",
-    "range",
+    RANGE,
     "not_allowed",
     "field",
     "transport",
     "protocol",
     "backup",
     "io",
-    "plan_store",
     BAD_VALUE,
     BAD_NOTE,
     QUEUE_FULL,

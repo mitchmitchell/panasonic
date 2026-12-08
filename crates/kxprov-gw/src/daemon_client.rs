@@ -128,14 +128,11 @@ fn map_remote_error(code: &str) -> BackendError {
     match code {
         "forbidden" => BackendError::ForbiddenScope,
         "token_required" | "unauthorized" | "token_revoked" => BackendError::Unauthorized,
-        "token"
-        | "io"
-        | "plan_store"
-        | "backup"
-        | kxprov_api::INTERNAL
-        | kxprov_api::SHUTTING_DOWN => BackendError::Internal,
+        "token" | "io" | "backup" | kxprov_api::INTERNAL | kxprov_api::SHUTTING_DOWN => {
+            BackendError::Internal
+        }
         "bad_request" => BackendError::BadRequest("request"),
-        "range" => BackendError::BadRequest("range"),
+        kxprov_api::RANGE => BackendError::BadRequest("range"),
         "not_allowed" => BackendError::BadRequest("table"),
         kxprov_api::BAD_VALUE => BackendError::BadRequest("value"),
         "field" | "protocol" => BackendError::PbxProtocol,
@@ -711,6 +708,7 @@ mod tests {
             "expired",
             "not_found",
             "scope",
+            "plan_store",
         ] {
             assert!(!codes.contains(&retired), "{retired} is still listed");
         }

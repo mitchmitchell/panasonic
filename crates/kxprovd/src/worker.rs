@@ -207,7 +207,7 @@ async fn run_read(
     let kind = field_kind_wire(params.kind);
     if u32::from(params.first) + u32::from(params.count) > u32::from(kind.records()) {
         return JobOutcome::Err {
-            code: "range".into(),
+            code: kxprov_api::RANGE.into(),
             message: "record range out of bounds".into(),
         };
     }
@@ -256,7 +256,9 @@ async fn run_plan(
         Ok(p) => p,
         Err(e) => {
             let code = match e {
-                kxtd1232::Error::NotAllowed(_) => "range",
+                kxtd1232::Error::NotAllowed(kxtd1232::error::NotAllowed::RecordOutOfRange {
+                    ..
+                }) => kxprov_api::RANGE,
                 _ => kxprov_api::BAD_VALUE,
             };
             return JobOutcome::Err {
