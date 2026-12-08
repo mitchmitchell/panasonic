@@ -259,6 +259,7 @@ async fn run_plan(
                 kxtd1232::Error::NotAllowed(kxtd1232::error::NotAllowed::RecordOutOfRange {
                     ..
                 }) => kxprov_api::RANGE,
+                kxtd1232::Error::NotAllowed(_) => "not_allowed",
                 _ => kxprov_api::BAD_VALUE,
             };
             return JobOutcome::Err {
