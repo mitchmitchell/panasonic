@@ -49,6 +49,21 @@ pub enum BackendError {
     PbxProtocol,
     #[error("call log: {0}")]
     CallLog(kxprov_api::SmdrApiError),
+    /// The daemon will not check a web password for now: too many were wrong. It says
+    /// how long to wait, where it said, and never which limit it was.
+    #[error("too many wrong passwords: wait before trying again")]
+    StepUpRateLimited { retry_after_secs: Option<u64> },
+    /// The password given for a step-up is not the web login password.
+    #[error("that is not the web login password")]
+    WrongPassword,
+    /// The grant a request carried did not let it through. Why is in the daemon's
+    /// audit, and not here.
+    #[error("the grant is not good for this request: step up again")]
+    GrantInvalid,
+    /// Web apply is off at the daemon: it names no gateway token or has no web login
+    /// hash to check against.
+    #[error("web apply is off at the daemon")]
+    StepUpUnavailable,
 }
 
 /// How long a caller is told to wait before it sends again a request that
@@ -88,7 +103,11 @@ impl BackendError {
             | BackendError::BadNote
             | BackendError::PbxTransport
             | BackendError::PbxProtocol
-            | BackendError::CallLog(_) => None,
+            | BackendError::CallLog(_)
+            | BackendError::StepUpRateLimited { .. }
+            | BackendError::WrongPassword
+            | BackendError::GrantInvalid
+            | BackendError::StepUpUnavailable => None,
         }
     }
 }
