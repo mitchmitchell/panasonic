@@ -443,7 +443,7 @@ async fn dispatch(
         RequestBody::StepUp { params } => {
             crate::step_up::step_up(state, role, &env.auth, params).await
         }
-        RequestBody::StepUpReset => Err(step_up_unavailable()),
+        RequestBody::StepUpReset => crate::step_up::reset(state, cred),
         RequestBody::Whoami => whoami(state, role, &env.auth).await,
         RequestBody::SmdrQuery { params } => {
             if let Err(e) = require_access(state, cred, role, &env.auth, Scope::CallLog) {

@@ -11,7 +11,8 @@ use kxprov::backup_verify::{
     require_every_table_confirmed, table_ids, verify_file, Verified, VerifyError,
 };
 use kxprov::cli::{
-    BackupCommand, Cli, Command, ModeCommand, SimMarkCommand, TokenCommand, TransportKind,
+    BackupCommand, Cli, Command, ModeCommand, SimMarkCommand, StepUpCommand, TokenCommand,
+    TransportKind,
 };
 use kxprov_api::sim_passed_path;
 use kxprov_api::SetModeParams;
@@ -99,6 +100,9 @@ fn run(cli: &Cli) -> (Result<(), CliError>, Option<Error>) {
     if matches!(cli.cmd, Command::Mode { .. }) {
         return (mode_daemon(cli), None);
     }
+    if matches!(cli.cmd, Command::StepUp { .. }) {
+        return (step_up_daemon(cli), None);
+    }
     if matches!(cli.cmd, Command::SimMark { .. }) {
         return (sim_mark(cli), None);
     }
@@ -167,6 +171,7 @@ fn command(c: &mut Client<SimTransport>, cmd: &Command) -> Result<(), CliError> 
             );
         }
         Command::Unlock { .. }
+        | Command::StepUp { .. }
         | Command::Mode { .. }
         | Command::SimMark { .. }
         | Command::Token { .. }
@@ -248,6 +253,35 @@ fn backup(cmd: &BackupCommand) -> Result<(), CliError> {
             table_ids(&differing)
         )))
     }
+}
+
+/// `kxprov step-up reset`: asks the daemon, as root, to lift the step-up latch, and
+/// says whether it was set.
+fn step_up_daemon(cli: &Cli) -> Result<(), CliError> {
+    let Command::StepUp {
+        cmd: StepUpCommand::Reset,
+    } = &cli.cmd
+    else {
+        return Err(CliError::Usage("step-up".into()));
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    rt.block_on(async {
+        let mut c = kxprov_api::ApiClient::connect(&cli.socket)
+            .await
+            .map_err(|e| CliError::Usage(e.to_string()))?;
+        let kxprov_api::ResponseResult::StepUpReset(r) = c
+            .call(kxprov_api::RequestBody::StepUpReset)
+            .await
+            .map_err(|e| CliError::Usage(e.to_string()))?
+        else {
+            return Err(CliError::Usage("unexpected response".into()));
+        };
+        println!("{{\"was_latched\": {}}}", r.was_latched);
+        Ok(())
+    })
 }
 
 fn mode_daemon(cli: &Cli) -> Result<(), CliError> {

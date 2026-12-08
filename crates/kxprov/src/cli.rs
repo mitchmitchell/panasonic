@@ -54,6 +54,11 @@ pub enum Command {
         #[arg(long)]
         reason: String,
     },
+    /// The step-up of a web apply (root socket only).
+    StepUp {
+        #[command(subcommand)]
+        cmd: StepUpCommand,
+    },
     /// Operational mode and profile (v2.7 F1, root socket only).
     Mode {
         #[command(subcommand)]
@@ -114,6 +119,14 @@ pub enum TokenCommand {
         #[arg(long, default_value = TOKENS_JSON)]
         tokens_path: PathBuf,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StepUpCommand {
+    /// Lift the latch that too many wrong web passwords set, and forget every count of
+    /// wrong passwords. Find out who was guessing before you do: the daemon's audit
+    /// names every session that tried.
+    Reset,
 }
 
 #[derive(Subcommand, Debug)]

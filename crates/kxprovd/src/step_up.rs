@@ -643,6 +643,40 @@ pub async fn approve_on_a_grant(
     }
 }
 
+/// Lifts the step-up latch and forgets every count of wrong passwords, for the root
+/// admin only, as `unlock` is. Grants that are held are left as they are. It is
+/// audited.
+///
+/// # Errors
+///
+/// `forbidden` for any peer but the root admin; `io` where the latch's file could not
+/// be written, and the latch then still holds.
+pub fn reset(
+    state: &ApiState,
+    cred: crate::peer::PeerCred,
+) -> Result<ResponseResult, ApiErrorBody> {
+    if !state.peer_policy.is_admin(cred) {
+        return Err(api_err("forbidden", "root admin required"));
+    }
+    let limiter = &state.step_up.limiter;
+    let was_latched = limiter.latched();
+    limiter
+        .reset()
+        .map_err(|why| api_err("io", &why.to_string()))?;
+    state.step_up.append(AuditEntry {
+        at_ms: now_ms(),
+        kind: AuditKind::StepUpReset,
+        detail: format!("by=root was_latched={was_latched}"),
+    });
+    tracing::warn!(
+        was_latched,
+        "the step-up latch and the counts of wrong web passwords were reset by root"
+    );
+    Ok(ResponseResult::StepUpReset(kxprov_api::StepUpResetResult {
+        was_latched,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{is_the_typed_prefix_of, TYPED_PREFIX_HEX_DIGITS};

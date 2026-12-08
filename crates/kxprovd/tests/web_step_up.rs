@@ -32,18 +32,24 @@ struct Setup {
     gateway_named: bool,
     hash: bool,
     prod: bool,
+    peer_is_admin: bool,
+    latched: bool,
 }
 
 const AS_IT_SHOULD_BE: Setup = Setup {
     gateway_named: true,
     hash: true,
     prod: false,
+    peer_is_admin: false,
+    latched: false,
 };
 
 const ON_PROD: Setup = Setup {
     gateway_named: true,
     hash: true,
     prod: true,
+    peer_is_admin: false,
+    latched: false,
 };
 
 fn hash_of(password: &str) -> Result<String, TestError> {
@@ -84,6 +90,18 @@ async fn daemon(setup: Setup) -> Result<Running, TestError> {
     }
     if setup.hash {
         write_the_hash(&config.admin_password_hash_file, PASSWORD)?;
+    }
+    if setup.peer_is_admin {
+        config.admin_uid = uid;
+        config.gateway_uid = uid.wrapping_add(1);
+        config.peer_policy = kxprovd::peer::PeerPolicy::new(uid.wrapping_add(1), uid);
+    }
+    if setup.latched {
+        std::fs::create_dir_all(&config.data_dir)?;
+        std::fs::write(
+            config.data_dir.join("step-up-latch.json"),
+            r#"{"latched": true, "since_ms": 1}"#,
+        )?;
     }
     let sock = config.socket_path.clone();
     let data_dir = config.data_dir.clone();
@@ -296,6 +314,8 @@ async fn with_no_gateway_token_named_a_step_up_is_unavailable_and_status_says_wh
         gateway_named: false,
         hash: true,
         prod: false,
+        peer_is_admin: false,
+        latched: false,
     })
     .await?;
     assert_eq!(
@@ -322,6 +342,8 @@ async fn with_no_web_login_hash_a_step_up_is_unavailable_and_is_not_a_wrong_pass
         gateway_named: true,
         hash: false,
         prod: false,
+        peer_is_admin: false,
+        latched: false,
     })
     .await?;
     assert_eq!(
@@ -692,5 +714,57 @@ async fn a_web_approval_names_the_plan_by_its_whole_id() -> TestResult {
         .await;
     assert_eq!(code_of(by_prefix)?, kxprov_api::INVALID_PLAN_ID);
     approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await?;
+    Ok(())
+}
+
+async fn reset(api: &mut ApiClient) -> Result<ResponseResult, ApiError> {
+    api.call(RequestBody::StepUpReset).await
+}
+
+#[tokio::test]
+async fn only_root_may_reset_the_latch_and_the_reset_turns_web_apply_back_on() -> TestResult {
+    let mut gateway = daemon(Setup {
+        latched: true,
+        ..AS_IT_SHOULD_BE
+    })
+    .await?;
+    assert_eq!(code_of(reset(&mut gateway.api).await)?, "forbidden");
+    let plan = planned_by(&mut gateway.api, the_gateway()).await?;
+    let (code, wait) = refused(
+        step_up(
+            &mut gateway.api,
+            asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
+            the_gateway(),
+        )
+        .await,
+    )?;
+    assert_eq!(code, kxprov_api::RATE_LIMITED);
+    assert_eq!(wait, Some(24 * 60 * 60));
+
+    let mut root = daemon(Setup {
+        latched: true,
+        peer_is_admin: true,
+        ..AS_IT_SHOULD_BE
+    })
+    .await?;
+    assert_eq!(
+        web_apply(&mut root.api).await?,
+        Some(WebApply::Off {
+            reason: WebApplyOff::StepUpLatched
+        })
+    );
+    let ResponseResult::StepUpReset(first) = reset(&mut root.api).await? else {
+        return Err("not a reset".into());
+    };
+    assert!(first.was_latched);
+    assert_eq!(web_apply(&mut root.api).await?, Some(WebApply::On));
+    let ResponseResult::StepUpReset(second) = reset(&mut root.api).await? else {
+        return Err("not a reset".into());
+    };
+    assert!(!second.was_latched);
+    let audit = the_audit(&root.data_dir)?;
+    assert_eq!(audit.matches("step_up_reset").count(), 2, "{audit}");
+    let latch = std::fs::read_to_string(root.data_dir.join("step-up-latch.json"))?;
+    assert!(latch.contains("false"), "{latch}");
     Ok(())
 }

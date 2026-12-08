@@ -24,6 +24,7 @@ pub enum AuditKind {
     StepUpGranted,
     StepUpRefused,
     GrantRefused,
+    StepUpReset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

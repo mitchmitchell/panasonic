@@ -177,3 +177,17 @@ fn test_clap_usage_errors_are_one_line() {
         assert_eq!(e.lines().count(), 1, "one line: {e}");
     }
 }
+
+#[test]
+fn step_up_reset_is_a_command_of_its_own() -> Result<(), clap::Error> {
+    use clap::Parser;
+    let cli = kxprov::cli::Cli::try_parse_from(["kxprov", "step-up", "reset"])?;
+    assert!(matches!(
+        cli.cmd,
+        kxprov::cli::Command::StepUp {
+            cmd: kxprov::cli::StepUpCommand::Reset
+        }
+    ));
+    assert!(kxprov::cli::Cli::try_parse_from(["kxprov", "step-up"]).is_err());
+    Ok(())
+}
