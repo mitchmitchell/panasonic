@@ -57,15 +57,15 @@ impl ApprovalError {
 /// How many whole seconds from `now_ms` until fewer than `limit` of `times_ms` are
 /// within `window_ms` of the moment, or `None` where fewer already are. A part of a
 /// second is counted as a whole one, so that a caller who waits as long as it is told
-/// is not refused again.
+/// is not refused again. A `limit` of 0 limits nothing.
 fn wait_until_under(times_ms: &[u64], limit: usize, window_ms: u64, now_ms: u64) -> Option<u64> {
     let from = now_ms.saturating_sub(window_ms);
     let mut counted: Vec<u64> = times_ms.iter().copied().filter(|at| *at >= from).collect();
-    if counted.len() < limit {
-        return None;
-    }
     counted.sort_unstable();
-    let must_leave = counted[counted.len() - limit];
+    let must_leave = *counted
+        .len()
+        .checked_sub(limit)
+        .and_then(|at| counted.get(at))?;
     let leaves_at = must_leave.saturating_add(window_ms).saturating_add(1);
     Some(leaves_at.saturating_sub(now_ms).div_ceil(1000).max(1))
 }
@@ -404,6 +404,8 @@ mod tests {
             None
         );
         assert_eq!(wait_until_under(&[], 1, APPROVAL_HOUR_MS, 0), None);
+        assert_eq!(wait_until_under(&[], 0, APPROVAL_HOUR_MS, 0), None);
+        assert_eq!(wait_until_under(&[1_000], 0, APPROVAL_HOUR_MS, 2_000), None);
     }
 
     #[test]

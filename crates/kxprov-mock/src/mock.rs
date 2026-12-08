@@ -232,7 +232,13 @@ impl MockDaemon {
         };
         if let Some(wait) = wait {
             return Err(BackendError::ApprovalRateLimited {
-                retry_after_secs: Some(wait.as_secs().max(1)),
+                retry_after_secs: Some(
+                    wait.as_millis()
+                        .div_ceil(1000)
+                        .try_into()
+                        .unwrap_or(u64::MAX)
+                        .max(1),
+                ),
             });
         }
         state.hour_count += 1;
