@@ -58,7 +58,7 @@ pub struct StepUp {
     limiter: Arc<StepUpLimiter>,
     hash_file: PathBuf,
     audit: AuditLog,
-    refusals: Mutex<HashMap<(Who, String), Coalesced>>,
+    refusals: Mutex<HashMap<(Who, AuditKind, String), Coalesced>>,
     /// The gateway's token as it stood when it was last looked at. Grants are given
     /// under it, and all are dropped when it changes.
     gateway_seen: Mutex<Option<TokenId>>,
@@ -75,7 +75,9 @@ struct Coalesced {
     head: String,
 }
 
-/// Who a refused request is counted against in the audit.
+/// Who a refused request is counted against in the audit. With the kind of the entry
+/// and the reason it keys a count: a `grant_refused` and a `step_up_refused` for one
+/// reason are counted apart.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Who {
     /// The web session the gateway named.
@@ -258,7 +260,12 @@ impl StepUp {
         if let Some((as_whom, suppressed)) =
             self.to_be_audited(who, reason, kind.clone(), head, Instant::now())
         {
-            self.write_refusal(kind, head, &as_whom, reason, suppressed);
+            let head = if as_whom == Who::Anyone {
+                anyones_head(head)
+            } else {
+                head.to_owned()
+            };
+            self.write_refusal(kind, &head, &as_whom, reason, suppressed);
         }
     }
 
@@ -306,9 +313,9 @@ impl StepUp {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut left_over = Vec::new();
-            refusals.retain(|(other, its_reason), seen| {
+            refusals.retain(|(other, its_kind, its_reason), seen| {
                 let its_minute_runs = now.duration_since(seen.audited_at) < REFUSALS_AUDITED_EVERY;
-                if its_minute_runs || (other == who && its_reason == reason) {
+                if its_minute_runs || (other == who && *its_kind == kind && its_reason == reason) {
                     return true;
                 }
                 if seen.suppressed > 0 {
@@ -324,16 +331,20 @@ impl StepUp {
             });
             let apart = refusals
                 .keys()
-                .filter(|(other, its_reason)| its_reason == reason && *other != Who::Anyone)
-                .count();
-            let counted_as = if refusals.contains_key(&(who.clone(), reason.to_owned()))
-                || apart < AUDITED_APART_MAX
-            {
-                who.clone()
-            } else {
-                Who::Anyone
-            };
-            let verdict = match refusals.get_mut(&(counted_as.clone(), reason.to_owned())) {
+                .filter(|(other, _, its_reason)| its_reason == reason && *other != Who::Anyone)
+                .map(|(other, _, _)| other)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            let counted_as =
+                if refusals.contains_key(&(who.clone(), kind.clone(), reason.to_owned()))
+                    || apart < AUDITED_APART_MAX
+                {
+                    who.clone()
+                } else {
+                    Who::Anyone
+                };
+            let key = (counted_as.clone(), kind.clone(), reason.to_owned());
+            let verdict = match refusals.get_mut(&key) {
                 Some(seen) if now.duration_since(seen.audited_at) < REFUSALS_AUDITED_EVERY => {
                     seen.suppressed = seen.suppressed.saturating_add(1);
                     None
@@ -345,13 +356,18 @@ impl StepUp {
                     Some((counted_as, suppressed))
                 }
                 None => {
+                    let head = if counted_as == Who::Anyone {
+                        anyones_head(head)
+                    } else {
+                        head.to_owned()
+                    };
                     refusals.insert(
-                        (counted_as.clone(), reason.to_owned()),
+                        key,
                         Coalesced {
                             audited_at: now,
                             suppressed: 0,
                             kind,
-                            head: head.to_owned(),
+                            head,
                         },
                     );
                     Some((counted_as, 0))
@@ -399,6 +415,22 @@ impl StepUp {
             });
         }
     }
+}
+
+/// The first words of an entry for [`Who::Anyone`], which counts the refusals of many
+/// sessions, of any plan: what for, and `plan=*`.
+fn anyones_head(head: &str) -> String {
+    head.split(' ')
+        .filter(|word| !word.starts_with("grant="))
+        .map(|word| {
+            if word.starts_with("plan=") {
+                "plan=*"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The first words of a step-up's audit entry: what for, and of which plan.
@@ -812,7 +844,10 @@ pub async fn approve_on_a_grant(
     params: &kxprov_api::SubmitApprovalParams,
     carried: &kxprov_api::CarriedApprovalGrant,
 ) -> Result<ResponseResult, ApiErrorBody> {
-    let head = format!("act=approve plan={}", params.plan_id);
+    let head = match params.plan_id.parse::<kxprov_api::PlanId>() {
+        Ok(plan_id) => format!("act=approve plan={}", plan_id.as_str()),
+        Err(_) => "act=approve plan=?".to_owned(),
+    };
     let gateway = the_gateway_bearer_audited(state, cred, auth, AuditKind::GrantRefused, &head)?;
     let plan_id: kxprov_api::PlanId = params.plan_id.parse().map_err(|_| {
         api_err(
@@ -1025,6 +1060,10 @@ mod tests {
             1,
             "every session past the first {AUDITED_APART_MAX} is counted as one: {audit}"
         );
+        assert!(
+            audit.contains("purpose=apply plan=* session=* reason=plan"),
+            "the entry for many sessions names no one plan: {audit}"
+        );
 
         assert_eq!(seen(&step_up, &Who::Peer(7), "forbidden", later)?, Some(0));
         let audit = the_audit(dir.path());
@@ -1043,6 +1082,30 @@ mod tests {
             refused - written,
             "the counts written add up to every refusal not written: {audit}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn refusals_of_two_kinds_for_one_reason_are_counted_apart(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let step_up = StepUp::open(dir.path().join("no hash"), dir.path());
+        let peer = Who::Peer(99);
+        step_up.refused(
+            AuditKind::StepUpRefused,
+            "purpose=apply plan=p",
+            &peer,
+            "forbidden",
+        );
+        step_up.refused(
+            AuditKind::GrantRefused,
+            "act=apply plan=p",
+            &peer,
+            "forbidden",
+        );
+        let audit = the_audit(dir.path());
+        assert!(audit.contains("step_up_refused"), "{audit}");
+        assert!(audit.contains("grant_refused"), "{audit}");
         Ok(())
     }
 

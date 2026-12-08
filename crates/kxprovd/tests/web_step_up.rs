@@ -1290,3 +1290,32 @@ async fn refusals_before_the_bearer_and_after_the_grant_of_a_web_approval_are_au
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_plan_id_that_does_not_parse_is_never_written_to_the_audit() -> TestResult {
+    let mut running = daemon(ON_PROD).await?;
+    let forged = "x session=0123456789abcdef reason=granted";
+    let refused = running
+        .api
+        .call_auth(
+            RequestBody::SubmitApproval {
+                params: kxprov_api::SubmitApprovalParams {
+                    plan_id: forged.to_owned(),
+                    diff_hash: DiffHash("0".repeat(64)),
+                    profile: Profile::Prod,
+                    grant: Some(kxprov_api::CarriedApprovalGrant {
+                        token: kxprov_api::GrantToken::new("0".repeat(64)),
+                        session: SessionHash::of_session_id("s1"),
+                        typed_diff_prefix: "00000000".to_owned(),
+                    }),
+                },
+            },
+            the_writer(),
+        )
+        .await;
+    assert_eq!(code_of(refused)?, "forbidden");
+    let audit = the_audit(&running.data_dir)?;
+    assert!(audit.contains("act=approve plan=? peer_uid="), "{audit}");
+    assert!(!audit.contains(forged), "{audit}");
+    Ok(())
+}

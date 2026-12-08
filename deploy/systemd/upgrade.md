@@ -436,9 +436,10 @@ No page asks for it yet; the page that applies a plan will.
   but a wrong password is audited at most once a minute for a session (or peer) and a
   reason, with a count of the refusals that were not. Past 8 sessions for one reason in
   a minute, the rest are counted together as `session=*`, so the gateway cannot fill
-  the audit by naming a new session at every request. A count is written by a later
-  refusal: one still held when the refusals stop, or when the daemon stops, is not
-  written.
+  the audit by naming a new session at every request; such an entry names no plan
+  (`plan=*`). Wrong typed digits on one grant are coalesced the same way. A count is
+  written by a later refusal: one still held when the refusals stop, or when the
+  daemon stops, is not written.
 - **The gateway is upgraded with the daemon or after it.** An earlier daemon answers
   every step-up `step_up_unavailable`, and an earlier gateway reads a step-up's
   `rate_limited` as an approval's limit.
