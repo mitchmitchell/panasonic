@@ -325,7 +325,9 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
 ## The web login password's file, from the version that checks it for a web apply on
 
 The hash of the web login password is one file,
-`/etc/kx-provision/secrets/admin-password.hash` (argon2id, a PHC string). The gateway
+`/etc/kx-provision/secrets/admin-password.hash` (argon2id, a PHC string; the daemon
+takes a hash of any other algorithm as no hash, so web apply is off with
+`no_admin_hash` and no password counts as wrong). The gateway
 checks a login against it. The daemon checks the password of a web apply against the
 same file, which it only reads. Both open the file by its path at every check and keep
 nothing of it, so a password that was changed is the password at the next login and
@@ -429,10 +431,14 @@ No page asks for it yet; the page that applies a plan will.
 - **Every step-up is audited** in `audit.jsonl` (`step_up_granted`, `step_up_refused`,
   `grant_refused`, `step_up_reset`, `grants_dropped`): the act, the plan, the session's
   16 hex digits, and the grant's id or the reason. Never the password, the grant or its
-  hash. A session refused for one reason before the password is checked, by the limits,
-  or on a grant, is audited at most once a minute for that reason, with a count of the
-  refusals that were not. A count is written by a later refusal: one still held when
-  the refusals stop, or when the daemon stops, is not written.
+  hash. A refusal before the bearer is taken (not the gateway's peer, no bearer, or not
+  the gateway's token) names the peer's uid (`peer_uid=`) and no session. Every refusal
+  but a wrong password is audited at most once a minute for a session (or peer) and a
+  reason, with a count of the refusals that were not. Past 8 sessions for one reason in
+  a minute, the rest are counted together as `session=*`, so the gateway cannot fill
+  the audit by naming a new session at every request. A count is written by a later
+  refusal: one still held when the refusals stop, or when the daemon stops, is not
+  written.
 - **The gateway is upgraded with the daemon or after it.** An earlier daemon answers
   every step-up `step_up_unavailable`, and an earlier gateway reads a step-up's
   `rate_limited` as an approval's limit.
