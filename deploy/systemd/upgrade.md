@@ -401,7 +401,8 @@ No page asks for it yet; the page that applies a plan will.
 - **It is off until two things are in place.** `tokens.json` names the gateway's
   token (`kxprov token set-gateway <id>`), and the web login password's file is as the
   section above says. The daemon's answer to `status` has `web_apply`: `on`, or `off`
-  with the first reason of `no_gateway_token`, `no_admin_hash` and `step_up_latched`.
+  with the first reason of `no_gateway_token`, `no_admin_hash` and `step_up_latched`,
+  or `tokens_unavailable` where the tokens file cannot be read.
 - **Only the gateway's token may ask, from the gateway's peer.** A step-up for an
   apply is only for a plan the gateway's token made. A step-up for an approval has no
   such rule. The plan, its hash and its profile are checked before the password is,
@@ -409,7 +410,8 @@ No page asks for it yet; the page that applies a plan will.
 - **A grant is for one act, and for two minutes.** It is for the plan, hash, profile
   and web session it was asked for, and for an approval or an apply, not both. It is
   spent when the apply is queued, or when the approval is recorded. A grant used for
-  anything else is taken away. Grants are held in memory only: a restart drops them.
+  anything else is taken away. Grants are held in memory only: a restart drops them,
+  and so does any change of the gateway's token (revoked, gone, or another named).
 - **On prod the web approves with the first 8 hex digits of the plan's hash,** typed
   by the admin and compared by the daemon, in either case. A web approval is recorded
   under the gateway's token with `web_approver` (the session and the grant's id), and
@@ -423,10 +425,11 @@ No page asks for it yet; the page that applies a plan will.
   lifts it: `kxprov step-up reset`. The reset forgets every count. A refusal says how
   long to wait (`retry_after_secs`) and never which limit it was.
 - **Every step-up is audited** in `audit.jsonl` (`step_up_granted`, `step_up_refused`,
-  `grant_refused`, `step_up_reset`): the act, the plan, the session's 16 hex digits,
-  and the grant's id or the reason. Never the password, the grant or its hash. A
-  session refused by the limits, or on a grant, is audited at most once a minute,
-  with a count of the refusals that were not.
+  `grant_refused`, `step_up_reset`, `grants_dropped`): the act, the plan, the session's
+  16 hex digits, and the grant's id or the reason. Never the password, the grant or its
+  hash. A session refused for one reason before the password is checked, by the limits,
+  or on a grant, is audited at most once a minute for that reason, with a count of the
+  refusals that were not.
 - **The gateway is upgraded with the daemon or after it.** An earlier daemon answers
   every step-up `step_up_unavailable`, and an earlier gateway reads a step-up's
   `rate_limited` as an approval's limit.
