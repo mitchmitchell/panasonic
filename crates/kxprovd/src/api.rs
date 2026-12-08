@@ -194,6 +194,17 @@ pub(crate) fn api_err(code: &str, message: &str) -> ApiErrorBody {
     }
 }
 
+/// The refusal of the approval book, by its own code where the book's limit of
+/// approvals an hour or a day was reached, and as `approval` otherwise.
+pub(crate) fn approval_refused(refused: &crate::approval::ApprovalError) -> ApiErrorBody {
+    match refused {
+        crate::approval::ApprovalError::RateLimit => {
+            api_err(kxprov_api::APPROVAL_RATE_LIMITED, &refused.to_string())
+        }
+        _ => api_err("approval", &refused.to_string()),
+    }
+}
+
 /// The refusal of a step-up, and of a request that carries a grant, where this daemon
 /// gives no grants. A request with a grant is allowed by its grant or not at all: it
 /// is never passed on to be allowed by its token's scope.
@@ -909,7 +920,7 @@ async fn submit_approval(
             approver,
             now,
         )
-        .map_err(|e| api_err("approval", &e.to_string()))?;
+        .map_err(|e| approval_refused(&e))?;
     Ok(ResponseResult::SubmitApproval(SubmitApprovalResult {
         approval,
     }))
@@ -2587,5 +2598,28 @@ mod a_line_not_taken_tests {
         );
         assert!(!no_such_request.contains("no_such_request"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod approval_refused_tests {
+    use super::approval_refused;
+    use crate::approval::ApprovalError;
+
+    #[test]
+    fn the_approval_books_limit_has_its_own_code_and_every_other_refusal_is_approval() {
+        assert_eq!(
+            approval_refused(&ApprovalError::RateLimit).code,
+            kxprov_api::APPROVAL_RATE_LIMITED
+        );
+        for other in [
+            ApprovalError::NotFound,
+            ApprovalError::Consumed,
+            ApprovalError::Expired,
+            ApprovalError::ProfileMismatch,
+            ApprovalError::SameApprover,
+        ] {
+            assert_eq!(approval_refused(&other).code, "approval", "{other:?}");
+        }
     }
 }

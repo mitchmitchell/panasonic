@@ -268,6 +268,12 @@ pub const PLAN_NOT_FOUND: &str = "plan_not_found";
 /// or, for an approval, by something that is neither a plan id nor a prefix of one.
 pub const INVALID_PLAN_ID: &str = "invalid_plan_id";
 
+/// The error code of an approval refused because its approver has submitted as many
+/// approvals as the approval book takes in an hour or in a day. No approval was
+/// recorded. It is not the code of a step-up's wrong passwords, which is
+/// [`crate::RATE_LIMITED`].
+pub const APPROVAL_RATE_LIMITED: &str = "approval_rate_limited";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyPlanParams {
     pub plan_id: PlanId,

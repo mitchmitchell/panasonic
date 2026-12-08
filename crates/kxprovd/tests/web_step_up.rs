@@ -946,10 +946,20 @@ async fn a_grant_to_approve_is_given_back_when_the_approval_book_refuses() -> Te
         let refused = approve_on(&mut running.api, &plan, &granted, &plan.diff_hash.0[..8]).await;
         assert_eq!(
             code_of(refused)?,
-            "approval",
+            kxprov_api::APPROVAL_RATE_LIMITED,
             "{nth}: the book's hour is used up, and the grant is still good"
         );
     }
+    let audit = the_audit(&running.data_dir)?;
+    assert!(
+        audit.contains(&format!(
+            "act=approve plan={} {} reason={}",
+            plan.plan_id.as_str(),
+            format_args!("session={}", SessionHash::of_session_id("s1").shown()),
+            kxprov_api::APPROVAL_RATE_LIMITED
+        )),
+        "the book's refusal of a web approval is audited: {audit}"
+    );
     Ok(())
 }
 

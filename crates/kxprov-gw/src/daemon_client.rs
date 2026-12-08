@@ -125,6 +125,7 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
         kxprov_api::PLAN_NOT_FOUND => BackendError::PlanNotFound,
         kxprov_api::APPLY_STATUS_BUSY => BackendError::ApplyStatusBusy,
         kxprov_api::INVALID_PLAN_ID => BackendError::BadRequest("plan_id"),
+        kxprov_api::APPROVAL_RATE_LIMITED => BackendError::ApprovalRateLimited,
         "not_found" if lower.contains("job") => BackendError::JobNotFound,
         "expired" => BackendError::PlanExpired,
         kxprov_api::RATE_LIMITED => BackendError::StepUpRateLimited {
@@ -533,6 +534,26 @@ mod tests {
             let mapped = map_remote_error(another_code, "plan not found");
             assert!(
                 !matches!(mapped, BackendError::PlanNotFound),
+                "{another_code}: {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_approval_books_limit_is_known_by_its_code_and_not_by_the_message() {
+        for message in ["rate limit", "worded in some other way", ""] {
+            assert!(
+                matches!(
+                    map_remote_error(kxprov_api::APPROVAL_RATE_LIMITED, message),
+                    BackendError::ApprovalRateLimited
+                ),
+                "{message:?}"
+            );
+        }
+        for another_code in ["approval", kxprov_api::RATE_LIMITED, "rate_limit"] {
+            let mapped = map_remote_error(another_code, "rate limit");
+            assert!(
+                !matches!(mapped, BackendError::ApprovalRateLimited),
                 "{another_code}: {mapped:?}"
             );
         }

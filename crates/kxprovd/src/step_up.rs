@@ -36,7 +36,9 @@ use kxprov_api::{
 };
 
 use crate::admin_hash::{AdminHash, NoAdminHash};
-use crate::api::{api_err, plan_refused, step_up_unavailable, token_error_to_api, ApiState};
+use crate::api::{
+    api_err, approval_refused, plan_refused, step_up_unavailable, token_error_to_api, ApiState,
+};
 use crate::audit::{AuditEntry, AuditKind, AuditLog};
 use crate::grants::{
     Binding, GrantId, GrantRefused, GrantStore, NotGranted, Purpose, GRANT_LIFETIME,
@@ -906,7 +908,14 @@ pub async fn approve_on_a_grant(
         )),
         Err(why) => {
             state.step_up.grants.give_back(lease, Instant::now());
-            Err(api_err("approval", &why.to_string()))
+            let refused = approval_refused(&why);
+            state.step_up.refused(
+                AuditKind::GrantRefused,
+                &head,
+                &Who::Session(carried.session.clone()),
+                &refused.code,
+            );
+            Err(refused)
         }
     }
 }
