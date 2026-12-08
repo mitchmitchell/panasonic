@@ -36,8 +36,7 @@ pub enum Purpose {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     /// The gateway's token the grant was given under. A request under another token
-    /// does not match, so a grant is never used under a token it was not given under,
-    /// whenever a change of the gateway's token is seen.
+    /// does not match, so a grant is never used under a token it was not given under.
     pub gateway: TokenId,
     pub purpose: Purpose,
     pub session: SessionHash,
