@@ -328,7 +328,9 @@ The hash of the web login password is one file,
 `/etc/kx-provision/secrets/admin-password.hash` (argon2id, a PHC string; the daemon
 takes a hash of any other algorithm as no hash, so web apply is off with
 `no_admin_hash` and no password counts as wrong). The gateway
-checks a login against it. The daemon checks the password of a web apply against the
+checks a login against it. The gateway's login still takes an argon2i or argon2d hash,
+so with such a file the login works and web apply stays off: write the hash as
+argon2id. The daemon checks the password of a web apply against the
 same file, which it only reads. Both open the file by its path at every check and keep
 nothing of it, so a password that was changed is the password at the next login and
 the next web apply, with no restart of either service.

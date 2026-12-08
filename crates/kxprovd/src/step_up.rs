@@ -1177,4 +1177,41 @@ mod tests {
             &DiffHash("0a1b".into())
         ));
     }
+
+    #[test]
+    fn the_audit_is_bounded_at_the_ruled_eight_apart_a_minute() {
+        assert_eq!(AUDITED_APART_MAX, 8);
+        assert_eq!(REFUSALS_AUDITED_EVERY, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_place_that_frees_up_while_many_are_counted_together_goes_to_the_next_session(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let step_up = StepUp::open(dir.path().join("no hash"), dir.path());
+        let start = Instant::now();
+        let half = start + REFUSALS_AUDITED_EVERY / 2;
+        let later = start + REFUSALS_AUDITED_EVERY + Duration::from_secs(1);
+        let session = |nth: usize| Who::Session(SessionHash::of_session_id(&format!("s{nth}")));
+        assert_eq!(seen(&step_up, &session(0), "plan", start)?, Some(0));
+        for nth in 1..AUDITED_APART_MAX {
+            assert_eq!(seen(&step_up, &session(nth), "plan", half)?, Some(0));
+        }
+        assert_eq!(
+            step_up.to_be_audited(
+                &session(AUDITED_APART_MAX),
+                "plan",
+                AuditKind::StepUpRefused,
+                "purpose=apply plan=p",
+                half,
+            ),
+            Some((Who::Anyone, 0))
+        );
+        assert_eq!(
+            seen(&step_up, &session(AUDITED_APART_MAX + 1), "plan", later)?,
+            Some(0),
+            "the first session's place is free, and many counted together hold none"
+        );
+        Ok(())
+    }
 }
