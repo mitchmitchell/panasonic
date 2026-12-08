@@ -351,7 +351,8 @@ fn parse_profile(raw: &str) -> Result<Profile, BackendError> {
 /// The error a tool answers with. A refusal the daemon gives only because what it read
 /// was changing as it read ([`BackendError::ask_again_after`]) says so in its data, as
 /// `retryable` and `retry_after_secs`, so that an agent can tell that it is to ask
-/// again. No other error has data.
+/// again. So does a rate limit that told how long to wait
+/// ([`BackendError::told_wait_secs`]), with that wait. No other error has data.
 ///
 /// Every error the backend gives a tool goes out with the one code,
 /// [`ErrorCode::INTERNAL_ERROR`], and that refusal does too, on purpose: the data, and
@@ -360,7 +361,9 @@ fn parse_profile(raw: &str) -> Result<Profile, BackendError> {
 fn api_err(err: BackendError) -> ErrorData {
     let data = err
         .ask_again_after()
-        .map(|wait| serde_json::json!({ "retryable": true, "retry_after_secs": wait.as_secs() }));
+        .map(|wait| wait.as_secs())
+        .or_else(|| err.told_wait_secs())
+        .map(|wait| serde_json::json!({ "retryable": true, "retry_after_secs": wait }));
     ErrorData {
         code: ErrorCode::INTERNAL_ERROR,
         message: Cow::Owned(err.to_string()),
@@ -739,9 +742,23 @@ mod api_err_tests {
             BackendError::PlanNotFound,
             BackendError::BadRequest("daemon"),
             BackendError::ForbiddenScope,
+            BackendError::ApprovalRateLimited {
+                retry_after_secs: None,
+            },
         ] {
             assert_eq!(api_err(stays.clone()).data, None, "{stays:?}");
         }
+    }
+
+    #[test]
+    fn the_approval_books_limit_says_in_its_data_how_long_to_wait() {
+        let limited = api_err(BackendError::ApprovalRateLimited {
+            retry_after_secs: Some(1_234),
+        });
+        assert_eq!(
+            limited.data,
+            Some(serde_json::json!({ "retryable": true, "retry_after_secs": 1_234 }))
+        );
     }
 }
 

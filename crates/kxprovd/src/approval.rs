@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
+/// The window of the book's hourly limit, in milliseconds.
+const APPROVAL_HOUR_MS: u64 = 3_600_000;
+
+/// The window of the book's daily limit, in milliseconds.
+const APPROVAL_DAY_MS: u64 = 86_400_000;
+
 #[derive(Debug, Error)]
 pub enum ApprovalError {
     #[error("io: {0}")]
@@ -24,8 +30,44 @@ pub enum ApprovalError {
     ProfileMismatch,
     #[error("same approver as requester")]
     SameApprover,
+    /// The approver has submitted as many approvals as the book takes in an hour or in
+    /// a day. The book takes another after `retry_after_secs`, when enough of the
+    /// counted submits have left the window that is full.
     #[error("rate limit")]
-    RateLimit,
+    RateLimit { retry_after_secs: u64 },
+}
+
+impl ApprovalError {
+    /// Whether this is the book failing to be read or written, and not the book
+    /// refusing the approval. A fault is answered as an internal fault, and is not
+    /// audited as a refusal.
+    pub fn is_a_fault(&self) -> bool {
+        match self {
+            ApprovalError::Io(_) | ApprovalError::Json(_) => true,
+            ApprovalError::NotFound
+            | ApprovalError::Consumed
+            | ApprovalError::Expired
+            | ApprovalError::ProfileMismatch
+            | ApprovalError::SameApprover
+            | ApprovalError::RateLimit { .. } => false,
+        }
+    }
+}
+
+/// How many whole seconds from `now_ms` until fewer than `limit` of `times_ms` are
+/// within `window_ms` of the moment, or `None` where fewer already are. A part of a
+/// second is counted as a whole one, so that a caller who waits as long as it is told
+/// is not refused again. A `limit` of 0 limits nothing.
+fn wait_until_under(times_ms: &[u64], limit: usize, window_ms: u64, now_ms: u64) -> Option<u64> {
+    let from = now_ms.saturating_sub(window_ms);
+    let mut counted: Vec<u64> = times_ms.iter().copied().filter(|at| *at >= from).collect();
+    counted.sort_unstable();
+    let must_leave = *counted
+        .len()
+        .checked_sub(limit)
+        .and_then(|at| counted.get(at))?;
+    let leaves_at = must_leave.saturating_add(window_ms).saturating_add(1);
+    Some(leaves_at.saturating_sub(now_ms).div_ceil(1000).max(1))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -106,25 +148,28 @@ impl ApprovalBook {
         approver: &TokenId,
         now_ms: u64,
     ) -> Result<(), ApprovalError> {
-        let hour_ago = now_ms.saturating_sub(3_600_000);
-        let day_ago = now_ms.saturating_sub(86_400_000);
-        let hour_count = store
+        let times: Vec<u64> = store
             .submit_log
             .iter()
-            .filter(|r| r.approver == *approver && r.at_ms >= hour_ago)
-            .count();
-        let day_count = store
-            .submit_log
-            .iter()
-            .filter(|r| r.approver == *approver && r.at_ms >= day_ago)
-            .count();
-        if hour_count >= APPROVAL_SUBMIT_LIMIT_HOUR as usize {
-            return Err(ApprovalError::RateLimit);
+            .filter(|r| r.approver == *approver)
+            .map(|r| r.at_ms)
+            .collect();
+        let hour = wait_until_under(
+            &times,
+            APPROVAL_SUBMIT_LIMIT_HOUR as usize,
+            APPROVAL_HOUR_MS,
+            now_ms,
+        );
+        let day = wait_until_under(
+            &times,
+            APPROVAL_SUBMIT_LIMIT_DAY as usize,
+            APPROVAL_DAY_MS,
+            now_ms,
+        );
+        match hour.max(day) {
+            Some(retry_after_secs) => Err(ApprovalError::RateLimit { retry_after_secs }),
+            None => Ok(()),
         }
-        if day_count >= APPROVAL_SUBMIT_LIMIT_DAY as usize {
-            return Err(ApprovalError::RateLimit);
-        }
-        Ok(())
     }
 
     pub fn submit(
@@ -351,6 +396,116 @@ impl ApprovalBook {
 mod tests {
     use super::*;
     use kxprov_api::{DiffHash, PlanId};
+
+    #[test]
+    fn the_hour_is_an_hour_and_the_day_is_a_day() {
+        assert_eq!(
+            wait_until_under(&[0], 1, APPROVAL_HOUR_MS, 1_000),
+            Some(3_600)
+        );
+        assert_eq!(
+            wait_until_under(&[0], 1, APPROVAL_DAY_MS, 1_000),
+            Some(86_400)
+        );
+    }
+
+    #[test]
+    fn under_the_limit_there_is_no_wait() {
+        assert_eq!(
+            wait_until_under(&[1_000, 2_000], 3, APPROVAL_HOUR_MS, 3_000),
+            None
+        );
+        assert_eq!(wait_until_under(&[], 1, APPROVAL_HOUR_MS, 0), None);
+        assert_eq!(wait_until_under(&[], 0, APPROVAL_HOUR_MS, 0), None);
+        assert_eq!(wait_until_under(&[1_000], 0, APPROVAL_HOUR_MS, 2_000), None);
+    }
+
+    #[test]
+    fn a_full_hour_waits_until_its_oldest_counted_submit_leaves_the_hour_and_no_longer() {
+        let times = [10_000, 20_000, 30_000, 40_000, 50_000];
+        let now = 60_000;
+        let wait = wait_until_under(&times, 5, APPROVAL_HOUR_MS, now);
+        assert_eq!(
+            wait,
+            Some((10_000 + APPROVAL_HOUR_MS + 1 - now).div_ceil(1000))
+        );
+        let then = now + wait.unwrap_or_default() * 1000;
+        assert_eq!(wait_until_under(&times, 5, APPROVAL_HOUR_MS, then), None);
+        assert_eq!(
+            wait_until_under(&times, 5, APPROVAL_HOUR_MS, then - 1000),
+            Some(1),
+            "a second sooner it is still full"
+        );
+    }
+
+    #[test]
+    fn a_submit_that_has_left_the_window_is_not_counted_in_the_wait() {
+        let times = [0, APPROVAL_HOUR_MS + 5_000, APPROVAL_HOUR_MS + 6_000];
+        assert_eq!(
+            wait_until_under(&times, 2, APPROVAL_HOUR_MS, APPROVAL_HOUR_MS + 7_000),
+            Some(
+                (APPROVAL_HOUR_MS + 5_000 + APPROVAL_HOUR_MS + 1 - (APPROVAL_HOUR_MS + 7_000))
+                    .div_ceil(1000)
+            )
+        );
+    }
+
+    #[test]
+    fn the_book_tells_the_day_s_wait_where_the_day_is_full_and_the_later_wait_where_both_are(
+    ) -> Result<(), ApprovalError> {
+        let day: Vec<u64> = (0..u64::from(APPROVAL_SUBMIT_LIMIT_DAY))
+            .map(|nth| nth * 2 * APPROVAL_HOUR_MS / 3)
+            .collect();
+        let last = day.last().copied().unwrap_or_default();
+        let now = last + APPROVAL_HOUR_MS + 1_000;
+        let store = ApprovalStore {
+            items: Vec::new(),
+            submit_log: day
+                .iter()
+                .map(|at| SubmitRecord {
+                    approver: TokenId("t".into()),
+                    at_ms: *at,
+                })
+                .collect(),
+        };
+        let told = ApprovalBook::check_rate_limit(&store, &TokenId("t".into()), now);
+        let day_wait = (day[0] + APPROVAL_DAY_MS + 1 - now).div_ceil(1000);
+        assert!(
+            matches!(told, Err(ApprovalError::RateLimit { retry_after_secs }) if retry_after_secs == day_wait),
+            "{told:?}"
+        );
+        assert!(ApprovalBook::check_rate_limit(&store, &TokenId("another".into()), now).is_ok());
+
+        let mut both = store.clone();
+        for nth in 0..u64::from(APPROVAL_SUBMIT_LIMIT_HOUR) {
+            both.submit_log.push(SubmitRecord {
+                approver: TokenId("t".into()),
+                at_ms: now - 1_000 + nth,
+            });
+        }
+        let told = ApprovalBook::check_rate_limit(&both, &TokenId("t".into()), now);
+        let mut all: Vec<u64> = both.submit_log.iter().map(|r| r.at_ms).collect();
+        all.sort_unstable();
+        let hour_wait = wait_until_under(
+            &all,
+            APPROVAL_SUBMIT_LIMIT_HOUR as usize,
+            APPROVAL_HOUR_MS,
+            now,
+        );
+        let day_wait = wait_until_under(
+            &all,
+            APPROVAL_SUBMIT_LIMIT_DAY as usize,
+            APPROVAL_DAY_MS,
+            now,
+        );
+        let later = hour_wait.max(day_wait).unwrap_or_default();
+        assert!(hour_wait.is_some() && day_wait.is_some() && hour_wait != day_wait);
+        assert!(
+            matches!(told, Err(ApprovalError::RateLimit { retry_after_secs }) if retry_after_secs == later),
+            "{told:?}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn consume_then_release_restores_active() {
@@ -829,7 +984,7 @@ mod tests {
             4_000,
         );
         assert!(
-            matches!(over, Err(ApprovalError::RateLimit)),
+            matches!(over, Err(ApprovalError::RateLimit { .. })),
             "every web session counts under the gateway: {over:?}"
         );
         Ok(())

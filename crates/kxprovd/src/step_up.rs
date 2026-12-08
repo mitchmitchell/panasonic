@@ -36,7 +36,9 @@ use kxprov_api::{
 };
 
 use crate::admin_hash::{AdminHash, NoAdminHash};
-use crate::api::{api_err, plan_refused, step_up_unavailable, token_error_to_api, ApiState};
+use crate::api::{
+    api_err, approval_refused, plan_refused, step_up_unavailable, token_error_to_api, ApiState,
+};
 use crate::audit::{AuditEntry, AuditKind, AuditLog};
 use crate::grants::{
     Binding, GrantId, GrantRefused, GrantStore, NotGranted, Purpose, GRANT_LIFETIME,
@@ -832,7 +834,8 @@ fn the_approval_on_the_grant_may_go_on(
 ///
 /// As [`the_gateway_bearer`]; `invalid_plan_id` for a plan named by anything but its
 /// whole id; [`grant_invalid`]; the plan's refusals; `typed_prefix` where the prefix is
-/// not the hash's; `approval` where the book refuses.
+/// not the hash's; the book's refusal as [`approval_refused`] answers it, which is
+/// audited, or its fault, which is not.
 pub async fn approve_on_a_grant(
     state: &ApiState,
     cred: crate::peer::PeerCred,
@@ -906,7 +909,16 @@ pub async fn approve_on_a_grant(
         )),
         Err(why) => {
             state.step_up.grants.give_back(lease, Instant::now());
-            Err(api_err("approval", &why.to_string()))
+            let refused = approval_refused(&why);
+            if !why.is_a_fault() {
+                state.step_up.refused(
+                    AuditKind::GrantRefused,
+                    &head,
+                    &Who::Session(carried.session.clone()),
+                    &refused.code,
+                );
+            }
+            Err(refused)
         }
     }
 }

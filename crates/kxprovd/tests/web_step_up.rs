@@ -946,9 +946,231 @@ async fn a_grant_to_approve_is_given_back_when_the_approval_book_refuses() -> Te
         let refused = approve_on(&mut running.api, &plan, &granted, &plan.diff_hash.0[..8]).await;
         assert_eq!(
             code_of(refused)?,
-            "approval",
+            kxprov_api::APPROVAL_RATE_LIMITED,
             "{nth}: the book's hour is used up, and the grant is still good"
         );
+    }
+    let audit = the_audit(&running.data_dir)?;
+    let refusal = format!(
+        "act=approve plan={} session={} reason={}",
+        plan.plan_id.as_str(),
+        SessionHash::of_session_id("s1").shown(),
+        kxprov_api::APPROVAL_RATE_LIMITED
+    );
+    let entries = audit
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let written: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains(&refusal))
+        })
+        .collect();
+    assert_eq!(
+        written.len(),
+        1,
+        "the book's two refusals in a minute are written once: {audit}"
+    );
+    assert_eq!(
+        written[0]["kind"], "grant_refused",
+        "the book's refusal is a refusal after the grant: {audit}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_book_refusal_of_a_web_approval_is_a_grant_refused_entry_that_ends_at_its_code_and_holds_no_secret(
+) -> TestResult {
+    let mut running = daemon(ON_PROD).await?;
+    for nth in 0..5 {
+        let plan = planned_by(&mut running.api, the_gateway()).await?;
+        let granted = step_up(
+            &mut running.api,
+            asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+            the_gateway(),
+        )
+        .await?;
+        approve_on(&mut running.api, &plan, &granted, &plan.diff_hash.0[..8])
+            .await
+            .map_err(|e| format!("{nth}: {e}"))?;
+    }
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let granted = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    let typed = &plan.diff_hash.0[..8];
+    for _ in 0..2 {
+        let refused = approve_on(&mut running.api, &plan, &granted, typed).await;
+        assert_eq!(code_of(refused)?, kxprov_api::APPROVAL_RATE_LIMITED);
+    }
+
+    let audit = the_audit(&running.data_dir)?;
+    let head = format!("act=approve plan={}", plan.plan_id.as_str());
+    let mut entries = Vec::new();
+    for line in audit.lines() {
+        let entry: serde_json::Value = serde_json::from_str(line)?;
+        let detail = entry["detail"].as_str().unwrap_or_default();
+        if detail.starts_with(&head) && detail.contains(kxprov_api::APPROVAL_RATE_LIMITED) {
+            entries.push(entry);
+        }
+    }
+    assert_eq!(
+        entries.len(),
+        1,
+        "two refusals in a minute are one entry: {audit}"
+    );
+    assert_eq!(entries[0]["kind"], "grant_refused", "{audit}");
+    let detail = entries[0]["detail"].as_str().ok_or("no detail")?;
+    assert_eq!(
+        detail,
+        format!(
+            "{head} session={} reason={}",
+            SessionHash::of_session_id("s1").shown(),
+            kxprov_api::APPROVAL_RATE_LIMITED
+        )
+    );
+    let hash = hash_of(PASSWORD)?;
+    let digest = hash.rsplit('$').next().ok_or("no digest in the hash")?;
+    for secret in [
+        WRONG,
+        PASSWORD,
+        hash.as_str(),
+        digest,
+        granted.grant.expose(),
+        typed,
+        "rate limit",
+    ] {
+        assert!(!detail.contains(secret), "the audit holds {secret:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fault_of_the_approval_book_is_internal_with_none_of_its_text_and_is_no_refusal_in_the_audit(
+) -> TestResult {
+    let mut running = daemon(ON_PROD).await?;
+    let applied = planned_by(&mut running.api, the_gateway()).await?;
+    let to_approve = step_up(
+        &mut running.api,
+        asked_on(
+            Profile::Prod,
+            &applied,
+            StepUpPurpose::Approve,
+            PASSWORD,
+            "s1",
+        ),
+        the_gateway(),
+    )
+    .await?;
+    approve_on(
+        &mut running.api,
+        &applied,
+        &to_approve,
+        &applied.diff_hash.0[..8],
+    )
+    .await?;
+    let to_apply = step_up(
+        &mut running.api,
+        asked_on(
+            Profile::Prod,
+            &applied,
+            StepUpPurpose::Apply,
+            PASSWORD,
+            "s1",
+        ),
+        the_gateway(),
+    )
+    .await?;
+    let approved = planned_by(&mut running.api, the_gateway()).await?;
+    let to_approve = step_up(
+        &mut running.api,
+        asked_on(
+            Profile::Prod,
+            &approved,
+            StepUpPurpose::Approve,
+            PASSWORD,
+            "s1",
+        ),
+        the_gateway(),
+    )
+    .await?;
+
+    let book = running.data_dir.join("approvals.json");
+    if !book.exists() {
+        return Err(format!("no approval book at {}", book.display()).into());
+    }
+    std::fs::write(&book, b"{ the book is not json")?;
+
+    let waits = apply_on(&mut running.api, &applied, Some(carried(&to_apply, "s1"))).await?;
+    assert!(
+        matches!(waits, ResponseResult::ApplyApprovalRequired(_)),
+        "a book that cannot be read holds no approval, so the apply waits for one: {waits:?}"
+    );
+    match approve_on(
+        &mut running.api,
+        &approved,
+        &to_approve,
+        &approved.diff_hash.0[..8],
+    )
+    .await
+    {
+        Err(ApiError::Remote { code, message, .. }) => {
+            assert_eq!(code, "internal");
+            assert_eq!(message, "the approval book could not be read or written");
+        }
+        other => return Err(format!("not an internal fault: {other:?}").into()),
+    }
+
+    let audit = the_audit(&running.data_dir)?;
+    assert!(
+        !audit.contains(&format!("act=approve plan={}", approved.plan_id.as_str())),
+        "a fault of the book is not audited as a refusal of the approval: {audit}"
+    );
+    for text in ["expected", "column", "line 1"] {
+        assert!(!audit.contains(text), "{text:?} in the audit: {audit}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_apply_that_cannot_write_the_approval_book_is_internal_with_none_of_the_fault_s_text(
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut running = daemon(ON_PROD).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let to_approve = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await?;
+    let to_apply = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Apply, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+
+    let book = running.data_dir.join("approvals.json");
+    let was = std::fs::metadata(&running.data_dir)?.permissions();
+    std::fs::set_permissions(&running.data_dir, std::fs::Permissions::from_mode(0o555))?;
+    let answer = apply_on(&mut running.api, &plan, Some(carried(&to_apply, "s1"))).await;
+    std::fs::set_permissions(&running.data_dir, was)?;
+    assert!(book.exists());
+    match answer {
+        Err(ApiError::Remote { code, message, .. }) => {
+            assert_eq!(code, "internal", "{message}");
+            assert_eq!(message, "the approval book could not be read or written");
+        }
+        other => return Err(format!("not an internal fault: {other:?}").into()),
     }
     Ok(())
 }

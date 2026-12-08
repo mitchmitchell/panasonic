@@ -194,6 +194,35 @@ pub(crate) fn api_err(code: &str, message: &str) -> ApiErrorBody {
     }
 }
 
+/// The fixed message of a fault of the approval book. What the fault was is logged at
+/// the daemon only, and never answered.
+pub(crate) const APPROVAL_BOOK_FAULT: &str = "the approval book could not be read or written";
+
+/// The answer to an error of the approval book. The book's limit of approvals an hour
+/// or a day has its own code and tells how long to wait. A fault of the book, which
+/// could not be read or written, is `internal` with a fixed message, and its detail is
+/// logged here. Every other refusal is `approval`. Every variant is named, so that a
+/// new one has to be given its answer.
+pub(crate) fn approval_refused(refused: &crate::approval::ApprovalError) -> ApiErrorBody {
+    use crate::approval::ApprovalError;
+    match refused {
+        ApprovalError::RateLimit { retry_after_secs } => ApiErrorBody {
+            code: kxprov_api::APPROVAL_RATE_LIMITED.into(),
+            message: refused.to_string(),
+            retry_after_secs: Some(*retry_after_secs),
+        },
+        ApprovalError::Io(_) | ApprovalError::Json(_) => {
+            tracing::error!(fault = %refused, "approval book fault");
+            api_err("internal", APPROVAL_BOOK_FAULT)
+        }
+        ApprovalError::NotFound
+        | ApprovalError::Consumed
+        | ApprovalError::Expired
+        | ApprovalError::ProfileMismatch
+        | ApprovalError::SameApprover => api_err("approval", &refused.to_string()),
+    }
+}
+
 /// The refusal of a step-up, and of a request that carries a grant, where this daemon
 /// gives no grants. A request with a grant is allowed by its grant or not at all: it
 /// is never passed on to be allowed by its token's scope.
@@ -909,7 +938,7 @@ async fn submit_approval(
             approver,
             now,
         )
-        .map_err(|e| api_err("approval", &e.to_string()))?;
+        .map_err(|e| approval_refused(&e))?;
     Ok(ResponseResult::SubmitApproval(SubmitApprovalResult {
         approval,
     }))
@@ -1032,7 +1061,7 @@ async fn apply_plan(
             state
                 .approvals
                 .consume(&params.plan_id, &params.diff_hash, profile, now)
-                .map_err(|e| api_err("approval", &e.to_string()))?,
+                .map_err(|e| approval_refused(&e))?,
         );
     }
 
@@ -2587,5 +2616,58 @@ mod a_line_not_taken_tests {
         );
         assert!(!no_such_request.contains("no_such_request"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod approval_refused_tests {
+    use super::approval_refused;
+    use crate::approval::ApprovalError;
+
+    #[test]
+    fn the_approval_books_limit_has_its_own_code_and_every_other_refusal_is_approval() {
+        let limit = approval_refused(&ApprovalError::RateLimit {
+            retry_after_secs: 1_234,
+        });
+        assert_eq!(limit.code, kxprov_api::APPROVAL_RATE_LIMITED);
+        assert_eq!(limit.retry_after_secs, Some(1_234));
+        for other in [
+            ApprovalError::NotFound,
+            ApprovalError::Consumed,
+            ApprovalError::Expired,
+            ApprovalError::ProfileMismatch,
+            ApprovalError::SameApprover,
+        ] {
+            let answer = approval_refused(&other);
+            assert_eq!(answer.code, "approval", "{other:?}");
+            assert_eq!(answer.retry_after_secs, None, "{other:?}");
+            assert!(!other.is_a_fault(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_fault_of_the_book_is_internal_and_its_answer_holds_none_of_the_fault_s_text() {
+        let unreadable = std::io::Error::other("the disk named sdq1 is on fire");
+        let json = serde_json::from_slice::<serde_json::Value>(b"{ not json")
+            .err()
+            .map(ApprovalError::Json);
+        let mut faults = vec![ApprovalError::Io(unreadable)];
+        faults.extend(json);
+        assert_eq!(faults.len(), 2);
+        for fault in faults {
+            let told = fault.to_string();
+            let answer = approval_refused(&fault);
+            assert!(fault.is_a_fault(), "{fault:?}");
+            assert_eq!(answer.code, "internal", "{fault:?}");
+            assert_eq!(answer.message, super::APPROVAL_BOOK_FAULT, "{fault:?}");
+            assert_eq!(answer.retry_after_secs, None, "{fault:?}");
+            for word in told.split_whitespace().filter(|word| word.len() > 3) {
+                assert!(
+                    !answer.message.contains(word) || super::APPROVAL_BOOK_FAULT.contains(word),
+                    "{word:?} of {told:?} is in the answer"
+                );
+            }
+            assert!(!answer.message.contains("sdq1") && !answer.message.contains("column"));
+        }
     }
 }
