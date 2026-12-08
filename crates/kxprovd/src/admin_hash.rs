@@ -42,7 +42,9 @@ pub enum NoAdminHash {
     Group { gid: u32 },
     /// It is empty, or holds only white space.
     Empty,
-    /// What it holds is not text, or is not a hash in the PHC string format.
+    /// What it holds is not text, is not a hash in the PHC string format, or is a hash
+    /// of another algorithm than argon2id. A hash that no password could be right for
+    /// is no hash, so that every password is not counted as a wrong one.
     NotAHash,
 }
 
@@ -61,7 +63,7 @@ impl std::fmt::Display for NoAdminHash {
                  {GATEWAY_GROUP}"
             ),
             Self::Empty => write!(f, "the file is empty"),
-            Self::NotAHash => write!(f, "the file does not hold a password hash"),
+            Self::NotAHash => write!(f, "the file does not hold an argon2id password hash"),
         }
     }
 }
@@ -158,7 +160,9 @@ impl AdminHash {
         if hash.is_empty() {
             return Err(NoAdminHash::Empty);
         }
-        if PasswordHash::new(hash).is_err() {
+        let is_argon2id =
+            PasswordHash::new(hash).is_ok_and(|phc| phc.algorithm == argon2::ARGON2ID_IDENT);
+        if !is_argon2id {
             return Err(NoAdminHash::NotAHash);
         }
         Ok(Self(hash.to_owned()))
@@ -443,12 +447,18 @@ mod tests {
                 "{nothing:?}: {refused:?}"
             );
         }
-        let no_hash: [&[u8]; 4] = [
+        let argon2i = A_HASH.replacen("$argon2id$", "$argon2i$", 1);
+        let argon2d = A_HASH.replacen("$argon2id$", "$argon2d$", 1);
+        let no_hash: [&[u8]; 7] = [
             b"correct horse",
             b"$argon2id$",
             b"\xff\xfe not text",
             b"two lines\nof it",
+            b"$scrypt$ln=16,r=8,p=1$aM15713r3Xsvxbi31lqr1Q$nFNh2CVHVjNldFVKDHDlm4CbdRSCdEBsjjJxD+iCs5E",
+            argon2i.as_bytes(),
+            argon2d.as_bytes(),
         ];
+        assert!(A_HASH.starts_with("$argon2id$"));
         for content in no_hash {
             let path = a_file(dir.path(), content, 0o600)?;
             let refused = AdminHash::read(&path);

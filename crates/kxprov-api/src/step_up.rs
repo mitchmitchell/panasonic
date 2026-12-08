@@ -38,6 +38,10 @@ pub const BUSY: &str = "busy";
 /// for another act, plan or session.
 pub const GRANT_INVALID: &str = "grant_invalid";
 
+/// The refusal of a web approval whose typed digits are not the first 8 of the plan's
+/// hash. The grant is not spent, and may be used again with the right digits.
+pub const TYPED_PREFIX: &str = "typed_prefix";
+
 /// The act a grant is asked for. A grant is good for the one act it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

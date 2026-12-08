@@ -48,7 +48,7 @@ pub use smdr_relay::{spawn_smdr_relay, spawn_smdr_relay_with_alerts, SMDR_RELAY_
 pub use step_up::{
     CarriedApprovalGrant, CarriedGrant, GrantToken, StepUpParams, StepUpPassword, StepUpPurpose,
     StepUpResetResult, StepUpResult, WebApply, WebApplyOff, BUSY, GRANT_INVALID, RATE_LIMITED,
-    STEP_UP_UNAVAILABLE, WRONG_PASSWORD,
+    STEP_UP_UNAVAILABLE, TYPED_PREFIX, WRONG_PASSWORD,
 };
 pub use surface::*;
 pub use tokens::{

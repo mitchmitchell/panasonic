@@ -43,8 +43,6 @@ sudo mkdir -p /etc/kx-provision/secrets /etc/kx-provision/tls \
   /var/lib/kx-provision/sim/{plans,backups,goliath} /var/lib/kx-provision/.epoch
 sudo chmod 0750 /var/lib/kx-provision
 sudo chmod 0700 /var/lib/kx-provision/.epoch
-# The secrets directory is not world-readable. The gateway's group may enter it, for
-# the one secret the gateway opens by its path: the hash of the web login password.
 sudo chown root:kxprov-gw /etc/kx-provision/secrets
 sudo chmod 0750 /etc/kx-provision/secrets
 
@@ -80,11 +78,6 @@ mkdir -p "$KXPROV_RUN_DIR/secrets"
 (cd "$root" && cargo test -p kxprov-gw --features test-secret-skip seed_run_dir_gateway_secrets -- --exact --nocapture)
 ADMIN_HASH_CHANGED="$KXPROV_RUN_DIR/secrets/admin-changed.hash"
 
-# Puts a hash of the web login password in place the way deploy/systemd/upgrade.md says
-# a changed password is put: a new file beside the old one, root:kxprov-gw 0640 before
-# it has the name, synced, renamed over the old one, and the directory synced. The
-# gateway and the daemon open the file by its path at every check, so they read the old
-# bytes or the new ones, never a part of either and never a file with another mode.
 put_login_hash() {
   local src="$1" dst=/etc/kx-provision/secrets/admin-password.hash tmp
   tmp="$(sudo mktemp /etc/kx-provision/secrets/.admin-password.hash.XXXXXX)"
@@ -223,8 +216,6 @@ run_dir_mode="$(sudo stat -c '%a' /run/kx-provision-gw)"
 # Gateway user must reach the daemon socket (supplementary group + peer policy uid).
 sudo -u kxprov-gw test -r /run/kx-provision/kxprovd.sock -a -w /run/kx-provision/kxprovd.sock
 
-# The hash of the web login password: the gateway is handed no copy of it and reads the
-# file where it is, as its group, and cannot write it.
 ADMIN_HASH=/etc/kx-provision/secrets/admin-password.hash
 sudo test ! -e "${CRED_DIR}/admin-password.hash" \
   || { log "the gateway was handed a copy of the login hash under $CRED_DIR"; exit 1; }
@@ -237,8 +228,6 @@ if sudo -u kxprov-gw test -w "$ADMIN_HASH"; then
   log "gateway can write the login hash"; exit 1
 fi
 
-# A web login as a browser makes it: the form, for its CSRF token and cookies, and then
-# the password. Prints the status and where the answer sends the browser.
 web_login() {
   local jar page csrf answer
   jar="$(mktemp)"
@@ -253,8 +242,6 @@ web_login() {
 }
 LOGIN_TAKEN='303 https://127.0.0.1:8443/'
 LOGIN_REFUSED='303 https://127.0.0.1:8443/login?error=1'
-# expect_login <password> <answer> <what it shows>. The gateway paces logins, so each
-# one waits first.
 expect_login() {
   local got
   sleep 2
@@ -262,8 +249,6 @@ expect_login() {
   [[ "$got" == "$2" ]] || { log "$3: got '$got', want '$2'"; exit 1; }
 }
 
-# A changed password is the password at the next login, with no restart of the gateway:
-# the file is replaced the way upgrade.md says, and the gateway reads it where it is.
 expect_login 'test-admin-password' "$LOGIN_TAKEN" "login with the password the stack started with"
 put_login_hash "$ADMIN_HASH_CHANGED"
 expect_login 'test-admin-password-changed' "$LOGIN_TAKEN" "login with the changed password"

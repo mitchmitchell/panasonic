@@ -345,7 +345,7 @@ async fn dispatch(
         RequestBody::SubmitApproval { params } => {
             if let Some(carried) = &params.grant {
                 let answer =
-                    crate::step_up::approve_on_a_grant(state, role, &env.auth, params, carried)
+                    crate::step_up::approve_on_a_grant(state, cred, &env.auth, params, carried)
                         .await;
                 return match answer {
                     Ok(result) => Response {
@@ -404,7 +404,7 @@ async fn dispatch(
         RequestBody::ApplyPlan { params } => {
             if let Some(carried) = &params.grant {
                 let on_a_grant =
-                    match crate::step_up::apply_on_a_grant(state, role, &env.auth, params, carried)
+                    match crate::step_up::apply_on_a_grant(state, cred, &env.auth, params, carried)
                         .await
                     {
                         Ok(on_a_grant) => on_a_grant,
@@ -441,7 +441,7 @@ async fn dispatch(
         }
         RequestBody::Unlock { params } => unlock(state, cred, params.clone()).await,
         RequestBody::StepUp { params } => {
-            crate::step_up::step_up(state, role, &env.auth, params).await
+            crate::step_up::step_up(state, cred, &env.auth, params).await
         }
         RequestBody::StepUpReset => crate::step_up::reset(state, cred),
         RequestBody::Whoami => whoami(state, role, &env.auth).await,
@@ -1392,6 +1392,103 @@ mod apply_plan_tests {
                 now + crate::grants::GRANT_LIFETIME
             )
             .is_err());
+        Ok(())
+    }
+
+    fn a_grant_for(
+        state: &ApiState,
+        plan_id: &kxprov_api::PlanId,
+        diff_hash: &kxprov_api::DiffHash,
+        token: &TokenId,
+    ) -> Result<(crate::grants::Binding, crate::step_up::ApplyOnAGrant), String> {
+        let binding = crate::grants::Binding {
+            gateway: token.clone(),
+            purpose: crate::grants::Purpose::Apply,
+            session: kxprov_api::SessionHash::of_session_id("s1"),
+            plan_id: plan_id.clone(),
+            diff_hash: diff_hash.clone(),
+            profile: Profile::Prod,
+        };
+        let (grant, id) = state
+            .step_up
+            .grants()
+            .grant(binding.clone(), std::time::Instant::now())
+            .map_err(|e| format!("{e:?}"))?;
+        let on_a_grant = crate::step_up::ApplyOnAGrant {
+            gateway: token.clone(),
+            grant: kxprov_api::GrantToken::new(grant.expose()),
+            binding: binding.clone(),
+            id,
+        };
+        Ok((binding, on_a_grant))
+    }
+
+    #[tokio::test]
+    async fn a_grant_is_not_spent_where_the_write_gate_turns_the_apply_away(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (tx, _rx) = mpsc::channel(8);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
+        let (binding, on_a_grant) = a_grant_for(&state, &plan_id, &diff_hash, &token)?;
+        let grant = on_a_grant.grant.clone();
+        let refused = apply_plan(
+            &state,
+            &ApplyPlanParams {
+                plan_id,
+                diff_hash,
+                grant: None,
+            },
+            token,
+            true,
+            Some(on_a_grant),
+        )
+        .await;
+        assert_eq!(refused.err().map(|e| e.code), Some("locked".to_owned()));
+        assert!(state
+            .step_up
+            .grants()
+            .check(grant.expose(), &binding, std::time::Instant::now())
+            .is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_approval_is_kept_where_the_grant_is_gone_by_the_time_it_is_spent(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (tx, _rx) = mpsc::channel(8);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
+        let (binding, on_a_grant) = a_grant_for(&state, &plan_id, &diff_hash, &token)?;
+        state
+            .step_up
+            .grants()
+            .spend(
+                on_a_grant.grant.expose(),
+                &binding,
+                std::time::Instant::now(),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let refused = apply_plan(
+            &state,
+            &ApplyPlanParams {
+                plan_id: plan_id.clone(),
+                diff_hash: diff_hash.clone(),
+                grant: None,
+            },
+            token,
+            false,
+            Some(on_a_grant),
+        )
+        .await;
+        assert_eq!(
+            refused.err().map(|e| e.code),
+            Some(kxprov_api::GRANT_INVALID.to_owned())
+        );
+        assert!(state
+            .approvals
+            .has_active(&plan_id, &diff_hash, Profile::Prod, now_ms()));
         Ok(())
     }
 

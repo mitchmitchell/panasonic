@@ -58,7 +58,7 @@ pub struct StepUp {
     limiter: Arc<StepUpLimiter>,
     hash_file: PathBuf,
     audit: AuditLog,
-    refusals: Mutex<HashMap<(SessionHash, String), Coalesced>>,
+    refusals: Mutex<HashMap<(Who, String), Coalesced>>,
     /// The gateway's token as it stood when it was last looked at. Grants are given
     /// under it, and all are dropped when it changes.
     gateway_seen: Mutex<Option<TokenId>>,
@@ -66,11 +66,42 @@ pub struct StepUp {
     tokens_were_unreadable: AtomicBool,
 }
 
-/// The refusals of one session for one reason since its last audit entry.
+/// The refusals of one [`Who`] for one reason since its last audit entry, with the
+/// kind and the first words of that entry, for the entry that says how many there were.
 struct Coalesced {
     audited_at: Instant,
     suppressed: u64,
+    kind: AuditKind,
+    head: String,
 }
+
+/// Who a refused request is counted against in the audit.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Who {
+    /// The web session the gateway named.
+    Session(SessionHash),
+    /// The uid of a peer refused before its bearer was taken, when nothing it names
+    /// can be believed.
+    Peer(u32),
+    /// Every session past the first [`AUDITED_APART_MAX`] in a minute for one reason.
+    Anyone,
+}
+
+impl Who {
+    fn label(&self) -> String {
+        match self {
+            Who::Session(session) => format!("session={}", session.shown()),
+            Who::Peer(uid) => format!("peer_uid={uid}"),
+            Who::Anyone => "session=*".to_owned(),
+        }
+    }
+}
+
+/// How many sessions or peers are audited apart for one reason in a minute. The
+/// gateway names the sessions, so it could name a new one at every request: past this
+/// many, the refusals of every other one are counted together, as `session=*`, and the
+/// audit cannot be flooded.
+pub const AUDITED_APART_MAX: usize = 8;
 
 /// How a step-up ended, as the audit has it.
 enum Ended<'a> {
@@ -164,17 +195,75 @@ impl StepUp {
         }
     }
 
-    fn audited(&self, params: &StepUpParams, ended: Ended<'_>, suppressed: u64) {
-        let purpose = purpose_word(params.purpose);
+    /// Audits a step-up that was granted, or refused for a wrong password. Neither
+    /// is coalesced: a grant needs the right password, and wrong ones are bounded by
+    /// the limits.
+    fn audited(&self, params: &StepUpParams, ended: Ended<'_>) {
         let (kind, how) = match ended {
             Ended::Granted(grant_id) => (AuditKind::StepUpGranted, format!("grant={grant_id}")),
             Ended::Refused(code) => (AuditKind::StepUpRefused, format!("reason={code}")),
         };
-        let mut detail = format!(
-            "purpose={purpose} plan={} session={} {how}",
-            params.plan_id.as_str(),
-            params.session.shown()
+        self.append(AuditEntry {
+            at_ms: now_ms(),
+            kind,
+            detail: format!(
+                "{} {} {how}",
+                head_of(params),
+                Who::Session(params.session.clone()).label()
+            ),
+        });
+    }
+
+    /// Audits a refused step-up for `reason`, coalesced ([`StepUp::refused`]).
+    fn audited_refusal(&self, params: &StepUpParams, reason: &str) {
+        self.refused(
+            AuditKind::StepUpRefused,
+            &head_of(params),
+            &Who::Session(params.session.clone()),
+            reason,
         );
+    }
+
+    /// Audits a request that carried a grant and was refused on it, coalesced.
+    pub fn audited_grant_refused(
+        &self,
+        act: Purpose,
+        plan_id: &kxprov_api::PlanId,
+        session: &SessionHash,
+        why: GrantRefused,
+    ) {
+        let why = match why {
+            GrantRefused::Unknown => "unknown",
+            GrantRefused::NotForThis => "not_for_this",
+            GrantRefused::Expired => "expired",
+        };
+        self.refused(
+            AuditKind::GrantRefused,
+            &format!(
+                "act={} plan={} grant={why}",
+                act_word(act),
+                plan_id.as_str()
+            ),
+            &Who::Session(session.clone()),
+            kxprov_api::GRANT_INVALID,
+        );
+    }
+
+    /// Audits a refusal of `who` for `reason`: an entry of `kind` that starts with
+    /// `head`, unless one for the same was written less than [`REFUSALS_AUDITED_EVERY`]
+    /// ago, in which case it is only counted, and the count goes with the next entry.
+    /// Past [`AUDITED_APART_MAX`] sessions or peers for one reason in a minute, it is
+    /// counted as [`Who::Anyone`].
+    pub fn refused(&self, kind: AuditKind, head: &str, who: &Who, reason: &str) {
+        if let Some((as_whom, suppressed)) =
+            self.to_be_audited(who, reason, kind.clone(), head, Instant::now())
+        {
+            self.write_refusal(kind, head, &as_whom, reason, suppressed);
+        }
+    }
+
+    fn write_refusal(&self, kind: AuditKind, head: &str, who: &Who, reason: &str, suppressed: u64) {
+        let mut detail = format!("{head} {} reason={reason}", who.label());
         if suppressed > 0 {
             detail.push_str(&format!(" suppressed={suppressed}"));
         }
@@ -185,88 +274,66 @@ impl StepUp {
         });
     }
 
-    /// Audits a refusal by the limits, unless the session's last one was audited less
-    /// than [`REFUSALS_AUDITED_EVERY`] ago, in which case it is only counted, and the
-    /// count goes with the next entry.
-    fn audited_limited(&self, params: &StepUpParams, now: Instant) {
-        if let Some(suppressed) = self.to_be_audited(&params.session, kxprov_api::RATE_LIMITED, now)
-        {
-            self.audited(params, Ended::Refused(kxprov_api::RATE_LIMITED), suppressed);
-        }
-    }
-
-    /// Audits a request that carried a grant and was refused on it, at most once a
-    /// minute for a session, as [`StepUp::audited_limited`] does.
-    pub fn audited_grant_refused(
-        &self,
-        act: Purpose,
-        plan_id: &kxprov_api::PlanId,
-        session: &SessionHash,
-        why: GrantRefused,
-    ) {
-        let Some(suppressed) =
-            self.to_be_audited(session, kxprov_api::GRANT_INVALID, Instant::now())
-        else {
-            return;
-        };
-        let act = match act {
-            Purpose::Approve => "approve",
-            Purpose::Apply => "apply",
-        };
-        let why = match why {
-            GrantRefused::Unknown => "unknown",
-            GrantRefused::NotForThis => "not_for_this",
-            GrantRefused::Expired => "expired",
-        };
-        let mut detail = format!(
-            "act={act} plan={} session={} reason=grant_invalid grant={why}",
-            plan_id.as_str(),
-            session.shown()
-        );
-        if suppressed > 0 {
-            detail.push_str(&format!(" suppressed={suppressed}"));
-        }
-        self.append(AuditEntry {
-            at_ms: now_ms(),
-            kind: AuditKind::GrantRefused,
-            detail,
-        });
-    }
-
     fn append(&self, entry: AuditEntry) {
         if let Err(why) = self.audit.append(&entry) {
             tracing::error!(error = %why, "a step-up could not be audited");
         }
     }
 
-    /// `None` where `session` had a refusal for `reason` audited less than
-    /// [`REFUSALS_AUDITED_EVERY`] ago, which counts this one; otherwise how many were
-    /// counted and not audited since, which the new entry is to say.
+    /// Whether a refusal of `who` for `reason` is to be written now, and if it is, as
+    /// whom and with how many before it that were counted and not written.
     ///
-    /// A count is kept until an entry says it: the session's next entry for that
-    /// reason, or, where another session's minute is over when this is asked, an entry
-    /// of its own as the count is forgotten. So a count is written only when a later
-    /// refusal comes in. A count whose session sends nothing more while no other
-    /// refusal comes, and every count when the daemon stops, is not written.
-    fn to_be_audited(&self, session: &SessionHash, reason: &str, now: Instant) -> Option<u64> {
-        let key = (session.clone(), reason.to_owned());
+    /// `None` where one for the same was written less than [`REFUSALS_AUDITED_EVERY`]
+    /// ago, which counts this one. A `who` that is not yet counted for `reason` while
+    /// [`AUDITED_APART_MAX`] others are is counted as [`Who::Anyone`].
+    ///
+    /// A count is kept until an entry says it: the next entry for the same, or, where
+    /// another's minute is over when this is asked, an entry of its own as the count is
+    /// forgotten. So a count is written only when a later refusal comes in. A count
+    /// held when the refusals stop, and every count when the daemon stops, is not
+    /// written.
+    fn to_be_audited(
+        &self,
+        who: &Who,
+        reason: &str,
+        kind: AuditKind,
+        head: &str,
+        now: Instant,
+    ) -> Option<(Who, u64)> {
         let (left_over, verdict) = {
             let mut refusals = self
                 .refusals
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut left_over = Vec::new();
-            refusals.retain(|other, seen| {
+            refusals.retain(|(other, its_reason), seen| {
                 let its_minute_runs = now.duration_since(seen.audited_at) < REFUSALS_AUDITED_EVERY;
-                if *other == key || its_minute_runs {
+                if its_minute_runs || (other == who && its_reason == reason) {
                     return true;
                 }
                 if seen.suppressed > 0 {
-                    left_over.push((other.clone(), seen.suppressed));
+                    left_over.push((
+                        other.clone(),
+                        its_reason.clone(),
+                        seen.suppressed,
+                        seen.kind.clone(),
+                        seen.head.clone(),
+                    ));
                 }
                 false
             });
-            let verdict = match refusals.get_mut(&key) {
+            let apart = refusals
+                .keys()
+                .filter(|(other, its_reason)| its_reason == reason && *other != Who::Anyone)
+                .count();
+            let counted_as = if refusals.contains_key(&(who.clone(), reason.to_owned()))
+                || apart < AUDITED_APART_MAX
+            {
+                who.clone()
+            } else {
+                Who::Anyone
+            };
+            let verdict = match refusals.get_mut(&(counted_as.clone(), reason.to_owned())) {
                 Some(seen) if now.duration_since(seen.audited_at) < REFUSALS_AUDITED_EVERY => {
                     seen.suppressed = seen.suppressed.saturating_add(1);
                     None
@@ -275,35 +342,25 @@ impl StepUp {
                     let suppressed = seen.suppressed;
                     seen.audited_at = now;
                     seen.suppressed = 0;
-                    Some(suppressed)
+                    Some((counted_as, suppressed))
                 }
                 None => {
                     refusals.insert(
-                        key,
+                        (counted_as.clone(), reason.to_owned()),
                         Coalesced {
                             audited_at: now,
                             suppressed: 0,
+                            kind,
+                            head: head.to_owned(),
                         },
                     );
-                    Some(0)
+                    Some((counted_as, 0))
                 }
             };
             (left_over, verdict)
         };
-        for ((session, reason), suppressed) in left_over {
-            let kind = if reason == kxprov_api::GRANT_INVALID {
-                AuditKind::GrantRefused
-            } else {
-                AuditKind::StepUpRefused
-            };
-            self.append(AuditEntry {
-                at_ms: now_ms(),
-                kind,
-                detail: format!(
-                    "session={} reason={reason} suppressed={suppressed}",
-                    session.shown()
-                ),
-            });
+        for (other, its_reason, suppressed, kind, head) in left_over {
+            self.write_refusal(kind, &head, &other, &its_reason, suppressed);
         }
         verdict
     }
@@ -341,6 +398,22 @@ impl StepUp {
                 detail: format!("dropped={dropped} reason=gateway_token_changed"),
             });
         }
+    }
+}
+
+/// The first words of a step-up's audit entry: what for, and of which plan.
+fn head_of(params: &StepUpParams) -> String {
+    format!(
+        "purpose={} plan={}",
+        purpose_word(params.purpose),
+        params.plan_id.as_str()
+    )
+}
+
+fn act_word(act: Purpose) -> &'static str {
+    match act {
+        Purpose::Approve => "approve",
+        Purpose::Apply => "apply",
     }
 }
 
@@ -406,6 +479,23 @@ pub fn the_gateway_bearer(
     }
 }
 
+/// [`the_gateway_bearer`] for the peer `cred`, and where it refuses, an audit entry of
+/// `kind` that starts with `head`, counted against the peer's uid: nothing the request
+/// names can be believed before its bearer is taken.
+fn the_gateway_bearer_audited(
+    state: &ApiState,
+    cred: crate::peer::PeerCred,
+    auth: &Option<RequestAuth>,
+    kind: AuditKind,
+    head: &str,
+) -> Result<TokenId, ApiErrorBody> {
+    the_gateway_bearer(state, state.peer_policy.role(cred), auth).inspect_err(|refused| {
+        state
+            .step_up
+            .refused(kind, head, &Who::Peer(cred.uid), &refused.code);
+    })
+}
+
 /// The plan rules of a step-up, checked before the password is.
 async fn the_plan_may_be_stepped_up(
     state: &ApiState,
@@ -450,22 +540,24 @@ async fn the_plan_may_be_stepped_up(
 /// against; [`kxprov_api::WRONG_PASSWORD`].
 pub async fn step_up(
     state: &ApiState,
-    role: PeerRole,
+    cred: crate::peer::PeerCred,
     auth: &Option<RequestAuth>,
     params: &StepUpParams,
 ) -> Result<ResponseResult, ApiErrorBody> {
-    let gateway = the_gateway_bearer(state, role, auth)?;
+    let gateway = the_gateway_bearer_audited(
+        state,
+        cred,
+        auth,
+        AuditKind::StepUpRefused,
+        &head_of(params),
+    )?;
     let step_up = &state.step_up;
     if let Err(refused) = the_plan_may_be_stepped_up(state, params, &gateway).await {
-        if let Some(suppressed) =
-            step_up.to_be_audited(&params.session, &refused.code, Instant::now())
-        {
-            step_up.audited(params, Ended::Refused(&refused.code), suppressed);
-        }
+        step_up.audited_refusal(params, &refused.code);
         return Err(refused);
     }
     if let Err(limited) = step_up.limiter.may_try(&params.session, Instant::now()) {
-        step_up.audited_limited(params, Instant::now());
+        step_up.audited_refusal(params, kxprov_api::RATE_LIMITED);
         return Err(rate_limited(limited));
     }
 
@@ -498,18 +590,18 @@ pub async fn step_up(
             checked
         }
         Turn::Done(InTurn::Limited(limited)) => {
-            step_up.audited_limited(params, Instant::now());
+            step_up.audited_refusal(params, kxprov_api::RATE_LIMITED);
             return Err(rate_limited(limited));
         }
         Turn::Busy => {
-            step_up.audited(params, Ended::Refused(kxprov_api::BUSY), 0);
+            step_up.audited_refusal(params, kxprov_api::BUSY);
             return Err(api_err(
                 kxprov_api::BUSY,
                 "passwords are being checked: try again in a moment",
             ));
         }
         Turn::Failed => {
-            step_up.audited(params, Ended::Refused("internal"), 0);
+            step_up.audited_refusal(params, "internal");
             return Err(api_err("internal", "the password could not be checked"));
         }
     };
@@ -517,12 +609,12 @@ pub async fn step_up(
     match checked {
         Checked::NoHash(why) => {
             step_up.note_the_hash(Some(&why));
-            step_up.audited(params, Ended::Refused(kxprov_api::STEP_UP_UNAVAILABLE), 0);
+            step_up.audited_refusal(params, kxprov_api::STEP_UP_UNAVAILABLE);
             Err(step_up_unavailable())
         }
         Checked::Wrong => {
             step_up.note_the_hash(None);
-            step_up.audited(params, Ended::Refused(kxprov_api::WRONG_PASSWORD), 0);
+            step_up.audited(params, Ended::Refused(kxprov_api::WRONG_PASSWORD));
             Err(api_err(
                 kxprov_api::WRONG_PASSWORD,
                 "that is not the web login password",
@@ -551,14 +643,14 @@ fn grant(
     };
     match step_up.grants.grant(binding, Instant::now()) {
         Ok((grant, id)) => {
-            step_up.audited(params, Ended::Granted(id.as_str()), 0);
+            step_up.audited(params, Ended::Granted(id.as_str()));
             Ok(ResponseResult::StepUp(StepUpResult {
                 grant: kxprov_api::GrantToken::new(grant.expose()),
                 expires_in_secs: GRANT_LIFETIME.as_secs(),
             }))
         }
         Err(NotGranted::TooManyOutstanding) => {
-            step_up.audited(params, Ended::Refused(kxprov_api::BUSY), 0);
+            step_up.audited_refusal(params, kxprov_api::BUSY);
             Err(api_err(
                 kxprov_api::BUSY,
                 "too many grants are outstanding: try again when one is used or ends",
@@ -566,7 +658,7 @@ fn grant(
         }
         Err(NotGranted::NoRandom(why)) => {
             tracing::error!(error = %why, "no random bytes for a step-up grant");
-            step_up.audited(params, Ended::Refused("internal"), 0);
+            step_up.audited_refusal(params, "internal");
             Err(api_err("internal", "no grant could be made"))
         }
     }
@@ -617,12 +709,18 @@ pub struct ApplyOnAGrant {
 /// As [`the_gateway_bearer`], and [`grant_invalid`].
 pub async fn apply_on_a_grant(
     state: &ApiState,
-    role: PeerRole,
+    cred: crate::peer::PeerCred,
     auth: &Option<RequestAuth>,
     params: &kxprov_api::ApplyPlanParams,
     carried: &kxprov_api::CarriedGrant,
 ) -> Result<ApplyOnAGrant, ApiErrorBody> {
-    let gateway = the_gateway_bearer(state, role, auth)?;
+    let gateway = the_gateway_bearer_audited(
+        state,
+        cred,
+        auth,
+        AuditKind::GrantRefused,
+        &format!("act=apply plan={}", params.plan_id.as_str()),
+    )?;
     let binding = Binding {
         gateway: gateway.clone(),
         purpose: Purpose::Apply,
@@ -667,6 +765,31 @@ pub fn is_the_typed_prefix_of(typed: &str, diff_hash: &kxprov_api::DiffHash) -> 
         .is_some_and(|head| head.eq_ignore_ascii_case(typed))
 }
 
+/// What is checked of a web approval once its grant is: the plan, its hash, its
+/// profile, and the digits the admin typed.
+fn the_approval_on_the_grant_may_go_on(
+    state: &ApiState,
+    plan_id: &kxprov_api::PlanId,
+    params: &kxprov_api::SubmitApprovalParams,
+    carried: &kxprov_api::CarriedApprovalGrant,
+    profile: kxprov_api::Profile,
+) -> Result<(), ApiErrorBody> {
+    let plan = state.plans.get(plan_id).map_err(|e| plan_refused(&e))?;
+    if plan.diff_hash != params.diff_hash {
+        return Err(api_err("plan", "diff hash mismatch"));
+    }
+    if params.profile != profile || plan.profile != profile {
+        return Err(api_err("profile", "profile mismatch"));
+    }
+    if !is_the_typed_prefix_of(&carried.typed_diff_prefix, &plan.diff_hash) {
+        return Err(api_err(
+            kxprov_api::TYPED_PREFIX,
+            "the typed digits are not the first 8 of the plan's hash",
+        ));
+    }
+    Ok(())
+}
+
 /// Answers a `submit_approval` that carries a grant: the approval of a plan on the web,
 /// by the admin who stepped up for it.
 ///
@@ -684,12 +807,13 @@ pub fn is_the_typed_prefix_of(typed: &str, diff_hash: &kxprov_api::DiffHash) -> 
 /// not the hash's; `approval` where the book refuses.
 pub async fn approve_on_a_grant(
     state: &ApiState,
-    role: PeerRole,
+    cred: crate::peer::PeerCred,
     auth: &Option<RequestAuth>,
     params: &kxprov_api::SubmitApprovalParams,
     carried: &kxprov_api::CarriedApprovalGrant,
 ) -> Result<ResponseResult, ApiErrorBody> {
-    let gateway = the_gateway_bearer(state, role, auth)?;
+    let head = format!("act=approve plan={}", params.plan_id);
+    let gateway = the_gateway_bearer_audited(state, cred, auth, AuditKind::GrantRefused, &head)?;
     let plan_id: kxprov_api::PlanId = params.plan_id.parse().map_err(|_| {
         api_err(
             kxprov_api::INVALID_PLAN_ID,
@@ -717,19 +841,16 @@ pub async fn approve_on_a_grant(
         .check(carried.token.expose(), &binding, Instant::now())
         .map_err(refused_on_the_grant)?;
 
-    let plan = state.plans.get(&plan_id).map_err(|e| plan_refused(&e))?;
-    if plan.diff_hash != params.diff_hash {
-        return Err(api_err("plan", "diff hash mismatch"));
-    }
-    if params.profile != profile || plan.profile != profile {
-        return Err(api_err("profile", "profile mismatch"));
-    }
-    if !is_the_typed_prefix_of(&carried.typed_diff_prefix, &plan.diff_hash) {
-        return Err(api_err(
-            "typed_prefix",
-            "the typed digits are not the first 8 of the plan's hash",
-        ));
-    }
+    the_approval_on_the_grant_may_go_on(state, &plan_id, params, carried, profile).inspect_err(
+        |refused| {
+            state.step_up.refused(
+                AuditKind::GrantRefused,
+                &head,
+                &Who::Session(carried.session.clone()),
+                &refused.code,
+            );
+        },
+    )?;
 
     let lease = state
         .step_up
@@ -794,65 +915,151 @@ pub fn reset(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_the_typed_prefix_of, StepUp, REFUSALS_AUDITED_EVERY, TYPED_PREFIX_HEX_DIGITS};
+    use super::{
+        is_the_typed_prefix_of, StepUp, Who, AUDITED_APART_MAX, REFUSALS_AUDITED_EVERY,
+        TYPED_PREFIX_HEX_DIGITS,
+    };
+    use crate::audit::AuditKind;
     use kxprov_api::{DiffHash, SessionHash};
     use std::time::{Duration, Instant};
+
+    /// What [`StepUp::to_be_audited`] says of a refusal, as a count, where it is to be
+    /// written as `who`; an error where it is to be written as another.
+    fn seen(step_up: &StepUp, who: &Who, reason: &str, at: Instant) -> Result<Option<u64>, String> {
+        let kind = if reason == "grant_invalid" {
+            AuditKind::GrantRefused
+        } else {
+            AuditKind::StepUpRefused
+        };
+        match step_up.to_be_audited(who, reason, kind, "purpose=apply plan=p", at) {
+            None => Ok(None),
+            Some((as_whom, suppressed)) if as_whom == *who => Ok(Some(suppressed)),
+            Some((as_whom, _)) => Err(format!("{who:?} written as {as_whom:?}")),
+        }
+    }
+
+    fn the_audit(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default()
+    }
 
     #[test]
     fn a_count_of_refusals_not_audited_is_never_lost() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let step_up = StepUp::open(dir.path().join("no hash"), dir.path());
-        let one = SessionHash::of_session_id("one");
-        let other = SessionHash::of_session_id("other");
+        let one = Who::Session(SessionHash::of_session_id("one"));
+        let other = Who::Session(SessionHash::of_session_id("other"));
         let start = Instant::now();
         let later = start + REFUSALS_AUDITED_EVERY + Duration::from_secs(1);
 
-        assert_eq!(step_up.to_be_audited(&one, "rate_limited", start), Some(0));
-        assert_eq!(step_up.to_be_audited(&one, "rate_limited", start), None);
-        assert_eq!(step_up.to_be_audited(&one, "rate_limited", start), None);
+        assert_eq!(seen(&step_up, &one, "rate_limited", start)?, Some(0));
+        assert_eq!(seen(&step_up, &one, "rate_limited", start)?, None);
+        assert_eq!(seen(&step_up, &one, "rate_limited", start)?, None);
         assert_eq!(
-            step_up.to_be_audited(&one, "grant_invalid", start),
+            seen(&step_up, &one, "grant_invalid", start)?,
             Some(0),
             "another reason is counted apart"
         );
         assert_eq!(
-            step_up.to_be_audited(&one, "rate_limited", later),
+            seen(&step_up, &one, "rate_limited", later)?,
             Some(2),
             "the next entry after the minute says how many were not audited"
         );
 
-        assert_eq!(step_up.to_be_audited(&other, "plan", start), Some(0));
-        assert_eq!(step_up.to_be_audited(&other, "plan", start), None);
-        assert_eq!(step_up.to_be_audited(&one, "rate_limited", later), None);
-        let audit = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert_eq!(seen(&step_up, &other, "plan", start)?, Some(0));
+        assert_eq!(seen(&step_up, &other, "plan", start)?, None);
+        assert_eq!(seen(&step_up, &one, "rate_limited", later)?, None);
+        let audit = the_audit(dir.path());
         assert!(
-            audit.contains(&format!(
-                "session={} reason=plan suppressed=1",
-                other.shown()
-            )),
-            "a session whose minute is over is audited with its count when it is forgotten: {audit}"
+            audit.contains(&format!("{} reason=plan suppressed=1", other.label())),
+            "a count whose minute is over is audited when it is forgotten: {audit}"
         );
         assert!(
             !audit.contains("reason=grant_invalid suppressed"),
             "{audit}"
         );
 
-        let third = SessionHash::of_session_id("third");
-        assert_eq!(
-            step_up.to_be_audited(&third, "grant_invalid", start),
-            Some(0)
-        );
-        assert_eq!(step_up.to_be_audited(&third, "grant_invalid", start), None);
-        assert_eq!(step_up.to_be_audited(&one, "plan", later), Some(0));
-        let audit = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        let third = Who::Session(SessionHash::of_session_id("third"));
+        assert_eq!(seen(&step_up, &third, "grant_invalid", start)?, Some(0));
+        assert_eq!(seen(&step_up, &third, "grant_invalid", start)?, None);
+        assert_eq!(seen(&step_up, &one, "plan", later)?, Some(0));
+        let audit = the_audit(dir.path());
         let left_over = audit
             .lines()
-            .find(|line| line.contains(&format!("session={}", third.shown())))
+            .find(|line| line.contains(&third.label()))
             .ok_or("no entry for the third session's count")?;
         assert!(
             left_over.contains("grant_refused") && left_over.contains("suppressed=1"),
-            "a left-over count of grant refusals is of their kind: {left_over}"
+            "a left-over count is of the kind of the entries it stands for: {left_over}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gateway_that_names_a_new_session_at_every_request_cannot_flood_the_audit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let step_up = StepUp::open(dir.path().join("no hash"), dir.path());
+        let start = Instant::now();
+        let later = start + REFUSALS_AUDITED_EVERY + Duration::from_secs(1);
+        let sessions = 20_usize;
+        let each = 3_usize;
+        for nth in 0..sessions {
+            let who = Who::Session(SessionHash::of_session_id(&format!("s{nth}")));
+            for _ in 0..each {
+                step_up.refused(
+                    AuditKind::StepUpRefused,
+                    "purpose=apply plan=p",
+                    &who,
+                    "plan",
+                );
+            }
+        }
+        let audit = the_audit(dir.path());
+        let written = audit
+            .lines()
+            .filter(|line| line.contains("reason=plan"))
+            .count();
+        assert_eq!(written, AUDITED_APART_MAX + 1, "{audit}");
+        assert_eq!(
+            audit.matches("session=*").count(),
+            1,
+            "every session past the first {AUDITED_APART_MAX} is counted as one: {audit}"
+        );
+
+        assert_eq!(seen(&step_up, &Who::Peer(7), "forbidden", later)?, Some(0));
+        let audit = the_audit(dir.path());
+        let suppressed: u64 = audit
+            .lines()
+            .filter_map(|line| line.split("suppressed=").nth(1))
+            .filter_map(|count| count.split(|c: char| !c.is_ascii_digit()).next())
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum();
+        let refused = u64::try_from(sessions * each)?;
+        let written = u64::try_from(written)?;
+        assert_eq!(
+            suppressed,
+            refused - written,
+            "the counts written add up to every refusal not written: {audit}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_peer_refused_before_its_bearer_is_counted_by_its_uid(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let step_up = StepUp::open(dir.path().join("no hash"), dir.path());
+        step_up.refused(
+            AuditKind::GrantRefused,
+            "act=apply plan=p",
+            &Who::Peer(1234),
+            "forbidden",
+        );
+        let audit = the_audit(dir.path());
+        assert!(audit.contains("peer_uid=1234 reason=forbidden"), "{audit}");
+        assert!(!audit.contains("session="), "{audit}");
         Ok(())
     }
 

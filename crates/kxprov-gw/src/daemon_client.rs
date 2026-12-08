@@ -133,6 +133,8 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
         kxprov_api::WRONG_PASSWORD => BackendError::WrongPassword,
         kxprov_api::GRANT_INVALID => BackendError::GrantInvalid,
         kxprov_api::STEP_UP_UNAVAILABLE => BackendError::StepUpUnavailable,
+        kxprov_api::BUSY => BackendError::StepUpBusy,
+        kxprov_api::TYPED_PREFIX => BackendError::TypedPrefixWrong,
         "gate" if lower.contains("live_write") => BackendError::LiveWritesBlocked,
         "locked" => BackendError::ForbiddenScope,
         "transition_blocked" => BackendError::ForbiddenScope,
@@ -551,7 +553,7 @@ mod tests {
             );
         }
         assert_eq!(kxprov_api::APPLY_STATUS_BUSY, "apply_status_busy");
-        for another_code in ["apply_audit", "write_log", "plan", "busy", "bad_request"] {
+        for another_code in ["apply_audit", "write_log", "plan", "bad_request"] {
             let mapped = map_remote_error(
                 another_code,
                 "the plan's apply changed while its status was read; ask again",
@@ -592,6 +594,8 @@ mod tests {
                 kxprov_api::STEP_UP_UNAVAILABLE,
                 BackendError::StepUpUnavailable,
             ),
+            (kxprov_api::BUSY, BackendError::StepUpBusy),
+            (kxprov_api::TYPED_PREFIX, BackendError::TypedPrefixWrong),
         ] {
             for message in ["as the daemon says it", "worded in some other way", ""] {
                 assert_eq!(
@@ -601,7 +605,7 @@ mod tests {
                 );
             }
         }
-        for another_code in ["approval", "busy", "rate_limit", "plan"] {
+        for another_code in ["approval", "rate_limit", "plan"] {
             let mapped = map_api_error(ApiError::Remote {
                 code: another_code.into(),
                 message: "that is not the web login password".into(),
@@ -614,6 +618,8 @@ mod tests {
                         | BackendError::WrongPassword
                         | BackendError::GrantInvalid
                         | BackendError::StepUpUnavailable
+                        | BackendError::StepUpBusy
+                        | BackendError::TypedPrefixWrong
                 ),
                 "{another_code}: {mapped:?}"
             );
