@@ -416,6 +416,7 @@ impl DaemonBackend for MockDaemon {
             approver_token: approver,
             expires_at_ms: expires_at_ms_from_ttl(approval_ttl()),
             consumed: false,
+            web_approver: None,
         };
         inner.plan_approvals.insert(
             approval.plan_id.as_str().to_owned(),

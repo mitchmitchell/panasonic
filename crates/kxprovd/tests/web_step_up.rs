@@ -31,11 +31,19 @@ struct Running {
 struct Setup {
     gateway_named: bool,
     hash: bool,
+    prod: bool,
 }
 
 const AS_IT_SHOULD_BE: Setup = Setup {
     gateway_named: true,
     hash: true,
+    prod: false,
+};
+
+const ON_PROD: Setup = Setup {
+    gateway_named: true,
+    hash: true,
+    prod: true,
 };
 
 fn hash_of(password: &str) -> Result<String, TestError> {
@@ -59,11 +67,17 @@ fn write_the_hash(path: &Path, password: &str) -> TestResult {
 async fn daemon(setup: Setup) -> Result<Running, TestError> {
     let root = tempfile::tempdir()?;
     let uid = nix::unistd::getuid().as_raw();
-    let config = Config::sim_test_gateway_caller(
+    let mut config = Config::sim_test_gateway_caller(
         root.path().to_path_buf(),
         root.path().join("kxprovd.sock"),
         uid,
     );
+    if setup.prod {
+        config.profile = Profile::Prod;
+        config.data_dir = kxprov_api::resolve_profile_data_dir(root.path(), Profile::Prod);
+        config.goliath_target = config.data_dir.join("goliath");
+        config.gates.live_writes_approved = true;
+    }
     let mut tokens = default_tokens_file();
     if setup.gateway_named {
         tokens.gateway_token_id = Some(TokenId("gateway".into()));
@@ -120,10 +134,20 @@ fn asked(
     password: &str,
     session: &str,
 ) -> StepUpParams {
+    asked_on(Profile::Sim, plan, purpose, password, session)
+}
+
+fn asked_on(
+    profile: Profile,
+    plan: &PlanChangeResult,
+    purpose: StepUpPurpose,
+    password: &str,
+    session: &str,
+) -> StepUpParams {
     StepUpParams {
         plan_id: plan.plan_id.clone(),
         diff_hash: plan.diff_hash.clone(),
-        profile: Profile::Sim,
+        profile,
         purpose,
         password: StepUpPassword::new(password),
         session: SessionHash::of_session_id(session),
@@ -271,6 +295,7 @@ async fn with_no_gateway_token_named_a_step_up_is_unavailable_and_status_says_wh
     let mut running = daemon(Setup {
         gateway_named: false,
         hash: true,
+        prod: false,
     })
     .await?;
     assert_eq!(
@@ -296,6 +321,7 @@ async fn with_no_web_login_hash_a_step_up_is_unavailable_and_is_not_a_wrong_pass
     let mut running = daemon(Setup {
         gateway_named: true,
         hash: false,
+        prod: false,
     })
     .await?;
     assert_eq!(
@@ -556,5 +582,115 @@ async fn a_writer_bearer_cannot_use_a_grant() -> TestResult {
         matches!(queued, ResponseResult::Job(_)),
         "a grant refused before it was looked at is still good: {queued:?}"
     );
+    Ok(())
+}
+
+async fn approve_on(
+    api: &mut ApiClient,
+    plan: &PlanChangeResult,
+    granted: &StepUpResult,
+    typed: &str,
+) -> Result<ResponseResult, ApiError> {
+    api.call_auth(
+        RequestBody::SubmitApproval {
+            params: kxprov_api::SubmitApprovalParams {
+                plan_id: plan.plan_id.as_str().to_owned(),
+                diff_hash: plan.diff_hash.clone(),
+                profile: Profile::Prod,
+                grant: Some(kxprov_api::CarriedApprovalGrant {
+                    token: granted.grant.clone(),
+                    session: SessionHash::of_session_id("s1"),
+                    typed_diff_prefix: typed.to_owned(),
+                }),
+            },
+        },
+        the_gateway(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn on_prod_the_web_admin_approves_with_the_typed_prefix_and_then_applies() -> TestResult {
+    let mut running = daemon(ON_PROD).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let to_approve = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+
+    let head = plan.diff_hash.0[..8].to_owned();
+    let mut wrong = head.clone();
+    wrong.replace_range(..1, if head.starts_with('0') { "1" } else { "0" });
+    for typed in [
+        wrong.as_str(),
+        &head[..7],
+        &plan.diff_hash.0[..9],
+        "zzzzzzzz",
+    ] {
+        let refused = approve_on(&mut running.api, &plan, &to_approve, typed).await;
+        assert_eq!(code_of(refused)?, "typed_prefix", "{typed}");
+    }
+    let approved = approve_on(
+        &mut running.api,
+        &plan,
+        &to_approve,
+        &head.to_ascii_uppercase(),
+    )
+    .await?;
+    let ResponseResult::SubmitApproval(approved) = approved else {
+        return Err(format!("not an approval: {approved:?}").into());
+    };
+    let web = approved
+        .approval
+        .web_approver
+        .ok_or("the approval does not say it was given on the web")?;
+    assert_eq!(web.session, SessionHash::of_session_id("s1"));
+    assert_eq!(approved.approval.approver_token, TokenId("gateway".into()));
+    let again = approve_on(&mut running.api, &plan, &to_approve, &head).await;
+    assert_eq!(code_of(again)?, kxprov_api::GRANT_INVALID);
+
+    let to_apply = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Apply, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    let queued = apply_on(&mut running.api, &plan, Some(carried(&to_apply, "s1"))).await?;
+    assert!(matches!(queued, ResponseResult::Job(_)), "{queued:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_web_approval_names_the_plan_by_its_whole_id() -> TestResult {
+    let mut running = daemon(ON_PROD).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let to_approve = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    let by_prefix = running
+        .api
+        .call_auth(
+            RequestBody::SubmitApproval {
+                params: kxprov_api::SubmitApprovalParams {
+                    plan_id: plan.plan_id.as_str()[..8].to_owned(),
+                    diff_hash: plan.diff_hash.clone(),
+                    profile: Profile::Prod,
+                    grant: Some(kxprov_api::CarriedApprovalGrant {
+                        token: to_approve.grant.clone(),
+                        session: SessionHash::of_session_id("s1"),
+                        typed_diff_prefix: plan.diff_hash.0[..8].to_owned(),
+                    }),
+                },
+            },
+            the_gateway(),
+        )
+        .await;
+    assert_eq!(code_of(by_prefix)?, kxprov_api::INVALID_PLAN_ID);
+    approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await?;
     Ok(())
 }

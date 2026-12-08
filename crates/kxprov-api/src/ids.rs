@@ -241,6 +241,20 @@ pub struct Approval {
     pub expires_at_ms: u64,
     #[serde(default)]
     pub consumed: bool,
+    /// Where the approval was given on the web: the session it came from and the id of
+    /// the step-up grant it was given on. `approver_token` is then the gateway's token,
+    /// which it was asked under. Absent for an approval given under an approver's
+    /// token, and in every approval written before there were web approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_approver: Option<WebApprover>,
+}
+
+/// The web session an approval came from, and the id of the grant it was given on. The
+/// id names the grant and is no part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebApprover {
+    pub session: SessionHash,
+    pub grant_id: String,
 }
 
 impl Approval {

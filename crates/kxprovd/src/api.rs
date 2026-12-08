@@ -343,8 +343,19 @@ async fn dispatch(
             run_plan(state, params.clone(), token).await
         }
         RequestBody::SubmitApproval { params } => {
-            if params.grant.is_some() {
-                return err_response(id, step_up_unavailable());
+            if let Some(carried) = &params.grant {
+                let answer =
+                    crate::step_up::approve_on_a_grant(state, role, &env.auth, params, carried)
+                        .await;
+                return match answer {
+                    Ok(result) => Response {
+                        id,
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(e) => err_response(id, e),
+                };
             }
             let approver = match require_access(state, cred, role, &env.auth, Scope::Approve) {
                 Ok(t) => t,

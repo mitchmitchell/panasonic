@@ -80,6 +80,11 @@ impl GrantId {
         &self.0
     }
 
+    /// The id as a record names it.
+    pub(crate) fn as_recorded(id: &str) -> Self {
+        Self(id.to_owned())
+    }
+
     #[cfg(test)]
     pub(crate) fn for_a_test(id: &str) -> Self {
         Self(id.to_owned())
