@@ -31,6 +31,9 @@ pub enum PlanError {
     InvalidRef,
     #[error("plan already applied")]
     AlreadyApplied,
+    /// The plan is of another profile than the one its apply runs under.
+    #[error("plan profile mismatch")]
+    ProfileMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,7 +151,7 @@ impl PlanStore {
             return Err(PlanError::DiffMismatch);
         }
         if rec.profile != profile {
-            return Err(PlanError::IdMismatch);
+            return Err(PlanError::ProfileMismatch);
         }
         if rec.creator_token != *token {
             return Err(PlanError::TokenMismatch);

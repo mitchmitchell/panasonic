@@ -273,7 +273,7 @@ async fn a_plan_the_daemon_does_not_hold_is_told_by_a_code_of_its_own() -> TestR
     let held = apply(&mut api, &plan.plan_id, &DiffHash("0".repeat(64))).await;
     assert_eq!(
         refused_as(&held).map(|(code, _)| code),
-        Some("plan"),
+        Some(kxprov_api::PLAN_HASH_MISMATCH),
         "a plan that is held and is not given is another code: {held:?}"
     );
     Ok(())

@@ -24,6 +24,43 @@ pub enum ProdWriteGate {
     TransitionMismatch,
 }
 
+/// How a gate's refusal of a write is told. The one place that names it, so that a
+/// request and a job cannot tell one refusal two ways that drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateRefused {
+    /// The code of a request the daemon refuses at the gate, as the caller is answered.
+    pub request_code: &'static str,
+    /// The code of a job that ends at the gate, as the apply journal, the apply audit
+    /// and a job's status keep it. It is the code these have always kept, so that what
+    /// was written before reads as it did.
+    pub job_code: &'static str,
+    /// The message of the refusal, which names the gate and nothing else.
+    pub message: &'static str,
+}
+
+impl ProdWriteGate {
+    /// How this gate's refusal of a write is told, to a caller and in a job's record.
+    pub fn refused(self) -> GateRefused {
+        match self {
+            ProdWriteGate::LiveWrites => GateRefused {
+                request_code: kxprov_api::LIVE_WRITES_OFF,
+                job_code: "gate",
+                message: "live_writes_approved is false",
+            },
+            ProdWriteGate::Locked => GateRefused {
+                request_code: kxprov_api::LOCKED,
+                job_code: "locked",
+                message: "daemon is LOCKED",
+            },
+            ProdWriteGate::TransitionMismatch => GateRefused {
+                request_code: kxprov_api::TRANSITION_BLOCKED,
+                job_code: "transition_blocked",
+                message: "writes blocked after testing→production mismatch",
+            },
+        }
+    }
+}
+
 /// Returns the first write gate that blocks a write, or `None` when writes may run.
 ///
 /// A locked daemon writes nothing, on any profile and any transport: `locked` is looked

@@ -229,6 +229,9 @@ fn apply_plan_result(
 const PBX_TRANSPORT_MESSAGE: &str =
     "Could not open the phone system's serial port. Nothing was changed. Try again in a minute.";
 const PBX_PROTOCOL_MESSAGE: &str = "The phone system did not answer as expected, so nothing was read or changed. Try again in a minute.";
+const DAEMON_FAULT_MESSAGE: &str = "The provisioning service could not answer. Nothing about your entries was wrong, and nothing was changed. Try again, and tell the admin if it keeps happening.";
+const QUEUE_FULL_MESSAGE: &str =
+    "The provisioning service is busy with other work. Nothing was changed. Try again in a minute.";
 
 fn plan_error_message(err: BackendError, form: &PlanForm) -> String {
     match err {
@@ -247,6 +250,8 @@ fn plan_error_message(err: BackendError, form: &PlanForm) -> String {
         BackendError::PlanExpired => "That plan window has expired. Create a new plan.".into(),
         BackendError::PbxTransport => PBX_TRANSPORT_MESSAGE.into(),
         BackendError::PbxProtocol => PBX_PROTOCOL_MESSAGE.into(),
+        BackendError::Internal => DAEMON_FAULT_MESSAGE.into(),
+        BackendError::QueueFull => QUEUE_FULL_MESSAGE.into(),
         _ => "Could not create the plan. Check your entries and try again.".into(),
     }
 }
@@ -259,6 +264,8 @@ fn read_error_message(err: BackendError) -> String {
         BackendError::BadRequest(field) => format!("Invalid input: {field}."),
         BackendError::PbxTransport => PBX_TRANSPORT_MESSAGE.into(),
         BackendError::PbxProtocol => PBX_PROTOCOL_MESSAGE.into(),
+        BackendError::Internal => DAEMON_FAULT_MESSAGE.into(),
+        BackendError::QueueFull => QUEUE_FULL_MESSAGE.into(),
         _ => "Could not read that record. Check your entries and try again.".into(),
     }
 }
@@ -751,6 +758,50 @@ mod pbx_error_message_tests {
         assert_eq!(
             read_error_message(BackendError::PbxTransport),
             PBX_TRANSPORT_MESSAGE
+        );
+    }
+
+    #[test]
+    fn the_read_and_plan_pages_answer_each_new_refusal_in_plain_words() {
+        let form = PlanForm {
+            table: "36".into(),
+            record: "12".into(),
+            field: "cid_name".into(),
+            new_value: "X".into(),
+            _csrf: String::new(),
+        };
+        for err in [
+            BackendError::Locked,
+            BackendError::TransitionBlocked,
+            BackendError::PlanAlreadyApplied,
+            BackendError::PlanOfAnotherToken,
+            BackendError::PlanHashMismatch,
+            BackendError::PlanProfileMismatch,
+            BackendError::LiveBaseChanged,
+            BackendError::ApprovalNotFound,
+            BackendError::ApprovalConsumed,
+            BackendError::ApprovalExpired,
+            BackendError::ApprovalProfileMismatch,
+            BackendError::QueueFull,
+            BackendError::Internal,
+            BackendError::BadRequest("value"),
+            BackendError::BadRequest("range"),
+        ] {
+            for told in [
+                plan_error_message(err.clone(), &form),
+                read_error_message(err.clone()),
+            ] {
+                assert!(!told.is_empty(), "{err:?}");
+                assert!(!told.contains("daemon"), "{err:?}: {told}");
+            }
+        }
+        assert_eq!(
+            plan_error_message(BackendError::Internal, &form),
+            DAEMON_FAULT_MESSAGE
+        );
+        assert_eq!(
+            read_error_message(BackendError::QueueFull),
+            QUEUE_FULL_MESSAGE
         );
     }
 }

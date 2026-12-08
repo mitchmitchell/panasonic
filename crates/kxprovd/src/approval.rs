@@ -375,19 +375,26 @@ impl ApprovalBook {
             }))
     }
 
+    /// Whether the book holds an approval of the plan, its hash and its profile that an
+    /// apply may use now.
+    ///
+    /// # Errors
+    ///
+    /// [`ApprovalError::Io`] or [`ApprovalError::Json`] where the book could not be read.
+    /// A book that cannot be read is a fault, and not a book that holds no approval.
     pub fn has_active(
         &self,
         plan_id: &PlanId,
         diff_hash: &DiffHash,
         profile: Profile,
         now_ms: u64,
-    ) -> bool {
+    ) -> Result<bool, ApprovalError> {
         let _guard = self.lock.lock().expect("approval book lock");
-        self.load().ok().is_some_and(|s| {
-            s.items
-                .iter()
-                .any(|a| a.matches(plan_id, diff_hash, profile) && a.active(now_ms, profile))
-        })
+        Ok(self
+            .load()?
+            .items
+            .iter()
+            .any(|a| a.matches(plan_id, diff_hash, profile) && a.active(now_ms, profile)))
     }
 }
 
@@ -523,9 +530,9 @@ mod tests {
         )
         .unwrap();
         let lease = book.consume(&plan_id, &diff, Profile::Prod, 0).unwrap();
-        assert!(!book.has_active(&plan_id, &diff, Profile::Prod, 0));
+        assert!(!book.has_active(&plan_id, &diff, Profile::Prod, 0).unwrap());
         book.release_consumed(lease).unwrap();
-        assert!(book.has_active(&plan_id, &diff, Profile::Prod, 0));
+        assert!(book.has_active(&plan_id, &diff, Profile::Prod, 0).unwrap());
     }
 
     #[test]
@@ -611,7 +618,7 @@ mod tests {
             );
         }
         assert_eq!(on_disk()?, as_given, "asking wrote nothing");
-        assert!(book.has_active(&plan, &diff, Profile::Prod, 1_000));
+        assert!(book.has_active(&plan, &diff, Profile::Prod, 1_000).unwrap());
 
         let lease = book.consume(&plan, &diff, Profile::Prod, 1_000)?;
         assert_eq!(stands(1_000)?, ApprovalState::Consumed);
@@ -629,9 +636,10 @@ mod tests {
             matches!(unread, Err(ApprovalError::Json(_))),
             "a book that cannot be read is not a book with no approval: {unread:?}"
         );
+        let active = book.has_active(&plan, &diff, Profile::Prod, 1_000);
         assert!(
-            !book.has_active(&plan, &diff, Profile::Prod, 1_000),
-            "and an apply is still refused by it"
+            matches!(active, Err(ApprovalError::Json(_))),
+            "and an apply is refused by it as by a fault, not as by a book with none: {active:?}"
         );
         Ok(())
     }
@@ -696,7 +704,7 @@ mod tests {
         book.consume(&plan, &diff, Profile::Prod, 2_000)?;
 
         assert!(
-            book.has_active(&plan, &diff, Profile::Prod, 2_000),
+            book.has_active(&plan, &diff, Profile::Prod, 2_000).unwrap(),
             "one of the two can still be used"
         );
         assert_eq!(
@@ -756,7 +764,9 @@ mod tests {
                 "{said}: {refused:?}"
             );
             assert!(
-                !book.has_active(&first, &its_diff, Profile::Prod, 0),
+                !book
+                    .has_active(&first, &its_diff, Profile::Prod, 0)
+                    .unwrap(),
                 "{said}"
             );
             assert!(book.is_consumed_for_apply(&first, &its_diff, Profile::Prod));
@@ -774,10 +784,14 @@ mod tests {
             matches!(refused, Err(ApprovalError::NotFound)),
             "{refused:?}"
         );
-        assert!(book.has_active(&second, &other_diff, Profile::Prod, 0));
+        assert!(book
+            .has_active(&second, &other_diff, Profile::Prod, 0)
+            .unwrap());
 
         book.release_consumed(lease)?;
-        assert!(book.has_active(&first, &its_diff, Profile::Prod, 0));
+        assert!(book
+            .has_active(&first, &its_diff, Profile::Prod, 0)
+            .unwrap());
         Ok(())
     }
 
@@ -810,7 +824,7 @@ mod tests {
         let lease = book.consume(&plan_id, &diff, Profile::Prod, 1).unwrap();
         book.release_consumed(lease).unwrap();
         assert!(
-            book.has_active(&plan_id, &diff, Profile::Prod, 1),
+            book.has_active(&plan_id, &diff, Profile::Prod, 1).unwrap(),
             "fresh approval must be active after enqueue rollback"
         );
         let lease_retry = book.consume(&plan_id, &diff, Profile::Prod, 2).unwrap();

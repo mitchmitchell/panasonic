@@ -1,7 +1,7 @@
 use crate::approval::ApprovalBook;
 use crate::backup::BackupStore;
 use crate::config::Config;
-use crate::gates::{prod_write_gate, GateState, ProdWriteGate};
+use crate::gates::{prod_write_gate, GateState};
 use crate::job_principal::JobPrincipal;
 use crate::locked::LockedStore;
 use crate::mode::{write_approval_required, ModeStore};
@@ -201,8 +201,8 @@ pub(crate) const APPROVAL_BOOK_FAULT: &str = "the approval book could not be rea
 /// The answer to an error of the approval book. The book's limit of approvals an hour
 /// or a day has its own code and tells how long to wait. A fault of the book, which
 /// could not be read or written, is `internal` with a fixed message, and its detail is
-/// logged here. Every other refusal is `approval`. Every variant is named, so that a
-/// new one has to be given its answer.
+/// logged here. Every other refusal has a code of its own. Every variant is named, so
+/// that a new one has to be given its answer.
 pub(crate) fn approval_refused(refused: &crate::approval::ApprovalError) -> ApiErrorBody {
     use crate::approval::ApprovalError;
     match refused {
@@ -213,13 +213,17 @@ pub(crate) fn approval_refused(refused: &crate::approval::ApprovalError) -> ApiE
         },
         ApprovalError::Io(_) | ApprovalError::Json(_) => {
             tracing::error!(fault = %refused, "approval book fault");
-            api_err("internal", APPROVAL_BOOK_FAULT)
+            api_err(kxprov_api::INTERNAL, APPROVAL_BOOK_FAULT)
         }
-        ApprovalError::NotFound
-        | ApprovalError::Consumed
-        | ApprovalError::Expired
-        | ApprovalError::ProfileMismatch
-        | ApprovalError::SameApprover => api_err("approval", &refused.to_string()),
+        ApprovalError::NotFound => api_err(kxprov_api::APPROVAL_NOT_FOUND, &refused.to_string()),
+        ApprovalError::Consumed => api_err(kxprov_api::APPROVAL_CONSUMED, &refused.to_string()),
+        ApprovalError::Expired => api_err(kxprov_api::APPROVAL_EXPIRED, &refused.to_string()),
+        ApprovalError::ProfileMismatch => {
+            api_err(kxprov_api::APPROVAL_PROFILE_MISMATCH, &refused.to_string())
+        }
+        ApprovalError::SameApprover => {
+            api_err(kxprov_api::APPROVER_MUST_DIFFER, &refused.to_string())
+        }
     }
 }
 
@@ -246,13 +250,46 @@ fn not_a_plan_id() -> ApiErrorBody {
 /// What a request is told of a plan the store did not give it:
 /// [`kxprov_api::PLAN_NOT_FOUND`] for a plan the daemon does not hold, and `plan` with
 /// the store's own words for a plan it holds and will not give.
+/// The fixed message of a fault of the daemon's own files. What the fault was is
+/// logged at the daemon only, and never answered.
+pub(crate) const FILE_FAULT: &str = "the daemon could not read or write a file of its own";
+
+/// The fixed message of a job that ended before it answered.
+pub(crate) const JOB_ENDED_UNANSWERED: &str = "a job of the daemon ended before it answered";
+
+/// The answer to a fault of one of the daemon's own files: `internal` with a fixed
+/// message. The fault is logged here, with what was being done, and is not answered.
+pub(crate) fn file_fault(doing: &'static str, fault: &dyn std::fmt::Display) -> ApiErrorBody {
+    tracing::error!(%fault, doing, "file fault");
+    api_err(kxprov_api::INTERNAL, FILE_FAULT)
+}
+
+/// The fixed message of a fault of the plan store. What the fault was is logged at the
+/// daemon only, and never answered.
+pub(crate) const PLAN_STORE_FAULT: &str = "the plan store could not be read or written";
+
+/// The answer to an error of the plan store. Each refusal has a code of its own. A
+/// fault of the store (a file that could not be read or written, a plan file whose id
+/// is not its name's, no random id to be had) is `internal` with a fixed message, and
+/// its detail is logged here. Every variant is named, so that a new one has to be given
+/// its answer.
 pub(crate) fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
-    match refused {
-        crate::plan_store::PlanError::NotFound => {
-            api_err(kxprov_api::PLAN_NOT_FOUND, "plan not found")
+    use crate::plan_store::PlanError;
+    let code = match refused {
+        PlanError::NotFound => kxprov_api::PLAN_NOT_FOUND,
+        PlanError::Expired => kxprov_api::PLAN_EXPIRED,
+        PlanError::AlreadyApplied => kxprov_api::PLAN_ALREADY_APPLIED,
+        PlanError::TokenMismatch => kxprov_api::PLAN_OF_ANOTHER_TOKEN,
+        PlanError::DiffMismatch => kxprov_api::PLAN_HASH_MISMATCH,
+        PlanError::ProfileMismatch => kxprov_api::PLAN_PROFILE_MISMATCH,
+        PlanError::AmbiguousPrefix => kxprov_api::AMBIGUOUS_PLAN_PREFIX,
+        PlanError::InvalidRef => kxprov_api::INVALID_PLAN_ID,
+        PlanError::Io(_) | PlanError::Json(_) | PlanError::IdMismatch | PlanError::Random => {
+            tracing::error!(fault = %refused, "plan store fault");
+            return api_err(kxprov_api::INTERNAL, PLAN_STORE_FAULT);
         }
-        other => api_err("plan", &other.to_string()),
-    }
+    };
+    api_err(code, &refused.to_string())
 }
 
 /// The id a refusal is sent under where the line it answers gave none that could be
@@ -648,8 +685,8 @@ pub(crate) fn token_error_to_api(e: TokenError) -> ApiErrorBody {
         TokenError::InsecurePermissions | TokenError::Invalid(_) => {
             api_err("token", "invalid tokens configuration")
         }
-        TokenError::Io(err) => api_err("token", &err.to_string()),
-        TokenError::Json(err) => api_err("token", &err.to_string()),
+        TokenError::Io(err) => file_fault("reading the tokens", &err),
+        TokenError::Json(err) => file_fault("reading the tokens", &err),
     }
 }
 
@@ -867,7 +904,7 @@ async fn list_backups(state: &ApiState) -> Result<ResponseResult, ApiErrorBody> 
     let list = state
         .backups
         .list_with_labels()
-        .map_err(|e| api_err("io", &e.to_string()))?;
+        .map_err(|e| file_fault("listing backups", &e))?;
     let backups = list
         .into_iter()
         .map(|(meta, label)| backup_info(&meta, label, &state.backups, &state.goliath))
@@ -895,7 +932,10 @@ async fn run_plan(
         )
         .await
         .map_err(queue_err)?;
-    map_outcome(rx.await.map_err(|_| api_err("queue", "job dropped"))?)
+    map_outcome(
+        rx.await
+            .map_err(|_| api_err(kxprov_api::INTERNAL, JOB_ENDED_UNANSWERED))?,
+    )
 }
 
 async fn submit_approval(
@@ -907,9 +947,10 @@ async fn submit_approval(
         .plans
         .resolve_plan_ref(&params.plan_id)
         .map_err(|e| match e {
-            crate::plan_store::PlanError::AmbiguousPrefix => {
-                api_err("ambiguous_prefix", "plan prefix matches more than one plan")
-            }
+            crate::plan_store::PlanError::AmbiguousPrefix => api_err(
+                kxprov_api::AMBIGUOUS_PLAN_PREFIX,
+                "plan prefix matches more than one plan",
+            ),
             crate::plan_store::PlanError::InvalidRef => api_err(
                 kxprov_api::INVALID_PLAN_ID,
                 "plan_id must be 32-hex id or 8-hex prefix",
@@ -918,14 +959,23 @@ async fn submit_approval(
         })?;
     let rec = state.plans.get(&plan_id).map_err(|e| plan_refused(&e))?;
     if rec.diff_hash != params.diff_hash {
-        return Err(api_err("plan", "diff hash mismatch"));
+        return Err(api_err(
+            kxprov_api::PLAN_HASH_MISMATCH,
+            "diff hash mismatch",
+        ));
     }
     let runtime_profile = *state.profile.read().await;
     if params.profile != runtime_profile {
-        return Err(api_err("profile", "profile mismatch"));
+        return Err(api_err(
+            kxprov_api::PLAN_PROFILE_MISMATCH,
+            "profile mismatch",
+        ));
     }
     if rec.profile != params.profile {
-        return Err(api_err("plan", "plan profile mismatch"));
+        return Err(api_err(
+            kxprov_api::PLAN_PROFILE_MISMATCH,
+            "plan profile mismatch",
+        ));
     }
     let now = now_ms();
     let approval = state
@@ -1013,15 +1063,8 @@ async fn apply_plan(
         live_writes,
         state.transition.writes_blocked(),
     ) {
-        let (code, message) = match gate {
-            ProdWriteGate::LiveWrites => ("gate", "live_writes_approved is false"),
-            ProdWriteGate::Locked => ("locked", "daemon is LOCKED"),
-            ProdWriteGate::TransitionMismatch => (
-                "transition_blocked",
-                "writes blocked after testing→production mismatch",
-            ),
-        };
-        return Err(api_err(code, message));
+        let refused = gate.refused();
+        return Err(api_err(refused.request_code, refused.message));
     }
     state
         .plans
@@ -1037,7 +1080,12 @@ async fn apply_plan(
         &params.plan_id,
         &params.diff_hash,
     )
-    .map_err(|_| api_err("diff", "live base diff hash mismatch"))?;
+    .map_err(|_| {
+        api_err(
+            kxprov_api::LIVE_BASE_CHANGED,
+            "live base diff hash mismatch",
+        )
+    })?;
 
     let operational = state.mode.effective(profile).operational;
     let needs_approval = write_approval_required(profile, operational);
@@ -1045,6 +1093,7 @@ async fn apply_plan(
         && !state
             .approvals
             .has_active(&params.plan_id, &params.diff_hash, profile, now)
+            .map_err(|e| approval_refused(&e))?
     {
         return Ok(ResponseResult::ApplyApprovalRequired(
             kxprov_api::ApplyApprovalRequiredResult {
@@ -1155,7 +1204,7 @@ async fn unlock(
     state
         .locked
         .clear()
-        .map_err(|e| api_err("io", &e.to_string()))?;
+        .map_err(|e| file_fault("clearing LOCKED", &e))?;
     Ok(ResponseResult::Unlock(UnlockResult { unlocked: true }))
 }
 
@@ -1169,8 +1218,8 @@ fn queue_err_message(e: QueueError) -> &'static str {
 fn queue_err(e: QueueError) -> ApiErrorBody {
     api_err(
         match e {
-            QueueError::RateLimit => "rate_limit",
-            QueueError::Shutdown => "queue",
+            QueueError::RateLimit => kxprov_api::QUEUE_FULL,
+            QueueError::Shutdown => kxprov_api::SHUTTING_DOWN,
         },
         queue_err_message(e),
     )
@@ -1184,11 +1233,8 @@ fn rollback_apply_approval_after_enqueue_fail(
     if let Err(e) = approvals.release_consumed(lease) {
         tracing::error!(error = %e, "approval rollback failed after enqueue failure");
         return api_err(
-            "queue",
-            &format!(
-                "{}; approval rollback failed: {e}",
-                queue_err_message(queue)
-            ),
+            kxprov_api::INTERNAL,
+            "the apply was not queued, and its approval could not be given back",
         );
     }
     queue_err(queue)
@@ -1210,7 +1256,9 @@ async fn run_job(
         .enqueue(kind, principal, now_ms())
         .await
         .map_err(queue_err)?;
-    let outcome = rx.await.map_err(|_| api_err("queue", "job dropped"))?;
+    let outcome = rx
+        .await
+        .map_err(|_| api_err(kxprov_api::INTERNAL, JOB_ENDED_UNANSWERED))?;
     map_outcome(outcome)
 }
 
@@ -1296,16 +1344,10 @@ mod apply_plan_tests {
         let lease = book.consume(&plan_id, &diff, Profile::Prod, 0).unwrap();
         std::fs::write(tmp.path().join("approvals.json"), b"{\"items\":[]}").unwrap();
         let err = rollback_apply_approval_after_enqueue_fail(&book, lease, QueueError::Shutdown);
-        assert_eq!(err.code, "queue");
-        assert!(
-            err.message.contains("daemon shutting down"),
-            "{}",
-            err.message
-        );
-        assert!(
-            err.message.contains("approval rollback failed"),
-            "{}",
-            err.message
+        assert_eq!(err.code, kxprov_api::INTERNAL);
+        assert_eq!(
+            err.message,
+            "the apply was not queued, and its approval could not be given back"
         );
     }
 
@@ -1362,7 +1404,8 @@ mod apply_plan_tests {
         assert!(
             state
                 .approvals
-                .has_active(&rec.id, &rec.diff_hash, Profile::Prod, now),
+                .has_active(&rec.id, &rec.diff_hash, Profile::Prod, now)
+                .is_ok_and(|active| active),
             "approval must not be consumed when enqueue fails"
         );
     }
@@ -1517,7 +1560,8 @@ mod apply_plan_tests {
         );
         assert!(state
             .approvals
-            .has_active(&plan_id, &diff_hash, Profile::Prod, now_ms()));
+            .has_active(&plan_id, &diff_hash, Profile::Prod, now_ms())
+            .is_ok_and(|active| active));
         Ok(())
     }
 
@@ -1588,7 +1632,7 @@ mod apply_plan_tests {
         for profile in [Profile::Test, Profile::Sim] {
             let err =
                 apply_plan_error_on(crate::config::TransportKind::Serial, profile, false).await;
-            assert_eq!(err.code, "gate", "{profile:?}");
+            assert_eq!(err.code, kxprov_api::LIVE_WRITES_OFF, "{profile:?}");
             assert_eq!(err.message, "live_writes_approved is false", "{profile:?}");
         }
     }
@@ -1953,8 +1997,8 @@ mod smdr_dispatch_tests {
             assert!(!resp.ok, "{profile:?}");
             let code = resp.error.unwrap().code;
             let want: &[&str] = match profile {
-                Profile::Prod => &["gate", "locked"],
-                Profile::Sim | Profile::Test => &["gate"],
+                Profile::Prod => &[kxprov_api::LIVE_WRITES_OFF, kxprov_api::LOCKED],
+                Profile::Sim | Profile::Test => &[kxprov_api::LIVE_WRITES_OFF],
             };
             assert!(want.contains(&code.as_str()), "{profile:?} got {code}");
         }
@@ -2625,21 +2669,27 @@ mod approval_refused_tests {
     use crate::approval::ApprovalError;
 
     #[test]
-    fn the_approval_books_limit_has_its_own_code_and_every_other_refusal_is_approval() {
+    fn every_refusal_of_the_approval_book_has_a_code_of_its_own() {
         let limit = approval_refused(&ApprovalError::RateLimit {
             retry_after_secs: 1_234,
         });
         assert_eq!(limit.code, kxprov_api::APPROVAL_RATE_LIMITED);
         assert_eq!(limit.retry_after_secs, Some(1_234));
-        for other in [
-            ApprovalError::NotFound,
-            ApprovalError::Consumed,
-            ApprovalError::Expired,
-            ApprovalError::ProfileMismatch,
-            ApprovalError::SameApprover,
+        for (other, code) in [
+            (ApprovalError::NotFound, kxprov_api::APPROVAL_NOT_FOUND),
+            (ApprovalError::Consumed, kxprov_api::APPROVAL_CONSUMED),
+            (ApprovalError::Expired, kxprov_api::APPROVAL_EXPIRED),
+            (
+                ApprovalError::ProfileMismatch,
+                kxprov_api::APPROVAL_PROFILE_MISMATCH,
+            ),
+            (
+                ApprovalError::SameApprover,
+                kxprov_api::APPROVER_MUST_DIFFER,
+            ),
         ] {
             let answer = approval_refused(&other);
-            assert_eq!(answer.code, "approval", "{other:?}");
+            assert_eq!(answer.code, code, "{other:?}");
             assert_eq!(answer.retry_after_secs, None, "{other:?}");
             assert!(!other.is_a_fault(), "{other:?}");
         }
@@ -2668,6 +2718,91 @@ mod approval_refused_tests {
                 );
             }
             assert!(!answer.message.contains("sdq1") && !answer.message.contains("column"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod plan_refused_tests {
+    use super::{plan_refused, PLAN_STORE_FAULT};
+    use crate::plan_store::PlanError;
+
+    #[test]
+    fn every_refusal_of_the_plan_store_has_a_code_of_its_own_and_none_is_plan() {
+        for (refused, code) in [
+            (PlanError::NotFound, kxprov_api::PLAN_NOT_FOUND),
+            (PlanError::Expired, kxprov_api::PLAN_EXPIRED),
+            (PlanError::AlreadyApplied, kxprov_api::PLAN_ALREADY_APPLIED),
+            (PlanError::TokenMismatch, kxprov_api::PLAN_OF_ANOTHER_TOKEN),
+            (PlanError::DiffMismatch, kxprov_api::PLAN_HASH_MISMATCH),
+            (
+                PlanError::ProfileMismatch,
+                kxprov_api::PLAN_PROFILE_MISMATCH,
+            ),
+            (
+                PlanError::AmbiguousPrefix,
+                kxprov_api::AMBIGUOUS_PLAN_PREFIX,
+            ),
+            (PlanError::InvalidRef, kxprov_api::INVALID_PLAN_ID),
+        ] {
+            let answer = plan_refused(&refused);
+            assert_eq!(answer.code, code, "{refused:?}");
+            assert_ne!(answer.code, "plan", "{refused:?}");
+            assert_eq!(answer.retry_after_secs, None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_fault_of_the_plan_store_is_internal_and_its_answer_holds_none_of_the_fault_s_text() {
+        let json = serde_json::from_slice::<serde_json::Value>(b"{ not json")
+            .err()
+            .map(PlanError::Json);
+        let mut faults = vec![
+            PlanError::Io(std::io::Error::other("the disk named sdq1 is on fire")),
+            PlanError::IdMismatch,
+            PlanError::Random,
+        ];
+        faults.extend(json);
+        assert_eq!(faults.len(), 4);
+        for fault in faults {
+            let told = fault.to_string();
+            let answer = plan_refused(&fault);
+            assert_eq!(answer.code, kxprov_api::INTERNAL, "{fault:?}");
+            assert_eq!(answer.message, PLAN_STORE_FAULT, "{fault:?}");
+            for word in told.split_whitespace().filter(|word| word.len() > 3) {
+                assert!(
+                    !answer.message.contains(word) || PLAN_STORE_FAULT.contains(word),
+                    "{word:?} of {told:?} is in the answer"
+                );
+            }
+            assert!(!answer.message.contains("sdq1") && !answer.message.contains("column"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod gate_refused_tests {
+    use crate::gates::ProdWriteGate;
+
+    #[test]
+    fn a_request_is_told_the_new_codes_and_a_job_keeps_the_codes_its_records_have_always_held() {
+        for (gate, request, job) in [
+            (
+                ProdWriteGate::LiveWrites,
+                kxprov_api::LIVE_WRITES_OFF,
+                "gate",
+            ),
+            (ProdWriteGate::Locked, kxprov_api::LOCKED, "locked"),
+            (
+                ProdWriteGate::TransitionMismatch,
+                kxprov_api::TRANSITION_BLOCKED,
+                "transition_blocked",
+            ),
+        ] {
+            let refused = gate.refused();
+            assert_eq!(refused.request_code, request, "{gate:?}");
+            assert_eq!(refused.job_code, job, "{gate:?}");
+            assert!(!refused.message.is_empty(), "{gate:?}");
         }
     }
 }

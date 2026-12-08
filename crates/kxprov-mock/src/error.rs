@@ -74,6 +74,46 @@ pub enum BackendError {
     /// The grant was not spent.
     #[error("the typed digits are not the first 8 of the plan's hash")]
     TypedPrefixWrong,
+    /// The daemon is LOCKED, and writes nothing until a root admin unlocks it.
+    #[error("the daemon is LOCKED: nothing was written")]
+    Locked,
+    /// Writes are blocked because the move from testing to production did not verify.
+    #[error("writes are blocked until the move to production verifies: nothing was written")]
+    TransitionBlocked,
+    /// The plan was applied already.
+    #[error("the plan was applied already")]
+    PlanAlreadyApplied,
+    /// The plan was made under another token, and only that token applies it.
+    #[error("the plan was made under another token")]
+    PlanOfAnotherToken,
+    /// The plan's hash is not the hash of the plan held under its id. Plan again.
+    #[error("the plan's hash does not match the plan held: plan again")]
+    PlanHashMismatch,
+    /// The plan is of another profile than the one asked for, or the daemon's.
+    #[error("the plan is of another profile")]
+    PlanProfileMismatch,
+    /// The records the plan was made against have changed since. Plan again.
+    #[error("the phone system's records changed since the plan was made: plan again")]
+    LiveBaseChanged,
+    /// The plan needs an approval, and the book holds none for it.
+    #[error("no approval of this plan is held")]
+    ApprovalNotFound,
+    /// The plan's approval was used by another apply already.
+    #[error("the plan's approval was used already")]
+    ApprovalConsumed,
+    /// The plan's approval's time has run out.
+    #[error("the plan's approval has expired")]
+    ApprovalExpired,
+    /// The approval is for another profile than the plan's.
+    #[error("the approval is for another profile")]
+    ApprovalProfileMismatch,
+    /// The daemon's queue holds as many jobs as it takes.
+    #[error("the daemon has as many jobs as it takes: try again later")]
+    QueueFull,
+    /// Something of the daemon's own failed. Nothing about the request was wrong, and
+    /// what failed is in the daemon's log.
+    #[error("the daemon failed to answer: nothing about the request was wrong")]
+    Internal,
 }
 
 /// How long a caller is told to wait before it sends again a request that
@@ -119,7 +159,20 @@ impl BackendError {
             | BackendError::WrongPassword
             | BackendError::GrantInvalid
             | BackendError::StepUpUnavailable
-            | BackendError::TypedPrefixWrong => None,
+            | BackendError::TypedPrefixWrong
+            | BackendError::Locked
+            | BackendError::TransitionBlocked
+            | BackendError::PlanAlreadyApplied
+            | BackendError::PlanOfAnotherToken
+            | BackendError::PlanHashMismatch
+            | BackendError::PlanProfileMismatch
+            | BackendError::LiveBaseChanged
+            | BackendError::ApprovalNotFound
+            | BackendError::ApprovalConsumed
+            | BackendError::ApprovalExpired
+            | BackendError::ApprovalProfileMismatch
+            | BackendError::QueueFull
+            | BackendError::Internal => None,
         }
     }
 }
@@ -157,7 +210,20 @@ impl BackendError {
             | BackendError::GrantInvalid
             | BackendError::StepUpUnavailable
             | BackendError::StepUpBusy
-            | BackendError::TypedPrefixWrong => None,
+            | BackendError::TypedPrefixWrong
+            | BackendError::Locked
+            | BackendError::TransitionBlocked
+            | BackendError::PlanAlreadyApplied
+            | BackendError::PlanOfAnotherToken
+            | BackendError::PlanHashMismatch
+            | BackendError::PlanProfileMismatch
+            | BackendError::LiveBaseChanged
+            | BackendError::ApprovalNotFound
+            | BackendError::ApprovalConsumed
+            | BackendError::ApprovalExpired
+            | BackendError::ApprovalProfileMismatch
+            | BackendError::QueueFull
+            | BackendError::Internal => None,
         }
     }
 }

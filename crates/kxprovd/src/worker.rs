@@ -5,7 +5,7 @@ use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
 use crate::approval::{ApprovalBook, ConsumedApproval};
 use crate::backup::{image_from_wire, BackupForWrite, BackupStore, Saved, Taken};
 use crate::config::Config;
-use crate::gates::{prod_write_gate, restore_write_gate, GateState, ProdWriteGate};
+use crate::gates::{prod_write_gate, restore_write_gate, GateState};
 use crate::journal::{Journal, JournalEntry};
 use crate::locked::LockedStore;
 use crate::mode::write_approval_required;
@@ -256,7 +256,7 @@ async fn run_plan(
         Ok(p) => p,
         Err(e) => {
             return JobOutcome::Err {
-                code: "plan".into(),
+                code: kxprov_api::BAD_VALUE.into(),
                 message: e.to_string(),
             };
         }
@@ -468,15 +468,8 @@ fn apply_job_prod_gate(ctx: &WorkerCtx, profile: Profile) -> Option<Refusal> {
         live_writes,
         ctx.transition.writes_blocked(),
     )?;
-    let (code, message) = match gate {
-        ProdWriteGate::LiveWrites => ("gate", "live_writes_approved is false"),
-        ProdWriteGate::Locked => ("locked", "daemon is LOCKED"),
-        ProdWriteGate::TransitionMismatch => (
-            "transition_blocked",
-            "writes blocked after testing→production mismatch",
-        ),
-    };
-    Some(Refusal::because(code, message))
+    let refused = gate.refused();
+    Some(Refusal::because(refused.job_code, refused.message))
 }
 
 /// Why an apply job failed: the code and the message it reports.
@@ -628,12 +621,7 @@ fn restore_job(
         live_writes,
         ctx.transition.writes_blocked(),
     ) {
-        let message = match gate {
-            ProdWriteGate::LiveWrites => "live_writes_approved is false",
-            ProdWriteGate::Locked => "daemon is LOCKED",
-            ProdWriteGate::TransitionMismatch => "writes blocked after testing→production mismatch",
-        };
-        return Err(Refusal::because("gate", message));
+        return Err(Refusal::because("gate", gate.refused().message));
     }
     let line = ctx.config.transport.into();
     let planned = plan_restore(request, &ctx.write_log, &ctx.backups, profile, line)
@@ -1528,6 +1516,7 @@ mod apply_outcome_tests {
     fn approval_is_back(ctx: &WorkerCtx, plan: &Plan) -> bool {
         ctx.approvals
             .has_active(&plan.0, &plan.1, Profile::Prod, crate::time::now_ms())
+            .is_ok_and(|active| active)
     }
 
     #[tokio::test]

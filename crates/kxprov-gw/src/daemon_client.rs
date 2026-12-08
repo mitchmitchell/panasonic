@@ -101,9 +101,9 @@ fn map_api_error(err: ApiError) -> BackendError {
     match err {
         ApiError::Remote {
             code,
-            message,
+            message: _,
             retry_after_secs,
-        } => match map_remote_error(&code, &message) {
+        } => match map_remote_error(&code) {
             BackendError::StepUpRateLimited { .. } => {
                 BackendError::StepUpRateLimited { retry_after_secs }
             }
@@ -117,22 +117,52 @@ fn map_api_error(err: ApiError) -> BackendError {
     }
 }
 
-fn map_remote_error(code: &str, message: &str) -> BackendError {
+/// What the daemon's refusal is, by its code and by its code only: no arm reads the
+/// message, which is for a person. A code the gateway does not know is
+/// [`unexpected_daemon_reply`]; every code in [`kxprov_api::ERROR_CODES_TO_THE_GATEWAY`]
+/// is known.
+fn map_remote_error(code: &str) -> BackendError {
     if let Some(e) = kxprov_api::SmdrApiError::from_code(code) {
         return BackendError::CallLog(e);
     }
-    let lower = message.to_ascii_lowercase();
     match code {
-        "forbidden" | "scope" => BackendError::ForbiddenScope,
+        "forbidden" => BackendError::ForbiddenScope,
+        "token_required" | "unauthorized" | "token_revoked" => BackendError::Unauthorized,
+        "token"
+        | "io"
+        | "plan_store"
+        | "backup"
+        | kxprov_api::INTERNAL
+        | kxprov_api::SHUTTING_DOWN => BackendError::Internal,
+        "bad_request" => BackendError::BadRequest("request"),
+        "range" => BackendError::BadRequest("range"),
+        "not_allowed" => BackendError::BadRequest("table"),
+        kxprov_api::BAD_VALUE => BackendError::BadRequest("value"),
+        "field" | "protocol" => BackendError::PbxProtocol,
+        "transport" => BackendError::PbxTransport,
+        kxprov_api::QUEUE_FULL => BackendError::QueueFull,
         kxprov_api::BAD_NOTE => BackendError::BadNote,
-        kxprov_api::PLAN_NOT_FOUND => BackendError::PlanNotFound,
-        kxprov_api::APPLY_STATUS_BUSY => BackendError::ApplyStatusBusy,
         kxprov_api::INVALID_PLAN_ID => BackendError::BadRequest("plan_id"),
+        kxprov_api::PLAN_NOT_FOUND => BackendError::PlanNotFound,
+        kxprov_api::AMBIGUOUS_PLAN_PREFIX => BackendError::AmbiguousPlanPrefix,
+        kxprov_api::PLAN_EXPIRED => BackendError::PlanExpired,
+        kxprov_api::PLAN_ALREADY_APPLIED => BackendError::PlanAlreadyApplied,
+        kxprov_api::PLAN_OF_ANOTHER_TOKEN => BackendError::PlanOfAnotherToken,
+        kxprov_api::PLAN_HASH_MISMATCH => BackendError::PlanHashMismatch,
+        kxprov_api::PLAN_PROFILE_MISMATCH => BackendError::PlanProfileMismatch,
+        kxprov_api::LIVE_BASE_CHANGED => BackendError::LiveBaseChanged,
+        kxprov_api::LOCKED => BackendError::Locked,
+        kxprov_api::TRANSITION_BLOCKED => BackendError::TransitionBlocked,
+        kxprov_api::LIVE_WRITES_OFF => BackendError::LiveWritesBlocked,
+        kxprov_api::APPROVAL_NOT_FOUND => BackendError::ApprovalNotFound,
+        kxprov_api::APPROVAL_CONSUMED => BackendError::ApprovalConsumed,
+        kxprov_api::APPROVAL_EXPIRED => BackendError::ApprovalExpired,
+        kxprov_api::APPROVAL_PROFILE_MISMATCH => BackendError::ApprovalProfileMismatch,
+        kxprov_api::APPROVER_MUST_DIFFER => BackendError::ApproverMustDiffer,
         kxprov_api::APPROVAL_RATE_LIMITED => BackendError::ApprovalRateLimited {
             retry_after_secs: None,
         },
-        "not_found" if lower.contains("job") => BackendError::JobNotFound,
-        "expired" => BackendError::PlanExpired,
+        kxprov_api::APPLY_STATUS_BUSY => BackendError::ApplyStatusBusy,
         kxprov_api::RATE_LIMITED => BackendError::StepUpRateLimited {
             retry_after_secs: None,
         },
@@ -141,14 +171,6 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
         kxprov_api::STEP_UP_UNAVAILABLE => BackendError::StepUpUnavailable,
         kxprov_api::BUSY => BackendError::StepUpBusy,
         kxprov_api::TYPED_PREFIX => BackendError::TypedPrefixWrong,
-        "gate" if lower.contains("live_write") => BackendError::LiveWritesBlocked,
-        "locked" => BackendError::ForbiddenScope,
-        "transition_blocked" => BackendError::ForbiddenScope,
-        "transport" => BackendError::PbxTransport,
-        "protocol" => BackendError::PbxProtocol,
-        _ if lower.contains("live write") || lower.contains("live_write") => {
-            BackendError::LiveWritesBlocked
-        }
         _ => unexpected_daemon_reply(),
     }
 }
@@ -511,16 +533,16 @@ mod tests {
     #[test]
     fn transport_and_protocol_job_errors_map_to_pbx_errors() {
         assert!(matches!(
-            map_remote_error("transport", "No such file or directory"),
+            map_remote_error("transport"),
             BackendError::PbxTransport
         ));
         assert!(matches!(
-            map_remote_error("protocol", "timeout waiting for reply"),
+            map_remote_error("protocol"),
             BackendError::PbxProtocol
         ));
         assert!(matches!(
-            map_remote_error("range", "record range out of bounds"),
-            BackendError::BadRequest("daemon")
+            map_remote_error("range"),
+            BackendError::BadRequest("range")
         ));
     }
 
@@ -529,14 +551,14 @@ mod tests {
         for message in ["plan not found", "worded in some other way", ""] {
             assert!(
                 matches!(
-                    map_remote_error(kxprov_api::PLAN_NOT_FOUND, message),
+                    map_remote_error(kxprov_api::PLAN_NOT_FOUND),
                     BackendError::PlanNotFound
                 ),
                 "{message:?}"
             );
         }
         for another_code in ["plan", "not_found", "bad_request"] {
-            let mapped = map_remote_error(another_code, "plan not found");
+            let mapped = map_remote_error(another_code);
             assert!(
                 !matches!(mapped, BackendError::PlanNotFound),
                 "{another_code}: {mapped:?}"
@@ -549,7 +571,7 @@ mod tests {
         for message in ["rate limit", "worded in some other way", ""] {
             assert!(
                 matches!(
-                    map_remote_error(kxprov_api::APPROVAL_RATE_LIMITED, message),
+                    map_remote_error(kxprov_api::APPROVAL_RATE_LIMITED),
                     BackendError::ApprovalRateLimited { .. }
                 ),
                 "{message:?}"
@@ -569,7 +591,7 @@ mod tests {
             );
         }
         for another_code in ["approval", kxprov_api::RATE_LIMITED, "rate_limit"] {
-            let mapped = map_remote_error(another_code, "rate limit");
+            let mapped = map_remote_error(another_code);
             assert!(
                 !matches!(mapped, BackendError::ApprovalRateLimited { .. }),
                 "{another_code}: {mapped:?}"
@@ -584,7 +606,7 @@ mod tests {
             "worded in some other way",
             "",
         ] {
-            let mapped = map_remote_error(kxprov_api::APPLY_STATUS_BUSY, message);
+            let mapped = map_remote_error(kxprov_api::APPLY_STATUS_BUSY);
             assert_eq!(mapped, BackendError::ApplyStatusBusy, "{message:?}");
             assert!(
                 mapped.ask_again_after().is_some(),
@@ -593,10 +615,7 @@ mod tests {
         }
         assert_eq!(kxprov_api::APPLY_STATUS_BUSY, "apply_status_busy");
         for another_code in ["apply_audit", "write_log", "plan", "bad_request"] {
-            let mapped = map_remote_error(
-                another_code,
-                "the plan's apply changed while its status was read; ask again",
-            );
+            let mapped = map_remote_error(another_code);
             assert_ne!(mapped, BackendError::ApplyStatusBusy, "{another_code}");
             assert_eq!(mapped.ask_again_after(), None, "{another_code}");
         }
@@ -637,11 +656,7 @@ mod tests {
             (kxprov_api::TYPED_PREFIX, BackendError::TypedPrefixWrong),
         ] {
             for message in ["as the daemon says it", "worded in some other way", ""] {
-                assert_eq!(
-                    map_remote_error(code, message),
-                    mapped,
-                    "{code} {message:?}"
-                );
+                assert_eq!(map_remote_error(code), mapped, "{code} {message:?}");
             }
         }
         for another_code in ["approval", "rate_limit", "plan"] {
@@ -666,9 +681,105 @@ mod tests {
     }
 
     #[test]
+    fn no_code_the_daemon_answers_the_gateway_with_is_an_unexpected_reply() {
+        let codes = kxprov_api::ERROR_CODES_TO_THE_GATEWAY;
+        let mut seen = std::collections::HashSet::new();
+        for code in codes {
+            assert!(seen.insert(*code), "{code} is listed twice");
+            assert_ne!(
+                map_remote_error(code),
+                unexpected_daemon_reply(),
+                "{code} is not known to the gateway"
+            );
+            for message in ["", "rate limit", "live_write", "job not found", "anything"] {
+                assert_eq!(
+                    map_api_error(ApiError::Remote {
+                        code: (*code).into(),
+                        message: message.into(),
+                        retry_after_secs: None,
+                    }),
+                    map_remote_error(code),
+                    "{code} is known by its code and not by {message:?}"
+                );
+            }
+        }
+        for retired in [
+            "plan",
+            "diff",
+            "gate",
+            "approval",
+            "expired",
+            "not_found",
+            "scope",
+        ] {
+            assert!(!codes.contains(&retired), "{retired} is still listed");
+        }
+    }
+
+    #[test]
+    fn each_refusal_of_a_plan_an_approval_or_a_gate_is_known_by_its_own_code() {
+        for (code, mapped) in [
+            (kxprov_api::PLAN_EXPIRED, BackendError::PlanExpired),
+            (
+                kxprov_api::PLAN_ALREADY_APPLIED,
+                BackendError::PlanAlreadyApplied,
+            ),
+            (
+                kxprov_api::PLAN_OF_ANOTHER_TOKEN,
+                BackendError::PlanOfAnotherToken,
+            ),
+            (
+                kxprov_api::PLAN_HASH_MISMATCH,
+                BackendError::PlanHashMismatch,
+            ),
+            (
+                kxprov_api::PLAN_PROFILE_MISMATCH,
+                BackendError::PlanProfileMismatch,
+            ),
+            (kxprov_api::LIVE_BASE_CHANGED, BackendError::LiveBaseChanged),
+            (
+                kxprov_api::AMBIGUOUS_PLAN_PREFIX,
+                BackendError::AmbiguousPlanPrefix,
+            ),
+            (kxprov_api::LOCKED, BackendError::Locked),
+            (
+                kxprov_api::TRANSITION_BLOCKED,
+                BackendError::TransitionBlocked,
+            ),
+            (kxprov_api::LIVE_WRITES_OFF, BackendError::LiveWritesBlocked),
+            (
+                kxprov_api::APPROVAL_NOT_FOUND,
+                BackendError::ApprovalNotFound,
+            ),
+            (
+                kxprov_api::APPROVAL_CONSUMED,
+                BackendError::ApprovalConsumed,
+            ),
+            (kxprov_api::APPROVAL_EXPIRED, BackendError::ApprovalExpired),
+            (
+                kxprov_api::APPROVAL_PROFILE_MISMATCH,
+                BackendError::ApprovalProfileMismatch,
+            ),
+            (
+                kxprov_api::APPROVER_MUST_DIFFER,
+                BackendError::ApproverMustDiffer,
+            ),
+            (kxprov_api::INTERNAL, BackendError::Internal),
+            (kxprov_api::QUEUE_FULL, BackendError::QueueFull),
+            (kxprov_api::SHUTTING_DOWN, BackendError::Internal),
+            (kxprov_api::BAD_VALUE, BackendError::BadRequest("value")),
+        ] {
+            assert_eq!(map_remote_error(code), mapped, "{code}");
+        }
+        for gone in ["locked_out", "transition", "gate"] {
+            assert_eq!(map_remote_error(gone), unexpected_daemon_reply(), "{gone}");
+        }
+    }
+
+    #[test]
     fn a_plan_named_by_no_plan_id_is_a_bad_request_for_the_plan_id() {
         assert!(matches!(
-            map_remote_error("invalid_plan_id", "whatever the daemon says of it"),
+            map_remote_error("invalid_plan_id"),
             BackendError::BadRequest("plan_id")
         ));
     }

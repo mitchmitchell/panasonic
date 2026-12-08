@@ -545,7 +545,7 @@ async fn the_plan_may_be_stepped_up(
         Some(PlanError::DiffMismatch)
     } else if plan.profile != params.profile || params.profile != daemon_profile {
         return Err(api_err(
-            "profile",
+            kxprov_api::PLAN_PROFILE_MISMATCH,
             "the plan is not of the profile asked for, or not of this daemon's",
         ));
     } else if params.purpose == StepUpPurpose::Apply && plan.creator_token != *gateway {
@@ -806,10 +806,16 @@ fn the_approval_on_the_grant_may_go_on(
 ) -> Result<(), ApiErrorBody> {
     let plan = state.plans.get(plan_id).map_err(|e| plan_refused(&e))?;
     if plan.diff_hash != params.diff_hash {
-        return Err(api_err("plan", "diff hash mismatch"));
+        return Err(api_err(
+            kxprov_api::PLAN_HASH_MISMATCH,
+            "diff hash mismatch",
+        ));
     }
     if params.profile != profile || plan.profile != profile {
-        return Err(api_err("profile", "profile mismatch"));
+        return Err(api_err(
+            kxprov_api::PLAN_PROFILE_MISMATCH,
+            "profile mismatch",
+        ));
     }
     if !is_the_typed_prefix_of(&carried.typed_diff_prefix, &plan.diff_hash) {
         return Err(api_err(
@@ -942,7 +948,7 @@ pub fn reset(
     let was_latched = limiter.latched();
     limiter
         .reset()
-        .map_err(|why| api_err("io", &why.to_string()))?;
+        .map_err(|why| crate::api::file_fault("resetting the step-up latch", &why))?;
     state.step_up.append(AuditEntry {
         at_ms: now_ms(),
         kind: AuditKind::StepUpReset,
