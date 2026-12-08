@@ -1332,6 +1332,62 @@ mod apply_plan_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_grant_is_given_back_with_its_time_when_the_queue_refuses_the_apply(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (tx, rx) = mpsc::channel(8);
+        drop(rx);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
+        let binding = crate::grants::Binding {
+            purpose: crate::grants::Purpose::Apply,
+            session: kxprov_api::SessionHash::of_session_id("s1"),
+            plan_id: plan_id.clone(),
+            diff_hash: diff_hash.clone(),
+            profile: Profile::Prod,
+        };
+        let now = std::time::Instant::now();
+        let (grant, id) = state
+            .step_up
+            .grants()
+            .grant(binding.clone(), now)
+            .map_err(|e| format!("{e:?}"))?;
+        let refused = apply_plan(
+            &state,
+            &ApplyPlanParams {
+                plan_id,
+                diff_hash,
+                grant: None,
+            },
+            token.clone(),
+            false,
+            Some(crate::step_up::ApplyOnAGrant {
+                gateway: token,
+                grant: kxprov_api::GrantToken::new(grant.expose()),
+                binding: binding.clone(),
+                id: id.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(refused.err().map(|e| e.code), Some("queue".to_owned()));
+        assert_eq!(
+            state.step_up.grants().check(grant.expose(), &binding, now),
+            Ok(id),
+            "the grant is back and good"
+        );
+        assert!(state
+            .step_up
+            .grants()
+            .check(
+                grant.expose(),
+                &binding,
+                now + crate::grants::GRANT_LIFETIME
+            )
+            .is_err());
+        Ok(())
+    }
+
     async fn prod_plan_with_approval(
         state: &ApiState,
     ) -> (kxprov_api::PlanId, kxprov_api::DiffHash, TokenId) {

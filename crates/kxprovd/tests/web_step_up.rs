@@ -274,6 +274,15 @@ async fn a_wrong_password_is_refused_and_five_of_them_refuse_the_session_and_not
         wait.is_some_and(|secs| secs > 0 && secs <= 15 * 60),
         "{wait:?}"
     );
+    for nth in 0..2 {
+        let again = step_up(
+            &mut running.api,
+            asked(&plan, StepUpPurpose::Apply, PASSWORD, "guessing"),
+            the_gateway(),
+        )
+        .await;
+        assert_eq!(refused(again)?.0, kxprov_api::RATE_LIMITED, "{nth}");
+    }
 
     step_up(
         &mut running.api,
@@ -283,7 +292,11 @@ async fn a_wrong_password_is_refused_and_five_of_them_refuse_the_session_and_not
     .await?;
     let audit = the_audit(&running.data_dir)?;
     assert_eq!(audit.matches("reason=wrong_password").count(), 5, "{audit}");
-    assert_eq!(audit.matches("reason=rate_limited").count(), 1, "{audit}");
+    assert_eq!(
+        audit.matches("reason=rate_limited").count(),
+        1,
+        "three refusals by the limits in a minute are one entry: {audit}"
+    );
     Ok(())
 }
 
@@ -766,5 +779,168 @@ async fn only_root_may_reset_the_latch_and_the_reset_turns_web_apply_back_on() -
     assert_eq!(audit.matches("step_up_reset").count(), 2, "{audit}");
     let latch = std::fs::read_to_string(root.data_dir.join("step-up-latch.json"))?;
     assert!(latch.contains("false"), "{latch}");
+    Ok(())
+}
+
+/// Rewrites the plan the daemon holds as `change` has it.
+fn rewrite_the_plan(
+    data_dir: &Path,
+    plan: &PlanChangeResult,
+    change: impl FnOnce(&mut serde_json::Value),
+) -> TestResult {
+    let path = data_dir
+        .join("plans")
+        .join(format!("{}.json", plan.plan_id.as_str()));
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    change(&mut record);
+    std::fs::write(&path, serde_json::to_vec(&record)?)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_gateway_peer_may_step_up_even_with_the_gateway_token() -> TestResult {
+    let mut root = daemon(Setup {
+        peer_is_admin: true,
+        ..AS_IT_SHOULD_BE
+    })
+    .await?;
+    let plan = planned_by(&mut root.api, the_writer()).await?;
+    let answer = step_up(
+        &mut root.api,
+        asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await;
+    assert_eq!(refused(answer)?.0, "forbidden");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_plan_an_applied_plan_and_a_plan_of_another_profile_are_refused_before_the_password(
+) -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+
+    let expired = planned_by(&mut running.api, the_gateway()).await?;
+    rewrite_the_plan(&running.data_dir, &expired, |record| {
+        record["expires_at_ms"] = serde_json::json!(1);
+    })?;
+    let answer = step_up(
+        &mut running.api,
+        asked(&expired, StepUpPurpose::Approve, WRONG, "s1"),
+        the_gateway(),
+    )
+    .await;
+    assert_eq!(refused(answer)?.0, "plan");
+
+    let of_prod = planned_by(&mut running.api, the_gateway()).await?;
+    rewrite_the_plan(&running.data_dir, &of_prod, |record| {
+        record["profile"] = serde_json::json!("prod");
+    })?;
+    let answer = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &of_prod, StepUpPurpose::Approve, WRONG, "s1"),
+        the_gateway(),
+    )
+    .await;
+    assert_eq!(
+        refused(answer)?.0,
+        "profile",
+        "a plan of prod, asked for as prod, is not of this daemon's profile"
+    );
+
+    let applied = planned_by(&mut running.api, the_gateway()).await?;
+    let granted = step_up(
+        &mut running.api,
+        asked(&applied, StepUpPurpose::Apply, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    apply_on(&mut running.api, &applied, Some(carried(&granted, "s1"))).await?;
+    ended(&mut running.api, &applied).await?;
+    let answer = step_up(
+        &mut running.api,
+        asked(&applied, StepUpPurpose::Apply, WRONG, "s1"),
+        the_gateway(),
+    )
+    .await;
+    assert_eq!(refused(answer)?.0, "plan");
+
+    let audit = the_audit(&running.data_dir)?;
+    assert!(!audit.contains("wrong_password"), "{audit}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_right_password_clears_its_sessions_count_of_wrong_ones() -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    for round in 0..2 {
+        for nth in 0..4 {
+            let answer = step_up(
+                &mut running.api,
+                asked(&plan, StepUpPurpose::Approve, WRONG, "s1"),
+                the_gateway(),
+            )
+            .await;
+            assert_eq!(
+                refused(answer)?.0,
+                kxprov_api::WRONG_PASSWORD,
+                "round {round}, {nth}"
+            );
+        }
+        step_up(
+            &mut running.api,
+            asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+            the_gateway(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_web_approval_with_no_good_grant_is_refused_on_the_grant_before_anything_else(
+) -> TestResult {
+    let mut running = daemon(ON_PROD).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let made_up = StepUpResult {
+        grant: kxprov_api::GrantToken::new("0".repeat(64)),
+        expires_in_secs: 120,
+    };
+    let refused = approve_on(&mut running.api, &plan, &made_up, "not hex!").await;
+    assert_eq!(code_of(refused)?, kxprov_api::GRANT_INVALID);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_grant_to_approve_is_given_back_when_the_approval_book_refuses() -> TestResult {
+    let mut running = daemon(ON_PROD).await?;
+    for nth in 0..5 {
+        let plan = planned_by(&mut running.api, the_gateway()).await?;
+        let granted = step_up(
+            &mut running.api,
+            asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+            the_gateway(),
+        )
+        .await?;
+        approve_on(&mut running.api, &plan, &granted, &plan.diff_hash.0[..8])
+            .await
+            .map_err(|e| format!("{nth}: {e}"))?;
+    }
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let granted = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    for nth in 0..2 {
+        let refused = approve_on(&mut running.api, &plan, &granted, &plan.diff_hash.0[..8]).await;
+        assert_eq!(
+            code_of(refused)?,
+            "approval",
+            "{nth}: the book's hour is used up, and the grant is still good"
+        );
+    }
     Ok(())
 }

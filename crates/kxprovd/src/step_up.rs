@@ -543,14 +543,13 @@ pub async fn apply_on_a_grant(
 pub const TYPED_PREFIX_HEX_DIGITS: usize = 8;
 
 /// Whether `typed` is the first [`TYPED_PREFIX_HEX_DIGITS`] hex digits of `diff_hash`,
-/// in either case. Anything shorter or longer, or not hex, is not.
+/// in either case. Anything shorter or longer, or not hex, is not: a hash is hex, and
+/// what is compared with its head is exactly as long as the head.
 pub fn is_the_typed_prefix_of(typed: &str, diff_hash: &kxprov_api::DiffHash) -> bool {
-    typed.len() == TYPED_PREFIX_HEX_DIGITS
-        && typed.bytes().all(|b| b.is_ascii_hexdigit())
-        && diff_hash
-            .0
-            .get(..TYPED_PREFIX_HEX_DIGITS)
-            .is_some_and(|head| head.eq_ignore_ascii_case(typed))
+    diff_hash
+        .0
+        .get(..TYPED_PREFIX_HEX_DIGITS)
+        .is_some_and(|head| head.eq_ignore_ascii_case(typed))
 }
 
 /// Answers a `submit_approval` that carries a grant: the approval of a plan on the web,
