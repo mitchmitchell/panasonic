@@ -333,16 +333,12 @@ impl StepUp {
                 .keys()
                 .filter(|(other, _, its_reason)| its_reason == reason && *other != Who::Anyone)
                 .map(|(other, _, _)| other)
-                .collect::<std::collections::HashSet<_>>()
-                .len();
-            let counted_as =
-                if refusals.contains_key(&(who.clone(), kind.clone(), reason.to_owned()))
-                    || apart < AUDITED_APART_MAX
-                {
-                    who.clone()
-                } else {
-                    Who::Anyone
-                };
+                .collect::<std::collections::HashSet<_>>();
+            let counted_as = if apart.contains(who) || apart.len() < AUDITED_APART_MAX {
+                who.clone()
+            } else {
+                Who::Anyone
+            };
             let key = (counted_as.clone(), kind.clone(), reason.to_owned());
             let verdict = match refusals.get_mut(&key) {
                 Some(seen) if now.duration_since(seen.audited_at) < REFUSALS_AUDITED_EVERY => {
@@ -844,12 +840,13 @@ pub async fn approve_on_a_grant(
     params: &kxprov_api::SubmitApprovalParams,
     carried: &kxprov_api::CarriedApprovalGrant,
 ) -> Result<ResponseResult, ApiErrorBody> {
-    let head = match params.plan_id.parse::<kxprov_api::PlanId>() {
+    let parsed = params.plan_id.parse::<kxprov_api::PlanId>();
+    let head = match parsed.as_ref() {
         Ok(plan_id) => format!("act=approve plan={}", plan_id.as_str()),
         Err(_) => "act=approve plan=?".to_owned(),
     };
     let gateway = the_gateway_bearer_audited(state, cred, auth, AuditKind::GrantRefused, &head)?;
-    let plan_id: kxprov_api::PlanId = params.plan_id.parse().map_err(|_| {
+    let plan_id = parsed.map_err(|_| {
         api_err(
             kxprov_api::INVALID_PLAN_ID,
             "an approval on the web names the plan by its whole id",
@@ -1081,6 +1078,36 @@ mod tests {
             suppressed,
             refused - written,
             "the counts written add up to every refusal not written: {audit}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_peer_with_a_count_of_its_own_keeps_it_for_another_kind_past_the_bound(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let step_up = StepUp::open(dir.path().join("no hash"), dir.path());
+        for uid in 0..u32::try_from(AUDITED_APART_MAX)? {
+            step_up.refused(
+                AuditKind::StepUpRefused,
+                "purpose=apply plan=p",
+                &Who::Peer(uid),
+                "forbidden",
+            );
+        }
+        step_up.refused(
+            AuditKind::GrantRefused,
+            "act=apply plan=p",
+            &Who::Peer(0),
+            "forbidden",
+        );
+        let audit = the_audit(dir.path());
+        assert!(!audit.contains("session=*"), "{audit}");
+        assert!(
+            audit
+                .lines()
+                .any(|line| line.contains("grant_refused") && line.contains("peer_uid=0 ")),
+            "{audit}"
         );
         Ok(())
     }
