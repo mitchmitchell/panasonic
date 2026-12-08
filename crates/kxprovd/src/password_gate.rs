@@ -125,7 +125,7 @@ impl PasswordGate {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_now, Checked, PasswordGate, Turn, CHECKS_WAITING_MAX};
+    use super::{PasswordGate, Turn, CHECKS_WAITING_MAX};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
@@ -322,51 +322,59 @@ mod tests {
         Ok(())
     }
 
-    fn hash_of(password: &str) -> Result<String, Box<dyn std::error::Error>> {
-        use argon2::password_hash::{PasswordHasher, SaltString};
-        let cheap = argon2::Params::new(16, 1, 1, None).map_err(|e| e.to_string())?;
-        let argon2id =
-            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, cheap);
-        let salt = SaltString::encode_b64(b"a salt for tests").map_err(|e| e.to_string())?;
-        Ok(argon2id
-            .hash_password(password.as_bytes(), &salt)
-            .map_err(|e| e.to_string())?
-            .to_string())
-    }
+    /// Needs `test_util`, which is there only with the `test-util` feature.
+    #[cfg(feature = "test-util")]
+    mod by_the_file_as_it_is {
+        use super::super::{check_now, Checked};
+        use super::TestResult;
 
-    #[test]
-    fn a_password_is_right_or_wrong_by_the_file_as_it_is_and_no_file_is_neither() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("admin-password.hash");
+        fn hash_of(password: &str) -> Result<String, Box<dyn std::error::Error>> {
+            use argon2::password_hash::{PasswordHasher, SaltString};
+            let cheap = argon2::Params::new(16, 1, 1, None).map_err(|e| e.to_string())?;
+            let argon2id =
+                argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, cheap);
+            let salt = SaltString::encode_b64(b"a salt for tests").map_err(|e| e.to_string())?;
+            Ok(argon2id
+                .hash_password(password.as_bytes(), &salt)
+                .map_err(|e| e.to_string())?
+                .to_string())
+        }
 
-        let with_no_file = check_now(&path, "the password");
-        assert!(
-            matches!(with_no_file, Checked::NoHash(_)),
-            "{with_no_file:?}"
-        );
+        #[test]
+        fn a_password_is_right_or_wrong_by_the_file_as_it_is_and_no_file_is_neither() -> TestResult
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("admin-password.hash");
 
-        crate::test_util::replace_file_by_rename(
-            &path,
-            hash_of("the password")?.as_bytes(),
-            0o600,
-        )?;
-        let right = check_now(&path, "the password");
-        assert!(matches!(right, Checked::Right), "{right:?}");
-        let wrong = check_now(&path, "another");
-        assert!(matches!(wrong, Checked::Wrong), "{wrong:?}");
+            let with_no_file = check_now(&path, "the password");
+            assert!(
+                matches!(with_no_file, Checked::NoHash(_)),
+                "{with_no_file:?}"
+            );
 
-        crate::test_util::replace_file_by_rename(&path, hash_of("another")?.as_bytes(), 0o600)?;
-        let changed = check_now(&path, "another");
-        assert!(matches!(changed, Checked::Right), "{changed:?}");
-        let the_old_one = check_now(&path, "the password");
-        assert!(matches!(the_old_one, Checked::Wrong), "{the_old_one:?}");
+            crate::test_util::replace_file_by_rename(
+                &path,
+                hash_of("the password")?.as_bytes(),
+                0o600,
+            )?;
+            let right = check_now(&path, "the password");
+            assert!(matches!(right, Checked::Right), "{right:?}");
+            let wrong = check_now(&path, "another");
+            assert!(matches!(wrong, Checked::Wrong), "{wrong:?}");
 
-        crate::test_util::replace_file_by_rename(&path, hash_of("another")?.as_bytes(), 0o644)?;
-        let badly_moded = check_now(&path, "another");
-        assert!(
-            matches!(badly_moded, Checked::NoHash(_)),
-            "a file others can read is no hash, and is not a wrong password: {badly_moded:?}"
-        );
-        Ok(())
+            crate::test_util::replace_file_by_rename(&path, hash_of("another")?.as_bytes(), 0o600)?;
+            let changed = check_now(&path, "another");
+            assert!(matches!(changed, Checked::Right), "{changed:?}");
+            let the_old_one = check_now(&path, "the password");
+            assert!(matches!(the_old_one, Checked::Wrong), "{the_old_one:?}");
+
+            crate::test_util::replace_file_by_rename(&path, hash_of("another")?.as_bytes(), 0o644)?;
+            let badly_moded = check_now(&path, "another");
+            assert!(
+                matches!(badly_moded, Checked::NoHash(_)),
+                "a file others can read is no hash, and is not a wrong password: {badly_moded:?}"
+            );
+            Ok(())
+        }
     }
 }
