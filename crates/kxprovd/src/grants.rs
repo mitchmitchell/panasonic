@@ -79,6 +79,11 @@ impl GrantId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_a_test(id: &str) -> Self {
+        Self(id.to_owned())
+    }
 }
 
 /// Why a request was not let through on the grant it carried.

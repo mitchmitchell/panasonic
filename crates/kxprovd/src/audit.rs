@@ -23,6 +23,7 @@ pub enum AuditKind {
     ModeTransitionMismatch,
     StepUpGranted,
     StepUpRefused,
+    GrantRefused,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

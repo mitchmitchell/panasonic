@@ -372,3 +372,189 @@ async fn a_step_up_for_another_hash_or_profile_or_no_plan_is_refused_before_the_
     assert!(!audit.contains("wrong_password"), "{audit}");
     Ok(())
 }
+
+async fn apply_on(
+    api: &mut ApiClient,
+    plan: &PlanChangeResult,
+    grant: Option<kxprov_api::CarriedGrant>,
+) -> Result<ResponseResult, ApiError> {
+    api.call_auth(
+        RequestBody::ApplyPlan {
+            params: kxprov_api::ApplyPlanParams {
+                plan_id: plan.plan_id.clone(),
+                diff_hash: plan.diff_hash.clone(),
+                grant,
+            },
+        },
+        the_gateway(),
+    )
+    .await
+}
+
+fn carried(granted: &StepUpResult, session: &str) -> kxprov_api::CarriedGrant {
+    kxprov_api::CarriedGrant {
+        token: granted.grant.clone(),
+        session: SessionHash::of_session_id(session),
+    }
+}
+
+fn code_of(answer: Result<ResponseResult, ApiError>) -> Result<String, TestError> {
+    match answer {
+        Err(ApiError::Remote { code, .. }) => Ok(code),
+        other => Err(format!("not refused: {other:?}").into()),
+    }
+}
+
+/// Waits until the plan's apply has ended.
+async fn ended(api: &mut ApiClient, plan: &PlanChangeResult) -> TestResult {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let status = api
+            .call_auth(
+                RequestBody::ApplyStatus {
+                    params: kxprov_api::ApplyStatusParams {
+                        plan_id: plan.plan_id.clone(),
+                    },
+                },
+                the_gateway(),
+            )
+            .await?;
+        if let ResponseResult::ApplyStatus(status) = status {
+            if status
+                .job
+                .is_some_and(|job| job.state == kxprov_api::ApplyJobState::Ended)
+            {
+                return Ok(());
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("the apply did not end".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Everything under `dir`, as text, file after file.
+fn all_the_records(dir: &Path) -> Result<String, TestError> {
+    let mut all = String::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            all.push_str(&all_the_records(&path)?);
+        } else if let Ok(text) = std::fs::read_to_string(&path) {
+            all.push_str(&text);
+        }
+    }
+    Ok(all)
+}
+
+#[tokio::test]
+async fn a_web_apply_on_its_grant_is_queued_once_and_is_recorded_as_by_the_web_admin() -> TestResult
+{
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let granted = step_up(
+        &mut running.api,
+        asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+
+    let queued = apply_on(&mut running.api, &plan, Some(carried(&granted, "s1"))).await?;
+    assert!(matches!(queued, ResponseResult::Job(_)), "{queued:?}");
+    let again = apply_on(&mut running.api, &plan, Some(carried(&granted, "s1"))).await;
+    assert_eq!(code_of(again)?, kxprov_api::GRANT_INVALID);
+
+    ended(&mut running.api, &plan).await?;
+    let records = all_the_records(&running.data_dir)?;
+    let by = format!("web_admin:{}#", SessionHash::of_session_id("s1").shown());
+    assert!(records.contains(&by), "no record of the apply names {by}");
+    assert!(!records.contains(granted.grant.expose()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_gateway_bearer_without_a_grant_cannot_apply() -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let refused = apply_on(&mut running.api, &plan, None).await;
+    assert!(
+        matches!(refused, Err(ApiError::Remote { .. })),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_grant_carried_from_another_session_or_for_another_act_is_refused_and_taken_away(
+) -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+
+    let granted = step_up(
+        &mut running.api,
+        asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    let from_another = apply_on(&mut running.api, &plan, Some(carried(&granted, "s2"))).await;
+    assert_eq!(code_of(from_another)?, kxprov_api::GRANT_INVALID);
+    let from_its_own = apply_on(&mut running.api, &plan, Some(carried(&granted, "s1"))).await;
+    assert_eq!(
+        code_of(from_its_own)?,
+        kxprov_api::GRANT_INVALID,
+        "a grant used for what it is not for is taken away"
+    );
+
+    let to_approve = step_up(
+        &mut running.api,
+        asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    let applied_on_it = apply_on(&mut running.api, &plan, Some(carried(&to_approve, "s1"))).await;
+    assert_eq!(code_of(applied_on_it)?, kxprov_api::GRANT_INVALID);
+
+    let made_up = StepUpResult {
+        grant: kxprov_api::GrantToken::new("0".repeat(64)),
+        expires_in_secs: 120,
+    };
+    let unknown = apply_on(&mut running.api, &plan, Some(carried(&made_up, "s1"))).await;
+    assert_eq!(code_of(unknown)?, kxprov_api::GRANT_INVALID);
+
+    let audit = the_audit(&running.data_dir)?;
+    assert!(audit.contains("grant=not_for_this"), "{audit}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_writer_bearer_cannot_use_a_grant() -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let granted = step_up(
+        &mut running.api,
+        asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    let by_the_writer = running
+        .api
+        .call_auth(
+            RequestBody::ApplyPlan {
+                params: kxprov_api::ApplyPlanParams {
+                    plan_id: plan.plan_id.clone(),
+                    diff_hash: plan.diff_hash.clone(),
+                    grant: Some(carried(&granted, "s1")),
+                },
+            },
+            the_writer(),
+        )
+        .await;
+    assert_eq!(code_of(by_the_writer)?, "forbidden");
+    let queued = apply_on(&mut running.api, &plan, Some(carried(&granted, "s1"))).await?;
+    assert!(
+        matches!(queued, ResponseResult::Job(_)),
+        "a grant refused before it was looked at is still good: {queued:?}"
+    );
+    Ok(())
+}

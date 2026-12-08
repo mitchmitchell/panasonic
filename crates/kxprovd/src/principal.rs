@@ -2,31 +2,48 @@
 
 use std::fmt;
 
-use kxprov_api::TokenId;
+use kxprov_api::{SessionHash, TokenId};
+
+use crate::grants::GrantId;
 use serde::{Deserialize, Serialize};
 
 /// Who an apply was by, or who approved it.
 ///
-/// Every apply and every approval there is comes in under a bearer token, so a token is
-/// the only kind there is. A kind is added here when the daemon can let another one
-/// act, and every place that has to tell the kinds apart is then a `match` that no
-/// longer compiles until it does.
+/// Every place that has to tell the kinds apart is a `match`, so that a kind added here
+/// is a place that does not compile until it is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
     /// A bearer token of tokens.json, by its id.
     Token(TokenId),
+    /// The admin, signed in on the web, who gave the web login password again for this
+    /// one act.
+    WebAdmin(WebAdmin),
+}
+
+/// The web session an act came from, and the step-up grant it was let through on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebAdmin {
+    pub session: SessionHash,
+    pub grant: GrantId,
 }
 
 impl fmt::Display for Principal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Token(id) => write!(f, "token:{}", id.as_str()),
+            Self::WebAdmin(web) => write!(
+                f,
+                "web_admin:{}#{}",
+                web.session.shown(),
+                web.grant.as_str()
+            ),
         }
     }
 }
 
 /// A principal as a record holds it: the text a [`Principal`] is written as, which is
-/// `token:<id>` for a token.
+/// `token:<id>` for a token and `web_admin:<session>#<grant>` for the web admin, with
+/// the session's 16 hex digits and the grant's id.
 ///
 /// In this daemon it is made from a [`Principal`] and from nothing else, so a record
 /// the daemon writes names a principal the daemon knew. It is read from a record as
@@ -67,6 +84,23 @@ mod tests {
             recorded
         );
         Ok(())
+    }
+
+    #[test]
+    fn the_web_admin_is_recorded_by_the_session_shown_and_the_grant_id() {
+        let session = SessionHash::of_session_id("a session");
+        let grant = GrantId::for_a_test("0123456789abcdef");
+        let web = Principal::WebAdmin(WebAdmin {
+            session: session.clone(),
+            grant,
+        });
+        let recorded = RecordedPrincipal::from(&web);
+        assert_eq!(
+            recorded.as_str(),
+            format!("web_admin:{}#0123456789abcdef", session.shown())
+        );
+        assert_eq!(session.shown().len(), 16);
+        assert!(!recorded.as_str().contains(session.as_str()));
     }
 
     #[test]

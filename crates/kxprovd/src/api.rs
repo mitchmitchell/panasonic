@@ -391,8 +391,24 @@ async fn dispatch(
             list_backups(state).await
         }
         RequestBody::ApplyPlan { params } => {
-            if params.grant.is_some() {
-                return err_response(id, step_up_unavailable());
+            if let Some(carried) = &params.grant {
+                let on_a_grant =
+                    match crate::step_up::apply_on_a_grant(state, role, &env.auth, params, carried)
+                        .await
+                    {
+                        Ok(on_a_grant) => on_a_grant,
+                        Err(e) => return err_response(id, e),
+                    };
+                let gateway = on_a_grant.gateway.clone();
+                return match apply_plan(state, params, gateway, locked, Some(on_a_grant)).await {
+                    Ok(result) => Response {
+                        id,
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(e) => err_response(id, e),
+                };
             }
             let token = match require_access(state, cred, role, &env.auth, Scope::Write) {
                 Ok(t) => t,
@@ -402,7 +418,7 @@ async fn dispatch(
                 Ok(t) => t,
                 Err(e) => return err_response(id, e),
             };
-            apply_plan(state, params, token, locked).await
+            apply_plan(state, params, token, locked, None).await
         }
         RequestBody::ApplyStatus { params } => {
             if let Err(e) = require_access(state, cred, role, &env.auth, Scope::Read) {
@@ -930,11 +946,16 @@ async fn set_mode(
     }))
 }
 
+/// Queues the apply of a plan, asked under `token`. Where it came from the web,
+/// `on_a_grant` is the grant it was checked on, which is spent last, after every check
+/// and the approval and just before the job is queued; it is given back, with the time
+/// it had, if the job is not queued after all.
 async fn apply_plan(
     state: &ApiState,
     params: &ApplyPlanParams,
     token: TokenId,
     locked: bool,
+    on_a_grant: Option<crate::step_up::ApplyOnAGrant>,
 ) -> Result<ResponseResult, ApiErrorBody> {
     let now = now_ms();
     let profile = *state.profile.read().await;
@@ -998,6 +1019,38 @@ async fn apply_plan(
         );
     }
 
+    let mut grant_lease = None;
+    let mut web = None;
+    if let Some(on_a_grant) = on_a_grant {
+        match state.step_up.grants().spend(
+            on_a_grant.grant.expose(),
+            &on_a_grant.binding,
+            std::time::Instant::now(),
+        ) {
+            Ok(lease) => {
+                web = Some(crate::principal::WebAdmin {
+                    session: on_a_grant.binding.session.clone(),
+                    grant: lease.id().clone(),
+                });
+                grant_lease = Some(lease);
+            }
+            Err(why) => {
+                state.step_up.audited_grant_refused(
+                    crate::grants::Purpose::Apply,
+                    &params.plan_id,
+                    &on_a_grant.binding.session,
+                    why,
+                );
+                if let Some(lease) = approval_lease {
+                    if let Err(e) = state.approvals.release_consumed(lease) {
+                        tracing::error!(error = %e, "approval rollback failed after a grant was refused");
+                    }
+                }
+                return Err(crate::step_up::grant_invalid());
+            }
+        }
+    }
+
     let queued = state
         .queue
         .enqueue_or_hand_back(
@@ -1005,12 +1058,19 @@ async fn apply_plan(
                 plan_id: params.plan_id.clone(),
                 diff_hash: params.diff_hash.clone(),
                 token_id: token.clone(),
+                web,
                 approval: approval_lease,
             }),
             Some(JobPrincipal::Token(token)),
             now,
         )
         .await;
+    if let (Err(_), Some(lease)) = (&queued, grant_lease) {
+        state
+            .step_up
+            .grants()
+            .give_back(lease, std::time::Instant::now());
+    }
     let (job_id, _rx) = match queued {
         Ok(queued) => queued,
         Err(NotQueued {
@@ -1248,6 +1308,7 @@ mod apply_plan_tests {
             },
             token,
             false,
+            None,
         )
         .await
         .expect_err("enqueue must fail");
@@ -1316,6 +1377,7 @@ mod apply_plan_tests {
             },
             TokenId("writer".into()),
             false,
+            None,
         )
         .await
         .expect_err("an unknown plan never applies")
@@ -1363,6 +1425,7 @@ mod apply_plan_tests {
             },
             token.clone(),
             false,
+            None,
         )
         .await
         .expect("first apply");
@@ -1376,6 +1439,7 @@ mod apply_plan_tests {
             },
             token,
             false,
+            None,
         )
         .await
         .expect("second apply response");
@@ -1410,6 +1474,7 @@ mod apply_plan_tests {
                     },
                     token,
                     false,
+                    None,
                 )
                 .await
             }));

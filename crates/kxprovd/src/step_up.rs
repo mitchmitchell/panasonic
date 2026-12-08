@@ -36,7 +36,9 @@ use kxprov_api::{
 use crate::admin_hash::{AdminHash, NoAdminHash};
 use crate::api::{api_err, plan_refused, step_up_unavailable, token_error_to_api, ApiState};
 use crate::audit::{AuditEntry, AuditKind, AuditLog};
-use crate::grants::{Binding, GrantStore, NotGranted, Purpose, GRANT_LIFETIME};
+use crate::grants::{
+    Binding, GrantId, GrantRefused, GrantStore, NotGranted, Purpose, GRANT_LIFETIME,
+};
 use crate::password_gate::{check_now, Checked, PasswordGate, Turn};
 use crate::peer::PeerRole;
 use crate::plan_store::PlanError;
@@ -150,34 +152,82 @@ impl StepUp {
         if suppressed > 0 {
             detail.push_str(&format!(" suppressed={suppressed}"));
         }
-        let entry = AuditEntry {
+        self.append(AuditEntry {
             at_ms: now_ms(),
             kind,
             detail,
-        };
-        if let Err(why) = self.audit.append(&entry) {
-            tracing::error!(error = %why, "a step-up could not be audited");
-        }
+        });
     }
 
     /// Audits a refusal by the limits, unless the session's last one was audited less
     /// than [`REFUSALS_AUDITED_EVERY`] ago, in which case it is only counted, and the
     /// count goes with the next entry.
     fn audited_limited(&self, params: &StepUpParams, now: Instant) {
+        if let Some(suppressed) = self.to_be_audited(&params.session, now) {
+            self.audited(params, Ended::Refused(kxprov_api::RATE_LIMITED), suppressed);
+        }
+    }
+
+    /// Audits a request that carried a grant and was refused on it, at most once a
+    /// minute for a session, as [`StepUp::audited_limited`] does.
+    pub fn audited_grant_refused(
+        &self,
+        act: Purpose,
+        plan_id: &kxprov_api::PlanId,
+        session: &SessionHash,
+        why: GrantRefused,
+    ) {
+        let Some(suppressed) = self.to_be_audited(session, Instant::now()) else {
+            return;
+        };
+        let act = match act {
+            Purpose::Approve => "approve",
+            Purpose::Apply => "apply",
+        };
+        let why = match why {
+            GrantRefused::Unknown => "unknown",
+            GrantRefused::NotForThis => "not_for_this",
+            GrantRefused::Expired => "expired",
+        };
+        let mut detail = format!(
+            "act={act} plan={} session={} reason=grant_invalid grant={why}",
+            plan_id.as_str(),
+            session.shown()
+        );
+        if suppressed > 0 {
+            detail.push_str(&format!(" suppressed={suppressed}"));
+        }
+        self.append(AuditEntry {
+            at_ms: now_ms(),
+            kind: AuditKind::GrantRefused,
+            detail,
+        });
+    }
+
+    fn append(&self, entry: AuditEntry) {
+        if let Err(why) = self.audit.append(&entry) {
+            tracing::error!(error = %why, "a step-up could not be audited");
+        }
+    }
+
+    /// `None` where `session` had a refusal audited less than
+    /// [`REFUSALS_AUDITED_EVERY`] ago, which counts this one; otherwise how many were
+    /// counted and not audited since.
+    fn to_be_audited(&self, session: &SessionHash, now: Instant) -> Option<u64> {
         let suppressed = {
             let mut refusals = self
                 .refusals
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             refusals.retain(|_, seen| now.duration_since(seen.audited_at) < REFUSALS_AUDITED_EVERY);
-            match refusals.get_mut(&params.session) {
+            match refusals.get_mut(session) {
                 Some(seen) => {
                     seen.suppressed = seen.suppressed.saturating_add(1);
-                    return;
+                    return None;
                 }
                 None => {
                     refusals.insert(
-                        params.session.clone(),
+                        session.clone(),
                         Coalesced {
                             audited_at: now,
                             suppressed: 0,
@@ -187,7 +237,7 @@ impl StepUp {
                 }
             }
         };
-        self.audited(params, Ended::Refused(kxprov_api::RATE_LIMITED), suppressed);
+        Some(suppressed)
     }
 }
 
@@ -422,5 +472,69 @@ fn alert_what_was_set_off(set_off: SetOff) {
             alert = "step_up_refused_for_an_hour",
             "(Mitch) too many wrong web passwords in an hour: web apply is off for an hour"
         );
+    }
+}
+
+/// The refusal of a request that carried a grant the store did not let it through on.
+/// It does not say why: the audit does.
+pub fn grant_invalid() -> ApiErrorBody {
+    api_err(
+        kxprov_api::GRANT_INVALID,
+        "the grant is not good for this request: step up again",
+    )
+}
+
+/// What a request that carries a grant to apply is let through on: the gateway's
+/// token, and the grant as checked, not yet spent.
+pub struct ApplyOnAGrant {
+    pub gateway: TokenId,
+    pub grant: kxprov_api::GrantToken,
+    pub binding: Binding,
+    pub id: GrantId,
+}
+
+/// Checks a request to apply that carries `carried`, before anything else of it is: the
+/// peer and the bearer as [`the_gateway_bearer`] has them, then the grant, for an
+/// apply of the plan, hash and session named, under this daemon's profile. Nothing is
+/// spent. A grant that is held and is not for this, or has expired, is taken away.
+///
+/// # Errors
+///
+/// As [`the_gateway_bearer`], and [`grant_invalid`].
+pub async fn apply_on_a_grant(
+    state: &ApiState,
+    role: PeerRole,
+    auth: &Option<RequestAuth>,
+    params: &kxprov_api::ApplyPlanParams,
+    carried: &kxprov_api::CarriedGrant,
+) -> Result<ApplyOnAGrant, ApiErrorBody> {
+    let gateway = the_gateway_bearer(state, role, auth)?;
+    let binding = Binding {
+        purpose: Purpose::Apply,
+        session: carried.session.clone(),
+        plan_id: params.plan_id.clone(),
+        diff_hash: params.diff_hash.clone(),
+        profile: *state.profile.read().await,
+    };
+    match state
+        .step_up
+        .grants
+        .check(carried.token.expose(), &binding, Instant::now())
+    {
+        Ok(id) => Ok(ApplyOnAGrant {
+            gateway,
+            grant: carried.token.clone(),
+            binding,
+            id,
+        }),
+        Err(why) => {
+            state.step_up.audited_grant_refused(
+                Purpose::Apply,
+                &params.plan_id,
+                &carried.session,
+                why,
+            );
+            Err(grant_invalid())
+        }
     }
 }
