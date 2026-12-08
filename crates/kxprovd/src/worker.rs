@@ -255,8 +255,12 @@ async fn run_plan(
     let patch = match field_patch(kind, params.index, &params.value) {
         Ok(p) => p,
         Err(e) => {
+            let code = match e {
+                kxtd1232::Error::NotAllowed(_) => "range",
+                _ => kxprov_api::BAD_VALUE,
+            };
             return JobOutcome::Err {
-                code: kxprov_api::BAD_VALUE.into(),
+                code: code.into(),
                 message: e.to_string(),
             };
         }
@@ -284,9 +288,10 @@ async fn run_plan(
     let rec = match ctx.plans.put(profile, &token_id, &snap, now) {
         Ok(r) => r,
         Err(e) => {
+            let refused = crate::api::plan_refused(&e);
             return JobOutcome::Err {
-                code: "plan_store".into(),
-                message: e.to_string(),
+                code: refused.code,
+                message: refused.message,
             };
         }
     };

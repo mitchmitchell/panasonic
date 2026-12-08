@@ -247,9 +247,6 @@ fn not_a_plan_id() -> ApiErrorBody {
     )
 }
 
-/// What a request is told of a plan the store did not give it:
-/// [`kxprov_api::PLAN_NOT_FOUND`] for a plan the daemon does not hold, and `plan` with
-/// the store's own words for a plan it holds and will not give.
 /// The fixed message of a fault of the daemon's own files. What the fault was is
 /// logged at the daemon only, and never answered.
 pub(crate) const FILE_FAULT: &str = "the daemon could not read or write a file of its own";

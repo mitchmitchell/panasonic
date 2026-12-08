@@ -278,3 +278,61 @@ async fn a_plan_the_daemon_does_not_hold_is_told_by_a_code_of_its_own() -> TestR
     );
     Ok(())
 }
+
+async fn plan_of(api: &mut ApiClient, index: u16, value: &str) -> Result<ResponseResult, ApiError> {
+    api.call_auth(
+        RequestBody::PlanChange {
+            params: PlanChangeParams {
+                kind: FieldKindWire::CidName,
+                index,
+                value: value.into(),
+            },
+        },
+        writer(),
+    )
+    .await
+}
+
+/// The plans directory is made read-only for one plan, which stops an unprivileged user
+/// and not root: run as root, that plan is made and the test fails, as it should rather
+/// than pass.
+#[tokio::test]
+async fn a_plan_refused_is_told_why_by_its_code_and_a_store_that_cannot_be_written_as_internal(
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir()?;
+    let uid = nix::unistd::getuid().as_raw();
+    let (_daemon, sock) = common::init_test_daemon(&root, uid, Profile::Test);
+    common::wait_daemon_api_ready(&sock).await;
+    let mut api = ApiClient::connect(&sock).await?;
+
+    let out_of_range = plan_of(&mut api, u16::MAX, CHANGED).await;
+    assert_eq!(
+        refused_as(&out_of_range).map(|(code, _)| code),
+        Some("range"),
+        "a record the table has not is a range, not a value: {out_of_range:?}"
+    );
+    let too_long = plan_of(&mut api, ENTRY, &"N".repeat(200)).await;
+    assert_eq!(
+        refused_as(&too_long).map(|(code, _)| code),
+        Some(kxprov_api::BAD_VALUE),
+        "{too_long:?}"
+    );
+
+    planned(&mut api).await?;
+    let plans = resolve_profile_data_dir(root.path(), Profile::Test).join("plans");
+    let was = std::fs::metadata(&plans)?.permissions();
+    std::fs::set_permissions(&plans, std::fs::Permissions::from_mode(0o555))?;
+    let unwritten = plan_of(&mut api, ENTRY, CHANGED).await;
+    std::fs::set_permissions(&plans, was)?;
+    assert_eq!(
+        refused_as(&unwritten),
+        Some((
+            kxprov_api::INTERNAL,
+            "the plan store could not be read or written"
+        )),
+        "{unwritten:?}"
+    );
+    Ok(())
+}

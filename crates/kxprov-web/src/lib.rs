@@ -762,7 +762,8 @@ mod pbx_error_message_tests {
     }
 
     #[test]
-    fn the_read_and_plan_pages_answer_each_new_refusal_in_plain_words() {
+    fn the_read_and_plan_pages_answer_each_new_refusal_without_the_daemon_s_words_and_a_fault_or_a_full_queue_as_such(
+    ) {
         let form = PlanForm {
             table: "36".into(),
             record: "12".into(),

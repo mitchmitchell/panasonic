@@ -332,6 +332,10 @@ pub const APPROVAL_EXPIRED: &str = "approval_expired";
 /// plan's.
 pub const APPROVAL_PROFILE_MISMATCH: &str = "approval_profile_mismatch";
 
+/// The error code of an approval by the token that made the plan. The one who approves
+/// a plan is never the one who made it.
+pub const APPROVER_MUST_DIFFER: &str = "approver_must_differ";
+
 /// The error code of a plan of a change whose value the field cannot take. No plan was
 /// made.
 pub const BAD_VALUE: &str = "bad_value";
@@ -393,10 +397,6 @@ pub const ERROR_CODES_TO_THE_GATEWAY: &[&str] = &[
     crate::BUSY,
     crate::TYPED_PREFIX,
 ];
-
-/// The error code of an approval by the token that made the plan. The one who approves
-/// a plan is never the one who made it.
-pub const APPROVER_MUST_DIFFER: &str = "approver_must_differ";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyPlanParams {
