@@ -398,6 +398,18 @@ mod tests {
     use kxprov_api::{DiffHash, PlanId};
 
     #[test]
+    fn the_hour_is_an_hour_and_the_day_is_a_day() {
+        assert_eq!(
+            wait_until_under(&[0], 1, APPROVAL_HOUR_MS, 1_000),
+            Some(3_600)
+        );
+        assert_eq!(
+            wait_until_under(&[0], 1, APPROVAL_DAY_MS, 1_000),
+            Some(86_400)
+        );
+    }
+
+    #[test]
     fn under_the_limit_there_is_no_wait() {
         assert_eq!(
             wait_until_under(&[1_000, 2_000], 3, APPROVAL_HOUR_MS, 3_000),

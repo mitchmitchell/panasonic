@@ -1139,6 +1139,43 @@ async fn a_fault_of_the_approval_book_is_internal_with_none_of_its_text_and_is_n
 }
 
 #[tokio::test]
+async fn an_apply_that_cannot_write_the_approval_book_is_internal_with_none_of_the_fault_s_text(
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut running = daemon(ON_PROD).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let to_approve = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+    approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await?;
+    let to_apply = step_up(
+        &mut running.api,
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Apply, PASSWORD, "s1"),
+        the_gateway(),
+    )
+    .await?;
+
+    let book = running.data_dir.join("approvals.json");
+    let was = std::fs::metadata(&running.data_dir)?.permissions();
+    std::fs::set_permissions(&running.data_dir, std::fs::Permissions::from_mode(0o555))?;
+    let answer = apply_on(&mut running.api, &plan, Some(carried(&to_apply, "s1"))).await;
+    std::fs::set_permissions(&running.data_dir, was)?;
+    assert!(book.exists());
+    match answer {
+        Err(ApiError::Remote { code, message, .. }) => {
+            assert_eq!(code, "internal", "{message}");
+            assert_eq!(message, "the approval book could not be read or written");
+        }
+        other => return Err(format!("not an internal fault: {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_grants_given_under_one_gateway_token_are_dropped_when_another_is_named() -> TestResult
 {
     let mut running = daemon(ON_PROD).await?;
