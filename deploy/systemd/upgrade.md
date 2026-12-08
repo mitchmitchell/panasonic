@@ -411,7 +411,9 @@ No page asks for it yet; the page that applies a plan will.
   and web session it was asked for, and for an approval or an apply, not both. It is
   spent when the apply is queued, or when the approval is recorded. A grant used for
   anything else is taken away. Grants are held in memory only: a restart drops them,
-  and so does any change of the gateway's token (revoked, gone, or another named).
+  and so does any change of the gateway's token (revoked, gone, or another named). A
+  grant is bound to the gateway's token it was given under, and is never used under
+  another.
 - **On prod the web approves with the first 8 hex digits of the plan's hash,** typed
   by the admin and compared by the daemon, in either case. A web approval is recorded
   under the gateway's token with `web_approver` (the session and the grant's id), and
@@ -429,7 +431,8 @@ No page asks for it yet; the page that applies a plan will.
   16 hex digits, and the grant's id or the reason. Never the password, the grant or its
   hash. A session refused for one reason before the password is checked, by the limits,
   or on a grant, is audited at most once a minute for that reason, with a count of the
-  refusals that were not.
+  refusals that were not. A count is written by a later refusal: one still held when
+  the refusals stop, or when the daemon stops, is not written.
 - **The gateway is upgraded with the daemon or after it.** An earlier daemon answers
   every step-up `step_up_unavailable`, and an earlier gateway reads a step-up's
   `rate_limited` as an approval's limit.

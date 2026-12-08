@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use kxprov_api::{DiffHash, PlanId, Profile, SessionHash};
+use kxprov_api::{DiffHash, PlanId, Profile, SessionHash, TokenId};
 use sha2::{Digest, Sha256};
 
 /// How long a grant is good for.
@@ -35,6 +35,10 @@ pub enum Purpose {
 /// What a grant is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
+    /// The gateway's token the grant was given under. A request under another token
+    /// does not match, so a grant is never used under a token it was not given under,
+    /// whenever a change of the gateway's token is seen.
+    pub gateway: TokenId,
     pub purpose: Purpose,
     pub session: SessionHash,
     pub plan_id: PlanId,
@@ -303,13 +307,14 @@ mod tests {
         Binding, GrantRefused, GrantStore, NotGranted, Purpose, GRANTS_OUTSTANDING_MAX,
         GRANT_LIFETIME,
     };
-    use kxprov_api::{DiffHash, PlanId, Profile, SessionHash};
+    use kxprov_api::{DiffHash, PlanId, Profile, SessionHash, TokenId};
     use std::time::{Duration, Instant};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn bound() -> Binding {
         Binding {
+            gateway: TokenId("gateway".into()),
             purpose: Purpose::Apply,
             session: SessionHash::of_session_id("a session"),
             plan_id: PlanId::from_bytes([0xaa; 16]),
@@ -321,6 +326,13 @@ mod tests {
     /// Each binding that differs from [`bound`] in one thing, with what that is.
     fn every_other_binding() -> Vec<(&'static str, Binding)> {
         vec![
+            (
+                "the gateway's token",
+                Binding {
+                    gateway: TokenId("another gateway".into()),
+                    ..bound()
+                },
+            ),
             (
                 "the purpose",
                 Binding {

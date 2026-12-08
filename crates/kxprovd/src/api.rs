@@ -820,9 +820,12 @@ async fn status_snapshot(
         queue_depth: state.queue.depth().await,
         active_job: state.queue.active().await,
         web_apply: Some(match state.tokens.gateway_token() {
-            Ok(gateway) => state.step_up.web_apply(&gateway),
+            Ok(gateway) => {
+                state.step_up.note_the_tokens(None);
+                state.step_up.web_apply(&gateway)
+            }
             Err(why) => {
-                tracing::warn!(error = %why, "the tokens file cannot be read: a web apply is off");
+                state.step_up.note_the_tokens(Some(&why));
                 kxprov_api::WebApply::Off {
                     reason: kxprov_api::WebApplyOff::TokensUnavailable,
                 }
@@ -1344,6 +1347,7 @@ mod apply_plan_tests {
         let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
         let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
         let binding = crate::grants::Binding {
+            gateway: token.clone(),
             purpose: crate::grants::Purpose::Apply,
             session: kxprov_api::SessionHash::of_session_id("s1"),
             plan_id: plan_id.clone(),

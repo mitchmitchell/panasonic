@@ -21,7 +21,8 @@
 //! it ended, with the grant's id where one was given. Never the password, the grant or
 //! its hash. A session that is refused for one reason before the password is checked,
 //! or by the limits, or on a grant, is audited once a minute at the most for that
-//! reason, with a count of the refusals that were not; no count is lost.
+//! reason, with a count of the refusals that were not. A count is written by a later
+//! refusal; one still held when refusals stop, or when the daemon stops, is not.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,6 +63,7 @@ pub struct StepUp {
     /// under it, and all are dropped when it changes.
     gateway_seen: Mutex<Option<TokenId>>,
     hash_was_missing: AtomicBool,
+    tokens_were_unreadable: AtomicBool,
 }
 
 /// The refusals of one session for one reason since its last audit entry.
@@ -95,6 +97,7 @@ impl StepUp {
             refusals: Mutex::new(HashMap::new()),
             gateway_seen: Mutex::new(None),
             hash_was_missing: AtomicBool::new(false),
+            tokens_were_unreadable: AtomicBool::new(false),
         };
         step_up.note_the_hash(AdminHash::read(&step_up.hash_file).err().as_ref());
         step_up
@@ -125,6 +128,23 @@ impl StepUp {
             return off(WebApplyOff::StepUpLatched);
         }
         WebApply::On
+    }
+
+    /// Logs a warning when the tokens file goes from readable to not, and an info line
+    /// when it comes back: once each time it changes, and not at every `status`.
+    pub fn note_the_tokens(&self, unreadable: Option<&dyn std::fmt::Display>) {
+        let was = self
+            .tokens_were_unreadable
+            .swap(unreadable.is_some(), Ordering::SeqCst);
+        match (was, unreadable) {
+            (false, Some(why)) => tracing::warn!(
+                reason = "tokens_unavailable",
+                error = %why,
+                "the tokens file cannot be read: a web apply is off"
+            ),
+            (true, None) => tracing::info!("the tokens file can be read again"),
+            _ => {}
+        }
     }
 
     /// Logs a warning when the web login hash goes from readable to not, and an info
@@ -223,8 +243,11 @@ impl StepUp {
     /// [`REFUSALS_AUDITED_EVERY`] ago, which counts this one; otherwise how many were
     /// counted and not audited since, which the new entry is to say.
     ///
-    /// A count is never lost. Where another session's minute is over with refusals
-    /// counted and not audited, an entry says how many, and it is forgotten.
+    /// A count is kept until an entry says it: the session's next entry for that
+    /// reason, or, where another session's minute is over when this is asked, an entry
+    /// of its own as the count is forgotten. So a count is written only when a later
+    /// refusal comes in. A count whose session sends nothing more while no other
+    /// refusal comes, and every count when the daemon stops, is not written.
     fn to_be_audited(&self, session: &SessionHash, reason: &str, now: Instant) -> Option<u64> {
         let key = (session.clone(), reason.to_owned());
         let (left_over, verdict) = {
@@ -268,9 +291,14 @@ impl StepUp {
             (left_over, verdict)
         };
         for ((session, reason), suppressed) in left_over {
+            let kind = if reason == kxprov_api::GRANT_INVALID {
+                AuditKind::GrantRefused
+            } else {
+                AuditKind::StepUpRefused
+            };
             self.append(AuditEntry {
                 at_ms: now_ms(),
-                kind: AuditKind::StepUpRefused,
+                kind,
                 detail: format!(
                     "session={} reason={reason} suppressed={suppressed}",
                     session.shown()
@@ -280,23 +308,29 @@ impl StepUp {
         verdict
     }
 
-    /// Drops every grant held when the gateway's token is not the one it was when the
-    /// grants were given: revoked, gone, no longer named, or another token. A grant
-    /// given under one token is never used under another.
+    /// Drops every grant held when the gateway's token is not the one it was when it
+    /// was last looked at: revoked, gone, no longer named, or another token. That a
+    /// grant is never used under a token it was not given under does not rest on this:
+    /// every grant is bound to its token ([`Binding::gateway`]). This only clears the
+    /// store of grants no request can use.
     fn as_the_gateway_now_stands(&self, gateway: &GatewayToken) {
         let named = match gateway {
             GatewayToken::Named(id) => Some(id.clone()),
             GatewayToken::NotNamed | GatewayToken::Revoked(_) | GatewayToken::Gone(_) => None,
         };
-        let mut seen = self
-            .gateway_seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *seen == named {
-            return;
-        }
-        if seen.is_some() {
-            let dropped = self.grants.drop_all();
+        let dropped = {
+            let mut seen = self
+                .gateway_seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *seen == named {
+                return;
+            }
+            let was_named = seen.is_some();
+            *seen = named;
+            was_named.then(|| self.grants.drop_all())
+        };
+        if let Some(dropped) = dropped {
             tracing::warn!(
                 dropped,
                 "the gateway's token changed: every step-up grant is dropped"
@@ -307,7 +341,6 @@ impl StepUp {
                 detail: format!("dropped={dropped} reason=gateway_token_changed"),
             });
         }
-        *seen = named;
     }
 }
 
@@ -497,14 +530,19 @@ pub async fn step_up(
         }
         Checked::Right => {
             step_up.note_the_hash(None);
-            grant(state, params)
+            grant(state, params, gateway)
         }
     }
 }
 
-fn grant(state: &ApiState, params: &StepUpParams) -> Result<ResponseResult, ApiErrorBody> {
+fn grant(
+    state: &ApiState,
+    params: &StepUpParams,
+    gateway: TokenId,
+) -> Result<ResponseResult, ApiErrorBody> {
     let step_up = &state.step_up;
     let binding = Binding {
+        gateway,
         purpose: purpose_of(params.purpose),
         session: params.session.clone(),
         plan_id: params.plan_id.clone(),
@@ -586,6 +624,7 @@ pub async fn apply_on_a_grant(
 ) -> Result<ApplyOnAGrant, ApiErrorBody> {
     let gateway = the_gateway_bearer(state, role, auth)?;
     let binding = Binding {
+        gateway: gateway.clone(),
         purpose: Purpose::Apply,
         session: carried.session.clone(),
         plan_id: params.plan_id.clone(),
@@ -659,6 +698,7 @@ pub async fn approve_on_a_grant(
     })?;
     let profile = *state.profile.read().await;
     let binding = Binding {
+        gateway: gateway.clone(),
         purpose: Purpose::Approve,
         session: carried.session.clone(),
         plan_id: plan_id.clone(),
@@ -795,6 +835,23 @@ mod tests {
         assert!(
             !audit.contains("reason=grant_invalid suppressed"),
             "{audit}"
+        );
+
+        let third = SessionHash::of_session_id("third");
+        assert_eq!(
+            step_up.to_be_audited(&third, "grant_invalid", start),
+            Some(0)
+        );
+        assert_eq!(step_up.to_be_audited(&third, "grant_invalid", start), None);
+        assert_eq!(step_up.to_be_audited(&one, "plan", later), Some(0));
+        let audit = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        let left_over = audit
+            .lines()
+            .find(|line| line.contains(&format!("session={}", third.shown())))
+            .ok_or("no entry for the third session's count")?;
+        assert!(
+            left_over.contains("grant_refused") && left_over.contains("suppressed=1"),
+            "a left-over count of grant refusals is of their kind: {left_over}"
         );
         Ok(())
     }
