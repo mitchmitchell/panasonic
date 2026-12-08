@@ -15,8 +15,10 @@ pub enum BackendError {
     InvalidApproval,
     #[error("approver must differ from plan requester")]
     ApproverMustDiffer,
+    /// The approver has submitted as many approvals as the approval book takes in an
+    /// hour or a day. It says how long until the book takes another, where it said.
     #[error("approval submit rate limit exceeded")]
-    ApprovalRateLimited,
+    ApprovalRateLimited { retry_after_secs: Option<u64> },
     #[error("invalid scope combination")]
     InvalidScopeSet,
     #[error("ambiguous plan id prefix")]
@@ -100,7 +102,7 @@ impl BackendError {
             | BackendError::ApprovalRequired(_)
             | BackendError::InvalidApproval
             | BackendError::ApproverMustDiffer
-            | BackendError::ApprovalRateLimited
+            | BackendError::ApprovalRateLimited { .. }
             | BackendError::InvalidScopeSet
             | BackendError::AmbiguousPlanPrefix
             | BackendError::PlanNotFound
@@ -122,9 +124,81 @@ impl BackendError {
     }
 }
 
+impl BackendError {
+    /// The wait a rate limit told, in whole seconds, where it told one: the step-up's
+    /// limit of wrong passwords and the approval book's limit. Such a refusal passes in
+    /// that time, so a caller may send the same request again after it. `None` for every
+    /// other error, and for a limit that told no wait. Every variant is named, so that a
+    /// new one has to be placed.
+    pub fn told_wait_secs(&self) -> Option<u64> {
+        match self {
+            BackendError::StepUpRateLimited { retry_after_secs }
+            | BackendError::ApprovalRateLimited { retry_after_secs } => *retry_after_secs,
+            BackendError::ForbiddenScope
+            | BackendError::ForbiddenAdmin
+            | BackendError::Unauthorized
+            | BackendError::ApprovalRequired(_)
+            | BackendError::InvalidApproval
+            | BackendError::ApproverMustDiffer
+            | BackendError::InvalidScopeSet
+            | BackendError::AmbiguousPlanPrefix
+            | BackendError::PlanNotFound
+            | BackendError::PlanExpired
+            | BackendError::ApplyStatusBusy
+            | BackendError::LiveWritesBlocked
+            | BackendError::RecordNotFound { .. }
+            | BackendError::JobNotFound
+            | BackendError::BadRequest(_)
+            | BackendError::BadNote
+            | BackendError::PbxTransport
+            | BackendError::PbxProtocol
+            | BackendError::CallLog(_)
+            | BackendError::WrongPassword
+            | BackendError::GrantInvalid
+            | BackendError::StepUpUnavailable
+            | BackendError::StepUpBusy
+            | BackendError::TypedPrefixWrong => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BackendError, ASK_AGAIN_AFTER};
+
+    #[test]
+    fn only_a_rate_limit_tells_a_wait_of_its_own_and_only_the_wait_it_was_told() {
+        for (limit, told) in [
+            (
+                BackendError::ApprovalRateLimited {
+                    retry_after_secs: Some(1_234),
+                },
+                Some(1_234),
+            ),
+            (
+                BackendError::StepUpRateLimited {
+                    retry_after_secs: Some(60),
+                },
+                Some(60),
+            ),
+            (
+                BackendError::ApprovalRateLimited {
+                    retry_after_secs: None,
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(limit.told_wait_secs(), told, "{limit:?}");
+        }
+        for none in [
+            BackendError::ApplyStatusBusy,
+            BackendError::StepUpBusy,
+            BackendError::InvalidApproval,
+            BackendError::BadRequest("daemon"),
+        ] {
+            assert_eq!(none.told_wait_secs(), None, "{none:?}");
+        }
+    }
 
     #[test]
     fn only_a_refusal_that_passes_in_a_moment_is_one_to_ask_again() {
@@ -146,7 +220,9 @@ mod tests {
             BackendError::BadRequest("daemon"),
             BackendError::ForbiddenScope,
             BackendError::PlanExpired,
-            BackendError::ApprovalRateLimited,
+            BackendError::ApprovalRateLimited {
+                retry_after_secs: Some(60),
+            },
             BackendError::PbxTransport,
             BackendError::TypedPrefixWrong,
             BackendError::StepUpRateLimited {

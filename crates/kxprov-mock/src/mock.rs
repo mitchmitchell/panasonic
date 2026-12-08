@@ -218,10 +218,22 @@ impl MockDaemon {
             state.day_window = now;
             state.day_count = 0;
         }
-        if state.hour_count >= APPROVAL_SUBMIT_LIMIT_PER_HOUR
-            || state.day_count >= APPROVAL_SUBMIT_LIMIT_PER_DAY
-        {
-            return Err(BackendError::ApprovalRateLimited);
+        let hour_left =
+            StdDuration::from_secs(3600).saturating_sub(now.duration_since(state.hour_window));
+        let day_left =
+            StdDuration::from_secs(86_400).saturating_sub(now.duration_since(state.day_window));
+        let hour_full = state.hour_count >= APPROVAL_SUBMIT_LIMIT_PER_HOUR;
+        let day_full = state.day_count >= APPROVAL_SUBMIT_LIMIT_PER_DAY;
+        let wait = match (hour_full, day_full) {
+            (true, true) => Some(hour_left.max(day_left)),
+            (true, false) => Some(hour_left),
+            (false, true) => Some(day_left),
+            (false, false) => None,
+        };
+        if let Some(wait) = wait {
+            return Err(BackendError::ApprovalRateLimited {
+                retry_after_secs: Some(wait.as_secs().max(1)),
+            });
         }
         state.hour_count += 1;
         state.day_count += 1;

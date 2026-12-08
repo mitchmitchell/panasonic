@@ -370,6 +370,6 @@ async fn submit_approval_rate_limit() {
                 Profile::Prod,
             )
             .await,
-        Err(BackendError::ApprovalRateLimited)
+        Err(BackendError::ApprovalRateLimited { .. })
     ));
 }

@@ -192,6 +192,64 @@ async fn submit_approval_accepts_eight_hex_prefix() {
     };
 }
 
+#[tokio::test]
+async fn the_approval_books_limit_reaches_a_token_approver_by_its_own_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sim_root = resolve_profile_data_dir(tmp.path(), Profile::Sim);
+    std::fs::create_dir_all(&sim_root).unwrap();
+    write_mode(&sim_root, OperationalMode::Production);
+    let uid = nix::unistd::getuid().as_raw();
+    let (_d, sock) = common::init_test_daemon(&tmp, uid, Profile::Sim);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut gw = ApiClient::connect(&sock).await.unwrap();
+    let mut approver = ApiClient::connect(&sock).await.unwrap();
+    let mut answers = Vec::new();
+    for index in 3..10 {
+        let ResponseResult::PlanChange(plan) = gw
+            .call_auth(
+                RequestBody::PlanChange {
+                    params: kxprov_api::PlanChangeParams {
+                        kind: FieldKindWire::CidName,
+                        index,
+                        value: "P".into(),
+                    },
+                },
+                Some(common::bearer_auth(common::WRITER_SECRET)),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("plan");
+        };
+        answers.push(
+            approver
+                .call_auth(
+                    RequestBody::SubmitApproval {
+                        params: kxprov_api::SubmitApprovalParams {
+                            plan_id: plan.plan_id.as_str().to_owned(),
+                            diff_hash: plan.diff_hash.clone(),
+                            profile: Profile::Sim,
+                            grant: None,
+                        },
+                    },
+                    Some(common::bearer_auth(common::APPROVER_SECRET)),
+                )
+                .await,
+        );
+    }
+    let (taken, refused) = answers.split_at(kxprov_api::APPROVAL_SUBMIT_LIMIT_HOUR as usize);
+    assert!(taken.iter().all(|a| a.is_ok()), "{taken:?}");
+    assert!(!refused.is_empty());
+    for answer in refused {
+        match answer {
+            Err(kxprov_api::ApiError::Remote { code, .. }) => {
+                assert_eq!(code, kxprov_api::APPROVAL_RATE_LIMITED);
+            }
+            other => panic!("not refused by the limit: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn sim_mark_cleared_on_build_change() {
     let tmp = tempfile::tempdir().unwrap();

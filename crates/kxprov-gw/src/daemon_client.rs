@@ -107,6 +107,9 @@ fn map_api_error(err: ApiError) -> BackendError {
             BackendError::StepUpRateLimited { .. } => {
                 BackendError::StepUpRateLimited { retry_after_secs }
             }
+            BackendError::ApprovalRateLimited { .. } => {
+                BackendError::ApprovalRateLimited { retry_after_secs }
+            }
             mapped => mapped,
         },
         ApiError::Unexpected => BackendError::BadRequest("daemon"),
@@ -125,7 +128,9 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
         kxprov_api::PLAN_NOT_FOUND => BackendError::PlanNotFound,
         kxprov_api::APPLY_STATUS_BUSY => BackendError::ApplyStatusBusy,
         kxprov_api::INVALID_PLAN_ID => BackendError::BadRequest("plan_id"),
-        kxprov_api::APPROVAL_RATE_LIMITED => BackendError::ApprovalRateLimited,
+        kxprov_api::APPROVAL_RATE_LIMITED => BackendError::ApprovalRateLimited {
+            retry_after_secs: None,
+        },
         "not_found" if lower.contains("job") => BackendError::JobNotFound,
         "expired" => BackendError::PlanExpired,
         kxprov_api::RATE_LIMITED => BackendError::StepUpRateLimited {
@@ -545,15 +550,28 @@ mod tests {
             assert!(
                 matches!(
                     map_remote_error(kxprov_api::APPROVAL_RATE_LIMITED, message),
-                    BackendError::ApprovalRateLimited
+                    BackendError::ApprovalRateLimited { .. }
                 ),
                 "{message:?}"
+            );
+        }
+        for told in [Some(1_234), None] {
+            assert_eq!(
+                map_api_error(ApiError::Remote {
+                    code: kxprov_api::APPROVAL_RATE_LIMITED.into(),
+                    message: "rate limit".into(),
+                    retry_after_secs: told,
+                }),
+                BackendError::ApprovalRateLimited {
+                    retry_after_secs: told
+                },
+                "the wait the daemon told comes through: {told:?}"
             );
         }
         for another_code in ["approval", kxprov_api::RATE_LIMITED, "rate_limit"] {
             let mapped = map_remote_error(another_code, "rate limit");
             assert!(
-                !matches!(mapped, BackendError::ApprovalRateLimited),
+                !matches!(mapped, BackendError::ApprovalRateLimited { .. }),
                 "{another_code}: {mapped:?}"
             );
         }

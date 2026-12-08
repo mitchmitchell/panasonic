@@ -834,7 +834,8 @@ fn the_approval_on_the_grant_may_go_on(
 ///
 /// As [`the_gateway_bearer`]; `invalid_plan_id` for a plan named by anything but its
 /// whole id; [`grant_invalid`]; the plan's refusals; `typed_prefix` where the prefix is
-/// not the hash's; `approval` where the book refuses.
+/// not the hash's; the book's refusal as [`approval_refused`] answers it, which is
+/// audited, or its fault, which is not.
 pub async fn approve_on_a_grant(
     state: &ApiState,
     cred: crate::peer::PeerCred,
@@ -909,12 +910,14 @@ pub async fn approve_on_a_grant(
         Err(why) => {
             state.step_up.grants.give_back(lease, Instant::now());
             let refused = approval_refused(&why);
-            state.step_up.refused(
-                AuditKind::GrantRefused,
-                &head,
-                &Who::Session(carried.session.clone()),
-                &refused.code,
-            );
+            if !why.is_a_fault() {
+                state.step_up.refused(
+                    AuditKind::GrantRefused,
+                    &head,
+                    &Who::Session(carried.session.clone()),
+                    &refused.code,
+                );
+            }
             Err(refused)
         }
     }
