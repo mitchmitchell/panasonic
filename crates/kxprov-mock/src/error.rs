@@ -49,6 +49,29 @@ pub enum BackendError {
     PbxProtocol,
     #[error("call log: {0}")]
     CallLog(kxprov_api::SmdrApiError),
+    /// The daemon will not check a web password for now: too many were wrong. It says
+    /// how long to wait, where it said, and never which limit it was.
+    #[error("too many wrong passwords: wait before trying again")]
+    StepUpRateLimited { retry_after_secs: Option<u64> },
+    /// The password given for a step-up is not the web login password.
+    #[error("that is not the web login password")]
+    WrongPassword,
+    /// The grant a request carried did not let it through. Why is in the daemon's
+    /// audit, and not here.
+    #[error("the grant is not good for this request: step up again")]
+    GrantInvalid,
+    /// Web apply is off at the daemon: it names no gateway token or has no web login
+    /// hash to check against.
+    #[error("web apply is off at the daemon")]
+    StepUpUnavailable,
+    /// The daemon is checking as many web passwords as it will at once, or holds as many
+    /// grants as it will. The same request may be sent again.
+    #[error("the daemon is busy checking passwords; ask again")]
+    StepUpBusy,
+    /// The digits typed to approve a plan on the web are not the first 8 of its hash.
+    /// The grant was not spent.
+    #[error("the typed digits are not the first 8 of the plan's hash")]
+    TypedPrefixWrong,
 }
 
 /// How long a caller is told to wait before it sends again a request that
@@ -59,8 +82,9 @@ pub const ASK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(
 
 impl BackendError {
     /// How long to wait before the same request is sent again, where the daemon refused
-    /// it only because what it read was changing as it read. So far that is
-    /// [`BackendError::ApplyStatusBusy`] alone.
+    /// it only for something that passes in a moment: what it read was changing as it
+    /// read ([`BackendError::ApplyStatusBusy`]), or it was checking as many passwords as
+    /// it will at once ([`BackendError::StepUpBusy`]).
     ///
     /// `None` for every other error. That says nothing of whether one of them would
     /// pass in time (a rate limit does, and a serial port that is in use may): each is
@@ -69,7 +93,7 @@ impl BackendError {
     /// answered as "ask again".
     pub fn ask_again_after(&self) -> Option<std::time::Duration> {
         match self {
-            BackendError::ApplyStatusBusy => Some(ASK_AGAIN_AFTER),
+            BackendError::ApplyStatusBusy | BackendError::StepUpBusy => Some(ASK_AGAIN_AFTER),
             BackendError::ForbiddenScope
             | BackendError::ForbiddenAdmin
             | BackendError::Unauthorized
@@ -88,7 +112,12 @@ impl BackendError {
             | BackendError::BadNote
             | BackendError::PbxTransport
             | BackendError::PbxProtocol
-            | BackendError::CallLog(_) => None,
+            | BackendError::CallLog(_)
+            | BackendError::StepUpRateLimited { .. }
+            | BackendError::WrongPassword
+            | BackendError::GrantInvalid
+            | BackendError::StepUpUnavailable
+            | BackendError::TypedPrefixWrong => None,
         }
     }
 }
@@ -98,9 +127,13 @@ mod tests {
     use super::{BackendError, ASK_AGAIN_AFTER};
 
     #[test]
-    fn only_a_plan_that_would_not_hold_still_is_one_to_ask_again() {
+    fn only_a_refusal_that_passes_in_a_moment_is_one_to_ask_again() {
         assert_eq!(
             BackendError::ApplyStatusBusy.ask_again_after(),
+            Some(ASK_AGAIN_AFTER)
+        );
+        assert_eq!(
+            BackendError::StepUpBusy.ask_again_after(),
             Some(ASK_AGAIN_AFTER)
         );
         assert_eq!(
@@ -115,6 +148,10 @@ mod tests {
             BackendError::PlanExpired,
             BackendError::ApprovalRateLimited,
             BackendError::PbxTransport,
+            BackendError::TypedPrefixWrong,
+            BackendError::StepUpRateLimited {
+                retry_after_secs: Some(60),
+            },
         ] {
             assert_eq!(stays.ask_again_after(), None, "{stays:?}");
         }

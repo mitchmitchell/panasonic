@@ -5,7 +5,7 @@ use kxprovd::test_util::{GATEWAY_SECRET, WRITER_SECRET};
 
 fn assert_forbidden(err: ApiError, expected_message: &str) {
     match err {
-        ApiError::Remote { code, message } => {
+        ApiError::Remote { code, message, .. } => {
             assert_eq!(code, "forbidden");
             assert!(
                 message.contains(expected_message),

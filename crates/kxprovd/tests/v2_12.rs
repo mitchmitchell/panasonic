@@ -161,6 +161,43 @@ async fn per_token_queue_depth_rate_limit_integration() {
 }
 
 #[test]
+fn the_login_hash_is_the_gateways_file_unless_the_config_names_another(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use kxprovd::config::Config;
+    const A_GATEWAY_UID: u32 = 65_000;
+    let dir = tempfile::tempdir()?;
+    let pass = dir.path().join("password");
+    std::fs::write(&pass, "0000")?;
+    let cfg_path = dir.path().join("kxprovd.json");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"{{"password_path":"{}","gateway_uid":{A_GATEWAY_UID}}}"#,
+            pass.display()
+        ),
+    )?;
+    let by_default = Config::load_from_etc(&cfg_path)?;
+    assert_eq!(
+        by_default.admin_password_hash_file,
+        std::path::Path::new(kxprov_api::ADMIN_PASSWORD_HASH),
+        "a daemon whose config has no such key reads the file the gateway reads"
+    );
+
+    let another = dir.path().join("a-hash-for-a-test");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"{{"password_path":"{}","gateway_uid":{A_GATEWAY_UID},"admin_password_hash_file":"{}"}}"#,
+            pass.display(),
+            another.display()
+        ),
+    )?;
+    let named = Config::load_from_etc(&cfg_path)?;
+    assert_eq!(named.admin_password_hash_file, another);
+    Ok(())
+}
+
+#[test]
 fn default_production_paths() {
     use kxprovd::config::{production_path_defaults, profile_data_dir, Config};
     let p = tempfile::tempdir().unwrap();

@@ -13,6 +13,7 @@ mod protocol;
 mod read_request;
 mod smdr;
 mod smdr_relay;
+mod step_up;
 mod surface;
 mod tokens;
 mod types;
@@ -25,13 +26,13 @@ pub use apply_status::{
 pub use client::{ApiClient, ApiError, SmdrEventStream};
 pub use ids::{
     Approval, DiffHash, NotAPlanId, NotASessionHash, PlanId, Profile, SessionHash, TokenId,
-    PLAN_ID_HEX_DIGITS, SESSION_HASH_HEX_DIGITS, SESSION_HASH_SHOWN_HEX_DIGITS,
+    WebApprover, PLAN_ID_HEX_DIGITS, SESSION_HASH_HEX_DIGITS, SESSION_HASH_SHOWN_HEX_DIGITS,
 };
 pub use paths::{
     goliath_dir, mode_counter_path, production_layout, profile_data_dir, profile_dir_name,
-    profile_epoch_counter_path, resolve_profile_data_dir, sim_passed_path, DAEMON_ETC_CONFIG,
-    DAEMON_RUNTIME_DIR, DAEMON_SOCKET, DATA_DIR, EPOCH_DIR_NAME, GATEWAY_RUNTIME_DIR,
-    GATEWAY_WEB_SERVE_SOCKET, MODE_COUNTER, SIM_PASSED_JSON, TOKENS_JSON,
+    profile_epoch_counter_path, resolve_profile_data_dir, sim_passed_path, ADMIN_PASSWORD_HASH,
+    DAEMON_ETC_CONFIG, DAEMON_RUNTIME_DIR, DAEMON_SOCKET, DATA_DIR, EPOCH_DIR_NAME,
+    GATEWAY_RUNTIME_DIR, GATEWAY_WEB_SERVE_SOCKET, MODE_COUNTER, SIM_PASSED_JSON, TOKENS_JSON,
 };
 pub use plan_hash::{diff_hash, CanonicalPlan, CanonicalWrite};
 pub use protocol::*;
@@ -44,6 +45,11 @@ pub use smdr::{
     SMDR_HEARTBEAT_SECS, SMDR_STREAMS_PER_SESSION,
 };
 pub use smdr_relay::{spawn_smdr_relay, spawn_smdr_relay_with_alerts, SMDR_RELAY_BUFFER};
+pub use step_up::{
+    CarriedApprovalGrant, CarriedGrant, GrantToken, StepUpParams, StepUpPassword, StepUpPurpose,
+    StepUpResetResult, StepUpResult, WebApply, WebApplyOff, BUSY, GRANT_INVALID, RATE_LIMITED,
+    STEP_UP_UNAVAILABLE, TYPED_PREFIX, WRONG_PASSWORD,
+};
 pub use surface::*;
 pub use tokens::{
     gateway_token_of, hash_bearer_secret, token_id_is_reserved, validate_tokens_file, GatewayToken,

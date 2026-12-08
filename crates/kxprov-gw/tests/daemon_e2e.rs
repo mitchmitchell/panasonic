@@ -98,6 +98,7 @@ async fn gateway_service_token_can_plan_not_apply_approve_or_set_mode() {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan.plan_id.clone(),
                     diff_hash: plan.diff_hash.clone(),
+                    grant: None,
                 },
             },
             auth.clone(),
@@ -118,6 +119,7 @@ async fn gateway_service_token_can_plan_not_apply_approve_or_set_mode() {
                     plan_id: plan.plan_id.as_str().to_owned(),
                     diff_hash: plan.diff_hash.clone(),
                     profile: Profile::Sim,
+                    grant: None,
                 },
             },
             auth.clone(),

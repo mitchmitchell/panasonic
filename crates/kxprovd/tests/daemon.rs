@@ -103,6 +103,7 @@ async fn apply_requires_approval_on_prod() {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan.plan_id.clone(),
                     diff_hash: plan.diff_hash.clone(),
+                    grant: None,
                 },
             },
             Some(bearer_auth(WRITER_SECRET)),
@@ -159,6 +160,7 @@ async fn sim_apply_without_approval() {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan.plan_id.clone(),
                     diff_hash: plan.diff_hash.clone(),
+                    grant: None,
                 },
             },
             Some(bearer_auth(WRITER_SECRET)),
@@ -223,6 +225,7 @@ async fn prod_apply_single_use_approval() {
                     plan_id: plan.plan_id.as_str().to_string(),
                     diff_hash: plan.diff_hash.clone(),
                     profile: Profile::Prod,
+                    grant: None,
                 },
             },
             Some(bearer_auth(APPROVER_SECRET)),
@@ -252,6 +255,7 @@ async fn prod_apply_single_use_approval() {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan.plan_id.clone(),
                     diff_hash: plan.diff_hash.clone(),
+                    grant: None,
                 },
             },
             Some(bearer_auth(WRITER_SECRET)),
@@ -286,6 +290,7 @@ async fn prod_apply_single_use_approval() {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan2.plan_id,
                     diff_hash: plan2.diff_hash,
+                    grant: None,
                 },
             },
             Some(bearer_auth(WRITER_SECRET)),
@@ -338,6 +343,7 @@ async fn token_b_cannot_apply_token_a_plan() {
                 params: kxprov_api::ApplyPlanParams {
                     plan_id: plan.plan_id,
                     diff_hash: plan.diff_hash,
+                    grant: None,
                 },
             },
             Some(bearer_auth(COMM_SECRET)),

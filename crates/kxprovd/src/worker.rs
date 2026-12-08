@@ -1422,6 +1422,7 @@ mod apply_outcome_tests {
             plan_id: plan.0.clone(),
             diff_hash: plan.1.clone(),
             token_id: writer(),
+            web: None,
             approval,
         };
         run_apply_job(ctx, APPLY_JOB, request).await.0
@@ -2928,6 +2929,7 @@ mod apply_outcome_tests {
             plan_id: plan.0.clone(),
             diff_hash: plan.1.clone(),
             token_id: writer(),
+            web: None,
             approval: None,
         });
         let (apply_job, told_the_apply) = queued_as_the_writer(&queue, an_apply).await?;
@@ -3213,6 +3215,7 @@ mod apply_outcome_tests {
             plan_id: plan.0.clone(),
             diff_hash: plan.1.clone(),
             token_id: writer(),
+            web: None,
             approval,
         };
         run_apply_job(ctx, job_id, request).await.0

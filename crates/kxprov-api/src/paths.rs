@@ -34,6 +34,12 @@ pub const MODE_COUNTER: &str = "/var/lib/kx-provision/.epoch/sim.counter";
 /// Simulator pass marker for the current build (global, root-owned in production).
 pub const SIM_PASSED_JSON: &str = "/var/lib/kx-provision/sim-passed.json";
 
+/// The hash of the web login password (argon2id, a PHC string). The gateway checks a
+/// login against it, and the daemon checks the password of a `step_up` against the
+/// same file, which it only reads. It is the default of both, so that by default the
+/// two cannot be looking at different files.
+pub const ADMIN_PASSWORD_HASH: &str = "/etc/kx-provision/secrets/admin-password.hash";
+
 /// Production daemon JSON config (systemd / package layout).
 pub const DAEMON_ETC_CONFIG: &str = "/etc/kx-provision/kxprovd.json";
 

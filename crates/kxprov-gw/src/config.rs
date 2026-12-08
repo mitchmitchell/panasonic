@@ -104,7 +104,7 @@ impl Default for GatewayConfig {
             mcp_tokens_path: "/etc/kx-provision/secrets/mcp-tokens.toml".into(),
             daemon_tokens_path: TOKENS_JSON.into(),
             gateway_bearer_path: "/etc/kx-provision/secrets/gateway-daemon.bearer".into(),
-            admin_password_path: "/etc/kx-provision/secrets/admin-password.hash".into(),
+            admin_password_path: kxprov_api::ADMIN_PASSWORD_HASH.into(),
             daemon_socket_path: DAEMON_SOCKET.into(),
             tls_cert_path: "/etc/kx-provision/tls/lan.crt".into(),
             tls_key_path: "/etc/kx-provision/tls/lan.key".into(),
@@ -379,10 +379,13 @@ impl GatewayConfig {
     }
 
     /// Apply `$CREDENTIALS_DIRECTORY` overrides for secret-bearing paths (systemd `LoadCredential=`).
+    ///
+    /// The hash of the web login password is not among them. A credential is a copy made
+    /// when the unit starts, and that file is read where it is on every login
+    /// ([`crate::auth::AdminPassword`]), so that a changed password needs no restart.
     pub fn resolve_secret_paths(&mut self) {
         self.mcp_tokens_path = resolve_secret_path(&self.mcp_tokens_path);
         self.gateway_bearer_path = resolve_secret_path(&self.gateway_bearer_path);
-        self.admin_password_path = resolve_secret_path(&self.admin_password_path);
         self.tls_key_path = resolve_secret_path(&self.tls_key_path);
     }
 
@@ -596,6 +599,14 @@ fn push_https_listener_origins(out: &mut Vec<String>, port: u16, hosts: &[&str])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_login_hash_is_by_default_the_file_the_daemon_checks_a_step_up_against() {
+        assert_eq!(
+            GatewayConfig::default().admin_password_path,
+            std::path::Path::new(kxprov_api::ADMIN_PASSWORD_HASH)
+        );
+    }
 
     #[test]
     fn without_lan_ip_https_is_loopback_only_not_wildcard() {

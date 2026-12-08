@@ -143,6 +143,34 @@ pub fn write_tokens_with_the_writer_revoked(
     crate::tokens::TokenStore::write_test_file(path, &file)
 }
 
+/// Puts `content` in the place of the file at `path` the way the procedure for
+/// changing the web login password does: a new file beside it, given `mode` before it
+/// has the name, synced, renamed over the old one, and the directory synced. Whoever
+/// reads the path sees the old bytes or the new ones, and never a part of either or a
+/// file with another mode.
+///
+/// # Errors
+///
+/// Any step that failed. The file at `path` is then as it was.
+pub fn replace_file_by_rename(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let no_directory = || std::io::Error::other("the path names no directory");
+    let dir = path.parent().ok_or_else(no_directory)?;
+    let name = path.file_name().ok_or_else(no_directory)?;
+    let beside = dir.join(format!(".{}.new", name.to_string_lossy()));
+    let mut new = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&beside)?;
+    new.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    new.write_all(content)?;
+    new.sync_all()?;
+    std::fs::rename(&beside, path)?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
 pub fn write_integration_tokens(path: &Path) {
     crate::tokens::TokenStore::write_test_file(path, &default_tokens_file())
         .expect("write integration tokens");

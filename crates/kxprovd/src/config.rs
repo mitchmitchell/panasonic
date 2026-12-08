@@ -66,6 +66,9 @@ pub struct Config {
     #[cfg(feature = "test-util")]
     pub sim_smdr_transport: Option<Arc<Mutex<SimTransport>>>,
     pub tokens_path: PathBuf,
+    /// The hash of the web login password, which the password of a `step_up` is checked
+    /// against. The daemon only reads it ([`crate::admin_hash`]).
+    pub admin_password_hash_file: PathBuf,
     pub smdr: SmdrConfig,
     /// S7 thresholds, parsed once from `smdr` at load so the daemon never holds an unusable value.
     pub smdr_health: crate::smdr_health::HealthConfig,
@@ -129,6 +132,10 @@ struct EtcConfigFile {
     socket_path: PathBuf,
     #[serde(default = "default_tokens_path")]
     tokens_path: PathBuf,
+    /// For tests and CI. A daemon that is deployed has no such key and reads the file
+    /// the gateway reads.
+    #[serde(default = "default_admin_password_hash_file")]
+    admin_password_hash_file: PathBuf,
     password_path: PathBuf,
     goliath_target: Option<PathBuf>,
     #[serde(default = "default_serial")]
@@ -227,6 +234,12 @@ fn default_socket() -> PathBuf {
 
 fn default_tokens_path() -> PathBuf {
     PathBuf::from(TOKENS_JSON)
+}
+
+/// Where the hash of the web login password is unless the config names another file:
+/// the one place that is also the gateway's default.
+pub fn default_admin_password_hash_file() -> PathBuf {
+    PathBuf::from(kxprov_api::ADMIN_PASSWORD_HASH)
 }
 
 /// Production path defaults (serde defaults and package layout).
@@ -703,6 +716,7 @@ impl Config {
             #[cfg(feature = "test-util")]
             sim_smdr_transport: None,
             tokens_path: file.tokens_path,
+            admin_password_hash_file: file.admin_password_hash_file,
             smdr_health: file.smdr.health()?,
             smdr: file.smdr,
         };
@@ -737,6 +751,7 @@ impl Config {
             #[cfg(feature = "test-util")]
             sim_smdr_transport: None,
             tokens_path: data_dir.join("tokens.json"),
+            admin_password_hash_file: data_dir.join("admin-password.hash"),
             smdr: SmdrConfig::default(),
             smdr_health: crate::smdr_health::HealthConfig::default(),
         }
@@ -774,6 +789,7 @@ impl Config {
             #[cfg(feature = "test-util")]
             sim_smdr_transport: None,
             tokens_path: data_dir.join("tokens.json"),
+            admin_password_hash_file: data_dir.join("admin-password.hash"),
             smdr: SmdrConfig::default(),
             smdr_health: crate::smdr_health::HealthConfig::default(),
         }

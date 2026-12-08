@@ -99,7 +99,16 @@ fn daemon_auth(caller: &CallerIdentity, gateway_bearer: &str) -> (RequestAuth, O
 
 fn map_api_error(err: ApiError) -> BackendError {
     match err {
-        ApiError::Remote { code, message } => map_remote_error(&code, &message),
+        ApiError::Remote {
+            code,
+            message,
+            retry_after_secs,
+        } => match map_remote_error(&code, &message) {
+            BackendError::StepUpRateLimited { .. } => {
+                BackendError::StepUpRateLimited { retry_after_secs }
+            }
+            mapped => mapped,
+        },
         ApiError::Unexpected => BackendError::BadRequest("daemon"),
         ApiError::Io(_) | ApiError::Json(_) => BackendError::BadRequest("daemon"),
     }
@@ -118,7 +127,14 @@ fn map_remote_error(code: &str, message: &str) -> BackendError {
         kxprov_api::INVALID_PLAN_ID => BackendError::BadRequest("plan_id"),
         "not_found" if lower.contains("job") => BackendError::JobNotFound,
         "expired" => BackendError::PlanExpired,
-        "rate_limited" => BackendError::ApprovalRateLimited,
+        kxprov_api::RATE_LIMITED => BackendError::StepUpRateLimited {
+            retry_after_secs: None,
+        },
+        kxprov_api::WRONG_PASSWORD => BackendError::WrongPassword,
+        kxprov_api::GRANT_INVALID => BackendError::GrantInvalid,
+        kxprov_api::STEP_UP_UNAVAILABLE => BackendError::StepUpUnavailable,
+        kxprov_api::BUSY => BackendError::StepUpBusy,
+        kxprov_api::TYPED_PREFIX => BackendError::TypedPrefixWrong,
         "gate" if lower.contains("live_write") => BackendError::LiveWritesBlocked,
         "locked" => BackendError::ForbiddenScope,
         "transition_blocked" => BackendError::ForbiddenScope,
@@ -327,6 +343,7 @@ impl DaemonBackend for DaemonClient {
                         plan_id: plan_id_or_prefix.into(),
                         diff_hash,
                         profile,
+                        grant: None,
                     },
                 },
             )
@@ -347,7 +364,11 @@ impl DaemonBackend for DaemonClient {
             .call(
                 caller,
                 RequestBody::ApplyPlan {
-                    params: kxprov_api::ApplyPlanParams { plan_id, diff_hash },
+                    params: kxprov_api::ApplyPlanParams {
+                        plan_id,
+                        diff_hash,
+                        grant: None,
+                    },
                 },
             )
             .await?
@@ -532,13 +553,76 @@ mod tests {
             );
         }
         assert_eq!(kxprov_api::APPLY_STATUS_BUSY, "apply_status_busy");
-        for another_code in ["apply_audit", "write_log", "plan", "busy", "bad_request"] {
+        for another_code in ["apply_audit", "write_log", "plan", "bad_request"] {
             let mapped = map_remote_error(
                 another_code,
                 "the plan's apply changed while its status was read; ask again",
             );
             assert_ne!(mapped, BackendError::ApplyStatusBusy, "{another_code}");
             assert_eq!(mapped.ask_again_after(), None, "{another_code}");
+        }
+    }
+
+    #[test]
+    fn the_refusals_of_a_step_up_are_known_by_their_codes_and_its_wait_comes_through() {
+        let limited = map_api_error(ApiError::Remote {
+            code: kxprov_api::RATE_LIMITED.into(),
+            message: "anything at all".into(),
+            retry_after_secs: Some(900),
+        });
+        assert_eq!(
+            limited,
+            BackendError::StepUpRateLimited {
+                retry_after_secs: Some(900)
+            },
+            "a step-up's rate limit is no approval's"
+        );
+        assert_eq!(
+            map_api_error(ApiError::Remote {
+                code: kxprov_api::RATE_LIMITED.into(),
+                message: String::new(),
+                retry_after_secs: None,
+            }),
+            BackendError::StepUpRateLimited {
+                retry_after_secs: None
+            }
+        );
+        for (code, mapped) in [
+            (kxprov_api::WRONG_PASSWORD, BackendError::WrongPassword),
+            (kxprov_api::GRANT_INVALID, BackendError::GrantInvalid),
+            (
+                kxprov_api::STEP_UP_UNAVAILABLE,
+                BackendError::StepUpUnavailable,
+            ),
+            (kxprov_api::BUSY, BackendError::StepUpBusy),
+            (kxprov_api::TYPED_PREFIX, BackendError::TypedPrefixWrong),
+        ] {
+            for message in ["as the daemon says it", "worded in some other way", ""] {
+                assert_eq!(
+                    map_remote_error(code, message),
+                    mapped,
+                    "{code} {message:?}"
+                );
+            }
+        }
+        for another_code in ["approval", "rate_limit", "plan"] {
+            let mapped = map_api_error(ApiError::Remote {
+                code: another_code.into(),
+                message: "that is not the web login password".into(),
+                retry_after_secs: Some(1),
+            });
+            assert!(
+                !matches!(
+                    mapped,
+                    BackendError::StepUpRateLimited { .. }
+                        | BackendError::WrongPassword
+                        | BackendError::GrantInvalid
+                        | BackendError::StepUpUnavailable
+                        | BackendError::StepUpBusy
+                        | BackendError::TypedPrefixWrong
+                ),
+                "{another_code}: {mapped:?}"
+            );
         }
     }
 
@@ -571,6 +655,7 @@ mod tests {
             params: ApplyPlanParams {
                 plan_id: PlanId::from_bytes([1; 16]),
                 diff_hash: DiffHash("h".into()),
+                grant: None,
             },
         }
         .is_mutating());
@@ -579,6 +664,7 @@ mod tests {
                 plan_id: "p".into(),
                 diff_hash: DiffHash("h".into()),
                 profile: Profile::Sim,
+                grant: None,
             },
         }
         .is_mutating());
@@ -681,6 +767,7 @@ mod tests {
                             locked_alert: None,
                             queue_depth: 0,
                             active_job: None,
+                            web_apply: None,
                         },
                     )),
                     error: None,

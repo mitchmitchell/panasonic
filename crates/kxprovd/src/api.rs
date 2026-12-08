@@ -44,6 +44,8 @@ pub struct ApiState {
     pub goliath: crate::goliath::GoliathQueue,
     pub mode: ModeStore,
     pub transition: crate::transition::TransitionBlockStore,
+    /// Grants, the password gate and the count of wrong passwords of the step-up.
+    pub step_up: crate::step_up::StepUp,
 }
 
 pub async fn serve(listener: UnixListener, state: Arc<ApiState>) -> std::io::Result<()> {
@@ -184,11 +186,22 @@ where
     }
 }
 
-fn api_err(code: &str, message: &str) -> ApiErrorBody {
+pub(crate) fn api_err(code: &str, message: &str) -> ApiErrorBody {
     ApiErrorBody {
         code: code.into(),
         message: message.into(),
+        retry_after_secs: None,
     }
+}
+
+/// The refusal of a step-up, and of a request that carries a grant, where this daemon
+/// gives no grants. A request with a grant is allowed by its grant or not at all: it
+/// is never passed on to be allowed by its token's scope.
+pub(crate) fn step_up_unavailable() -> ApiErrorBody {
+    api_err(
+        kxprov_api::STEP_UP_UNAVAILABLE,
+        "web apply is off at this daemon",
+    )
 }
 
 /// The refusal of a request that names a plan by anything but a whole plan id
@@ -204,7 +217,7 @@ fn not_a_plan_id() -> ApiErrorBody {
 /// What a request is told of a plan the store did not give it:
 /// [`kxprov_api::PLAN_NOT_FOUND`] for a plan the daemon does not hold, and `plan` with
 /// the store's own words for a plan it holds and will not give.
-fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
+pub(crate) fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
     match refused {
         crate::plan_store::PlanError::NotFound => {
             api_err(kxprov_api::PLAN_NOT_FOUND, "plan not found")
@@ -217,19 +230,38 @@ fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
 /// read.
 const NO_REQUEST_ID: &str = "0";
 
+/// What is said of a line that did not read: the kind of fault, and where on the line
+/// it was found. None of the reader's own words are passed on. They can repeat what
+/// the line held, such as a string where an object was expected, and a line may hold a
+/// password or a grant.
+fn what_did_not_read(cause: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let fault = match cause.classify() {
+        Category::Syntax => "is not JSON",
+        Category::Eof => "ends before its JSON does",
+        Category::Data => "is not a request this daemon reads",
+        Category::Io => "could not be read",
+    };
+    match (cause.line(), cause.column()) {
+        (0, _) => format!("the line {fault}"),
+        (line, column) => format!("the line {fault} (line {line}, column {column})"),
+    }
+}
+
 /// What the daemon answers to a line it did not take as a request
 /// ([`kxprov_api::read_request`]). A line that is no envelope has no id to answer
 /// under and is answered under [`NO_REQUEST_ID`]. Every other refusal is answered under
 /// the request's own id: `invalid_plan_id` for a plan named by something that is not a
-/// plan id, and `bad_request` with what did not read for anything else.
+/// plan id, and `bad_request` for anything else, with what kind of fault it was and
+/// where ([`what_did_not_read`]).
 fn the_answer_to_a_line_not_taken(refused: &kxprov_api::RequestRefused) -> Response {
     let error = match refused {
         kxprov_api::RequestRefused::PlanId { .. } => not_a_plan_id(),
         kxprov_api::RequestRefused::Envelope(cause)
         | kxprov_api::RequestRefused::Request { cause, .. } => {
-            api_err("bad_request", &cause.to_string())
+            api_err("bad_request", &what_did_not_read(cause))
         }
-        other => api_err("bad_request", &other.to_string()),
+        _ => api_err("bad_request", "the line did not read as a request"),
     };
     err_response(refused.id().unwrap_or(NO_REQUEST_ID).to_owned(), error)
 }
@@ -311,6 +343,20 @@ async fn dispatch(
             run_plan(state, params.clone(), token).await
         }
         RequestBody::SubmitApproval { params } => {
+            if let Some(carried) = &params.grant {
+                let answer =
+                    crate::step_up::approve_on_a_grant(state, cred, &env.auth, params, carried)
+                        .await;
+                return match answer {
+                    Ok(result) => Response {
+                        id,
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(e) => err_response(id, e),
+                };
+            }
             let approver = match require_access(state, cred, role, &env.auth, Scope::Approve) {
                 Ok(t) => t,
                 Err(e) => return err_response(id, e),
@@ -356,6 +402,25 @@ async fn dispatch(
             list_backups(state).await
         }
         RequestBody::ApplyPlan { params } => {
+            if let Some(carried) = &params.grant {
+                let on_a_grant =
+                    match crate::step_up::apply_on_a_grant(state, cred, &env.auth, params, carried)
+                        .await
+                    {
+                        Ok(on_a_grant) => on_a_grant,
+                        Err(e) => return err_response(id, e),
+                    };
+                let gateway = on_a_grant.gateway.clone();
+                return match apply_plan(state, params, gateway, locked, Some(on_a_grant)).await {
+                    Ok(result) => Response {
+                        id,
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(e) => err_response(id, e),
+                };
+            }
             let token = match require_access(state, cred, role, &env.auth, Scope::Write) {
                 Ok(t) => t,
                 Err(e) => return err_response(id, e),
@@ -364,7 +429,7 @@ async fn dispatch(
                 Ok(t) => t,
                 Err(e) => return err_response(id, e),
             };
-            apply_plan(state, params, token, locked).await
+            apply_plan(state, params, token, locked, None).await
         }
         RequestBody::ApplyStatus { params } => {
             if let Err(e) = require_access(state, cred, role, &env.auth, Scope::Read) {
@@ -375,6 +440,10 @@ async fn dispatch(
                 .map(ResponseResult::ApplyStatus)
         }
         RequestBody::Unlock { params } => unlock(state, cred, params.clone()).await,
+        RequestBody::StepUp { params } => {
+            crate::step_up::step_up(state, cred, &env.auth, params).await
+        }
+        RequestBody::StepUpReset => crate::step_up::reset(state, cred),
         RequestBody::Whoami => whoami(state, role, &env.auth).await,
         RequestBody::SmdrQuery { params } => {
             if let Err(e) = require_access(state, cred, role, &env.auth, Scope::CallLog) {
@@ -540,7 +609,7 @@ fn verify_bearer(
         .map_err(token_error_to_api)
 }
 
-fn token_error_to_api(e: TokenError) -> ApiErrorBody {
+pub(crate) fn token_error_to_api(e: TokenError) -> ApiErrorBody {
     match e {
         TokenError::Unauthorized | TokenError::Revoked | TokenError::Expired => {
             api_err("unauthorized", "invalid bearer")
@@ -750,6 +819,18 @@ async fn status_snapshot(
         locked_alert,
         queue_depth: state.queue.depth().await,
         active_job: state.queue.active().await,
+        web_apply: Some(match state.tokens.gateway_token() {
+            Ok(gateway) => {
+                state.step_up.note_the_tokens(None);
+                state.step_up.web_apply(&gateway)
+            }
+            Err(why) => {
+                state.step_up.note_the_tokens(Some(&why));
+                kxprov_api::WebApply::Off {
+                    reason: kxprov_api::WebApplyOff::TokensUnavailable,
+                }
+            }
+        }),
     }
 }
 
@@ -882,11 +963,16 @@ async fn set_mode(
     }))
 }
 
+/// Queues the apply of a plan, asked under `token`. Where it came from the web,
+/// `on_a_grant` is the grant it was checked on, which is spent last, after every check
+/// and the approval and just before the job is queued; it is given back, with the time
+/// it had, if the job is not queued after all.
 async fn apply_plan(
     state: &ApiState,
     params: &ApplyPlanParams,
     token: TokenId,
     locked: bool,
+    on_a_grant: Option<crate::step_up::ApplyOnAGrant>,
 ) -> Result<ResponseResult, ApiErrorBody> {
     let now = now_ms();
     let profile = *state.profile.read().await;
@@ -950,6 +1036,38 @@ async fn apply_plan(
         );
     }
 
+    let mut grant_lease = None;
+    let mut web = None;
+    if let Some(on_a_grant) = on_a_grant {
+        match state.step_up.grants().spend(
+            on_a_grant.grant.expose(),
+            &on_a_grant.binding,
+            std::time::Instant::now(),
+        ) {
+            Ok(lease) => {
+                web = Some(crate::principal::WebAdmin {
+                    session: on_a_grant.binding.session.clone(),
+                    grant: lease.id().clone(),
+                });
+                grant_lease = Some(lease);
+            }
+            Err(why) => {
+                state.step_up.audited_grant_refused(
+                    crate::grants::Purpose::Apply,
+                    &params.plan_id,
+                    &on_a_grant.binding.session,
+                    why,
+                );
+                if let Some(lease) = approval_lease {
+                    if let Err(e) = state.approvals.release_consumed(lease) {
+                        tracing::error!(error = %e, "approval rollback failed after a grant was refused");
+                    }
+                }
+                return Err(crate::step_up::grant_invalid());
+            }
+        }
+    }
+
     let queued = state
         .queue
         .enqueue_or_hand_back(
@@ -957,12 +1075,19 @@ async fn apply_plan(
                 plan_id: params.plan_id.clone(),
                 diff_hash: params.diff_hash.clone(),
                 token_id: token.clone(),
+                web,
                 approval: approval_lease,
             }),
             Some(JobPrincipal::Token(token)),
             now,
         )
         .await;
+    if let (Err(_), Some(lease)) = (&queued, grant_lease) {
+        state
+            .step_up
+            .grants()
+            .give_back(lease, std::time::Instant::now());
+    }
     let (job_id, _rx) = match queued {
         Ok(queued) => queued,
         Err(NotQueued {
@@ -1117,6 +1242,10 @@ mod apply_plan_tests {
             goliath: GoliathQueue::new(data.join("goliath")).unwrap(),
             mode: ModeStore::new(&data, Profile::Prod),
             transition: crate::transition::TransitionBlockStore::new(&data),
+            step_up: crate::step_up::StepUp::open(
+                tmp.path().join("admin-password.hash"),
+                tmp.path(),
+            ),
         }
     }
 
@@ -1192,9 +1321,11 @@ mod apply_plan_tests {
             &ApplyPlanParams {
                 plan_id: rec.id.clone(),
                 diff_hash: rec.diff_hash.clone(),
+                grant: None,
             },
             token,
             false,
+            None,
         )
         .await
         .expect_err("enqueue must fail");
@@ -1205,6 +1336,160 @@ mod apply_plan_tests {
                 .has_active(&rec.id, &rec.diff_hash, Profile::Prod, now),
             "approval must not be consumed when enqueue fails"
         );
+    }
+
+    #[tokio::test]
+    async fn a_grant_is_given_back_with_its_time_when_the_queue_refuses_the_apply(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (tx, rx) = mpsc::channel(8);
+        drop(rx);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
+        let binding = crate::grants::Binding {
+            gateway: token.clone(),
+            purpose: crate::grants::Purpose::Apply,
+            session: kxprov_api::SessionHash::of_session_id("s1"),
+            plan_id: plan_id.clone(),
+            diff_hash: diff_hash.clone(),
+            profile: Profile::Prod,
+        };
+        let now = std::time::Instant::now();
+        let (grant, id) = state
+            .step_up
+            .grants()
+            .grant(binding.clone(), now)
+            .map_err(|e| format!("{e:?}"))?;
+        let refused = apply_plan(
+            &state,
+            &ApplyPlanParams {
+                plan_id,
+                diff_hash,
+                grant: None,
+            },
+            token.clone(),
+            false,
+            Some(crate::step_up::ApplyOnAGrant {
+                gateway: token,
+                grant: kxprov_api::GrantToken::new(grant.expose()),
+                binding: binding.clone(),
+                id: id.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(refused.err().map(|e| e.code), Some("queue".to_owned()));
+        assert_eq!(
+            state.step_up.grants().check(grant.expose(), &binding, now),
+            Ok(id),
+            "the grant is back and good"
+        );
+        assert!(state
+            .step_up
+            .grants()
+            .check(
+                grant.expose(),
+                &binding,
+                now + crate::grants::GRANT_LIFETIME
+            )
+            .is_err());
+        Ok(())
+    }
+
+    fn a_grant_for(
+        state: &ApiState,
+        plan_id: &kxprov_api::PlanId,
+        diff_hash: &kxprov_api::DiffHash,
+        token: &TokenId,
+    ) -> Result<(crate::grants::Binding, crate::step_up::ApplyOnAGrant), String> {
+        let binding = crate::grants::Binding {
+            gateway: token.clone(),
+            purpose: crate::grants::Purpose::Apply,
+            session: kxprov_api::SessionHash::of_session_id("s1"),
+            plan_id: plan_id.clone(),
+            diff_hash: diff_hash.clone(),
+            profile: Profile::Prod,
+        };
+        let (grant, id) = state
+            .step_up
+            .grants()
+            .grant(binding.clone(), std::time::Instant::now())
+            .map_err(|e| format!("{e:?}"))?;
+        let on_a_grant = crate::step_up::ApplyOnAGrant {
+            gateway: token.clone(),
+            grant: kxprov_api::GrantToken::new(grant.expose()),
+            binding: binding.clone(),
+            id,
+        };
+        Ok((binding, on_a_grant))
+    }
+
+    #[tokio::test]
+    async fn a_grant_is_not_spent_where_the_write_gate_turns_the_apply_away(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (tx, _rx) = mpsc::channel(8);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
+        let (binding, on_a_grant) = a_grant_for(&state, &plan_id, &diff_hash, &token)?;
+        let grant = on_a_grant.grant.clone();
+        let refused = apply_plan(
+            &state,
+            &ApplyPlanParams {
+                plan_id,
+                diff_hash,
+                grant: None,
+            },
+            token,
+            true,
+            Some(on_a_grant),
+        )
+        .await;
+        assert_eq!(refused.err().map(|e| e.code), Some("locked".to_owned()));
+        assert!(state
+            .step_up
+            .grants()
+            .check(grant.expose(), &binding, std::time::Instant::now())
+            .is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_approval_is_kept_where_the_grant_is_gone_by_the_time_it_is_spent(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (tx, _rx) = mpsc::channel(8);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
+        let (binding, on_a_grant) = a_grant_for(&state, &plan_id, &diff_hash, &token)?;
+        state
+            .step_up
+            .grants()
+            .spend(
+                on_a_grant.grant.expose(),
+                &binding,
+                std::time::Instant::now(),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let refused = apply_plan(
+            &state,
+            &ApplyPlanParams {
+                plan_id: plan_id.clone(),
+                diff_hash: diff_hash.clone(),
+                grant: None,
+            },
+            token,
+            false,
+            Some(on_a_grant),
+        )
+        .await;
+        assert_eq!(
+            refused.err().map(|e| e.code),
+            Some(kxprov_api::GRANT_INVALID.to_owned())
+        );
+        assert!(state
+            .approvals
+            .has_active(&plan_id, &diff_hash, Profile::Prod, now_ms()));
+        Ok(())
     }
 
     async fn prod_plan_with_approval(
@@ -1259,9 +1544,11 @@ mod apply_plan_tests {
             &ApplyPlanParams {
                 plan_id: kxprov_api::PlanId::from_bytes([0; 16]),
                 diff_hash: kxprov_api::DiffHash("unknown".into()),
+                grant: None,
             },
             TokenId("writer".into()),
             false,
+            None,
         )
         .await
         .expect_err("an unknown plan never applies")
@@ -1305,18 +1592,25 @@ mod apply_plan_tests {
             &ApplyPlanParams {
                 plan_id: plan_id.clone(),
                 diff_hash: diff_hash.clone(),
+                grant: None,
             },
             token.clone(),
             false,
+            None,
         )
         .await
         .expect("first apply");
         assert!(matches!(first, ResponseResult::Job(_)));
         let resp = apply_plan(
             &state,
-            &ApplyPlanParams { plan_id, diff_hash },
+            &ApplyPlanParams {
+                plan_id,
+                diff_hash,
+                grant: None,
+            },
             token,
             false,
+            None,
         )
         .await
         .expect("second apply response");
@@ -1344,9 +1638,14 @@ mod apply_plan_tests {
                 barrier.wait().await;
                 apply_plan(
                     &state,
-                    &ApplyPlanParams { plan_id, diff_hash },
+                    &ApplyPlanParams {
+                        plan_id,
+                        diff_hash,
+                        grant: None,
+                    },
                     token,
                     false,
+                    None,
                 )
                 .await
             }));
@@ -1426,6 +1725,10 @@ mod unbuilt_sim_trigger_tests {
             goliath: GoliathQueue::new(data.join("goliath")).unwrap(),
             mode: ModeStore::new(&data, Profile::Sim),
             transition: crate::transition::TransitionBlockStore::new(&data),
+            step_up: crate::step_up::StepUp::open(
+                tmp.path().join("admin-password.hash"),
+                tmp.path(),
+            ),
         }
     }
 
@@ -1558,6 +1861,10 @@ mod smdr_dispatch_tests {
             goliath: GoliathQueue::new(data.join("goliath")).unwrap(),
             mode: ModeStore::new(&data, Profile::Sim),
             transition: crate::transition::TransitionBlockStore::new(&data),
+            step_up: crate::step_up::StepUp::open(
+                tmp.path().join("admin-password.hash"),
+                tmp.path(),
+            ),
         }
     }
 
@@ -1609,6 +1916,7 @@ mod smdr_dispatch_tests {
                     params: kxprov_api::ApplyPlanParams {
                         plan_id: kxprov_api::PlanId::from_bytes([1; 16]),
                         diff_hash: kxprov_api::DiffHash("d".into()),
+                        grant: None,
                     },
                 },
             };
@@ -2201,5 +2509,83 @@ mod audit_tag_tests {
         let ((), log) = logged(|| log_the_audit_tag(&"a".repeat(100_000)));
         assert!(log.len() < AUDIT_TAG_LOGGED_BYTES + 200, "{}", log.len());
         assert!(log.contains("whole=false"), "{log}");
+    }
+}
+
+#[cfg(test)]
+mod a_line_not_taken_tests {
+    use super::the_answer_to_a_line_not_taken;
+    use kxprov_api::read_request;
+
+    const PASSWORD: &str = "the-web-login-password-of-this-test";
+    const GRANT: &str = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0";
+    const PLAN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The code and the message the daemon answers to `line`, which must not read.
+    fn answered(line: &str) -> Result<(String, String, String), String> {
+        let refused = read_request(line)
+            .err()
+            .ok_or_else(|| format!("{line} reads"))?;
+        let answer = the_answer_to_a_line_not_taken(&refused);
+        let error = answer.error.ok_or("an answer with no error")?;
+        Ok((answer.id, error.code, error.message))
+    }
+
+    #[test]
+    fn what_is_said_of_a_line_that_did_not_read_repeats_nothing_the_line_held() -> Result<(), String>
+    {
+        let a_grant_that_is_a_string = format!(
+            r#"{{"id":"r1","method":"apply_plan","params":{{"plan_id":"{PLAN}","diff_hash":"dd","grant":"{GRANT}"}}}}"#
+        );
+        let a_password_where_the_act_goes = format!(
+            r#"{{"id":"r2","method":"step_up","params":{{"plan_id":"{PLAN}","diff_hash":"dd","profile":"prod","purpose":"{PASSWORD}","password":"{PASSWORD}","session":"{PASSWORD}"}}}}"#
+        );
+        let a_method_that_is_a_secret = format!(r#"{{"id":"r3","method":"{PASSWORD}"}}"#);
+        let cut_short =
+            format!(r#"{{"id":"r4","method":"step_up","params":{{"password":"{PASSWORD}"#);
+        let not_json = format!("{PASSWORD} {GRANT}");
+        for (line, id) in [
+            (&a_grant_that_is_a_string, "r1"),
+            (&a_password_where_the_act_goes, "r2"),
+            (&a_method_that_is_a_secret, "r3"),
+            (&cut_short, "0"),
+            (&not_json, "0"),
+        ] {
+            let (answered_under, code, message) = answered(line)?;
+            assert_eq!(
+                (answered_under.as_str(), code.as_str()),
+                (id, "bad_request")
+            );
+            for held in [PASSWORD, GRANT, &PASSWORD[..8], &GRANT[..8]] {
+                assert!(!message.contains(held), "{message}");
+            }
+            assert!(
+                message.starts_with("the line "),
+                "it says what kind of fault it was: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn it_says_the_kind_of_fault_and_where_on_the_line() -> Result<(), String> {
+        let (_, _, not_json) = answered("not json")?;
+        assert!(
+            not_json.starts_with("the line is not JSON (line 1, column "),
+            "{not_json}"
+        );
+        let (_, _, cut_short) = answered(r#"{"id":"r4","method":"#)?;
+        assert!(
+            cut_short.starts_with("the line ends before its JSON does (line 1, column "),
+            "{cut_short}"
+        );
+        let (id, _, no_such_request) = answered(r#"{"id":"r5","method":"no_such_request"}"#)?;
+        assert_eq!(id, "r5");
+        assert!(
+            no_such_request.starts_with("the line is not a request this daemon reads"),
+            "{no_such_request}"
+        );
+        assert!(!no_such_request.contains("no_such_request"));
+        Ok(())
     }
 }

@@ -54,6 +54,7 @@ async fn apply(
             params: ApplyPlanParams {
                 plan_id: plan_id.clone(),
                 diff_hash: diff_hash.clone(),
+                grant: None,
             },
         },
         writer(),
@@ -211,7 +212,7 @@ async fn a_plan_record_put_outside_the_plans_directory_is_never_applied() -> Tes
 
 fn refused_as(answer: &Result<ResponseResult, ApiError>) -> Option<(&str, &str)> {
     match answer {
-        Err(ApiError::Remote { code, message }) => Some((code.as_str(), message.as_str())),
+        Err(ApiError::Remote { code, message, .. }) => Some((code.as_str(), message.as_str())),
         _ => None,
     }
 }
@@ -256,6 +257,7 @@ async fn a_plan_the_daemon_does_not_hold_is_told_by_a_code_of_its_own() -> TestR
                         plan_id: reference.to_owned(),
                         diff_hash: plan.diff_hash.clone(),
                         profile: Profile::Test,
+                        grant: None,
                     },
                 },
                 Some(common::bearer_auth(common::APPROVER_SECRET)),

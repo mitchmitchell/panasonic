@@ -1,5 +1,6 @@
 //! `kxprovd`: single serial owner, one-worker queue, backups, journal, gates (A3/v2.3).
 
+pub mod admin_hash;
 pub mod alert;
 pub mod api;
 pub mod apply;
@@ -17,12 +18,14 @@ pub mod end_recorded;
 pub mod epoch_store;
 pub mod gates;
 pub mod goliath;
+pub mod grants;
 pub mod job_principal;
 pub mod journal;
 pub mod lock;
 pub mod locked;
 pub mod mode;
 pub mod open_applies;
+pub mod password_gate;
 pub mod peer;
 pub mod plan_live;
 pub mod plan_store;
@@ -41,6 +44,8 @@ pub mod smdr_health;
 pub mod smdr_loop;
 pub mod smdr_reader;
 pub mod smdr_store;
+pub mod step_up;
+pub mod step_up_limit;
 #[cfg(test)]
 mod test_chain;
 #[cfg(test)]
@@ -316,6 +321,10 @@ impl Daemon {
             goliath,
             mode,
             transition,
+            step_up: step_up::StepUp::open(
+                config.admin_password_hash_file.clone(),
+                &config.data_dir,
+            ),
         });
 
         let prepared_socket =
@@ -457,6 +466,21 @@ impl Daemon {
         config: Config,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         test_util::write_integration_tokens(&config.tokens_path);
+        Self::start_test(config)
+    }
+
+    /// A daemon started on `config`, with `tokens` as its `tokens.json` in place of the
+    /// tokens the tests use.
+    ///
+    /// # Errors
+    ///
+    /// Whatever stopped the tokens from being written or the daemon from starting.
+    #[cfg(feature = "test-util")]
+    pub fn try_for_tests_with_tokens(
+        config: Config,
+        tokens: &kxprov_api::TokensFile,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        TokenStore::write_test_file(&config.tokens_path, tokens)?;
         Self::start_test(config)
     }
 

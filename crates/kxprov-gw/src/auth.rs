@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::secret_file::{open_validated_secret, read_secret_file};
+use crate::secret_file::{open_validated_secret, read_secret_file_at};
 use std::io::Read;
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -30,23 +30,62 @@ pub struct McpTokenRecord {
     pub bearer: String,
 }
 
+/// The web login password, as the file that holds its hash says it is now.
+///
+/// Nothing of the file is kept: every check opens it by its path and reads it. So a
+/// password that was changed is the password from the next login on, with no restart,
+/// and the daemon, which checks a step-up against the same file, never disagrees with
+/// the login. The file is read where it is, not through a copy systemd made when the
+/// unit started ([`read_secret_file_at`]).
 pub struct AdminPassword {
-    hash: String,
+    path: PathBuf,
 }
 
 impl AdminPassword {
+    /// Names the file, and reads it once so that a gateway nobody could sign in to
+    /// does not start.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read as a secret now, or holds nothing.
     pub fn from_file(path: &Path) -> anyhow::Result<Self> {
-        let hash = read_secret_file(path, "admin password")?.trim().to_string();
+        let admin = Self {
+            path: path.to_path_buf(),
+        };
+        admin.hash_now()?;
+        Ok(admin)
+    }
+
+    fn hash_now(&self) -> anyhow::Result<String> {
+        let hash = read_secret_file_at(&self.path, "admin password")?
+            .trim()
+            .to_string();
         if hash.is_empty() {
             anyhow::bail!("empty password hash file");
         }
-        Ok(Self { hash })
+        Ok(hash)
     }
 
+    /// Whether `password` is the web login password now. A file that cannot be read as
+    /// a secret, or that holds no hash, refuses every password, and the log says why
+    /// without anything the file held.
     pub fn verify(&self, password: &str) -> bool {
-        let parsed = match PasswordHash::new(&self.hash) {
+        let hash = match self.hash_now() {
+            Ok(hash) => hash,
+            Err(refused) => {
+                tracing::error!(
+                    error = %refused,
+                    "the web login hash could not be read: the login is refused"
+                );
+                return false;
+            }
+        };
+        let parsed = match PasswordHash::new(&hash) {
             Ok(p) => p,
-            Err(_) => return false,
+            Err(_) => {
+                tracing::error!("the web login hash file holds no hash: the login is refused");
+                return false;
+            }
         };
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
@@ -499,5 +538,136 @@ token_sha256_hex = "020202020202020202020202020202020202020202020202020202020202
         let guard = store.cache.lock().expect("cache");
         assert_eq!(guard.by_hash.len(), 1);
         assert_eq!(guard.by_hash.values().next().unwrap().token_id, "comms");
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The hash of `password`, made as cheaply as argon2id allows.
+    fn hash_of(password: &str) -> Result<String, Box<dyn std::error::Error>> {
+        use argon2::password_hash::{PasswordHasher, SaltString};
+        let cheap = argon2::Params::new(16, 1, 1, None).map_err(|e| e.to_string())?;
+        let argon2id = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, cheap);
+        let salt = SaltString::encode_b64(b"a salt for tests").map_err(|e| e.to_string())?;
+        Ok(argon2id
+            .hash_password(password.as_bytes(), &salt)
+            .map_err(|e| e.to_string())?
+            .to_string())
+    }
+
+    #[test]
+    fn the_login_password_is_what_the_file_holds_now_with_no_new_reader() -> TestResult {
+        use std::os::unix::fs::MetadataExt;
+        set_skip_secret_file_checks(false);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("admin-password.hash");
+        kxprovd::test_util::replace_file_by_rename(
+            &path,
+            hash_of("the old one")?.as_bytes(),
+            0o600,
+        )?;
+        let admin = AdminPassword::from_file(&path)?;
+        assert!(admin.verify("the old one"));
+        assert!(!admin.verify("the new one"));
+        let the_old_file = std::fs::metadata(&path)?.ino();
+
+        kxprovd::test_util::replace_file_by_rename(
+            &path,
+            hash_of("the new one")?.as_bytes(),
+            0o600,
+        )?;
+
+        assert_ne!(
+            std::fs::metadata(&path)?.ino(),
+            the_old_file,
+            "the file was replaced by a rename, and is another file now"
+        );
+        assert!(
+            admin.verify("the new one"),
+            "the reader holds neither the old bytes nor the old file"
+        );
+        assert!(!admin.verify("the old one"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_hash_file_that_cannot_be_read_as_a_secret_refuses_every_password() -> TestResult {
+        set_skip_secret_file_checks(false);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("admin-password.hash");
+        let hash = hash_of("the password")?;
+        kxprovd::test_util::replace_file_by_rename(&path, hash.as_bytes(), 0o600)?;
+        let admin = AdminPassword::from_file(&path)?;
+        assert!(admin.verify("the password"));
+
+        for mode in [0o644, 0o660, 0o666] {
+            kxprovd::test_util::replace_file_by_rename(&path, hash.as_bytes(), mode)?;
+            assert!(!admin.verify("the password"), "mode {mode:o}");
+        }
+        kxprovd::test_util::replace_file_by_rename(&path, b"", 0o600)?;
+        assert!(!admin.verify("the password"), "an empty file");
+        assert!(!admin.verify(""), "an empty file and an empty password");
+        let with_an_empty_file = AdminPassword::from_file(&path).map(|_| ());
+        assert!(
+            with_an_empty_file
+                .as_ref()
+                .is_err_and(|refused| refused.to_string().contains("empty")),
+            "a gateway nobody could sign in to does not start: {with_an_empty_file:?}"
+        );
+        kxprovd::test_util::replace_file_by_rename(&path, b"not a hash", 0o600)?;
+        assert!(!admin.verify("the password"), "a file with no hash in it");
+        assert!(!admin.verify("not a hash"));
+        std::fs::remove_file(&path)?;
+        assert!(!admin.verify("the password"), "no file");
+        let elsewhere = dir.path().join("elsewhere");
+        kxprovd::test_util::replace_file_by_rename(&elsewhere, hash.as_bytes(), 0o600)?;
+        std::os::unix::fs::symlink(&elsewhere, &path)?;
+        assert!(!admin.verify("the password"), "a link in its place");
+
+        std::fs::remove_file(&path)?;
+        kxprovd::test_util::replace_file_by_rename(&path, hash.as_bytes(), 0o600)?;
+        assert!(
+            admin.verify("the password"),
+            "and once the file is a secret again, the same reader takes the password"
+        );
+        assert!(AdminPassword::from_file(&dir.path().join("none")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_hash_is_read_where_it_is_and_not_from_a_copy_in_the_credentials_directory() -> TestResult
+    {
+        set_skip_secret_file_checks(false);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("admin-password.hash");
+        kxprovd::test_util::replace_file_by_rename(
+            &path,
+            hash_of("as it is now")?.as_bytes(),
+            0o600,
+        )?;
+        let credentials = dir.path().join("credentials");
+        std::fs::create_dir(&credentials)?;
+        kxprovd::test_util::replace_file_by_rename(
+            &credentials.join("admin-password.hash"),
+            hash_of("as it was at the start")?.as_bytes(),
+            0o600,
+        )?;
+
+        std::env::set_var("CREDENTIALS_DIRECTORY", &credentials);
+        let admin = AdminPassword::from_file(&path);
+        let taken = admin.as_ref().map(|admin| {
+            (
+                admin.verify("as it is now"),
+                admin.verify("as it was at the start"),
+            )
+        });
+        std::env::remove_var("CREDENTIALS_DIRECTORY");
+
+        assert_eq!(
+            taken.map_err(|e| e.to_string())?,
+            (true, false),
+            "a copy systemd made when the unit started is not what a login is checked against"
+        );
+        Ok(())
     }
 }

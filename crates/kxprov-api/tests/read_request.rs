@@ -2,8 +2,9 @@
 //! steps: the envelope, then the request in it.
 
 use kxprov_api::{
-    read_request, ApplyPlanParams, ApplyStatusParams, DiffHash, NotAPlanId, PlanId, RequestBody,
-    RequestEnvelope, RequestRefused, PLAN_ID_HEX_DIGITS,
+    read_request, ApplyPlanParams, ApplyStatusParams, DiffHash, NotAPlanId, PlanId, Profile,
+    RequestBody, RequestEnvelope, RequestRefused, SessionHash, StepUpParams, StepUpPassword,
+    StepUpPurpose, PLAN_ID_HEX_DIGITS,
 };
 use serde_json::{json, Value};
 
@@ -105,11 +106,22 @@ fn that_name_a_plan() -> Vec<RequestBody> {
             params: ApplyPlanParams {
                 plan_id: the_plan(),
                 diff_hash: a_diff_hash(),
+                grant: None,
             },
         },
         RequestBody::ApplyStatus {
             params: ApplyStatusParams {
                 plan_id: the_plan(),
+            },
+        },
+        RequestBody::StepUp {
+            params: StepUpParams {
+                plan_id: the_plan(),
+                diff_hash: a_diff_hash(),
+                profile: Profile::Prod,
+                purpose: StepUpPurpose::Apply,
+                password: StepUpPassword::new("a password"),
+                session: SessionHash::of_session_id("a session"),
             },
         },
     ]
@@ -121,7 +133,9 @@ fn that_name_a_plan() -> Vec<RequestBody> {
 /// (`NamesAPlan` in `read_request.rs`).
 fn names_a_plan(body: &RequestBody) -> bool {
     match body {
-        RequestBody::ApplyPlan { .. } | RequestBody::ApplyStatus { .. } => true,
+        RequestBody::ApplyPlan { .. }
+        | RequestBody::ApplyStatus { .. }
+        | RequestBody::StepUp { .. } => true,
         RequestBody::Status
         | RequestBody::ReadFields { .. }
         | RequestBody::PlanChange { .. }
@@ -130,6 +144,7 @@ fn names_a_plan(body: &RequestBody) -> bool {
         | RequestBody::BackupNow { .. }
         | RequestBody::ListBackups
         | RequestBody::Unlock { .. }
+        | RequestBody::StepUpReset
         | RequestBody::Whoami
         | RequestBody::SmdrQuery { .. }
         | RequestBody::SmdrStatus

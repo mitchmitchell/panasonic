@@ -321,3 +321,127 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
 - **`list_backups` gives each backup's line and profiles.** `line` is `simulator` or
   `serial`. `profiles` lists every profile the backup was taken under, the latest
   first. An older client ignores both.
+
+## The web login password's file, from the version that checks it for a web apply on
+
+The hash of the web login password is one file,
+`/etc/kx-provision/secrets/admin-password.hash` (argon2id, a PHC string; the daemon
+takes a hash of any other algorithm as no hash, so web apply is off with
+`no_admin_hash` and no password counts as wrong). The gateway
+checks a login against it. The gateway's login still takes an argon2i or argon2d hash,
+so with such a file the login works and web apply stays off: write the hash as
+argon2id. The daemon checks the password of a web apply against the
+same file, which it only reads. Both open the file by its path at every check and keep
+nothing of it, so a password that was changed is the password at the next login and
+the next web apply, with no restart of either service.
+
+Before this version the gateway was handed a copy of the file by systemd
+(`LoadCredential=`). That copy is made when the unit starts, so a changed password
+kept working at the gateway until it was restarted. The unit of this version has no
+such line.
+
+### At the upgrade
+
+As root, before the new gateway is started:
+
+1. **The file is `root:kxprov-gw`, mode `0640`.** Where it is `root:root 0600`, the new
+   gateway cannot read it and does not start. Put it in place again with the hash it
+   holds now, by the steps under "Changing the password" below. Those steps give it
+   its owner and mode.
+2. **The directory `/etc/kx-provision/secrets` is not world-readable**, and the
+   gateway's group may enter it: `root:kxprov-gw`, mode `0750`.
+3. **The group `kxprov-gw` holds the gateway's service user and no one else.** It is
+   the group that `useradd --system kxprov-gw` made with the user. Tailscale Serve runs
+   as root and needs no membership, though `kxprov-gw` is also the group of the Serve
+   socket.
+4. **Install the new `kxprov-gw.service`** and run `systemctl daemon-reload`.
+   - Do not put a `LoadCredential=` line for the hash back, in the unit or in a drop-in.
+   - Do not bind the file into the unit (`BindReadOnlyPaths=` or the like on the file
+     itself). A bind of a file holds the file that was there when the unit started,
+     and a file renamed over it is not seen: the stale copy again.
+   - `ReadOnlyPaths=/etc/kx-provision` is what lets the gateway read the directory and
+     not write it. Leave it as it is.
+
+The daemon runs as root and reads the file as it is. Its config needs no new key:
+`admin_password_hash_file` exists for tests and CI, and a daemon without it reads the
+file above.
+
+### Changing the password
+
+Make the new hash outside this software, then replace the file. Never write into the
+file in place: a login or a web apply that reads it then could meet half a hash.
+
+As root:
+
+```sh
+new="$(mktemp /etc/kx-provision/secrets/.admin-password.hash.XXXXXX)"
+chown root:kxprov-gw "$new"
+chmod 0640 "$new"
+cat /path/to/the/new/hash >"$new"
+sync "$new"
+mv -f "$new" /etc/kx-provision/secrets/admin-password.hash
+sync /etc/kx-provision/secrets
+```
+
+- The new file is beside the old one, so the rename stays on one filesystem.
+- It has its owner and mode before it has the name.
+- The two `sync` lines put the file and then the directory on disk.
+- A reader sees the old hash or the new one, and never a part of either or a file
+  with another mode.
+
+Nothing is restarted. The next login takes the new password and refuses the old one,
+and so does the next web apply.
+
+If the file is missing, is a link, is not `root`'s, has another mode or holds no hash,
+every login is refused, and a web apply answers that it is not available and does not
+count that as a wrong password. Neither service stops.
+
+## Web apply, from the version that answers the step-up
+
+With this version the daemon checks the web login password again for one act on one
+plan (a *step-up*), and lets that one act through on the grant a right password gets.
+No page asks for it yet; the page that applies a plan will.
+
+- **It is off until two things are in place.** `tokens.json` names the gateway's
+  token (`kxprov token set-gateway <id>`), and the web login password's file is as the
+  section above says. The daemon's answer to `status` has `web_apply`: `on`, or `off`
+  with the first reason of `no_gateway_token`, `no_admin_hash` and `step_up_latched`,
+  or `tokens_unavailable` where the tokens file cannot be read.
+- **Only the gateway's token may ask, from the gateway's peer.** A step-up for an
+  apply is only for a plan the gateway's token made. A step-up for an approval has no
+  such rule. The plan, its hash and its profile are checked before the password is,
+  and nothing refused there counts as a wrong password.
+- **A grant is for one act, and for two minutes.** It is for the plan, hash, profile
+  and web session it was asked for, and for an approval or an apply, not both. It is
+  spent when the apply is queued, or when the approval is recorded. A grant used for
+  anything else is taken away. Grants are held in memory only: a restart drops them,
+  and so does any change of the gateway's token (revoked, gone, or another named). A
+  grant is bound to the gateway's token it was given under, and is never used under
+  another.
+- **On prod the web approves with the first 8 hex digits of the plan's hash,** typed
+  by the admin and compared by the daemon, in either case. A web approval is recorded
+  under the gateway's token with `web_approver` (the session and the grant's id), and
+  every web session counts towards the gateway's 5 approvals an hour and 20 a day.
+- **The write log names a web apply** `web_admin:<16 hex digits of the
+  session>#<grant id>`, in `by` and, for a web approval, in `approved_by`.
+- **Wrong passwords are counted.** Five in 15 minutes from one session refuse that
+  session for 15 minutes. Ten in an hour from all sessions refuse every step-up for an
+  hour, and the log says so to Mitch at once. Thirty in a day set a latch, kept in
+  `step-up-latch.json` in the data directory, that refuses every step-up until root
+  lifts it: `kxprov step-up reset`. The reset forgets every count. A refusal says how
+  long to wait (`retry_after_secs`) and never which limit it was.
+- **Every step-up is audited** in `audit.jsonl` (`step_up_granted`, `step_up_refused`,
+  `grant_refused`, `step_up_reset`, `grants_dropped`): the act, the plan, the session's
+  16 hex digits, and the grant's id or the reason. Never the password, the grant or its
+  hash. A refusal before the bearer is taken (not the gateway's peer, no bearer, or not
+  the gateway's token) names the peer's uid (`peer_uid=`) and no session. Every refusal
+  but a wrong password is audited at most once a minute for a session (or peer) and a
+  reason, with a count of the refusals that were not. Past 8 sessions for one reason in
+  a minute, the rest are counted together as `session=*`, so the gateway cannot fill
+  the audit by naming a new session at every request; such an entry names no plan
+  (`plan=*`). Wrong typed digits on one grant are coalesced the same way. A count is
+  written by a later refusal: one still held when the refusals stop, or when the
+  daemon stops, is not written.
+- **The gateway is upgraded with the daemon or after it.** An earlier daemon answers
+  every step-up `step_up_unavailable`, and an earlier gateway reads a step-up's
+  `rate_limited` as an approval's limit.

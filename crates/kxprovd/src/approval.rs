@@ -139,20 +139,66 @@ impl ApprovalBook {
         if requester == &approver {
             return Err(ApprovalError::SameApprover);
         }
+        self.record(plan_id, diff_hash, profile, approver, None, now_ms)
+    }
+
+    /// Records an approval given on the web: by `web`, asked under the gateway's token
+    /// `gateway`. The approval is the web admin's, who is never a plan's maker, since a
+    /// plan is made under a token, so there is no check that the two differ. The limits
+    /// of approvals count it under `gateway`, so that every web session shares one
+    /// count: a session is named by the gateway and could be named anew to get a count
+    /// of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`ApprovalBook::submit`], but for [`ApprovalError::SameApprover`].
+    pub fn submit_on_the_web(
+        &self,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+        profile: Profile,
+        gateway: TokenId,
+        web: &crate::principal::WebAdmin,
+        now_ms: u64,
+    ) -> Result<Approval, ApprovalError> {
+        let web_approver = kxprov_api::WebApprover {
+            session: web.session.clone(),
+            grant_id: web.grant.as_str().to_owned(),
+        };
+        self.record(
+            plan_id,
+            diff_hash,
+            profile,
+            gateway,
+            Some(web_approver),
+            now_ms,
+        )
+    }
+
+    fn record(
+        &self,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+        profile: Profile,
+        counted_under: TokenId,
+        web_approver: Option<kxprov_api::WebApprover>,
+        now_ms: u64,
+    ) -> Result<Approval, ApprovalError> {
         let _guard = self.lock.lock().expect("approval book lock");
         let mut store = self.load()?;
-        Self::check_rate_limit(&store, &approver, now_ms)?;
+        Self::check_rate_limit(&store, &counted_under, now_ms)?;
         let approval = Approval {
             plan_id,
             diff_hash,
             profile,
-            approver_token: approver.clone(),
+            approver_token: counted_under.clone(),
             expires_at_ms: now_ms + u64::from(APPROVAL_TTL_SECS) * 1000,
             consumed: false,
+            web_approver,
         };
         store.items.push(approval.clone());
         store.submit_log.push(SubmitRecord {
-            approver,
+            approver: counted_under,
             at_ms: now_ms,
         });
         self.save(&store)?;
@@ -183,7 +229,13 @@ impl ApprovalBook {
             return Err(ApprovalError::Expired);
         }
         a.consumed = true;
-        let approved_by = Principal::Token(a.approver_token.clone());
+        let approved_by = match &a.web_approver {
+            Some(web) => Principal::WebAdmin(crate::principal::WebAdmin {
+                session: web.session.clone(),
+                grant: crate::grants::GrantId::as_recorded(&web.grant_id),
+            }),
+            None => Principal::Token(a.approver_token.clone()),
+        };
         self.save(&store)?;
         Ok(ConsumedApproval {
             item_index: idx,
@@ -715,5 +767,71 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, ApprovalError::SameApprover));
+    }
+
+    #[test]
+    fn an_approval_given_on_the_web_is_by_the_web_admin_and_counts_under_the_gateway(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let book = ApprovalBook::new(dir.path());
+        let gateway = TokenId("gateway".into());
+        let web = crate::principal::WebAdmin {
+            session: kxprov_api::SessionHash::of_session_id("s1"),
+            grant: crate::grants::GrantId::for_a_test("0123456789abcdef"),
+        };
+        let plan = PlanId::from_bytes([1; 16]);
+        let hash = DiffHash("ab".repeat(32));
+        let given = book.submit_on_the_web(
+            plan.clone(),
+            hash.clone(),
+            Profile::Prod,
+            gateway.clone(),
+            &web,
+            1_000,
+        )?;
+        assert_eq!(given.approver_token, gateway);
+        assert_eq!(
+            given.web_approver,
+            Some(kxprov_api::WebApprover {
+                session: web.session.clone(),
+                grant_id: "0123456789abcdef".into(),
+            })
+        );
+        let lease = book.consume(&plan, &hash, Profile::Prod, 2_000)?;
+        assert_eq!(
+            lease.approved_by(),
+            &crate::principal::Principal::WebAdmin(web.clone())
+        );
+
+        for nth in 1..APPROVAL_SUBMIT_LIMIT_HOUR {
+            let other = kxprov_api::SessionHash::of_session_id(&format!("s{nth}x"));
+            book.submit_on_the_web(
+                PlanId::from_bytes([2; 16]),
+                hash.clone(),
+                Profile::Prod,
+                gateway.clone(),
+                &crate::principal::WebAdmin {
+                    session: other,
+                    grant: web.grant.clone(),
+                },
+                3_000,
+            )?;
+        }
+        let over = book.submit_on_the_web(
+            PlanId::from_bytes([3; 16]),
+            hash,
+            Profile::Prod,
+            gateway,
+            &crate::principal::WebAdmin {
+                session: kxprov_api::SessionHash::of_session_id("a new name"),
+                grant: web.grant.clone(),
+            },
+            4_000,
+        );
+        assert!(
+            matches!(over, Err(ApprovalError::RateLimit)),
+            "every web session counts under the gateway: {over:?}"
+        );
+        Ok(())
     }
 }

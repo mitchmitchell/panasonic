@@ -64,6 +64,26 @@ fn open_validated_secret_resolved(path: &Path, label: &str) -> anyhow::Result<Fi
     }
 }
 
+/// Reads the secret that is at `path` itself, validated as [`read_secret_file`]
+/// validates one, and never a copy of it under `$CREDENTIALS_DIRECTORY`.
+///
+/// A copy there is made when the unit starts and does not follow the file. This is for
+/// a secret that must be read as it is now, such as the hash of the web login
+/// password, which the daemon checks too and which can be changed while the gateway
+/// runs.
+///
+/// # Errors
+///
+/// The file is not there, is a link, is no regular file, is not whose and what a
+/// secret must be, or was not read. The error holds nothing of the file's content.
+pub fn read_secret_file_at(path: &Path, label: &str) -> anyhow::Result<String> {
+    let mut file = open_validated_secret_resolved(path, label)?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)
+        .map_err(|e| anyhow::anyhow!("{label}: read: {e}"))?;
+    Ok(buf)
+}
+
 /// Read entire secret after validation (single fd; no check-then-reopen by path).
 pub fn read_secret_file(path: &Path, label: &str) -> anyhow::Result<String> {
     let mut file = open_validated_secret(path, label)?;

@@ -1494,6 +1494,7 @@ dependencies = [
 name = "kxprovd"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "chrono",
  "chrono-tz",
  "fs2",
