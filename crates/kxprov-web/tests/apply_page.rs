@@ -961,3 +961,30 @@ async fn a_recorded_approval_is_still_said_when_the_status_cannot_be_read_again(
     assert!(html.contains("line could not be opened"), "{html}");
     Ok(())
 }
+
+#[tokio::test]
+async fn the_apply_form_names_and_limits_the_typed_digits_by_the_length_checked() -> TestResult {
+    let mock = mock_on(Profile::Prod);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    mock.test_set_live_writes_approved(true).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let page = get(&app, &format!("/plan/{plan_id}/apply"), &cookie).await?;
+    let html = body_string(page).await;
+    let digits = kxprov_api::TYPED_PREFIX_HEX_DIGITS;
+    assert!(
+        html.contains(&format!(
+            "type the first {digits} characters of the plan hash shown above"
+        )),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            "First {digits} characters of the plan hash</label>"
+        )),
+        "{html}"
+    );
+    assert!(html.contains(&format!("maxlength=\"{digits}\"")), "{html}");
+    Ok(())
+}
