@@ -91,12 +91,7 @@ fn the_live_hash(
 fn bytes_written_up_to(rec: &PlanRecord) -> usize {
     rec.writes
         .iter()
-        .map(|w| {
-            usize::from(w.record)
-                .saturating_mul(rec.record_size)
-                .saturating_add(2 * usize::from(w.word))
-                .saturating_add(w.new.len())
-        })
+        .map(|w| w.end_in(rec.record_size))
         .max()
         .unwrap_or(0)
 }

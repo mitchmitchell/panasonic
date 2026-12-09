@@ -45,6 +45,21 @@ pub struct StoredWrite {
     pub new: Vec<u8>,
 }
 
+impl StoredWrite {
+    /// Where in its table this write starts, in bytes, for records of `record_size`.
+    pub fn start_in(&self, record_size: usize) -> usize {
+        usize::from(self.record)
+            .saturating_mul(record_size)
+            .saturating_add(2 * usize::from(self.word))
+    }
+
+    /// Where in its table this write ends, in bytes, for records of `record_size`. A
+    /// table shorter than this is not one the write can be checked against.
+    pub fn end_in(&self, record_size: usize) -> usize {
+        self.start_in(record_size).saturating_add(self.new.len())
+    }
+}
+
 impl From<&ChunkWrite> for StoredWrite {
     fn from(w: &ChunkWrite) -> Self {
         Self {
@@ -260,8 +275,8 @@ pub fn diff_hash_with_live_table(
         .writes
         .iter()
         .map(|w| {
-            let start = w.record as usize * rec.record_size + 2 * w.word as usize;
-            let end = start + w.new.len();
+            let start = w.start_in(rec.record_size);
+            let end = w.end_in(rec.record_size);
             if end > table_image.len() {
                 return Err(PlanError::DiffMismatch);
             }
