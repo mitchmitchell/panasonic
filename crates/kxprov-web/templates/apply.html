@@ -22,9 +22,9 @@
     <form method="post" action="/plan/{{ plan_id }}/apply">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       {% if needs_approval %}
-      <p>This change needs an approval. To approve it, type the first 8 characters of the plan hash shown above and tick the box.</p>
-      <label for="typed_prefix">First 8 characters of the plan hash</label>
-      <input id="typed_prefix" name="typed_prefix" type="text" maxlength="8" autocomplete="off" spellcheck="false" required>
+      <p>This change needs an approval. To approve it, type the first {{ prefix_digits }} characters of the plan hash shown above and tick the box.</p>
+      <label for="typed_prefix">First {{ prefix_digits }} characters of the plan hash</label>
+      <input id="typed_prefix" name="typed_prefix" type="text" maxlength="{{ prefix_digits }}" autocomplete="off" spellcheck="false" required>
       <label><input type="checkbox" name="approve" value="yes" required> I approve this change</label>
       {% endif %}
       <label for="password">Web login password</label>

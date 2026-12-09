@@ -8,7 +8,7 @@ use kxprov_api::{
     ApplyPlanAwaitingStatus, ApplyStatusResult, Approval, ApprovalState, ApprovalStatus, B0Backup,
     B0Expected, BackupLine, DiffHash, GateRefusal, OperationalMode, PlanId, PlanStatus,
     PortModeView, Profile, Scope, SmdrCallView, SmdrCounters, SmdrCursor, SmdrPage,
-    SmdrQueryParams, SmdrStatus,
+    SmdrQueryParams, SmdrStatus, TYPED_PREFIX_HEX_DIGITS,
 };
 use kxtd1232::dbh_header::Label;
 use kxtd1232::FieldKind;
@@ -56,9 +56,6 @@ pub struct StatusShownAs {
     pub no_job: bool,
 }
 
-/// How many hex digits of a plan's hash an approver types to approve it on the web.
-use kxprov_api::TYPED_PREFIX_HEX_DIGITS;
-
 /// What a grant was given for: one act on one plan, for one web session.
 struct MockGrant {
     session: kxprov_api::SessionHash,
@@ -104,6 +101,9 @@ struct Inner {
     /// Where set, the refusal every apply on a grant answers with, and whether the
     /// apply was queued first (a reply lost after the daemon took the apply).
     apply_refusal: Option<(BackendError, bool)>,
+    /// Where set, the refusal `apply_status` answers with from the first refused apply
+    /// on a grant on.
+    status_refusal_once_apply_refused: Option<BackendError>,
     /// The web login password a step-up checks, where web apply is on.
     web_password: Option<String>,
     /// The grants step-ups gave that are not spent, by grant.
@@ -180,6 +180,13 @@ impl MockDaemon {
         self.inner.write().await.status_as = status_as;
     }
 
+    /// Makes `apply_status` answer `refusal` from the first apply on a grant that
+    /// [`Self::test_refuse_apply`] refuses on, so that a test can see a status read that
+    /// fails right after a refused apply.
+    pub async fn test_refuse_apply_status_once_apply_refused(&self, refusal: Option<BackendError>) {
+        self.inner.write().await.status_refusal_once_apply_refused = refusal;
+    }
+
     /// Makes every apply on a grant answer `refusal`, after queueing the apply where
     /// `queued`, or answer again where `None`.
     pub async fn test_refuse_apply(&self, refusal: Option<(BackendError, bool)>) {
@@ -214,6 +221,7 @@ impl MockDaemon {
                 status_as: StatusShownAs::default(),
                 apply_status_refusal: None,
                 apply_refusal: None,
+                status_refusal_once_apply_refused: None,
                 web_password: None,
                 grants: HashMap::new(),
                 next_grant: 0,
@@ -770,6 +778,9 @@ impl DaemonBackend for MockDaemon {
                 Ok(())
             };
             inner.grants.remove(&key);
+            if let Some(status_refusal) = inner.status_refusal_once_apply_refused.take() {
+                inner.apply_status_refusal = Some(status_refusal);
+            }
             queued_as?;
             return Err(refusal);
         }

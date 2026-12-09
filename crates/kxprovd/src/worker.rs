@@ -863,7 +863,7 @@ fn finish_apply(
 fn close_open_applies(ctx: &WorkerCtx, job_id: &str) -> Result<(), NothingSent> {
     if reconcile_open_applies(ctx)? {
         return Err(NothingSent::because(
-            "locked",
+            kxprov_api::LOCKED,
             format!(
                 "daemon is LOCKED: an earlier apply logged a write and no end, before {job_id}"
             ),
@@ -4068,6 +4068,51 @@ mod apply_outcome_tests {
                 its_end.at_ms
             ),
             "the apply the restore closed is in the audit, and the restore is not"
+        );
+        Ok(())
+    }
+
+    /// A restore that finds an earlier apply cut short must lock first. Where the lock
+    /// cannot be written, the restore is refused with the code `locked`, before any line
+    /// is opened, and the cut-short apply stays open for the next attempt.
+    #[tokio::test]
+    async fn a_restore_that_cannot_write_the_lock_for_a_cut_short_apply_is_refused_as_locked(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let targets = targets_of(&ctx, &plan)?;
+        let of_another_plan = (PlanId::from_bytes([0x78; 16]), DiffHash("e".into()));
+        let cut = ctx
+            .write_log
+            .start_apply(EARLIER_JOB, Profile::Prod, BackupLine::Simulator)?;
+        cut.record(intent_of(&of_another_plan, Profile::Prod, None))?;
+        cut.record(WriteEvent::WriteIntent { target: targets[0] })?;
+        let lock_file = tmp.path().join("locked.json");
+        std::fs::create_dir_all(lock_file.join("in-the-way"))?;
+
+        let refused = super::restore_job(
+            &ctx,
+            "job-restore",
+            Profile::Prod,
+            &RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(targets),
+            },
+        )
+        .err()
+        .ok_or("the restore went on with no lock")?;
+
+        assert_eq!(refused.code, kxprov_api::LOCKED);
+        assert_eq!(refused.code, "locked", "the job code on the wire");
+        assert!(
+            refused.message.starts_with("LOCKED not persisted"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            ctx.write_log.open_applies()?.len(),
+            1,
+            "the cut-short apply is not closed without its lock"
         );
         Ok(())
     }
