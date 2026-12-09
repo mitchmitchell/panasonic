@@ -415,6 +415,47 @@ mod smdr_tool_tests {
 
     #[async_trait]
     impl DaemonBackend for CallLogScopeBypass {
+        async fn step_up(
+            &self,
+            web: &kxprov_mock::WebSessionIdentity,
+            req: kxprov_mock::StepUpRequest,
+        ) -> Result<kxprov_api::StepUpResult, BackendError> {
+            self.0.step_up(web, req).await
+        }
+
+        async fn submit_approval_on_grant(
+            &self,
+            web: &kxprov_mock::WebSessionIdentity,
+            plan_id: kxprov_api::PlanId,
+            diff_hash: kxprov_api::DiffHash,
+            profile: kxprov_api::Profile,
+            grant: kxprov_api::GrantToken,
+            typed_diff_prefix: String,
+        ) -> Result<kxprov_api::Approval, BackendError> {
+            self.0
+                .submit_approval_on_grant(
+                    web,
+                    plan_id,
+                    diff_hash,
+                    profile,
+                    grant,
+                    typed_diff_prefix,
+                )
+                .await
+        }
+
+        async fn apply_plan_on_grant(
+            &self,
+            web: &kxprov_mock::WebSessionIdentity,
+            plan_id: kxprov_api::PlanId,
+            diff_hash: kxprov_api::DiffHash,
+            grant: kxprov_api::GrantToken,
+        ) -> Result<kxprov_mock::ApplyJob, BackendError> {
+            self.0
+                .apply_plan_on_grant(web, plan_id, diff_hash, grant)
+                .await
+        }
+
         async fn status(
             &self,
             caller: &CallerIdentity,

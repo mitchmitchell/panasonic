@@ -40,6 +40,45 @@ struct MockApply {
     b0: Option<String>,
 }
 
+/// What a test makes `apply_status` give in place of what the mock holds. Each field
+/// left unset gives what the mock holds.
+#[derive(Debug, Clone, Default)]
+pub struct StatusShownAs {
+    /// The plan's hash.
+    pub diff_hash: Option<DiffHash>,
+    /// The plan's profile.
+    pub profile: Option<Profile>,
+    /// A refusal of the backup that would stand behind the write.
+    pub b0_refused: Option<kxprov_api::B0Refusal>,
+    /// Every job's state, end and code.
+    pub job: Option<(ApplyJobState, Option<ApplyEnd>, Option<String>)>,
+    /// No job, where the plan was applied: only its `applied_at_ms`.
+    pub no_job: bool,
+}
+
+/// How many hex digits of a plan's hash an approver types to approve it on the web.
+use kxprov_api::TYPED_PREFIX_HEX_DIGITS;
+
+/// What a grant was given for: one act on one plan, for one web session.
+struct MockGrant {
+    session: kxprov_api::SessionHash,
+    plan_id: PlanId,
+    diff_hash: DiffHash,
+    profile: Profile,
+    purpose: kxprov_api::StepUpPurpose,
+}
+
+/// A call a web session made on a grant or for one, as the mock records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebCall {
+    /// A step-up, for the act named.
+    StepUp(kxprov_api::StepUpPurpose),
+    /// An approval on a grant.
+    ApproveOnGrant,
+    /// An apply on a grant.
+    ApplyOnGrant,
+}
+
 struct SubmitRateState {
     hour_window: Instant,
     hour_count: u32,
@@ -58,6 +97,20 @@ struct Inner {
     applies: HashMap<String, MockApply>,
     next_job: u64,
     live_writes_approved: bool,
+    /// What `apply_status` gives in place of what the mock holds, for tests.
+    status_as: StatusShownAs,
+    /// Where set, the refusal every `apply_status` answers with.
+    apply_status_refusal: Option<BackendError>,
+    /// Where set, the refusal every apply on a grant answers with, and whether the
+    /// apply was queued first (a reply lost after the daemon took the apply).
+    apply_refusal: Option<(BackendError, bool)>,
+    /// The web login password a step-up checks, where web apply is on.
+    web_password: Option<String>,
+    /// The grants step-ups gave that are not spent, by grant.
+    grants: HashMap<String, MockGrant>,
+    next_grant: u64,
+    /// Every call a web session made on a grant or for one, in order.
+    web_calls: Vec<WebCall>,
     requested_indexes: Vec<u16>,
     calls: Vec<(i64, SmdrCallView)>,
     port_mode: PortModeView,
@@ -106,6 +159,38 @@ impl MockDaemon {
         self.inner.write().await.heartbeat = every;
     }
 
+    /// Turns web apply on with `password` as the web login password, or off with `None`.
+    pub async fn test_set_web_password(&self, password: Option<&str>) {
+        self.inner.write().await.web_password = password.map(str::to_owned);
+    }
+
+    /// Every call a web session made on a grant or for one, in order.
+    pub async fn web_calls(&self) -> Vec<WebCall> {
+        self.inner.read().await.web_calls.clone()
+    }
+
+    /// Makes `apply_status` give every apply job `state` and `end`, so that a test can
+    /// see a job that is queued, running or ended otherwise than applied.
+    pub async fn test_show_jobs_as(&self, state: ApplyJobState, end: Option<ApplyEnd>) {
+        self.inner.write().await.status_as.job = Some((state, end, None));
+    }
+
+    /// Makes `apply_status` answer as `status_as` says, in place of what the mock holds.
+    pub async fn test_status_as(&self, status_as: StatusShownAs) {
+        self.inner.write().await.status_as = status_as;
+    }
+
+    /// Makes every apply on a grant answer `refusal`, after queueing the apply where
+    /// `queued`, or answer again where `None`.
+    pub async fn test_refuse_apply(&self, refusal: Option<(BackendError, bool)>) {
+        self.inner.write().await.apply_refusal = refusal;
+    }
+
+    /// Makes every `apply_status` answer `refusal`, or answer again where `None`.
+    pub async fn test_refuse_apply_status(&self, refusal: Option<BackendError>) {
+        self.inner.write().await.apply_status_refusal = refusal;
+    }
+
     pub async fn test_set_live_writes_approved(&self, approved: bool) {
         self.inner.write().await.live_writes_approved = approved;
     }
@@ -126,6 +211,13 @@ impl MockDaemon {
                 applies: HashMap::new(),
                 next_job: 0,
                 live_writes_approved: false,
+                status_as: StatusShownAs::default(),
+                apply_status_refusal: None,
+                apply_refusal: None,
+                web_password: None,
+                grants: HashMap::new(),
+                next_grant: 0,
+                web_calls: Vec::new(),
                 requested_indexes: Vec::new(),
                 port_mode: PortModeView::Listening,
                 heartbeat: StdDuration::from_secs(kxprov_api::SMDR_HEARTBEAT_SECS),
@@ -208,6 +300,157 @@ impl MockDaemon {
         Ok(())
     }
 
+    /// Records an approval of the plan by `approver`, as the book would: the plan is
+    /// held, of that hash and profile and not expired, the approver did not make it,
+    /// and the approver has not used up its submits.
+    fn record_approval(
+        inner: &mut Inner,
+        plan_id_or_prefix: &str,
+        diff_hash: DiffHash,
+        profile: Profile,
+        approver: kxprov_api::TokenId,
+        web_approver: Option<kxprov_api::WebApprover>,
+    ) -> Result<Approval, BackendError> {
+        let plan_id = Self::resolve_plan_id(&inner.plans, plan_id_or_prefix)?;
+        let plan = inner
+            .plans
+            .get(&Self::plan_key(&plan_id))
+            .ok_or(BackendError::PlanNotFound)?;
+        if plan.diff_hash != diff_hash {
+            return Err(BackendError::InvalidApproval);
+        }
+        if plan.profile != profile {
+            return Err(BackendError::BadRequest("profile mismatch"));
+        }
+        if plan.is_expired(plan_storage_ttl()) {
+            return Err(BackendError::PlanExpired);
+        }
+        let requester = plan
+            .creator_token
+            .clone()
+            .ok_or(BackendError::BadRequest("plan has no requester token"))?;
+        if requester == approver {
+            return Err(BackendError::ApproverMustDiffer);
+        }
+        let rate = inner
+            .submit_rates
+            .entry(approver.0.clone())
+            .or_insert_with(|| SubmitRateState {
+                hour_window: Instant::now(),
+                hour_count: 0,
+                day_window: Instant::now(),
+                day_count: 0,
+            });
+        Self::check_submit_rate(rate)?;
+        let approval = Approval {
+            plan_id,
+            diff_hash,
+            profile: inner.profile,
+            approver_token: approver,
+            expires_at_ms: expires_at_ms_from_ttl(approval_ttl()),
+            consumed: false,
+            web_approver,
+        };
+        inner.plan_approvals.insert(
+            approval.plan_id.as_str().to_owned(),
+            StoredApproval {
+                approval: approval.clone(),
+            },
+        );
+        Ok(approval)
+    }
+
+    /// Applies the plan, as the daemon would once the caller may: the prod gate, the
+    /// plan held under that hash and not expired, and on prod an approval to use.
+    fn apply_in(
+        inner: &mut Inner,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+    ) -> Result<ApplyJob, BackendError> {
+        let active_profile = inner.profile;
+        if prod_profile_write_gates_active(active_profile) && !inner.live_writes_approved {
+            return Err(BackendError::LiveWritesBlocked);
+        }
+        {
+            let plan = inner
+                .plans
+                .get(&Self::plan_key(&plan_id))
+                .ok_or(BackendError::PlanNotFound)?;
+            if plan.diff_hash != diff_hash {
+                return Err(BackendError::InvalidApproval);
+            }
+            if plan.is_expired(plan_storage_ttl()) {
+                return Err(BackendError::PlanExpired);
+            }
+        }
+        if prod_profile_write_gates_active(active_profile) {
+            let now = now_ms();
+            let key = inner.plan_approvals.iter().find_map(|(id, stored)| {
+                Self::validate_plan_approval(stored, &plan_id, &diff_hash, active_profile, now)
+                    .ok()?;
+                Some(id.clone())
+            });
+            let Some(approval_key) = key else {
+                return Err(BackendError::ApprovalRequired(
+                    ApplyApprovalRequiredResult {
+                        plan_id,
+                        diff_hash,
+                        status: ApplyPlanAwaitingStatus::ApprovalRequired,
+                    },
+                ));
+            };
+            let stored = inner
+                .plan_approvals
+                .get_mut(&approval_key)
+                .ok_or(BackendError::InvalidApproval)?;
+            stored.approval.consumed = true;
+        }
+
+        inner.next_job += 1;
+        let job_id = format!("job-{}", inner.next_job);
+        let b0 = inner.backups.last().map(|backup| backup.id.clone());
+        inner.applies.insert(
+            Self::plan_key(&plan_id),
+            MockApply {
+                job_id: job_id.clone(),
+                at_ms: now_ms(),
+                b0,
+            },
+        );
+        Ok(ApplyJob {
+            job_id: JobId(job_id),
+            state: JobState::Succeeded,
+            message: "simulated apply".into(),
+        })
+    }
+
+    /// The key of the grant `grant`, where it was given to this session for this act on
+    /// this plan; [`BackendError::GrantInvalid`] otherwise, as the daemon answers any
+    /// grant it does not hold for the act.
+    fn the_grant(
+        inner: &Inner,
+        web: &crate::identity::WebSessionIdentity,
+        grant: &kxprov_api::GrantToken,
+        plan_id: &PlanId,
+        diff_hash: &DiffHash,
+        profile: Profile,
+        purpose: kxprov_api::StepUpPurpose,
+    ) -> Result<String, BackendError> {
+        let key = grant.expose().to_owned();
+        match inner.grants.get(&key) {
+            Some(held)
+                if held.session == *web.session_hash()
+                    && held.plan_id == *plan_id
+                    && held.diff_hash == *diff_hash
+                    && held.profile == profile
+                    && held.purpose == purpose =>
+            {
+                Ok(key)
+            }
+            _ => Err(BackendError::GrantInvalid),
+        }
+    }
+
     fn check_submit_rate(state: &mut SubmitRateState) -> Result<(), BackendError> {
         let now = Instant::now();
         if now.duration_since(state.hour_window) >= StdDuration::from_secs(3600) {
@@ -286,6 +529,12 @@ impl DaemonBackend for MockDaemon {
             locked: false,
             live_writes_approved: inner.live_writes_approved,
             queue_depth: 0,
+            web_apply: match inner.web_password {
+                Some(_) => kxprov_api::WebApply::On,
+                None => kxprov_api::WebApply::Off {
+                    reason: kxprov_api::WebApplyOff::NoAdminHash,
+                },
+            },
         })
     }
 
@@ -396,53 +645,137 @@ impl DaemonBackend for MockDaemon {
             .cloned()
             .ok_or(BackendError::ForbiddenScope)?;
         let mut inner = self.inner.write().await;
-        let plan_id = Self::resolve_plan_id(&inner.plans, plan_id_or_prefix)?;
+        Self::record_approval(
+            &mut inner,
+            plan_id_or_prefix,
+            diff_hash,
+            profile,
+            approver,
+            None,
+        )
+    }
+
+    /// As the daemon: web apply must be on (a web password set), the plan held under
+    /// that hash and profile and not expired, and the password right. The grant is
+    /// bound to the session, the plan and the act.
+    async fn step_up(
+        &self,
+        web: &crate::identity::WebSessionIdentity,
+        req: crate::backend::StepUpRequest,
+    ) -> Result<kxprov_api::StepUpResult, BackendError> {
+        let mut inner = self.inner.write().await;
+        inner.web_calls.push(WebCall::StepUp(req.purpose));
+        let Some(password) = inner.web_password.clone() else {
+            return Err(BackendError::StepUpUnavailable);
+        };
         let plan = inner
             .plans
-            .get(&Self::plan_key(&plan_id))
+            .get(&Self::plan_key(&req.plan_id))
             .ok_or(BackendError::PlanNotFound)?;
-        if plan.diff_hash != diff_hash {
-            return Err(BackendError::InvalidApproval);
+        if plan.diff_hash != req.diff_hash {
+            return Err(BackendError::PlanHashMismatch);
         }
-        if plan.profile != profile {
-            return Err(BackendError::BadRequest("profile mismatch"));
+        if plan.profile != req.profile || req.profile != inner.profile {
+            return Err(BackendError::PlanProfileMismatch);
         }
         if plan.is_expired(plan_storage_ttl()) {
             return Err(BackendError::PlanExpired);
         }
-        let requester = plan
-            .creator_token
-            .clone()
-            .ok_or(BackendError::BadRequest("plan has no requester token"))?;
-        if requester == approver {
-            return Err(BackendError::ApproverMustDiffer);
+        if req.password.expose() != password {
+            return Err(BackendError::WrongPassword);
         }
-        let rate = inner
-            .submit_rates
-            .entry(approver.0.clone())
-            .or_insert_with(|| SubmitRateState {
-                hour_window: Instant::now(),
-                hour_count: 0,
-                day_window: Instant::now(),
-                day_count: 0,
-            });
-        Self::check_submit_rate(rate)?;
-        let approval = Approval {
-            plan_id,
-            diff_hash,
-            profile: inner.profile,
-            approver_token: approver,
-            expires_at_ms: expires_at_ms_from_ttl(approval_ttl()),
-            consumed: false,
-            web_approver: None,
-        };
-        inner.plan_approvals.insert(
-            approval.plan_id.as_str().to_owned(),
-            StoredApproval {
-                approval: approval.clone(),
+        inner.next_grant += 1;
+        let grant = format!("mock-grant-{}", inner.next_grant);
+        inner.grants.insert(
+            grant.clone(),
+            MockGrant {
+                session: web.session_hash().clone(),
+                plan_id: req.plan_id,
+                diff_hash: req.diff_hash,
+                profile: req.profile,
+                purpose: req.purpose,
             },
         );
+        Ok(kxprov_api::StepUpResult {
+            grant: kxprov_api::GrantToken::new(grant),
+            expires_in_secs: 120,
+        })
+    }
+
+    async fn submit_approval_on_grant(
+        &self,
+        web: &crate::identity::WebSessionIdentity,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+        profile: Profile,
+        grant: kxprov_api::GrantToken,
+        typed_diff_prefix: String,
+    ) -> Result<Approval, BackendError> {
+        let mut inner = self.inner.write().await;
+        inner.web_calls.push(WebCall::ApproveOnGrant);
+        let key = Self::the_grant(
+            &inner,
+            web,
+            &grant,
+            &plan_id,
+            &diff_hash,
+            profile,
+            kxprov_api::StepUpPurpose::Approve,
+        )?;
+        let Some(wanted) = diff_hash.0.get(..TYPED_PREFIX_HEX_DIGITS) else {
+            return Err(BackendError::TypedPrefixWrong);
+        };
+        if !typed_diff_prefix.eq_ignore_ascii_case(wanted) {
+            return Err(BackendError::TypedPrefixWrong);
+        }
+        let approver = kxprov_api::TokenId(format!("web_admin:{}", web.session_hash().shown()));
+        let approval = Self::record_approval(
+            &mut inner,
+            plan_id.as_str(),
+            diff_hash,
+            profile,
+            approver,
+            Some(kxprov_api::WebApprover {
+                session: web.session_hash().clone(),
+                grant_id: key.clone(),
+            }),
+        )?;
+        inner.grants.remove(&key);
         Ok(approval)
+    }
+
+    async fn apply_plan_on_grant(
+        &self,
+        web: &crate::identity::WebSessionIdentity,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+        grant: kxprov_api::GrantToken,
+    ) -> Result<ApplyJob, BackendError> {
+        let mut inner = self.inner.write().await;
+        inner.web_calls.push(WebCall::ApplyOnGrant);
+        let profile = inner.profile;
+        let key = Self::the_grant(
+            &inner,
+            web,
+            &grant,
+            &plan_id,
+            &diff_hash,
+            profile,
+            kxprov_api::StepUpPurpose::Apply,
+        )?;
+        if let Some((refusal, queued)) = inner.apply_refusal.clone() {
+            let queued_as = if queued {
+                Self::apply_in(&mut inner, plan_id, diff_hash).map(|_| ())
+            } else {
+                Ok(())
+            };
+            inner.grants.remove(&key);
+            queued_as?;
+            return Err(refusal);
+        }
+        let job = Self::apply_in(&mut inner, plan_id, diff_hash)?;
+        inner.grants.remove(&key);
+        Ok(job)
     }
 
     async fn apply_plan(
@@ -453,61 +786,7 @@ impl DaemonBackend for MockDaemon {
     ) -> Result<ApplyJob, BackendError> {
         Self::require_scope(caller, Scope::Write)?;
         let mut inner = self.inner.write().await;
-        let active_profile = inner.profile;
-        if prod_profile_write_gates_active(active_profile) && !inner.live_writes_approved {
-            return Err(BackendError::LiveWritesBlocked);
-        }
-        {
-            let plan = inner
-                .plans
-                .get(&Self::plan_key(&plan_id))
-                .ok_or(BackendError::PlanNotFound)?;
-            if plan.diff_hash != diff_hash {
-                return Err(BackendError::InvalidApproval);
-            }
-            if plan.is_expired(plan_storage_ttl()) {
-                return Err(BackendError::PlanExpired);
-            }
-        }
-        if prod_profile_write_gates_active(active_profile) {
-            let now = now_ms();
-            let key = inner.plan_approvals.iter().find_map(|(id, stored)| {
-                Self::validate_plan_approval(stored, &plan_id, &diff_hash, active_profile, now)
-                    .ok()?;
-                Some(id.clone())
-            });
-            let Some(approval_key) = key else {
-                return Err(BackendError::ApprovalRequired(
-                    ApplyApprovalRequiredResult {
-                        plan_id,
-                        diff_hash,
-                        status: ApplyPlanAwaitingStatus::ApprovalRequired,
-                    },
-                ));
-            };
-            let stored = inner
-                .plan_approvals
-                .get_mut(&approval_key)
-                .ok_or(BackendError::InvalidApproval)?;
-            stored.approval.consumed = true;
-        }
-
-        inner.next_job += 1;
-        let job_id = format!("job-{}", inner.next_job);
-        let b0 = inner.backups.last().map(|backup| backup.id.clone());
-        inner.applies.insert(
-            Self::plan_key(&plan_id),
-            MockApply {
-                job_id: job_id.clone(),
-                at_ms: now_ms(),
-                b0,
-            },
-        );
-        Ok(ApplyJob {
-            job_id: JobId(job_id),
-            state: JobState::Succeeded,
-            message: "simulated apply".into(),
-        })
+        Self::apply_in(&mut inner, plan_id, diff_hash)
     }
 
     /// The mock's every apply succeeds at once, so a plan's job is either absent or
@@ -520,6 +799,9 @@ impl DaemonBackend for MockDaemon {
     ) -> Result<ApplyStatusResult, BackendError> {
         Self::require_scope(caller, Scope::Read)?;
         let inner = self.inner.read().await;
+        if let Some(refusal) = &inner.apply_status_refusal {
+            return Err(refusal.clone());
+        }
         let plan = inner
             .plans
             .get(&Self::plan_key(&plan_id))
@@ -549,8 +831,12 @@ impl DaemonBackend for MockDaemon {
         Ok(ApplyStatusResult {
             plan: PlanStatus {
                 plan_id: plan.id.clone(),
-                diff_hash: plan.diff_hash.clone(),
-                profile: plan.profile,
+                diff_hash: inner
+                    .status_as
+                    .diff_hash
+                    .clone()
+                    .unwrap_or_else(|| plan.diff_hash.clone()),
+                profile: inner.status_as.profile.unwrap_or(plan.profile),
                 expires_at_ms: unix_ms(plan.stored_at + plan_storage_ttl()),
                 applied_at_ms: applied.map(|apply| apply.at_ms),
             },
@@ -568,25 +854,42 @@ impl DaemonBackend for MockDaemon {
                 required: gated,
                 state: approval,
             },
-            b0_expected: inner.backups.last().map(|backup| {
-                B0Expected::Backup(B0Backup {
-                    backup_id: backup.id.clone(),
-                    taken_at_ms: OffsetDateTime::parse(
-                        &backup.created_at,
-                        &time::format_description::well_known::Rfc3339,
-                    )
-                    .map(unix_ms)
-                    .unwrap_or_default(),
-                    label: backup.label.clone(),
-                })
-            }),
-            job: applied.map(|apply| ApplyJobStatus {
-                job_id: apply.job_id.clone(),
-                state: ApplyJobState::Ended,
-                end: Some(ApplyEnd::Applied),
-                code: None,
-                b0_recorded: apply.b0.clone(),
-            }),
+            b0_expected: match inner.status_as.b0_refused {
+                Some(refused) => Some(B0Expected::Refused { refused }),
+                None => inner.backups.last().map(|backup| {
+                    B0Expected::Backup(B0Backup {
+                        backup_id: backup.id.clone(),
+                        taken_at_ms: OffsetDateTime::parse(
+                            &backup.created_at,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .map(unix_ms)
+                        .unwrap_or_default(),
+                        label: backup.label.clone(),
+                    })
+                }),
+            },
+            job: applied
+                .filter(|_| !inner.status_as.no_job)
+                .map(|apply| ApplyJobStatus {
+                    job_id: apply.job_id.clone(),
+                    state: inner
+                        .status_as
+                        .job
+                        .as_ref()
+                        .map_or(ApplyJobState::Ended, |(state, _, _)| *state),
+                    end: inner
+                        .status_as
+                        .job
+                        .as_ref()
+                        .map_or(Some(ApplyEnd::Applied), |(_, end, _)| *end),
+                    code: inner
+                        .status_as
+                        .job
+                        .as_ref()
+                        .and_then(|(_, _, code)| code.clone()),
+                    b0_recorded: apply.b0.clone(),
+                }),
         })
     }
 

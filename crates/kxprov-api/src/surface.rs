@@ -22,7 +22,9 @@ pub struct HttpRoute {
     pub path: &'static str,
 }
 
-/// Planned A4 web routes (read/plan only; approval/apply are MCP-only).
+/// The web routes that read, plan, and apply a plan this session made (#39 (c)). A
+/// segment written `{plan_id}` stands for any one segment. Approving and applying any
+/// other way, and every path of [`HTTP_APPROVAL_APPLY_PATHS`], is not served on the web.
 pub const HTTP_ROUTES: &[HttpRoute] = &[
     HttpRoute {
         method: HttpMethod::Get,
@@ -34,7 +36,27 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     },
     HttpRoute {
         method: HttpMethod::Post,
+        path: "/read",
+    },
+    HttpRoute {
+        method: HttpMethod::Post,
+        path: "/plan",
+    },
+    HttpRoute {
+        method: HttpMethod::Post,
         path: "/api/plan",
+    },
+    HttpRoute {
+        method: HttpMethod::Get,
+        path: "/plan/{plan_id}/apply",
+    },
+    HttpRoute {
+        method: HttpMethod::Post,
+        path: "/plan/{plan_id}/apply",
+    },
+    HttpRoute {
+        method: HttpMethod::Get,
+        path: "/plan/{plan_id}/apply/status",
     },
     HttpRoute {
         method: HttpMethod::Get,
@@ -42,7 +64,8 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     },
 ];
 
-/// HTTP paths reserved for approval/apply; the web listener must return 404 or 405 only.
+/// HTTP paths that approve or apply other than through the apply page; the web listener
+/// must return 404 or 405 for them.
 pub const HTTP_APPROVAL_APPLY_PATHS: &[&str] = &[
     "/apply",
     "/approval",
@@ -99,14 +122,33 @@ pub fn http_dispatch(method: HttpMethod, path: &str) -> HttpStatus {
     }
     if HTTP_ROUTES
         .iter()
-        .any(|r| r.path == path && r.method == method)
+        .any(|r| route_path_matches(r.path, path) && r.method == method)
     {
         return HttpStatus::Ok;
     }
-    if HTTP_ROUTES.iter().any(|r| r.path == path) {
+    if HTTP_ROUTES.iter().any(|r| route_path_matches(r.path, path)) {
         return HttpStatus::MethodNotAllowed;
     }
     HttpStatus::NotFound
+}
+
+/// Whether `path` is a path of the route `pattern`: the same segments, where a segment of
+/// the pattern written in braces stands for any one segment that is not empty.
+pub fn route_path_matches(pattern: &str, path: &str) -> bool {
+    let mut wanted = pattern.split('/');
+    let mut given = path.split('/');
+    loop {
+        match (wanted.next(), given.next()) {
+            (None, None) => return true,
+            (Some(w), Some(g)) if w.starts_with('{') && w.ends_with('}') => {
+                if g.is_empty() {
+                    return false;
+                }
+            }
+            (Some(w), Some(g)) if w == g => {}
+            _ => return false,
+        }
+    }
 }
 
 pub fn mcp_invoke(tool: &str) -> HttpStatus {
@@ -122,6 +164,39 @@ pub fn mcp_invoke(tool: &str) -> HttpStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_route_with_a_plan_id_matches_one_segment_in_its_place_and_nothing_else() {
+        let route = "/plan/{plan_id}/apply";
+        assert!(route_path_matches(
+            route,
+            "/plan/0123456789abcdef0123456789abcdef/apply"
+        ));
+        assert!(!route_path_matches(route, "/plan//apply"));
+        assert!(!route_path_matches(route, "/plan/a/b/apply"));
+        assert!(!route_path_matches(route, "/plan/a/apply/status"));
+        assert!(!route_path_matches(route, "/plan/a"));
+        assert!(route_path_matches("/plan", "/plan"));
+        assert!(!route_path_matches("/plan", "/plan/"));
+        assert_eq!(
+            http_dispatch(HttpMethod::Delete, "/plan/abc/apply"),
+            HttpStatus::MethodNotAllowed
+        );
+        assert_eq!(
+            http_dispatch(HttpMethod::Post, "/plan/abc/apply"),
+            HttpStatus::Ok
+        );
+        assert_eq!(
+            http_dispatch(HttpMethod::Post, "/plan/abc/apply/status"),
+            HttpStatus::MethodNotAllowed
+        );
+        for path in HTTP_APPROVAL_APPLY_PATHS {
+            assert!(
+                !HTTP_ROUTES.iter().any(|r| route_path_matches(r.path, path)),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn no_http_route_changes_mode_or_profile() {

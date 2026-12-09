@@ -785,8 +785,7 @@ pub async fn apply_on_a_grant(
     }
 }
 
-/// How many hex digits of the plan's hash the admin types to approve it on the web.
-pub const TYPED_PREFIX_HEX_DIGITS: usize = 8;
+pub use kxprov_api::TYPED_PREFIX_HEX_DIGITS;
 
 /// Whether `typed` is the first [`TYPED_PREFIX_HEX_DIGITS`] hex digits of `diff_hash`,
 /// in either case. Anything shorter or longer, or not hex, is not: a hash is hex, and

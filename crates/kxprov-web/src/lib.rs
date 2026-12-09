@@ -1,3 +1,4 @@
+mod apply_page;
 mod ask_again;
 pub use ask_again::{ask_again, ASK_AGAIN_MESSAGE};
 mod calls;
@@ -72,6 +73,11 @@ pub fn router(state: WebState) -> Router {
         .route("/status", get(dashboard))
         .route("/read", post(read_record))
         .route("/plan", post(plan_change))
+        .route(
+            "/plan/{plan_id}/apply",
+            get(apply_page::confirm).post(apply_page::submit),
+        )
+        .route("/plan/{plan_id}/apply/status", get(apply_page::status))
         .route("/api/plan", post(plan_change))
         .route("/calls", get(calls::calls_page))
         .route("/calls/status", get(calls::calls_status))
@@ -156,6 +162,8 @@ fn empty_dashboard(csrf: &str) -> DashboardTemplate {
         plan_expires_at_iso: String::new(),
         plan_expires_at_chicago: String::new(),
         plan_expires_at_ms: String::new(),
+        show_apply_link: false,
+        web_apply_off: String::new(),
         csrf_token: csrf.to_string(),
     }
 }
@@ -626,8 +634,8 @@ async fn plan_change(
     tpl.new_value_value = form.new_value.clone();
     fill_dashboard_from_status(&mut tpl, &state, &caller).await;
 
-    let (profile, mode) = match state.backend.status(&caller).await {
-        Ok(status) => (status.profile, status.operational_mode),
+    let (profile, mode, web_apply) = match state.backend.status(&caller).await {
+        Ok(status) => (status.profile, status.operational_mode, status.web_apply),
         Err(_) => {
             tpl.show_plan_form_error = true;
             tpl.plan_form_error =
@@ -647,7 +655,14 @@ async fn plan_change(
     };
 
     match state.backend.plan_change(&caller, request).await {
-        Ok(summary) => apply_plan_result(&mut tpl, &summary, profile, mode),
+        Ok(summary) => {
+            apply_page::hold_plan(&session, &summary, profile).await;
+            apply_plan_result(&mut tpl, &summary, profile, mode);
+            match apply_page::web_apply_off(web_apply) {
+                None => tpl.show_apply_link = true,
+                Some(why) => tpl.web_apply_off = why.into(),
+            }
+        }
         Err(err) => {
             tpl.show_plan_form_error = true;
             tpl.plan_form_error = plan_error_message(err, &form);
@@ -871,7 +886,7 @@ mod caller_tests {
         }
     }
 
-    /// The three `POST` handlers check the form's CSRF token before they ask who the
+    /// The `POST` handlers check the form's CSRF token before they ask who the
     /// request is from, so through the router a session that has a token has been saved
     /// and has an id. Called as a function, with a session that holds a token and has no
     /// id, each of them still refuses it.
@@ -904,6 +919,29 @@ mod caller_tests {
         )
         .await;
         assert_eq!(read.status(), StatusCode::UNAUTHORIZED, "/read");
+
+        let backend = Arc::new(kxprov_mock::MockDaemon::new());
+        let mut state = web_state();
+        state.backend = backend.clone();
+        let apply = super::apply_page::submit(
+            State(state),
+            session.clone(),
+            headers.clone(),
+            axum::extract::Path("0123456789abcdef0123456789abcdef".to_owned()),
+            Ok(Form(super::apply_page::ApplyForm {
+                csrf: token.clone(),
+                password: "x".into(),
+                typed_prefix: String::new(),
+                approve: None,
+            })),
+        )
+        .await;
+        assert_eq!(
+            apply.status(),
+            StatusCode::NOT_FOUND,
+            "/plan/{{plan_id}}/apply"
+        );
+        assert_eq!(backend.web_calls().await, vec![], "no daemon call");
 
         let plan = super::plan_change(
             State(web_state()),

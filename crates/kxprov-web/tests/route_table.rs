@@ -120,10 +120,8 @@ async fn n1_forbidden_mode_profile_paths_return_404_or_405() {
 async fn n1_registered_routes_exist_on_production_router() {
     let app = production_like_app();
     for route in WEB_ROUTES {
-        let uri = match route.path {
-            "/static/{file}" => "/static/logo.svg",
-            other => other,
-        };
+        let uri = kxprov_mock::concrete_uri(route.path);
+        let uri = uri.as_str();
         let method = match route.method {
             "GET" => Method::GET,
             "POST" => Method::POST,

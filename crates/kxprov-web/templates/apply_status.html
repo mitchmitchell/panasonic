@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>kx-provision: Apply status</title>
+  {% include "_head.html" %}
+  {% if refresh %}<meta http-equiv="refresh" content="{{ refresh_secs }}">{% endif %}
+</head>
+<body>
+  {% include "_header.html" %}
+  <main>
+    <h1>Apply status</h1>
+    <dl class="plan-summary">
+      <dt>Plan</dt><dd><code>{{ plan_id }}</code></dd>
+      <dt>State</dt><dd>{{ state }}</dd>
+      {% if !b0.is_empty() %}<dt>Backup recorded as B0</dt><dd>{{ b0 }}</dd>{% endif %}
+    </dl>
+    <p role="status">{{ detail }}</p>
+    <p><a href="/plan/{{ plan_id }}/apply/status">Check again</a> · <a href="/">Back to the home page</a></p>
+  </main>
+</body>
+</html>

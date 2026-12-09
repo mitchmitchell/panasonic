@@ -75,6 +75,10 @@ pub fn production_web_router(
             header::CONTENT_SECURITY_POLICY,
             security_headers(),
         ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::REFERRER_POLICY,
+            header::HeaderValue::from_static("same-origin"),
+        ))
 }
 
 async fn inject_web_rate_limit_key(

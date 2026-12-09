@@ -344,6 +344,15 @@ pub const TRANSPORT: &str = "transport";
 /// expected. Nothing was written.
 pub const PROTOCOL: &str = "protocol";
 
+/// The code an apply job's record gives where live writes were not approved when the
+/// job ran. Nothing was written. A job's record names a gate as [`LOCKED`] and
+/// [`TRANSITION_BLOCKED`] too, and a line that did not open as [`TRANSPORT`].
+pub const JOB_GATE: &str = "gate";
+
+/// The code an apply job's record gives where no backup stood behind its write.
+/// Nothing was written.
+pub const JOB_BACKUP: &str = "backup";
+
 /// The error code of a read or a plan of a record the table has not.
 pub const RANGE: &str = "range";
 

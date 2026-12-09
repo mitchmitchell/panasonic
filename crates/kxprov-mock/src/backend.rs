@@ -1,11 +1,23 @@
 use async_trait::async_trait;
 use kxprov_api::{
-    ApplyStatusResult, Approval, DiffHash, PlanId, Profile, SmdrPage, SmdrQueryParams, SmdrStatus,
-    SmdrStreamEvent,
+    ApplyStatusResult, Approval, DiffHash, GrantToken, PlanId, Profile, SmdrPage, SmdrQueryParams,
+    SmdrStatus, SmdrStreamEvent, StepUpPassword, StepUpPurpose, StepUpResult,
 };
 
 use crate::error::BackendError;
-use crate::identity::CallerIdentity;
+use crate::identity::{CallerIdentity, WebSessionIdentity};
+
+/// What a signed-in web session asks a step-up for: one act on one plan, with the web
+/// login password. The password is checked by the daemon and kept by nobody; it prints
+/// as nothing.
+#[derive(Debug, Clone)]
+pub struct StepUpRequest {
+    pub plan_id: PlanId,
+    pub diff_hash: DiffHash,
+    pub profile: Profile,
+    pub purpose: StepUpPurpose,
+    pub password: StepUpPassword,
+}
 use crate::types::{
     ApplyJob, BackupInfo, BackupList, BackupNowRequest, DaemonStatus, JobId, PlanChangeRequest,
     PlanSummary, ReadFieldsRequest, ReadFieldsResponse,
@@ -58,6 +70,38 @@ pub trait DaemonBackend: Send + Sync {
         &self,
         caller: &CallerIdentity,
         job_id: JobId,
+    ) -> Result<ApplyJob, BackendError>;
+
+    /// Has the web login password checked again for one act on one plan, for the signed-in
+    /// web session `web`, and gives a grant for that act alone. The grant is bound to the
+    /// session, the plan, its hash, its profile and the act.
+    async fn step_up(
+        &self,
+        web: &WebSessionIdentity,
+        req: StepUpRequest,
+    ) -> Result<StepUpResult, BackendError>;
+
+    /// Approves the plan for the web session `web` on a grant its step-up for approving
+    /// gave, with the first eight hex digits of the plan's hash as the approver typed
+    /// them. The grant is spent only where the approval is recorded.
+    async fn submit_approval_on_grant(
+        &self,
+        web: &WebSessionIdentity,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+        profile: Profile,
+        grant: GrantToken,
+        typed_diff_prefix: String,
+    ) -> Result<Approval, BackendError>;
+
+    /// Applies the plan for the web session `web` on a grant its step-up for applying
+    /// gave. The grant is spent only where the apply is queued.
+    async fn apply_plan_on_grant(
+        &self,
+        web: &WebSessionIdentity,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+        grant: GrantToken,
     ) -> Result<ApplyJob, BackendError>;
 
     /// Where the plan `plan_id` stands and how its latest apply went; requires

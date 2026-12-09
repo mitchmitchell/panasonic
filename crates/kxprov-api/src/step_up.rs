@@ -42,6 +42,10 @@ pub const GRANT_INVALID: &str = "grant_invalid";
 /// hash. The grant is not spent, and may be used again with the right digits.
 pub const TYPED_PREFIX: &str = "typed_prefix";
 
+/// How many hex digits of the plan's hash the admin types to approve it on the web.
+/// The page, the daemon and the mock all check against this one length.
+pub const TYPED_PREFIX_HEX_DIGITS: usize = 8;
+
 /// The act a grant is asked for. A grant is good for the one act it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

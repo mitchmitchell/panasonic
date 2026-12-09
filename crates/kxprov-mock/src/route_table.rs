@@ -45,9 +45,34 @@ pub const WEB_ROUTES: &[HttpRoute] = &[
         method: "GET",
         path: "/calls",
     },
+    HttpRoute {
+        method: "GET",
+        path: "/plan/{plan_id}/apply",
+    },
+    HttpRoute {
+        method: "POST",
+        path: "/plan/{plan_id}/apply",
+    },
+    HttpRoute {
+        method: "GET",
+        path: "/plan/{plan_id}/apply/status",
+    },
 ];
 
-/// Every HTTP approval/apply path (web listener must not implement these; MCP only).
+/// A plan id the web tests put in place of `{plan_id}`.
+#[doc(hidden)]
+pub const A_PLAN_ID_FOR_TESTS: &str = "0123456789abcdef0123456789abcdef";
+
+/// A path of the route `path` that a test can send: each placeholder segment is given
+/// a value of its kind.
+#[doc(hidden)]
+pub fn concrete_uri(path: &str) -> String {
+    path.replace("{file}", "logo.svg")
+        .replace("{plan_id}", A_PLAN_ID_FOR_TESTS)
+}
+
+/// The paths that approve or apply other than through the apply page: the web listener
+/// does not serve them.
 pub const WEB_APPROVAL_APPLY_HTTP_PATHS: &[&str] = kxprov_api::HTTP_APPROVAL_APPLY_PATHS;
 
 /// MCP tools on the approval/apply path (N1 surface).

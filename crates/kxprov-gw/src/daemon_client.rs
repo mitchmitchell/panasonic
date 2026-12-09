@@ -187,6 +187,9 @@ fn status_from_response(status: StatusResponse) -> DaemonStatus {
         locked: status.gates.locked,
         live_writes_approved: status.gates.live_writes_approved,
         queue_depth: status.queue_depth,
+        web_apply: status.web_apply.unwrap_or(kxprov_api::WebApply::Off {
+            reason: kxprov_api::WebApplyOff::Unknown,
+        }),
     }
 }
 
@@ -408,6 +411,100 @@ impl DaemonBackend for DaemonClient {
         }
     }
 
+    async fn step_up(
+        &self,
+        web: &kxprov_mock::WebSessionIdentity,
+        req: kxprov_mock::StepUpRequest,
+    ) -> Result<kxprov_api::StepUpResult, BackendError> {
+        let caller = CallerIdentity::Web(web.clone());
+        match self
+            .call(
+                &caller,
+                RequestBody::StepUp {
+                    params: kxprov_api::StepUpParams {
+                        plan_id: req.plan_id,
+                        diff_hash: req.diff_hash,
+                        profile: req.profile,
+                        purpose: req.purpose,
+                        password: req.password,
+                        session: web.session_hash().clone(),
+                    },
+                },
+            )
+            .await?
+        {
+            ResponseResult::StepUp(granted) => Ok(granted),
+            _ => Err(unexpected_daemon_reply()),
+        }
+    }
+
+    async fn submit_approval_on_grant(
+        &self,
+        web: &kxprov_mock::WebSessionIdentity,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+        profile: Profile,
+        grant: kxprov_api::GrantToken,
+        typed_diff_prefix: String,
+    ) -> Result<Approval, BackendError> {
+        let caller = CallerIdentity::Web(web.clone());
+        match self
+            .call(
+                &caller,
+                RequestBody::SubmitApproval {
+                    params: kxprov_api::SubmitApprovalParams {
+                        plan_id: plan_id.as_str().into(),
+                        diff_hash,
+                        profile,
+                        grant: Some(kxprov_api::CarriedApprovalGrant {
+                            token: grant,
+                            session: web.session_hash().clone(),
+                            typed_diff_prefix,
+                        }),
+                    },
+                },
+            )
+            .await?
+        {
+            ResponseResult::SubmitApproval(r) => Ok(r.approval),
+            _ => Err(unexpected_daemon_reply()),
+        }
+    }
+
+    async fn apply_plan_on_grant(
+        &self,
+        web: &kxprov_mock::WebSessionIdentity,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+        grant: kxprov_api::GrantToken,
+    ) -> Result<ApplyJob, BackendError> {
+        let caller = CallerIdentity::Web(web.clone());
+        match self
+            .call(
+                &caller,
+                RequestBody::ApplyPlan {
+                    params: kxprov_api::ApplyPlanParams {
+                        plan_id,
+                        diff_hash,
+                        grant: Some(kxprov_api::CarriedGrant {
+                            token: grant,
+                            session: web.session_hash().clone(),
+                        }),
+                    },
+                },
+            )
+            .await?
+        {
+            ResponseResult::Job(JobRef { job_id }) => Ok(ApplyJob {
+                job_id: JobId(job_id),
+                state: JobState::Queued,
+                message: String::new(),
+            }),
+            ResponseResult::ApplyApprovalRequired(r) => Err(BackendError::ApprovalRequired(r)),
+            _ => Err(unexpected_daemon_reply()),
+        }
+    }
+
     async fn apply_status(
         &self,
         caller: &CallerIdentity,
@@ -501,6 +598,36 @@ mod tests {
     use kxprov_mock::BackendError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn a_daemon_that_does_not_say_whether_a_web_session_may_apply_is_read_as_not_saying() {
+        let status = |web_apply| {
+            status_from_response(kxprov_api::StatusResponse {
+                profile: Profile::Sim,
+                mode: kxprov_api::DaemonMode::ReadOnly,
+                operational_mode: kxprov_api::OperationalMode::Testing,
+                transport: "test".into(),
+                gates: kxprov_api::GateFlags {
+                    locked: false,
+                    live_writes_approved: false,
+                },
+                locked_alert: None,
+                queue_depth: 0,
+                active_job: None,
+                web_apply,
+            })
+        };
+        assert!(matches!(
+            status(None).web_apply,
+            kxprov_api::WebApply::Off {
+                reason: kxprov_api::WebApplyOff::Unknown
+            }
+        ));
+        assert!(matches!(
+            status(Some(kxprov_api::WebApply::On)).web_apply,
+            kxprov_api::WebApply::On
+        ));
+    }
 
     #[test]
     fn a_web_caller_is_named_to_the_daemon_by_its_session_hash_and_never_by_its_session_id() {

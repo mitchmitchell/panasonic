@@ -157,6 +157,9 @@ fn default_post_body(path: &str, csrf: &str) -> String {
         "/plan" | "/api/plan" => {
             format!("table=36&record=1&field=cid_number&new_value=5550100&_csrf={token}")
         }
+        apply if apply.starts_with("/plan/") && apply.ends_with("/apply") => {
+            format!("password=x&typed_prefix=00000000&approve=yes&_csrf={token}")
+        }
         other => panic!("unexpected POST path {other}"),
     }
 }
@@ -192,7 +195,12 @@ async fn production_router_rejects_bad_csrf_on_every_post_route() {
         } else {
             session_cookie.as_str()
         };
-        assert_post_csrf_rejected(app.clone(), route.path, Some(cookie)).await;
+        assert_post_csrf_rejected(
+            app.clone(),
+            &kxprov_mock::concrete_uri(route.path),
+            Some(cookie),
+        )
+        .await;
     }
 }
 
@@ -211,6 +219,11 @@ async fn dev_router_rejects_bad_csrf_on_post_routes() {
         } else {
             session_cookie.as_str()
         };
-        assert_post_csrf_rejected(app.clone(), route.path, Some(cookie)).await;
+        assert_post_csrf_rejected(
+            app.clone(),
+            &kxprov_mock::concrete_uri(route.path),
+            Some(cookie),
+        )
+        .await;
     }
 }

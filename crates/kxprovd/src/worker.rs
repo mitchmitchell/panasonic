@@ -641,7 +641,10 @@ fn restore_job(
         live_writes,
         ctx.transition.writes_blocked(),
     ) {
-        return Err(Refusal::because("gate", gate.refused().message));
+        return Err(Refusal::because(
+            kxprov_api::JOB_GATE,
+            gate.refused().message,
+        ));
     }
     let line = ctx.config.transport.into();
     let planned = plan_restore(request, &ctx.write_log, &ctx.backups, profile, line)
@@ -652,8 +655,8 @@ fn restore_job(
         .start_apply(job_id, profile, line)
         .map_err(|e| Refusal::because("write_log", format!("restore not logged: {e}")))?;
     let pwd = ctx.config.password.clone();
-    let transport =
-        open(&ctx.config, &ctx.port, job_id).map_err(|e| Refusal::because("transport", e))?;
+    let transport = open(&ctx.config, &ctx.port, job_id)
+        .map_err(|e| Refusal::because(kxprov_api::TRANSPORT, e))?;
     let mut client = crate::transport::client(&ctx.config, transport, Access::ReadWrite);
     crate::transport::login(&mut client, &pwd)
         .map_err(|e| Refusal::because("restore", e.to_string()))?;
@@ -886,7 +889,7 @@ fn reconcile_open_applies(ctx: &WorkerCtx) -> Result<bool, NothingSent> {
     )
     .map_err(|not_closed| match not_closed {
         crate::open_applies::NotClosed::NotLocked(e) => {
-            NothingSent::because("locked", format!("LOCKED not persisted: {e}"))
+            NothingSent::because(kxprov_api::LOCKED, format!("LOCKED not persisted: {e}"))
         }
         crate::open_applies::NotClosed::WriteLog(e) => {
             NothingSent::because("write_log", format!("open applies not closed: {e}"))
@@ -5056,6 +5059,31 @@ mod apply_outcome_tests {
         );
         assert_eq!(commands_received(&ctx)?.len(), commands);
         assert_eq!(ctx.write_log.load()?.len(), logged);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_whose_line_will_not_open_is_refused_with_the_transport_code() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (mut ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let commands = commands_received(&ctx)?.len();
+        let pbx = ctx.config.sim_pbx.take();
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+
+        ctx.config.sim_pbx = pbx;
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, .. } if code == "transport"),
+            "{outcome:?}"
+        );
+        assert_eq!(commands_received(&ctx)?.len(), commands);
         Ok(())
     }
 
