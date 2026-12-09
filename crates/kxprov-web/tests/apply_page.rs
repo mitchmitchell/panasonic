@@ -1,0 +1,576 @@
+mod support;
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::middleware::from_fn;
+use http_body_util::BodyExt;
+use kxprov_api::{OperationalMode, Profile, StepUpPurpose};
+use kxprov_mock::{MockDaemon, WebCall};
+use kxprov_web::require_web_session;
+use support::{
+    cookie_header_from_set_cookies, form_urlencoded, merge_cookie_headers, test_web_state,
+    with_peer,
+};
+use tower::ServiceExt;
+use tower_sessions::cookie::time::Duration as CookieDuration;
+use tower_sessions::cookie::SameSite;
+use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
+
+const WEB_PASSWORD: &str = "the-web-login-password";
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+async fn body_string(resp: axum::response::Response) -> String {
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes())
+        .unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn csrf_of(html: &str) -> Option<String> {
+    html.split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .map(str::to_owned)
+}
+
+/// A web app over `mock`, with a session layer as the gateway has.
+fn app_over(mock: Arc<MockDaemon>) -> axum::Router {
+    let mut state = test_web_state();
+    state.backend = mock;
+    let session = SessionManagerLayer::new(MemoryStore::default())
+        .with_secure(true)
+        .with_http_only(true)
+        .with_same_site(SameSite::Strict)
+        .with_expiry(Expiry::OnInactivity(CookieDuration::seconds(900)));
+    kxprov_web::router(state)
+        .layer(from_fn(require_web_session))
+        .layer(session)
+}
+
+/// A signed-in session: its cookie and the CSRF token of its dashboard.
+async fn signed_in(app: &axum::Router) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let get = app
+        .clone()
+        .oneshot(Request::builder().uri("/login").body(Body::empty())?)
+        .await?;
+    let cookie = cookie_header_from_set_cookies(get.headers());
+    let csrf = csrf_of(&body_string(get).await).ok_or("no csrf on login")?;
+    let post = app
+        .clone()
+        .oneshot(with_peer(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://127.0.0.1")
+                .body(Body::from(format!(
+                    "password=test-admin-password&_csrf={}",
+                    form_urlencoded(&csrf)
+                )))?,
+        ))
+        .await?;
+    assert_eq!(post.status(), StatusCode::SEE_OTHER);
+    let cookie = merge_cookie_headers(&cookie, post.headers());
+    let dash = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    let cookie = merge_cookie_headers(&cookie, dash.headers());
+    let csrf = csrf_of(&body_string(dash).await).ok_or("no csrf on dashboard")?;
+    Ok((cookie, csrf))
+}
+
+async fn post(
+    app: &axum::Router,
+    uri: &str,
+    cookie: &str,
+    body: String,
+) -> Result<axum::response::Response, Box<dyn std::error::Error>> {
+    Ok(app
+        .clone()
+        .oneshot(with_peer(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, "http://127.0.0.1")
+                .body(Body::from(body))?,
+        ))
+        .await?)
+}
+
+async fn get(
+    app: &axum::Router,
+    uri: &str,
+    cookie: &str,
+) -> Result<axum::response::Response, Box<dyn std::error::Error>> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())?,
+        )
+        .await?)
+}
+
+/// Plans a change on the dashboard, and gives the plan id and hash shown.
+async fn planned(
+    app: &axum::Router,
+    cookie: &str,
+    csrf: &str,
+) -> Result<(String, String, String), Box<dyn std::error::Error>> {
+    let resp = post(
+        app,
+        "/plan",
+        cookie,
+        format!(
+            "table=36&record=12&field=cid_number&new_value=5550100&_csrf={}",
+            form_urlencoded(csrf)
+        ),
+    )
+    .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    let code_after = |label: &str| {
+        html.split(label)
+            .nth(1)
+            .and_then(|s| s.split("<code class=\"hash-code\">").nth(1))
+            .and_then(|s| s.split('<').next())
+            .map(str::to_owned)
+    };
+    let plan_id = code_after("Plan ID:").ok_or("no plan id shown")?;
+    let diff_hash = code_after("Full diff hash:").ok_or("no hash shown")?;
+    Ok((plan_id, diff_hash, html))
+}
+
+fn mock_on(profile: Profile) -> Arc<MockDaemon> {
+    Arc::new(MockDaemon::with_mode_profile(
+        OperationalMode::Production,
+        profile,
+    ))
+}
+
+#[tokio::test]
+async fn an_apply_on_test_steps_up_for_the_apply_and_applies_on_its_grant() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, diff_hash, panel) = planned(&app, &cookie, &csrf).await?;
+    assert!(panel.contains(&format!("/plan/{plan_id}/apply")), "{panel}");
+
+    let page = get(&app, &format!("/plan/{plan_id}/apply"), &cookie).await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+    let cookie = merge_cookie_headers(&cookie, page.headers());
+    let html = body_string(page).await;
+    assert!(
+        html.contains("5550100") && html.contains(&diff_hash),
+        "{html}"
+    );
+    assert!(
+        !html.contains("typed_prefix"),
+        "no approval on test: {html}"
+    );
+    let csrf = csrf_of(&html).ok_or("no csrf on the apply page")?;
+
+    let done = post(
+        &app,
+        &format!("/plan/{plan_id}/apply"),
+        &cookie,
+        format!("password={WEB_PASSWORD}&_csrf={}", form_urlencoded(&csrf)),
+    )
+    .await?;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        done.headers()[header::LOCATION],
+        format!("/plan/{plan_id}/apply/status").as_str()
+    );
+    assert_eq!(
+        mock.web_calls().await,
+        vec![WebCall::StepUp(StepUpPurpose::Apply), WebCall::ApplyOnGrant]
+    );
+
+    let status = get(&app, &format!("/plan/{plan_id}/apply/status"), &cookie).await?;
+    assert_eq!(status.status(), StatusCode::OK);
+    assert_eq!(status.headers()[header::CACHE_CONTROL], "no-store");
+    let html = body_string(status).await;
+    assert!(html.contains("Applied."), "{html}");
+    assert!(
+        !html.contains("http-equiv=\"refresh\""),
+        "an ended apply is not asked again: {html}"
+    );
+    assert!(!html.contains(WEB_PASSWORD));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_apply_on_prod_approves_first_and_a_refused_approval_stops_before_the_apply(
+) -> TestResult {
+    let mock = mock_on(Profile::Prod);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    mock.test_set_live_writes_approved(true).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
+    let page = get(&app, &format!("/plan/{plan_id}/apply"), &cookie).await?;
+    let cookie = merge_cookie_headers(&cookie, page.headers());
+    let html = body_string(page).await;
+    assert!(
+        html.contains("name=\"typed_prefix\"") && html.contains("name=\"approve\""),
+        "{html}"
+    );
+    let csrf = csrf_of(&html).ok_or("no csrf")?;
+    let uri = format!("/plan/{plan_id}/apply");
+    let prefix = &diff_hash[..8];
+
+    let unticked = post(
+        &app,
+        &uri,
+        &cookie,
+        format!(
+            "password={WEB_PASSWORD}&typed_prefix={prefix}&_csrf={}",
+            form_urlencoded(&csrf)
+        ),
+    )
+    .await?;
+    assert_eq!(unticked.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(mock.web_calls().await, vec![]);
+
+    let wrong_digits = post(
+        &app,
+        &uri,
+        &cookie,
+        format!(
+            "password={WEB_PASSWORD}&typed_prefix=ffffffff&approve=yes&_csrf={}",
+            form_urlencoded(&csrf)
+        ),
+    )
+    .await?;
+    assert_eq!(wrong_digits.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let html = body_string(wrong_digits).await;
+    assert!(html.contains("first 8"), "{html}");
+    assert!(!html.contains("approval is recorded"), "{html}");
+    assert_eq!(
+        mock.web_calls().await,
+        vec![
+            WebCall::StepUp(StepUpPurpose::Approve),
+            WebCall::ApproveOnGrant
+        ],
+        "a refused approval stops before the apply's step-up"
+    );
+
+    let done = post(
+        &app,
+        &uri,
+        &cookie,
+        format!(
+            "password={WEB_PASSWORD}&typed_prefix={}&approve=yes&_csrf={}",
+            prefix.to_uppercase(),
+            form_urlencoded(&csrf)
+        ),
+    )
+    .await?;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        mock.web_calls().await[2..],
+        [
+            WebCall::StepUp(StepUpPurpose::Approve),
+            WebCall::ApproveOnGrant,
+            WebCall::StepUp(StepUpPurpose::Apply),
+            WebCall::ApplyOnGrant,
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_password_is_403_and_nothing_is_approved_or_applied() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let wrong = post(
+        &app,
+        &format!("/plan/{plan_id}/apply"),
+        &cookie,
+        format!("password=not-it&_csrf={}", form_urlencoded(&csrf)),
+    )
+    .await?;
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    assert_eq!(wrong.headers()[header::CACHE_CONTROL], "no-store");
+    let html = body_string(wrong).await;
+    assert!(html.contains("not the web login password"), "{html}");
+    assert!(
+        !html.contains("not-it"),
+        "the password typed is not shown again"
+    );
+    assert_eq!(
+        mock.web_calls().await,
+        vec![WebCall::StepUp(StepUpPurpose::Apply)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plan_this_session_did_not_make_or_a_bad_id_is_the_same_404() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let (other_cookie, _) = signed_in(&app).await?;
+
+    let mut bodies = Vec::new();
+    for (uri, cookie) in [
+        (format!("/plan/{plan_id}/apply"), other_cookie.as_str()),
+        (
+            format!("/plan/{plan_id}/apply/status"),
+            other_cookie.as_str(),
+        ),
+        (
+            format!("/plan/{}/apply", kxprov_mock::A_PLAN_ID_FOR_TESTS),
+            cookie.as_str(),
+        ),
+        ("/plan/not-a-plan-id/apply".to_owned(), cookie.as_str()),
+        (format!("/plan/{}/apply", &plan_id[..8]), cookie.as_str()),
+    ] {
+        let resp = get(&app, &uri, cookie).await?;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+        bodies.push(body_string(resp).await);
+    }
+    assert!(
+        bodies.windows(2).all(|two| two[0] == two[1]),
+        "one page for all"
+    );
+    assert_eq!(mock.web_calls().await, vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_is_approved_and_applied_is_the_session_s_plan_whatever_the_form_says() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let done = post(
+        &app,
+        &format!("/plan/{plan_id}/apply"),
+        &cookie,
+        format!(
+            "password={WEB_PASSWORD}&plan_id={other}&diff_hash={zeros}&profile=prod&_csrf={}",
+            form_urlencoded(&csrf),
+            other = kxprov_mock::A_PLAN_ID_FOR_TESTS,
+            zeros = "0".repeat(64),
+        ),
+    )
+    .await?;
+    assert_eq!(
+        done.status(),
+        StatusCode::SEE_OTHER,
+        "the extra fields are ignored"
+    );
+    assert_eq!(
+        mock.web_calls().await,
+        vec![WebCall::StepUp(StepUpPurpose::Apply), WebCall::ApplyOnGrant]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bad_csrf_token_is_refused_before_any_daemon_call() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let refused = post(
+        &app,
+        &format!("/plan/{plan_id}/apply"),
+        &cookie,
+        format!("password={WEB_PASSWORD}&_csrf=not-the-token"),
+    )
+    .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let html = body_string(refused).await;
+    assert!(
+        !html.contains("not the web login password"),
+        "a CSRF 403 reads otherwise: {html}"
+    );
+    assert_eq!(mock.web_calls().await, vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_web_apply_off_the_panel_says_why_and_links_nowhere() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, panel) = planned(&app, &cookie, &csrf).await?;
+    assert!(
+        !panel.contains(&format!("/plan/{plan_id}/apply")),
+        "{panel}"
+    );
+    assert!(panel.contains("Applying from this page is off"), "{panel}");
+    Ok(())
+}
+
+/// Applies the session's plan on test, and gives the status page's path.
+async fn applied_on_test(
+    app: &axum::Router,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let (cookie, csrf) = signed_in(app).await?;
+    let (plan_id, _, _) = planned(app, &cookie, &csrf).await?;
+    let done = post(
+        app,
+        &format!("/plan/{plan_id}/apply"),
+        &cookie,
+        format!("password={WEB_PASSWORD}&_csrf={}", form_urlencoded(&csrf)),
+    )
+    .await?;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let cookie = merge_cookie_headers(&cookie, done.headers());
+    Ok((cookie, format!("/plan/{plan_id}/apply/status")))
+}
+
+#[tokio::test]
+async fn the_status_page_asks_again_only_while_the_apply_is_queued_or_running() -> TestResult {
+    use kxprov_api::{ApplyEnd, ApplyJobState};
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, uri) = applied_on_test(&app).await?;
+    for (state, end, asks_again, says) in [
+        (ApplyJobState::Queued, None, true, "Queued"),
+        (ApplyJobState::Running, None, true, "Running"),
+        (
+            ApplyJobState::Ended,
+            Some(ApplyEnd::MayHaveSent),
+            false,
+            "may have changed",
+        ),
+        (
+            ApplyJobState::Ended,
+            Some(ApplyEnd::NothingSent),
+            false,
+            "Not applied",
+        ),
+    ] {
+        mock.test_show_jobs_as(state, end).await;
+        let resp = get(&app, &uri, &cookie).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        let html = body_string(resp).await;
+        assert_eq!(
+            html.contains("http-equiv=\"refresh\""),
+            asks_again,
+            "{state:?} {end:?}: {html}"
+        );
+        assert!(html.contains(says), "{state:?} {end:?}: {html}");
+        assert!(!html.contains("Applied."), "{state:?} {end:?}: {html}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_submit_of_an_applied_plan_goes_to_its_status_and_asks_nothing() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let uri = format!("/plan/{plan_id}/apply");
+    let body = format!("password={WEB_PASSWORD}&_csrf={}", form_urlencoded(&csrf));
+    let first = post(&app, &uri, &cookie, body.clone()).await?;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    let cookie = merge_cookie_headers(&cookie, first.headers());
+    let calls = mock.web_calls().await.len();
+
+    let again = post(&app, &uri, &cookie, body).await?;
+    assert_eq!(again.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        again.headers()[header::LOCATION],
+        format!("/plan/{plan_id}/apply/status").as_str()
+    );
+    assert_eq!(mock.web_calls().await.len(), calls, "no second step-up");
+
+    let page = get(&app, &uri, &cookie).await?;
+    let html = body_string(page).await;
+    assert!(
+        !html.contains("name=\"password\""),
+        "no form for an applied plan: {html}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nothing_on_the_pages_or_their_headers_holds_the_password_or_a_grant() -> TestResult {
+    let mock = mock_on(Profile::Prod);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    mock.test_set_live_writes_approved(true).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
+    let uri = format!("/plan/{plan_id}/apply");
+    let done = post(
+        &app,
+        &uri,
+        &cookie,
+        format!(
+            "password={WEB_PASSWORD}&typed_prefix={}&approve=yes&_csrf={}",
+            &diff_hash[..8],
+            form_urlencoded(&csrf)
+        ),
+    )
+    .await?;
+    let cookie = merge_cookie_headers(&cookie, done.headers());
+    let mut seen = format!("{:?}", done.headers());
+    seen.push_str(&body_string(done).await);
+    for path in [uri.clone(), format!("{uri}/status")] {
+        let resp = get(&app, &path, &cookie).await?;
+        seen.push_str(&format!("{:?}", resp.headers()));
+        seen.push_str(&body_string(resp).await);
+    }
+    assert!(!seen.contains(WEB_PASSWORD));
+    assert!(!seen.contains("grant"), "{seen}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_busy_status_read_is_a_whole_page_that_asks_again() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, uri) = applied_on_test(&app).await?;
+    mock.test_refuse_apply_status(Some(kxprov_mock::BackendError::ApplyStatusBusy))
+        .await;
+    let resp = get(&app, &uri, &cookie).await?;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("<html") && html.contains("site-header"),
+        "{html}"
+    );
+    assert!(html.contains("http-equiv=\"refresh\""), "{html}");
+    assert!(html.contains("Check again"), "{html}");
+    Ok(())
+}

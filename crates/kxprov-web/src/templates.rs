@@ -53,6 +53,11 @@ pub struct DashboardTemplate {
     pub plan_expires_at_iso: String,
     pub plan_expires_at_chicago: String,
     pub plan_expires_at_ms: String,
+    /// Whether the planned-change panel links to the apply page.
+    pub show_apply_link: bool,
+    /// Why the planned-change panel does not link to the apply page, where web apply is
+    /// off.
+    pub web_apply_off: String,
     pub csrf_token: String,
 }
 

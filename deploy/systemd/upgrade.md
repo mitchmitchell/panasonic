@@ -400,7 +400,7 @@ count that as a wrong password. Neither service stops.
 
 With this version the daemon checks the web login password again for one act on one
 plan (a *step-up*), and lets that one act through on the grant a right password gets.
-No page asks for it yet; the page that applies a plan will.
+The web's apply page (below) asks for it.
 
 - **It is off until two things are in place.** `tokens.json` names the gateway's
   token (`kxprov token set-gateway <id>`), and the web login password's file is as the
@@ -445,3 +445,29 @@ No page asks for it yet; the page that applies a plan will.
 - **The gateway is upgraded with the daemon or after it.** An earlier daemon answers
   every step-up `step_up_unavailable`, and an earlier gateway reads a step-up's
   `rate_limited` as an approval's limit.
+
+### The apply page
+
+With this version a plan made on the dashboard can be applied from the web.
+
+- **Who runs it, from where.** The admin, signed in to the web page, from a browser on
+  the tailnet or the HTTPS listener the gateway serves. The page asks for the web login
+  password again for each act; signing in is not enough. On prod it also asks for the
+  first 8 hex digits of the plan's hash and a tick that says the change was read.
+- **Where the link shows.** The dashboard's plan panel links to the apply page when
+  `status` says `web_apply` is `on`. Otherwise the panel says why applying from the
+  page is off, and nothing links to it.
+- **One plan for each session.** The page applies only the plan this browser session
+  planned last. A new plan replaces it. A plan made by `kxprov`, by MCP or by another
+  session, a plan id typed in, and a plan that is no longer held all get the same
+  "not found" page.
+- **On prod the order is fixed:** a step-up for the approval, the approval, a step-up
+  for the apply, the apply. A refused approval stops there, and nothing is queued.
+- **After the apply** the page shows the apply's state, and asks again every 2 seconds
+  for up to 5 minutes while it is queued or running. An apply that ended says so once:
+  applied, nothing sent, rolled back, or "what the unit holds is not known", which
+  says not to apply again blindly. A refusal says what was refused and that nothing
+  was written where that is so. No page that holds a plan is cached, and no page sends
+  its address to another site (`Referrer-Policy: same-origin`).
+- **The password is never shown or logged.** A wrong one gives a page of its own,
+  not the page a stale form (CSRF) gives.

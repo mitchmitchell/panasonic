@@ -59,3 +59,28 @@ async fn post_without_origin_or_referer_renders_in_layout() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_layout(&html);
 }
+
+/// The apply page's URL holds a plan id, so no page sends its path to another site.
+#[tokio::test]
+async fn every_page_sends_referrer_policy_same_origin() {
+    for uri in [
+        "/login",
+        "/",
+        "/plan/0123456789abcdef0123456789abcdef/apply",
+    ] {
+        let mut req = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8443")
+            .body(Body::empty())
+            .unwrap();
+        apply_web_connect(&mut req, "127.0.0.1:50000".parse().unwrap(), false);
+        let resp = app().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.headers()
+                .get(header::REFERRER_POLICY)
+                .map(|v| v.as_bytes()),
+            Some(&b"same-origin"[..]),
+            "{uri}"
+        );
+    }
+}

@@ -8,6 +8,8 @@ pub struct DaemonStatus {
     pub locked: bool,
     pub live_writes_approved: bool,
     pub queue_depth: u32,
+    /// Whether a web session can have a plan approved or applied, and if not, why.
+    pub web_apply: kxprov_api::WebApply,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

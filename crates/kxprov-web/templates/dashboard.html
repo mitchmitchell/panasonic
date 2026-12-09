@@ -61,7 +61,7 @@
     {% endif %}
 
     <h2>Dry-run plan</h2>
-    <p class="help">Build a change plan here; applying changes and approvals happen through the daemon and your chat tools, not this page.</p>
+    <p class="help">Build a change plan here. Where applying from the web is on, the planned change links to its apply page.</p>
     <form method="post" action="/plan" class="plan-form">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       <label>
@@ -106,6 +106,11 @@
         <dt>New value</dt><dd>{{ plan_new_value }}</dd>
       </dl>
       <p>{{ plan_summary }}</p>
+      {% if show_apply_link %}
+      <p><a class="button" href="/plan/{{ plan_id_hex }}/apply">Apply this change…</a></p>
+      {% else if !web_apply_off.is_empty() %}
+      <p class="help">Applying from this page is off: {{ web_apply_off }}.</p>
+      {% endif %}
       {% if show_production_plan_hint %}
       <p class="production-hint">
         <strong>Production:</strong> use plan id prefix <code class="hash-code">{{ plan_id_prefix }}</code> when submitting approval in chat (with full diff hash).

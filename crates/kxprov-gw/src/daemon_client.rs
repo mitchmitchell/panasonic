@@ -187,6 +187,9 @@ fn status_from_response(status: StatusResponse) -> DaemonStatus {
         locked: status.gates.locked,
         live_writes_approved: status.gates.live_writes_approved,
         queue_depth: status.queue_depth,
+        web_apply: status.web_apply.unwrap_or(kxprov_api::WebApply::Off {
+            reason: kxprov_api::WebApplyOff::Unknown,
+        }),
     }
 }
 
@@ -393,6 +396,100 @@ impl DaemonBackend for DaemonClient {
                         plan_id,
                         diff_hash,
                         grant: None,
+                    },
+                },
+            )
+            .await?
+        {
+            ResponseResult::Job(JobRef { job_id }) => Ok(ApplyJob {
+                job_id: JobId(job_id),
+                state: JobState::Queued,
+                message: String::new(),
+            }),
+            ResponseResult::ApplyApprovalRequired(r) => Err(BackendError::ApprovalRequired(r)),
+            _ => Err(unexpected_daemon_reply()),
+        }
+    }
+
+    async fn step_up(
+        &self,
+        web: &kxprov_mock::WebSessionIdentity,
+        req: kxprov_mock::StepUpRequest,
+    ) -> Result<kxprov_api::StepUpResult, BackendError> {
+        let caller = CallerIdentity::Web(web.clone());
+        match self
+            .call(
+                &caller,
+                RequestBody::StepUp {
+                    params: kxprov_api::StepUpParams {
+                        plan_id: req.plan_id,
+                        diff_hash: req.diff_hash,
+                        profile: req.profile,
+                        purpose: req.purpose,
+                        password: req.password,
+                        session: web.session_hash().clone(),
+                    },
+                },
+            )
+            .await?
+        {
+            ResponseResult::StepUp(granted) => Ok(granted),
+            _ => Err(unexpected_daemon_reply()),
+        }
+    }
+
+    async fn submit_approval_on_grant(
+        &self,
+        web: &kxprov_mock::WebSessionIdentity,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+        profile: Profile,
+        grant: kxprov_api::GrantToken,
+        typed_diff_prefix: String,
+    ) -> Result<Approval, BackendError> {
+        let caller = CallerIdentity::Web(web.clone());
+        match self
+            .call(
+                &caller,
+                RequestBody::SubmitApproval {
+                    params: kxprov_api::SubmitApprovalParams {
+                        plan_id: plan_id.as_str().into(),
+                        diff_hash,
+                        profile,
+                        grant: Some(kxprov_api::CarriedApprovalGrant {
+                            token: grant,
+                            session: web.session_hash().clone(),
+                            typed_diff_prefix,
+                        }),
+                    },
+                },
+            )
+            .await?
+        {
+            ResponseResult::SubmitApproval(r) => Ok(r.approval),
+            _ => Err(unexpected_daemon_reply()),
+        }
+    }
+
+    async fn apply_plan_on_grant(
+        &self,
+        web: &kxprov_mock::WebSessionIdentity,
+        plan_id: PlanId,
+        diff_hash: DiffHash,
+        grant: kxprov_api::GrantToken,
+    ) -> Result<ApplyJob, BackendError> {
+        let caller = CallerIdentity::Web(web.clone());
+        match self
+            .call(
+                &caller,
+                RequestBody::ApplyPlan {
+                    params: kxprov_api::ApplyPlanParams {
+                        plan_id,
+                        diff_hash,
+                        grant: Some(kxprov_api::CarriedGrant {
+                            token: grant,
+                            session: web.session_hash().clone(),
+                        }),
                     },
                 },
             )
