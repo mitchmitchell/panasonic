@@ -31,6 +31,9 @@ pub enum PlanError {
     InvalidRef,
     #[error("plan already applied")]
     AlreadyApplied,
+    /// The plan is of another profile than the one its apply runs under.
+    #[error("plan profile mismatch")]
+    ProfileMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +43,21 @@ pub struct StoredWrite {
     pub word: u16,
     pub base: Vec<u8>,
     pub new: Vec<u8>,
+}
+
+impl StoredWrite {
+    /// Where in its table this write starts, in bytes, for records of `record_size`.
+    pub fn start_in(&self, record_size: usize) -> usize {
+        usize::from(self.record)
+            .saturating_mul(record_size)
+            .saturating_add(2 * usize::from(self.word))
+    }
+
+    /// Where in its table this write ends, in bytes, for records of `record_size`. A
+    /// table shorter than this is not one the write can be checked against.
+    pub fn end_in(&self, record_size: usize) -> usize {
+        self.start_in(record_size).saturating_add(self.new.len())
+    }
 }
 
 impl From<&ChunkWrite> for StoredWrite {
@@ -148,7 +166,7 @@ impl PlanStore {
             return Err(PlanError::DiffMismatch);
         }
         if rec.profile != profile {
-            return Err(PlanError::IdMismatch);
+            return Err(PlanError::ProfileMismatch);
         }
         if rec.creator_token != *token {
             return Err(PlanError::TokenMismatch);
@@ -257,8 +275,8 @@ pub fn diff_hash_with_live_table(
         .writes
         .iter()
         .map(|w| {
-            let start = w.record as usize * rec.record_size + 2 * w.word as usize;
-            let end = start + w.new.len();
+            let start = w.start_in(rec.record_size);
+            let end = w.end_in(rec.record_size);
             if end > table_image.len() {
                 return Err(PlanError::DiffMismatch);
             }

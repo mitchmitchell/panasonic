@@ -160,6 +160,181 @@ async fn each_refusal_of_the_daemon_comes_back_as_the_backend_error_for_it() -> 
     Ok(())
 }
 
+/// The file a plan is held in, under the daemon's data directory, wherever the profile
+/// puts it.
+fn the_plan_file(under: &Path, plan: &PlanId) -> Result<std::path::PathBuf, TestError> {
+    let name = format!("{}.json", plan.as_str());
+    let mut dirs = vec![under.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|n| n == name.as_str()) {
+                return Ok(path);
+            }
+        }
+    }
+    Err(format!("no file of plan {}", plan.as_str()).into())
+}
+
+#[tokio::test]
+async fn an_apply_s_refusals_come_back_by_their_own_codes_and_a_fault_as_internal() -> TestResult {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let dir = tempfile::tempdir()?;
+    let uid = nix::unistd::getuid().as_raw();
+    let (_daemon, socket) =
+        kxprovd::Daemon::sim_for_tests_as_gateway_profile(dir.path(), uid, Profile::Test);
+    socket_is_there(&socket).await?;
+    let client = DaemonClient::connect(&socket, GATEWAY_SECRET.to_string()).await?;
+    let running = Running {
+        _daemon,
+        _dir: dir,
+        client,
+    };
+
+    let plan = planned(&running).await?;
+    let another_hash = running
+        .client
+        .apply_plan(
+            &a_writer(),
+            plan.plan_id.clone(),
+            kxprov_api::DiffHash("0".repeat(64)),
+        )
+        .await;
+    assert_eq!(another_hash.err(), Some(BackendError::PlanHashMismatch));
+
+    running
+        .client
+        .apply_plan(&a_writer(), plan.plan_id.clone(), plan.diff_hash.clone())
+        .await?;
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let status = running
+            .client
+            .apply_status(&a_reader(), plan.plan_id.clone())
+            .await?;
+        match status.job {
+            Some(told) if told.state == ApplyJobState::Ended => break,
+            still if Instant::now() >= deadline => {
+                return Err(format!("the apply was not told as ended: {still:?}").into())
+            }
+            _ => tokio::time::sleep(BETWEEN_ASKS).await,
+        }
+    }
+    let again = running
+        .client
+        .apply_plan(&a_writer(), plan.plan_id.clone(), plan.diff_hash.clone())
+        .await;
+    assert_eq!(again.err(), Some(BackendError::PlanAlreadyApplied));
+
+    let broken = planned(&running).await?;
+    std::fs::write(
+        the_plan_file(running._dir.path(), &broken.plan_id)?,
+        b"{ not a plan",
+    )?;
+    let fault = running
+        .client
+        .apply_plan(
+            &a_writer(),
+            broken.plan_id.clone(),
+            broken.diff_hash.clone(),
+        )
+        .await;
+    assert_eq!(fault.err(), Some(BackendError::Internal));
+
+    let of_prod = planned(&running).await?;
+    let held = the_plan_file(running._dir.path(), &of_prod.plan_id)?;
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&held)?)?;
+    record["profile"] = serde_json::json!("prod");
+    std::fs::write(&held, serde_json::to_vec(&record)?)?;
+    let another_profile = running
+        .client
+        .apply_plan(
+            &a_writer(),
+            of_prod.plan_id.clone(),
+            of_prod.diff_hash.clone(),
+        )
+        .await;
+    assert_eq!(
+        another_profile.err(),
+        Some(BackendError::PlanProfileMismatch)
+    );
+
+    let with_a_bearer_the_daemon_does_not_know = with_the_token(
+        "writer",
+        "not-a-token",
+        ScopeSet::empty().with(Scope::Write),
+    );
+    let unknown = running
+        .client
+        .apply_plan(
+            &with_a_bearer_the_daemon_does_not_know,
+            plan.plan_id.clone(),
+            plan.diff_hash.clone(),
+        )
+        .await;
+    assert_eq!(unknown.err(), Some(BackendError::Unauthorized));
+    Ok(())
+}
+
+/// A plan the daemon holds and cannot read is a fault of the daemon's: the gateway
+/// knows it as internal, never as an unexpected reply.
+#[tokio::test]
+async fn the_status_of_a_plan_that_cannot_be_read_comes_back_as_internal() -> TestResult {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let running = a_gateway_on_a_daemon().await?;
+    let broken = planned(&running).await?;
+    std::fs::write(
+        the_plan_file(running._dir.path(), &broken.plan_id)?,
+        b"{ not a plan",
+    )?;
+    let status = running
+        .client
+        .apply_status(&a_reader(), broken.plan_id.clone())
+        .await;
+    assert_eq!(status.err(), Some(BackendError::Internal));
+    Ok(())
+}
+
+/// Two plans of one record made against the same base: once one is applied, the other
+/// was made against records that have changed, and comes back as such.
+#[tokio::test]
+async fn a_plan_made_before_another_was_applied_comes_back_as_live_base_changed() -> TestResult {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let running = a_gateway_on_a_daemon().await?;
+    let first = planned(&running).await?;
+    let second = planned(&running).await?;
+    running
+        .client
+        .apply_plan(&a_writer(), first.plan_id.clone(), first.diff_hash.clone())
+        .await?;
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let status = running
+            .client
+            .apply_status(&a_reader(), first.plan_id.clone())
+            .await?;
+        match status.job {
+            Some(told) if told.state == ApplyJobState::Ended => break,
+            still if Instant::now() >= deadline => {
+                return Err(format!("the apply was not told as ended: {still:?}").into())
+            }
+            _ => tokio::time::sleep(BETWEEN_ASKS).await,
+        }
+    }
+    let stale = running
+        .client
+        .apply_plan(
+            &a_writer(),
+            second.plan_id.clone(),
+            second.diff_hash.clone(),
+        )
+        .await;
+    assert_eq!(stale.err(), Some(BackendError::LiveBaseChanged));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_plan_that_will_not_hold_still_comes_back_as_a_refusal_to_ask_again() -> TestResult {
     let _turn = ONE_AT_A_TIME.lock().await;

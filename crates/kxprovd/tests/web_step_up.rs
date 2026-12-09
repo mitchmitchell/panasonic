@@ -423,13 +423,13 @@ async fn a_step_up_for_another_hash_or_profile_or_no_plan_is_refused_before_the_
     another_hash.diff_hash = DiffHash("0".repeat(64));
     assert_eq!(
         refused(step_up(&mut running.api, another_hash, the_gateway()).await)?.0,
-        "plan"
+        kxprov_api::PLAN_HASH_MISMATCH
     );
     let mut another_profile = asked(&plan, StepUpPurpose::Apply, WRONG, "s1");
     another_profile.profile = Profile::Prod;
     assert_eq!(
         refused(step_up(&mut running.api, another_profile, the_gateway()).await)?.0,
-        "profile"
+        kxprov_api::PLAN_PROFILE_MISMATCH
     );
     let mut no_plan = asked(&plan, StepUpPurpose::Apply, WRONG, "s1");
     no_plan.plan_id = kxprov_api::PlanId::from_bytes([9; 16]);
@@ -805,6 +805,38 @@ fn rewrite_the_plan(
     Ok(())
 }
 
+/// A web approval of a plan whose record changed after its grant was given is told why
+/// by the plan's own code.
+#[tokio::test]
+async fn a_web_approval_of_a_plan_changed_since_its_grant_is_told_why_by_its_code() -> TestResult {
+    let mut running = daemon(ON_PROD).await?;
+    type Change = Box<dyn FnOnce(&mut serde_json::Value)>;
+    let changes: [(Change, &str); 2] = [
+        (
+            Box::new(|record| record["diff_hash"] = serde_json::json!("0".repeat(64))),
+            kxprov_api::PLAN_HASH_MISMATCH,
+        ),
+        (
+            Box::new(|record| record["profile"] = serde_json::json!("test")),
+            kxprov_api::PLAN_PROFILE_MISMATCH,
+        ),
+    ];
+    for (change, code) in changes {
+        let plan = planned_by(&mut running.api, the_gateway()).await?;
+        let to_approve = step_up(
+            &mut running.api,
+            asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+            the_gateway(),
+        )
+        .await?;
+        rewrite_the_plan(&running.data_dir, &plan, change)?;
+        let refused =
+            approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await;
+        assert_eq!(code_of(refused)?, code);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_the_gateway_peer_may_step_up_even_with_the_gateway_token() -> TestResult {
     let mut root = daemon(Setup {
@@ -838,7 +870,7 @@ async fn an_expired_plan_an_applied_plan_and_a_plan_of_another_profile_are_refus
         the_gateway(),
     )
     .await;
-    assert_eq!(refused(answer)?.0, "plan");
+    assert_eq!(refused(answer)?.0, kxprov_api::PLAN_EXPIRED);
 
     let of_prod = planned_by(&mut running.api, the_gateway()).await?;
     rewrite_the_plan(&running.data_dir, &of_prod, |record| {
@@ -852,7 +884,7 @@ async fn an_expired_plan_an_applied_plan_and_a_plan_of_another_profile_are_refus
     .await;
     assert_eq!(
         refused(answer)?.0,
-        "profile",
+        kxprov_api::PLAN_PROFILE_MISMATCH,
         "a plan of prod, asked for as prod, is not of this daemon's profile"
     );
 
@@ -871,7 +903,7 @@ async fn an_expired_plan_an_applied_plan_and_a_plan_of_another_profile_are_refus
         the_gateway(),
     )
     .await;
-    assert_eq!(refused(answer)?.0, "plan");
+    assert_eq!(refused(answer)?.0, kxprov_api::PLAN_ALREADY_APPLIED);
 
     let audit = the_audit(&running.data_dir)?;
     assert!(!audit.contains("wrong_password"), "{audit}");
@@ -1107,24 +1139,30 @@ async fn a_fault_of_the_approval_book_is_internal_with_none_of_its_text_and_is_n
     }
     std::fs::write(&book, b"{ the book is not json")?;
 
-    let waits = apply_on(&mut running.api, &applied, Some(carried(&to_apply, "s1"))).await?;
-    assert!(
-        matches!(waits, ResponseResult::ApplyApprovalRequired(_)),
-        "a book that cannot be read holds no approval, so the apply waits for one: {waits:?}"
-    );
-    match approve_on(
-        &mut running.api,
-        &approved,
-        &to_approve,
-        &approved.diff_hash.0[..8],
-    )
-    .await
-    {
-        Err(ApiError::Remote { code, message, .. }) => {
-            assert_eq!(code, "internal");
-            assert_eq!(message, "the approval book could not be read or written");
+    let answers = [
+        apply_on(&mut running.api, &applied, Some(carried(&to_apply, "s1"))).await,
+        approve_on(
+            &mut running.api,
+            &approved,
+            &to_approve,
+            &approved.diff_hash.0[..8],
+        )
+        .await,
+    ];
+    for answer in answers {
+        match answer {
+            Err(ApiError::Remote { code, message, .. }) => {
+                assert_eq!(code, kxprov_api::INTERNAL);
+                assert_eq!(message, "the approval book could not be read or written");
+            }
+            other => {
+                return Err(format!(
+                    "a book that cannot be read is a fault, and not a book with no approval: \
+                     {other:?}"
+                )
+                .into())
+            }
         }
-        other => return Err(format!("not an internal fault: {other:?}").into()),
     }
 
     let audit = the_audit(&running.data_dir)?;
@@ -1138,6 +1176,9 @@ async fn a_fault_of_the_approval_book_is_internal_with_none_of_its_text_and_is_n
     Ok(())
 }
 
+/// The data directory is made read-only for the apply, which stops an unprivileged
+/// user and not root: run as root, the apply goes through and the test fails, as it
+/// should rather than pass.
 #[tokio::test]
 async fn an_apply_that_cannot_write_the_approval_book_is_internal_with_none_of_the_fault_s_text(
 ) -> TestResult {
@@ -1172,6 +1213,29 @@ async fn an_apply_that_cannot_write_the_approval_book_is_internal_with_none_of_t
         }
         other => return Err(format!("not an internal fault: {other:?}").into()),
     }
+    let after = running
+        .api
+        .call_auth(
+            RequestBody::ApplyStatus {
+                params: kxprov_api::ApplyStatusParams {
+                    plan_id: plan.plan_id.clone(),
+                },
+            },
+            the_gateway(),
+        )
+        .await?;
+    let ResponseResult::ApplyStatus(after) = after else {
+        return Err(format!("not an apply status: {after:?}").into());
+    };
+    assert_eq!(after.job, None, "nothing was queued");
+    assert!(
+        matches!(
+            after.approval.state,
+            kxprov_api::ApprovalState::Active { .. }
+        ),
+        "the approval was not spent: {:?}",
+        after.approval.state
+    );
     Ok(())
 }
 
@@ -1238,7 +1302,7 @@ async fn no_outcome_of_a_step_up_puts_a_password_the_hash_or_a_grant_in_the_audi
     another_hash.diff_hash = DiffHash("0".repeat(64));
     assert_eq!(
         refused(step_up(&mut running.api, another_hash, the_gateway()).await)?.0,
-        "plan"
+        kxprov_api::PLAN_HASH_MISMATCH
     );
     let granted = step_up(
         &mut running.api,
@@ -1384,7 +1448,7 @@ async fn a_grant_to_apply_is_not_spent_on_a_plan_that_is_refused() -> TestResult
 
     for nth in 0..2 {
         let refused = apply_on(&mut running.api, &plan, Some(carried(&second, "s2"))).await;
-        assert_eq!(code_of(refused)?, "plan", "{nth}");
+        assert_eq!(code_of(refused)?, kxprov_api::PLAN_ALREADY_APPLIED, "{nth}");
     }
     Ok(())
 }

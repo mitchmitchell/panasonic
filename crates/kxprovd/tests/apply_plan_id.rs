@@ -273,8 +273,122 @@ async fn a_plan_the_daemon_does_not_hold_is_told_by_a_code_of_its_own() -> TestR
     let held = apply(&mut api, &plan.plan_id, &DiffHash("0".repeat(64))).await;
     assert_eq!(
         refused_as(&held).map(|(code, _)| code),
-        Some("plan"),
+        Some(kxprov_api::PLAN_HASH_MISMATCH),
         "a plan that is held and is not given is another code: {held:?}"
+    );
+    Ok(())
+}
+
+async fn plan_of(api: &mut ApiClient, index: u16, value: &str) -> Result<ResponseResult, ApiError> {
+    api.call_auth(
+        RequestBody::PlanChange {
+            params: PlanChangeParams {
+                kind: FieldKindWire::CidName,
+                index,
+                value: value.into(),
+            },
+        },
+        writer(),
+    )
+    .await
+}
+
+/// The plans directory is made read-only for one plan, which stops an unprivileged user
+/// and not root: run as root, that plan is made and the test fails, as it should rather
+/// than pass.
+#[tokio::test]
+async fn a_plan_refused_is_told_why_by_its_code_and_a_store_that_cannot_be_written_as_internal(
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir()?;
+    let uid = nix::unistd::getuid().as_raw();
+    let (_daemon, sock) = common::init_test_daemon(&root, uid, Profile::Test);
+    common::wait_daemon_api_ready(&sock).await;
+    let mut api = ApiClient::connect(&sock).await?;
+
+    let out_of_range = plan_of(&mut api, u16::MAX, CHANGED).await;
+    assert_eq!(
+        refused_as(&out_of_range).map(|(code, _)| code),
+        Some("range"),
+        "a record the table has not is a range, not a value: {out_of_range:?}"
+    );
+    let too_long = plan_of(&mut api, ENTRY, &"N".repeat(200)).await;
+    assert_eq!(
+        refused_as(&too_long).map(|(code, _)| code),
+        Some(kxprov_api::BAD_VALUE),
+        "{too_long:?}"
+    );
+
+    planned(&mut api).await?;
+    let plans = resolve_profile_data_dir(root.path(), Profile::Test).join("plans");
+    let was = std::fs::metadata(&plans)?.permissions();
+    std::fs::set_permissions(&plans, std::fs::Permissions::from_mode(0o555))?;
+    let unwritten = plan_of(&mut api, ENTRY, CHANGED).await;
+    std::fs::set_permissions(&plans, was)?;
+    assert_eq!(
+        refused_as(&unwritten),
+        Some((
+            kxprov_api::INTERNAL,
+            "the plan store could not be read or written"
+        )),
+        "{unwritten:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plan_whose_records_another_apply_changed_is_told_so_and_writes_nothing() -> TestResult {
+    const OTHER: &str = "OTHER";
+
+    let root = tempfile::tempdir()?;
+    let uid = nix::unistd::getuid().as_raw();
+    let (_daemon, sock) = common::init_test_daemon(&root, uid, Profile::Test);
+    common::wait_daemon_api_ready(&sock).await;
+    let mut api = ApiClient::connect(&sock).await?;
+
+    let first = planned(&mut api).await?;
+    let second = match plan_of(&mut api, ENTRY, OTHER).await? {
+        ResponseResult::PlanChange(plan) => plan,
+        other => return Err(format!("not a plan: {other:?}").into()),
+    };
+    let queued = apply(&mut api, &second.plan_id, &second.diff_hash).await;
+    assert!(matches!(queued, Ok(ResponseResult::Job(_))), "{queued:?}");
+    let deadline = Instant::now() + DEADLINE;
+    while name_on_the_unit(&mut api).await? != OTHER {
+        if Instant::now() >= deadline {
+            return Err("the second plan was not applied".into());
+        }
+        tokio::time::sleep(BETWEEN_ASKS).await;
+    }
+
+    let stale = apply(&mut api, &first.plan_id, &first.diff_hash).await;
+    assert_eq!(
+        refused_as(&stale).map(|(code, _)| code),
+        Some(kxprov_api::LIVE_BASE_CHANGED),
+        "{stale:?}"
+    );
+    let status = api
+        .call_auth(
+            RequestBody::ApplyStatus {
+                params: ApplyStatusParams {
+                    plan_id: first.plan_id.clone(),
+                },
+            },
+            writer(),
+        )
+        .await?;
+    let ResponseResult::ApplyStatus(status) = status else {
+        return Err(format!("not an apply status: {status:?}").into());
+    };
+    assert_eq!(
+        status.job, None,
+        "the stale plan was refused before any job was queued"
+    );
+    assert_eq!(
+        name_on_the_unit(&mut api).await?,
+        OTHER,
+        "nothing was written"
     );
     Ok(())
 }

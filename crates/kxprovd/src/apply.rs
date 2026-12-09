@@ -38,6 +38,13 @@ pub enum ApplyError {
     WriteLog(#[from] WriteLogError),
     #[error("not allowed")]
     NotAllowed(#[from] kxtd1232::error::NotAllowed),
+    /// The phone system gave a table shorter than the records the plan writes. Nothing
+    /// was sent.
+    #[error("the table read is {got} bytes, and the plan writes up to byte {needed}")]
+    ShortTable { needed: usize, got: usize },
+    /// The phone system's records changed since the plan was made. Nothing was sent.
+    #[error("the phone system's records changed since the plan was made")]
+    LiveBaseChanged,
     #[error("{}; the frames it wrote were not all put back", failure.report())]
     NotRolledBack {
         failure: Box<ApplyError>,
@@ -85,7 +92,9 @@ impl ApplyError {
             | Self::ReadBackMismatch(..)
             | Self::NotSim
             | Self::GateForAnotherWrite
-            | Self::Transport(_) => self.to_string(),
+            | Self::Transport(_)
+            | Self::LiveBaseChanged
+            | Self::ShortTable { .. } => self.to_string(),
         }
     }
 }
@@ -133,6 +142,19 @@ impl<E: Into<ApplyError>> From<E> for BeforeAnyWrite {
 impl From<BeforeAnyWrite> for ApplyFailure {
     fn from(refused: BeforeAnyWrite) -> Self {
         Self::NothingSent(refused.0)
+    }
+}
+
+impl From<crate::plan_live::LiveBaseError> for ApplyError {
+    fn from(refused: crate::plan_live::LiveBaseError) -> Self {
+        use crate::plan_live::LiveBaseError;
+        match refused {
+            LiveBaseError::Plan(plan) => Self::Plan(plan),
+            LiveBaseError::Transport(line) => Self::Transport(line),
+            LiveBaseError::Protocol(fault) => Self::Protocol(fault),
+            LiveBaseError::ShortTable { needed, got } => Self::ShortTable { needed, got },
+            LiveBaseError::Changed => Self::LiveBaseChanged,
+        }
     }
 }
 
@@ -351,6 +373,37 @@ pub fn lock_on_apply_failure(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_job_s_live_base_check_tells_a_changed_base_apart_from_a_fault_on_the_way() {
+        use crate::plan_live::LiveBaseError;
+        assert!(matches!(
+            ApplyError::from(LiveBaseError::Changed),
+            ApplyError::LiveBaseChanged
+        ));
+        assert!(matches!(
+            ApplyError::from(LiveBaseError::Transport("busy".into())),
+            ApplyError::Transport(line) if line == "busy"
+        ));
+        assert!(matches!(
+            ApplyError::from(LiveBaseError::Protocol(kxtd1232::Error::Timeout)),
+            ApplyError::Protocol(kxtd1232::Error::Timeout)
+        ));
+        assert!(matches!(
+            ApplyError::from(LiveBaseError::Plan(PlanError::NotFound)),
+            ApplyError::Plan(PlanError::NotFound)
+        ));
+        assert!(matches!(
+            ApplyError::from(LiveBaseError::ShortTable {
+                needed: 70,
+                got: 64
+            }),
+            ApplyError::ShortTable {
+                needed: 70,
+                got: 64
+            }
+        ));
+    }
+
     use super::{ApplyError, ApplyFailure, RollbackError};
     use crate::backup::BackupError;
     use crate::plan_store::PlanError;

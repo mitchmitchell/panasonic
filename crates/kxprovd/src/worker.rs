@@ -5,7 +5,7 @@ use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
 use crate::approval::{ApprovalBook, ConsumedApproval};
 use crate::backup::{image_from_wire, BackupForWrite, BackupStore, Saved, Taken};
 use crate::config::Config;
-use crate::gates::{prod_write_gate, restore_write_gate, GateState, ProdWriteGate};
+use crate::gates::{prod_write_gate, restore_write_gate, GateState};
 use crate::journal::{Journal, JournalEntry};
 use crate::locked::LockedStore;
 use crate::mode::write_approval_required;
@@ -178,7 +178,7 @@ fn open_client(
     access: Access,
 ) -> Result<Client<AnyTransport>, JobOutcome> {
     let transport = open(&ctx.config, &ctx.port, job_id).map_err(|e| JobOutcome::Err {
-        code: "transport".into(),
+        code: kxprov_api::TRANSPORT.into(),
         message: e,
     })?;
     Ok(crate::transport::client(&ctx.config, transport, access))
@@ -193,7 +193,7 @@ fn with_client<T>(
     f(&mut client).map_err(|e| {
         log_pbx_error(&e);
         JobOutcome::Err {
-            code: "protocol".into(),
+            code: kxprov_api::PROTOCOL.into(),
             message: e.to_string(),
         }
     })
@@ -207,7 +207,7 @@ async fn run_read(
     let kind = field_kind_wire(params.kind);
     if u32::from(params.first) + u32::from(params.count) > u32::from(kind.records()) {
         return JobOutcome::Err {
-            code: "range".into(),
+            code: kxprov_api::RANGE.into(),
             message: "record range out of bounds".into(),
         };
     }
@@ -243,6 +243,30 @@ async fn run_read(
     JobOutcome::ReadFields(kxprov_api::ReadFieldsResult { rows: out })
 }
 
+/// The answer to a change that could not be made into a plan. A record the table has
+/// not is `range`, and a value the field cannot take is `bad_value`, each with its
+/// cause. Anything else is not the caller's to fix: it is `internal`, with a fixed
+/// message, and its cause is logged here. `field_patch` gives no other error today.
+fn plan_not_made(refused: &kxtd1232::Error) -> JobOutcome {
+    let code = match refused {
+        kxtd1232::Error::NotAllowed(kxtd1232::error::NotAllowed::RecordOutOfRange { .. }) => {
+            kxprov_api::RANGE
+        }
+        kxtd1232::Error::Field(_) => kxprov_api::BAD_VALUE,
+        _ => {
+            tracing::error!(fault = %refused, "a change could not be made into a plan");
+            return JobOutcome::Err {
+                code: kxprov_api::INTERNAL.into(),
+                message: "the change could not be made into a plan".into(),
+            };
+        }
+    };
+    JobOutcome::Err {
+        code: code.into(),
+        message: refused.to_string(),
+    }
+}
+
 async fn run_plan(
     ctx: &WorkerCtx,
     job_id: &str,
@@ -254,12 +278,7 @@ async fn run_plan(
     let kind = field_kind_wire(params.kind);
     let patch = match field_patch(kind, params.index, &params.value) {
         Ok(p) => p,
-        Err(e) => {
-            return JobOutcome::Err {
-                code: "plan".into(),
-                message: e.to_string(),
-            };
-        }
+        Err(e) => return plan_not_made(&e),
     };
     if let Err(e) = kxtd1232::tables::check_writable_table(kind.table()) {
         return JobOutcome::Err {
@@ -284,9 +303,10 @@ async fn run_plan(
     let rec = match ctx.plans.put(profile, &token_id, &snap, now) {
         Ok(r) => r,
         Err(e) => {
+            let refused = crate::api::plan_refused(&e);
             return JobOutcome::Err {
-                code: "plan_store".into(),
-                message: e.to_string(),
+                code: refused.code,
+                message: refused.message,
             };
         }
     };
@@ -468,15 +488,8 @@ fn apply_job_prod_gate(ctx: &WorkerCtx, profile: Profile) -> Option<Refusal> {
         live_writes,
         ctx.transition.writes_blocked(),
     )?;
-    let (code, message) = match gate {
-        ProdWriteGate::LiveWrites => ("gate", "live_writes_approved is false"),
-        ProdWriteGate::Locked => ("locked", "daemon is LOCKED"),
-        ProdWriteGate::TransitionMismatch => (
-            "transition_blocked",
-            "writes blocked after testing→production mismatch",
-        ),
-    };
-    Some(Refusal::because(code, message))
+    let refused = gate.refused();
+    Some(Refusal::because(refused.job_code, refused.message))
 }
 
 /// Why an apply job failed: the code and the message it reports.
@@ -628,12 +641,7 @@ fn restore_job(
         live_writes,
         ctx.transition.writes_blocked(),
     ) {
-        let message = match gate {
-            ProdWriteGate::LiveWrites => "live_writes_approved is false",
-            ProdWriteGate::Locked => "daemon is LOCKED",
-            ProdWriteGate::TransitionMismatch => "writes blocked after testing→production mismatch",
-        };
-        return Err(Refusal::because("gate", message));
+        return Err(Refusal::because("gate", gate.refused().message));
     }
     let line = ctx.config.transport.into();
     let planned = plan_restore(request, &ctx.write_log, &ctx.backups, profile, line)
@@ -1193,6 +1201,24 @@ mod prod_gate_tests {
         let outcome = apply_job_prod_gate(&ctx, Profile::Test).expect("blocked");
         assert!(outcome.code == "gate", "{outcome:?}");
     }
+
+    #[tokio::test]
+    async fn a_restore_the_transition_blocks_keeps_its_own_gate_code() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = test_worker_ctx(&tmp, false);
+        ctx.gates.write().await.config.live_writes_approved = true;
+        ctx.transition
+            .set_blocked("a test blocks the move to production")?;
+        let request = crate::restore::RestoreRequest {
+            backup_id: "b0".into(),
+            scope: crate::restore::RestoreScope::Applies(Vec::new()),
+        };
+        let refused = restore_job(&ctx, "job-restore", Profile::Prod, &request)
+            .err()
+            .ok_or("the restore was not gated")?;
+        assert_eq!(refused.code, "gate");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1528,6 +1554,7 @@ mod apply_outcome_tests {
     fn approval_is_back(ctx: &WorkerCtx, plan: &Plan) -> bool {
         ctx.approvals
             .has_active(&plan.0, &plan.1, Profile::Prod, crate::time::now_ms())
+            .is_ok_and(|active| active)
     }
 
     #[tokio::test]
@@ -1574,9 +1601,10 @@ mod apply_outcome_tests {
             let outcome = apply(&ctx, &plan, approval).await;
 
             assert!(
-                failed_as_an_apply(&outcome, "plan"),
+                failed_as_an_apply(&outcome, "protocol"),
                 "{profile:?}: the sign-on that fails is the one for the check of the unit \
-                 against the plan, which reports every failure as the plan's: {outcome:?}"
+                 against the plan, which reports it as the phone system's and not as the \
+                 plan's: {outcome:?}"
             );
             assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
             assert!(left_unlocked(&ctx)?, "{profile:?}");
@@ -1586,6 +1614,66 @@ mod apply_outcome_tests {
                 "{profile:?}"
             );
         }
+        Ok(())
+    }
+
+    /// The read of the unit's table, for the check of the unit against the plan, is
+    /// refused: that is the phone system's fault, and not a changed base.
+    #[tokio::test]
+    async fn an_apply_whose_live_table_read_is_refused_is_a_protocol_fault_and_locks_nothing(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            inject(&ctx, Fault::ReadRefused)?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "protocol"),
+                "{profile:?}: a refused read of the live table is the phone system's, and \
+                 not a changed base: {outcome:?}"
+            );
+            assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
+            assert!(left_unlocked(&ctx)?, "{profile:?}");
+            assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
+            assert_eq!(
+                approval_is_back(&ctx, &plan),
+                profile == Profile::Prod,
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn a_field_read() -> kxprov_api::ReadFieldsParams {
+        kxprov_api::ReadFieldsParams {
+            kind: FieldKindWire::CidName,
+            first: 0,
+            count: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_on_a_line_that_does_not_open_is_transport_and_one_the_unit_refuses_is_protocol(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let mut ctx = worker_on(&tmp, Profile::Prod, false).await?;
+        inject(&ctx, Fault::ReadRefused)?;
+        let refused = super::run_read(&ctx, "job-read", a_field_read()).await;
+        assert!(
+            matches!(&refused, JobOutcome::Err { code, .. } if code == kxprov_api::PROTOCOL),
+            "{refused:?}"
+        );
+
+        ctx.config.sim_pbx = None;
+        let unopened = super::run_read(&ctx, "job-read", a_field_read()).await;
+        assert!(
+            matches!(&unopened, JobOutcome::Err { code, .. } if code == kxprov_api::TRANSPORT),
+            "{unopened:?}"
+        );
         Ok(())
     }
 
@@ -6048,5 +6136,48 @@ mod backup_job_tests {
     #[test]
     fn the_extensions_name_the_two_kinds_of_backup() {
         assert_eq!((DBH_EXTENSION, WIRE_EXTENSION), ("dbh", "wire"));
+    }
+}
+
+#[cfg(test)]
+mod plan_not_made_tests {
+    use super::plan_not_made;
+    use crate::queue::JobOutcome;
+
+    fn code_and_message(outcome: JobOutcome) -> Option<(String, String)> {
+        match outcome {
+            JobOutcome::Err { code, message } => Some((code, message)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_record_out_of_range_is_range_a_bad_value_is_bad_value_and_anything_else_internal() {
+        let range = kxtd1232::Error::from(kxtd1232::error::NotAllowed::RecordOutOfRange {
+            table: 0x24,
+            record: 9_999,
+            records: 100,
+        });
+        let told = code_and_message(plan_not_made(&range));
+        assert_eq!(
+            told.as_ref().map(|(code, _)| code.as_str()),
+            Some(kxprov_api::RANGE)
+        );
+
+        let value = kxtd1232::Error::Field(kxtd1232::error::FieldError::TooLong { max: 16 });
+        let told = code_and_message(plan_not_made(&value));
+        assert_eq!(
+            told.as_ref().map(|(code, _)| code.as_str()),
+            Some(kxprov_api::BAD_VALUE)
+        );
+
+        let told = code_and_message(plan_not_made(&kxtd1232::Error::Timeout));
+        assert_eq!(
+            told,
+            Some((
+                kxprov_api::INTERNAL.to_owned(),
+                "the change could not be made into a plan".to_owned()
+            ))
+        );
     }
 }

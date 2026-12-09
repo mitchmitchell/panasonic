@@ -274,6 +274,140 @@ pub const INVALID_PLAN_ID: &str = "invalid_plan_id";
 /// [`crate::RATE_LIMITED`].
 pub const APPROVAL_RATE_LIMITED: &str = "approval_rate_limited";
 
+/// The error code of a request the daemon could not answer because something of its own
+/// failed: a file it keeps could not be read or written, or a task of it ended. The
+/// message is fixed and says nothing of the fault, which the daemon logs. Nothing about
+/// the request was wrong.
+pub const INTERNAL: &str = "internal";
+
+/// The error code of a request that names a plan by a prefix that more than one plan
+/// held has.
+pub const AMBIGUOUS_PLAN_PREFIX: &str = "ambiguous_prefix";
+
+/// The error code of a request on a plan whose time has run out. Plan again.
+pub const PLAN_EXPIRED: &str = "plan_expired";
+
+/// The error code of an apply, or a step-up for one, on a plan that was applied already.
+pub const PLAN_ALREADY_APPLIED: &str = "plan_already_applied";
+
+/// The error code of an apply of a plan another token made. A plan is applied only
+/// under the token that made it.
+pub const PLAN_OF_ANOTHER_TOKEN: &str = "plan_of_another_token";
+
+/// The error code of a request whose plan hash is not the hash of the plan the daemon
+/// holds under that id. Plan again.
+pub const PLAN_HASH_MISMATCH: &str = "plan_hash_mismatch";
+
+/// The error code of a request on a plan of another profile than the one asked for, or
+/// than the daemon's.
+pub const PLAN_PROFILE_MISMATCH: &str = "plan_profile_mismatch";
+
+/// The error code of an apply refused because the records the plan was made against
+/// have changed on the phone system since. Nothing was written. Plan again.
+pub const LIVE_BASE_CHANGED: &str = "live_base_changed";
+
+/// The error code of a write refused because the daemon is LOCKED. Nothing was written.
+/// A root admin unlocks it.
+pub const LOCKED: &str = "locked";
+
+/// The error code of a write refused because the move from testing to production did
+/// not verify, and writes are blocked until it does. Nothing was written.
+pub const TRANSITION_BLOCKED: &str = "transition_blocked";
+
+/// The error code of a write refused because live writes are not approved for this
+/// daemon. Nothing was written.
+pub const LIVE_WRITES_OFF: &str = "live_writes_off";
+
+/// The error code of an apply that needs an approval, where the book holds none for
+/// the plan, its hash and its profile.
+pub const APPROVAL_NOT_FOUND: &str = "approval_not_found";
+
+/// The error code of an apply whose approval was used by another apply already.
+pub const APPROVAL_CONSUMED: &str = "approval_consumed";
+
+/// The error code of an apply whose approval's time has run out.
+pub const APPROVAL_EXPIRED: &str = "approval_expired";
+
+/// The error code of an approval, or an apply on one, for another profile than the
+/// plan's.
+pub const APPROVAL_PROFILE_MISMATCH: &str = "approval_profile_mismatch";
+
+/// The error code of an approval by the token that made the plan. The one who approves
+/// a plan is never the one who made it.
+pub const APPROVER_MUST_DIFFER: &str = "approver_must_differ";
+
+/// The error code of a request refused because the line to the phone system did not
+/// open. Nothing was read or written.
+pub const TRANSPORT: &str = "transport";
+
+/// The error code of a request refused because the phone system did not answer as
+/// expected. Nothing was written.
+pub const PROTOCOL: &str = "protocol";
+
+/// The error code of a read or a plan of a record the table has not.
+pub const RANGE: &str = "range";
+
+/// The error code of a plan of a change whose value the field cannot take. No plan was
+/// made.
+pub const BAD_VALUE: &str = "bad_value";
+
+/// The error code of a request refused because the daemon's queue holds as many jobs
+/// as it takes, from the caller's token or in all.
+pub const QUEUE_FULL: &str = "rate_limit";
+
+/// The error code of a request refused because the daemon is shutting down.
+pub const SHUTTING_DOWN: &str = "queue";
+
+/// Every error code the daemon may answer a request the gateway sends with: status,
+/// a read, a backup, a plan, an approval, an apply, an apply's status, a step-up and the
+/// call log's requests. The call log's own codes are in [`crate::SmdrApiError`] and are
+/// not repeated here. The gateway knows each of them by its code, and by its code only.
+pub const ERROR_CODES_TO_THE_GATEWAY: &[&str] = &[
+    "forbidden",
+    "token_required",
+    "unauthorized",
+    "token",
+    "token_revoked",
+    "bad_request",
+    RANGE,
+    "not_allowed",
+    "field",
+    TRANSPORT,
+    PROTOCOL,
+    "backup",
+    "io",
+    BAD_VALUE,
+    BAD_NOTE,
+    QUEUE_FULL,
+    SHUTTING_DOWN,
+    INTERNAL,
+    INVALID_PLAN_ID,
+    PLAN_NOT_FOUND,
+    AMBIGUOUS_PLAN_PREFIX,
+    PLAN_EXPIRED,
+    PLAN_ALREADY_APPLIED,
+    PLAN_OF_ANOTHER_TOKEN,
+    PLAN_HASH_MISMATCH,
+    PLAN_PROFILE_MISMATCH,
+    LIVE_BASE_CHANGED,
+    LOCKED,
+    TRANSITION_BLOCKED,
+    LIVE_WRITES_OFF,
+    APPROVAL_NOT_FOUND,
+    APPROVAL_CONSUMED,
+    APPROVAL_EXPIRED,
+    APPROVAL_PROFILE_MISMATCH,
+    APPROVER_MUST_DIFFER,
+    APPROVAL_RATE_LIMITED,
+    crate::APPLY_STATUS_BUSY,
+    crate::RATE_LIMITED,
+    crate::WRONG_PASSWORD,
+    crate::GRANT_INVALID,
+    crate::STEP_UP_UNAVAILABLE,
+    crate::BUSY,
+    crate::TYPED_PREFIX,
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyPlanParams {
     pub plan_id: PlanId,
