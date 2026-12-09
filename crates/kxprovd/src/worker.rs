@@ -641,7 +641,10 @@ fn restore_job(
         live_writes,
         ctx.transition.writes_blocked(),
     ) {
-        return Err(Refusal::because("gate", gate.refused().message));
+        return Err(Refusal::because(
+            kxprov_api::JOB_GATE,
+            gate.refused().message,
+        ));
     }
     let line = ctx.config.transport.into();
     let planned = plan_restore(request, &ctx.write_log, &ctx.backups, profile, line)
@@ -652,8 +655,8 @@ fn restore_job(
         .start_apply(job_id, profile, line)
         .map_err(|e| Refusal::because("write_log", format!("restore not logged: {e}")))?;
     let pwd = ctx.config.password.clone();
-    let transport =
-        open(&ctx.config, &ctx.port, job_id).map_err(|e| Refusal::because("transport", e))?;
+    let transport = open(&ctx.config, &ctx.port, job_id)
+        .map_err(|e| Refusal::because(kxprov_api::TRANSPORT, e))?;
     let mut client = crate::transport::client(&ctx.config, transport, Access::ReadWrite);
     crate::transport::login(&mut client, &pwd)
         .map_err(|e| Refusal::because("restore", e.to_string()))?;
@@ -886,7 +889,7 @@ fn reconcile_open_applies(ctx: &WorkerCtx) -> Result<bool, NothingSent> {
     )
     .map_err(|not_closed| match not_closed {
         crate::open_applies::NotClosed::NotLocked(e) => {
-            NothingSent::because("locked", format!("LOCKED not persisted: {e}"))
+            NothingSent::because(kxprov_api::LOCKED, format!("LOCKED not persisted: {e}"))
         }
         crate::open_applies::NotClosed::WriteLog(e) => {
             NothingSent::because("write_log", format!("open applies not closed: {e}"))

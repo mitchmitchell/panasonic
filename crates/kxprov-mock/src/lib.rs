@@ -15,7 +15,8 @@ pub use backend::{DaemonBackend, SmdrSubscription, StepUpRequest};
 pub use error::{BackendError, ASK_AGAIN_AFTER};
 pub use identity::{CallerIdentity, McpTokenIdentity, WebSessionIdentity};
 pub use mock::{
-    MockDaemon, WebCall, APPROVAL_SUBMIT_LIMIT_PER_DAY, APPROVAL_SUBMIT_LIMIT_PER_HOUR,
+    MockDaemon, StatusShownAs, WebCall, APPROVAL_SUBMIT_LIMIT_PER_DAY,
+    APPROVAL_SUBMIT_LIMIT_PER_HOUR,
 };
 pub use plan::{canonical_diff_hash, diff_hash_from_hex, plan_id_from_hex};
 pub use read_only::ReadOnlyPbxClient;

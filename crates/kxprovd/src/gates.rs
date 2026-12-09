@@ -44,17 +44,17 @@ impl ProdWriteGate {
         match self {
             ProdWriteGate::LiveWrites => GateRefused {
                 request_code: kxprov_api::LIVE_WRITES_OFF,
-                job_code: "gate",
+                job_code: kxprov_api::JOB_GATE,
                 message: "live_writes_approved is false",
             },
             ProdWriteGate::Locked => GateRefused {
                 request_code: kxprov_api::LOCKED,
-                job_code: "locked",
+                job_code: kxprov_api::LOCKED,
                 message: "daemon is LOCKED",
             },
             ProdWriteGate::TransitionMismatch => GateRefused {
                 request_code: kxprov_api::TRANSITION_BLOCKED,
-                job_code: "transition_blocked",
+                job_code: kxprov_api::TRANSITION_BLOCKED,
                 message: "writes blocked after testing→production mismatch",
             },
         }

@@ -40,6 +40,22 @@ struct MockApply {
     b0: Option<String>,
 }
 
+/// What a test makes `apply_status` give in place of what the mock holds. Each field
+/// left unset gives what the mock holds.
+#[derive(Debug, Clone, Default)]
+pub struct StatusShownAs {
+    /// The plan's hash.
+    pub diff_hash: Option<DiffHash>,
+    /// The plan's profile.
+    pub profile: Option<Profile>,
+    /// A refusal of the backup that would stand behind the write.
+    pub b0_refused: Option<kxprov_api::B0Refusal>,
+    /// Every job's state, end and code.
+    pub job: Option<(ApplyJobState, Option<ApplyEnd>, Option<String>)>,
+    /// No job, where the plan was applied: only its `applied_at_ms`.
+    pub no_job: bool,
+}
+
 /// How many hex digits of a plan's hash an approver types to approve it on the web.
 const TYPED_PREFIX_HEX_DIGITS: usize = 8;
 
@@ -81,11 +97,13 @@ struct Inner {
     applies: HashMap<String, MockApply>,
     next_job: u64,
     live_writes_approved: bool,
-    /// Where set, the state and end `apply_status` gives every apply job, in place of
-    /// one that ended applied.
-    job_shown_as: Option<(ApplyJobState, Option<ApplyEnd>)>,
+    /// What `apply_status` gives in place of what the mock holds, for tests.
+    status_as: StatusShownAs,
     /// Where set, the refusal every `apply_status` answers with.
     apply_status_refusal: Option<BackendError>,
+    /// Where set, the refusal every apply on a grant answers with, and whether the
+    /// apply was queued first (a reply lost after the daemon took the apply).
+    apply_refusal: Option<(BackendError, bool)>,
     /// The web login password a step-up checks, where web apply is on.
     web_password: Option<String>,
     /// The grants step-ups gave that are not spent, by grant.
@@ -154,7 +172,18 @@ impl MockDaemon {
     /// Makes `apply_status` give every apply job `state` and `end`, so that a test can
     /// see a job that is queued, running or ended otherwise than applied.
     pub async fn test_show_jobs_as(&self, state: ApplyJobState, end: Option<ApplyEnd>) {
-        self.inner.write().await.job_shown_as = Some((state, end));
+        self.inner.write().await.status_as.job = Some((state, end, None));
+    }
+
+    /// Makes `apply_status` answer as `status_as` says, in place of what the mock holds.
+    pub async fn test_status_as(&self, status_as: StatusShownAs) {
+        self.inner.write().await.status_as = status_as;
+    }
+
+    /// Makes every apply on a grant answer `refusal`, after queueing the apply where
+    /// `queued`, or answer again where `None`.
+    pub async fn test_refuse_apply(&self, refusal: Option<(BackendError, bool)>) {
+        self.inner.write().await.apply_refusal = refusal;
     }
 
     /// Makes every `apply_status` answer `refusal`, or answer again where `None`.
@@ -182,8 +211,9 @@ impl MockDaemon {
                 applies: HashMap::new(),
                 next_job: 0,
                 live_writes_approved: false,
-                job_shown_as: None,
+                status_as: StatusShownAs::default(),
                 apply_status_refusal: None,
+                apply_refusal: None,
                 web_password: None,
                 grants: HashMap::new(),
                 next_grant: 0,
@@ -692,10 +722,9 @@ impl DaemonBackend for MockDaemon {
             profile,
             kxprov_api::StepUpPurpose::Approve,
         )?;
-        let wanted = diff_hash
-            .0
-            .get(..TYPED_PREFIX_HEX_DIGITS)
-            .unwrap_or_default();
+        let Some(wanted) = diff_hash.0.get(..TYPED_PREFIX_HEX_DIGITS) else {
+            return Err(BackendError::TypedPrefixWrong);
+        };
         if !typed_diff_prefix.eq_ignore_ascii_case(wanted) {
             return Err(BackendError::TypedPrefixWrong);
         }
@@ -734,6 +763,13 @@ impl DaemonBackend for MockDaemon {
             profile,
             kxprov_api::StepUpPurpose::Apply,
         )?;
+        if let Some((refusal, queued)) = inner.apply_refusal.clone() {
+            if queued {
+                Self::apply_in(&mut inner, plan_id, diff_hash)?;
+            }
+            inner.grants.remove(&key);
+            return Err(refusal);
+        }
         let job = Self::apply_in(&mut inner, plan_id, diff_hash)?;
         inner.grants.remove(&key);
         Ok(job)
@@ -792,8 +828,12 @@ impl DaemonBackend for MockDaemon {
         Ok(ApplyStatusResult {
             plan: PlanStatus {
                 plan_id: plan.id.clone(),
-                diff_hash: plan.diff_hash.clone(),
-                profile: plan.profile,
+                diff_hash: inner
+                    .status_as
+                    .diff_hash
+                    .clone()
+                    .unwrap_or_else(|| plan.diff_hash.clone()),
+                profile: inner.status_as.profile.unwrap_or(plan.profile),
                 expires_at_ms: unix_ms(plan.stored_at + plan_storage_ttl()),
                 applied_at_ms: applied.map(|apply| apply.at_ms),
             },
@@ -811,29 +851,42 @@ impl DaemonBackend for MockDaemon {
                 required: gated,
                 state: approval,
             },
-            b0_expected: inner.backups.last().map(|backup| {
-                B0Expected::Backup(B0Backup {
-                    backup_id: backup.id.clone(),
-                    taken_at_ms: OffsetDateTime::parse(
-                        &backup.created_at,
-                        &time::format_description::well_known::Rfc3339,
-                    )
-                    .map(unix_ms)
-                    .unwrap_or_default(),
-                    label: backup.label.clone(),
-                })
-            }),
-            job: applied.map(|apply| ApplyJobStatus {
-                job_id: apply.job_id.clone(),
-                state: inner
-                    .job_shown_as
-                    .map_or(ApplyJobState::Ended, |(state, _)| state),
-                end: inner
-                    .job_shown_as
-                    .map_or(Some(ApplyEnd::Applied), |(_, end)| end),
-                code: None,
-                b0_recorded: apply.b0.clone(),
-            }),
+            b0_expected: match inner.status_as.b0_refused {
+                Some(refused) => Some(B0Expected::Refused { refused }),
+                None => inner.backups.last().map(|backup| {
+                    B0Expected::Backup(B0Backup {
+                        backup_id: backup.id.clone(),
+                        taken_at_ms: OffsetDateTime::parse(
+                            &backup.created_at,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .map(unix_ms)
+                        .unwrap_or_default(),
+                        label: backup.label.clone(),
+                    })
+                }),
+            },
+            job: applied
+                .filter(|_| !inner.status_as.no_job)
+                .map(|apply| ApplyJobStatus {
+                    job_id: apply.job_id.clone(),
+                    state: inner
+                        .status_as
+                        .job
+                        .as_ref()
+                        .map_or(ApplyJobState::Ended, |(state, _, _)| *state),
+                    end: inner
+                        .status_as
+                        .job
+                        .as_ref()
+                        .map_or(Some(ApplyEnd::Applied), |(_, end, _)| *end),
+                    code: inner
+                        .status_as
+                        .job
+                        .as_ref()
+                        .and_then(|(_, _, code)| code.clone()),
+                    b0_recorded: apply.b0.clone(),
+                }),
         })
     }
 

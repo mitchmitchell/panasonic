@@ -60,10 +60,12 @@ pub const WEB_ROUTES: &[HttpRoute] = &[
 ];
 
 /// A plan id the web tests put in place of `{plan_id}`.
+#[doc(hidden)]
 pub const A_PLAN_ID_FOR_TESTS: &str = "0123456789abcdef0123456789abcdef";
 
 /// A path of the route `path` that a test can send: each placeholder segment is given
 /// a value of its kind.
+#[doc(hidden)]
 pub fn concrete_uri(path: &str) -> String {
     path.replace("{file}", "logo.svg")
         .replace("{plan_id}", A_PLAN_ID_FOR_TESTS)

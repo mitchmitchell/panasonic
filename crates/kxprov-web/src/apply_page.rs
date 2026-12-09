@@ -15,8 +15,8 @@ use axum::extract::{Form, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use kxprov_api::{
-    ApplyEnd, ApplyJobState, ApplyStatusResult, ApprovalState, B0Expected, B0Refusal, GateRefusal,
-    PlanId, Profile, StepUpPassword, StepUpPurpose, WebApply, WebApplyOff,
+    ApplyEnd, ApplyJobState, ApplyJobStatus, ApplyStatusResult, ApprovalState, B0Expected,
+    B0Refusal, GateRefusal, PlanId, Profile, StepUpPassword, StepUpPurpose, WebApply, WebApplyOff,
 };
 use kxprov_mock::{BackendError, CallerIdentity, PlanSummary, StepUpRequest, WebSessionIdentity};
 use serde::{Deserialize, Serialize};
@@ -61,7 +61,13 @@ pub(crate) async fn hold_plan(session: &Session, summary: &PlanSummary, profile:
 }
 
 async fn held_plan(session: &Session) -> Option<HeldPlan> {
-    session.get::<HeldPlan>(HELD_PLAN_KEY).await.ok().flatten()
+    match session.get::<HeldPlan>(HELD_PLAN_KEY).await {
+        Ok(held) => held,
+        Err(err) => {
+            tracing::warn!(%err, "the plan held in the session could not be read");
+            None
+        }
+    }
 }
 
 /// The form of the apply page. It has no `Debug`, so that the password is never
@@ -276,31 +282,39 @@ pub(crate) fn ended_as(end: Option<ApplyEnd>) -> &'static str {
             "Not applied. It stopped during the writes, and every write was undone and read back, so the phone system is as it was."
         }
         Some(ApplyEnd::Unterminated) => {
-            "Not applied. It was cut off before any write was sent, so the phone system is as it was."
+            "Not applied. No write was sent, so the phone system is as it was, but the job has no recorded end. Do not apply this again blindly: ask the admin to look at the write log first."
         }
         Some(ApplyEnd::MayHaveSent) | Some(ApplyEnd::CutShort) => {
             "It stopped during the writes. The phone system may have changed. Do not apply this again blindly: ask the admin to compare a fresh backup with the B0 backup before anything else is done."
         }
         None => {
-            "It stopped, and how it ended was not recorded. The phone system may have changed. Ask the admin to compare a fresh backup with the B0 backup before anything else is done."
+            "It stopped, and how it ended was not recorded. The phone system may have changed. Do not apply this again blindly: ask the admin to compare a fresh backup with the B0 backup before anything else is done."
         }
     }
 }
 
+/// What the status page says of a job code it does not know.
+const JOB_CODE_UNKNOWN: &str = "The apply reported a problem. The admin can see the details.";
+
 /// The job codes the status page names. Any other code is shown as a generic line,
 /// never as the code itself.
 pub(crate) fn job_code_shown(code: Option<&str>) -> Option<&'static str> {
-    match code? {
-        "gate" => Some("Live writes were not turned on."),
-        "locked" => Some("The system was locked."),
-        "transition_blocked" => {
-            Some("Writes were blocked until the move to production is verified.")
-        }
-        "transport" => Some("The phone system's line could not be opened."),
-        "protocol" => Some("The phone system did not answer as expected."),
-        "backup" => Some("No backup stood behind the write."),
-        _ => Some("The apply reported a problem. The admin can see the details."),
-    }
+    let code = code?;
+    Some(if code == kxprov_api::JOB_GATE {
+        "Live writes were not turned on."
+    } else if code == kxprov_api::LOCKED {
+        "The system was locked."
+    } else if code == kxprov_api::TRANSITION_BLOCKED {
+        "Writes were blocked until the move to production is verified."
+    } else if code == kxprov_api::TRANSPORT {
+        "The phone system's line could not be opened."
+    } else if code == kxprov_api::PROTOCOL {
+        "The phone system did not answer as expected."
+    } else if code == kxprov_api::JOB_BACKUP {
+        "No backup stood behind the write."
+    } else {
+        JOB_CODE_UNKNOWN
+    })
 }
 
 fn gate_refused_as(refused: GateRefusal) -> &'static str {
@@ -411,6 +425,89 @@ fn as_made(held: &HeldPlan, status: &ApplyStatusResult) -> bool {
         && status.plan.profile == held.profile
 }
 
+/// Whether the plan has an apply: a job, or a record that it was applied. Such a plan
+/// is shown only by its status page.
+fn has_an_apply(status: &ApplyStatusResult) -> bool {
+    status.job.is_some() || status.plan.applied_at_ms.is_some()
+}
+
+/// Whether a refusal means this plan can never be applied as it is, so that the page
+/// offers no form, only planning the change again.
+pub(crate) fn plans_again(err: &BackendError) -> bool {
+    use BackendError as E;
+    match err {
+        E::PlanNotFound
+        | E::AmbiguousPlanPrefix
+        | E::PlanExpired
+        | E::PlanAlreadyApplied
+        | E::PlanOfAnotherToken
+        | E::PlanHashMismatch
+        | E::PlanProfileMismatch
+        | E::LiveBaseChanged => true,
+        E::Locked
+        | E::TransitionBlocked
+        | E::LiveWritesBlocked
+        | E::ApprovalRequired(_)
+        | E::ApprovalNotFound
+        | E::ApprovalConsumed
+        | E::ApprovalExpired
+        | E::ApprovalProfileMismatch
+        | E::InvalidApproval
+        | E::ApproverMustDiffer
+        | E::ApprovalRateLimited { .. }
+        | E::StepUpRateLimited { .. }
+        | E::WrongPassword
+        | E::GrantInvalid
+        | E::TypedPrefixWrong
+        | E::StepUpUnavailable
+        | E::StepUpBusy
+        | E::ApplyStatusBusy
+        | E::QueueFull
+        | E::PbxTransport
+        | E::PbxProtocol
+        | E::Internal
+        | E::ForbiddenScope
+        | E::ForbiddenAdmin
+        | E::Unauthorized
+        | E::BadRequest(_)
+        | E::BadNote
+        | E::InvalidScopeSet
+        | E::RecordNotFound { .. }
+        | E::JobNotFound
+        | E::CallLog(_) => false,
+    }
+}
+
+/// Whether the page is still within the time it asks again after an apply was queued
+/// at `queued_at_ms`, at `now_ms`.
+fn within_refresh(queued_at_ms: Option<u64>, now_ms: u64) -> bool {
+    queued_at_ms.is_some_and(|at| now_ms.saturating_sub(at) < REFRESH_FOR_MS)
+}
+
+/// What the status page shows of a job: its state, what it says, and whether the page
+/// asks again. It asks again only while the job is queued or running, and only
+/// `within` the time after it was queued. A job code is named only for an apply that
+/// did not apply.
+fn job_shown(job: &ApplyJobStatus, within: bool) -> (String, String, bool) {
+    match job.state {
+        ApplyJobState::Queued => ("Queued".into(), "Waiting for its turn.".into(), within),
+        ApplyJobState::Running => (
+            "Running".into(),
+            "Writing to the phone system.".into(),
+            within,
+        ),
+        ApplyJobState::Ended => {
+            let mut detail = ended_as(job.end).to_owned();
+            if job.end != Some(ApplyEnd::Applied) {
+                if let Some(code) = job_code_shown(job.code.as_deref()) {
+                    detail = format!("{detail} {code}");
+                }
+            }
+            ("Ended".into(), detail, false)
+        }
+    }
+}
+
 fn status_path(plan_id: &PlanId) -> String {
     format!("/plan/{}/apply/status", plan_id.as_str())
 }
@@ -455,7 +552,7 @@ fn confirm_page(
     let refused = refused_now(status);
     ApplyTemplate {
         plan_id: held.summary.plan_id.as_str().into(),
-        profile: format!("{:?}", held.profile).to_lowercase(),
+        profile: kxprov_api::profile_dir_name(held.profile).into(),
         expires_at: held.summary.expires_at.clone(),
         table: held.summary.table.to_string(),
         record: held.summary.record.to_string(),
@@ -496,7 +593,7 @@ pub(crate) async fn confirm(
     if !as_made(&held, &status) {
         return plan_not_here();
     }
-    if status.job.is_some() {
+    if has_an_apply(&status) {
         return no_store(Redirect::to(&status_path(&held.summary.plan_id)).into_response());
     }
     let token = csrf::token_for_session(&session).await;
@@ -523,6 +620,26 @@ fn refused_page(err: &BackendError) -> Response {
         None => page,
     })
 }
+
+/// Why the form is not sent on to the daemon, where it cannot pass: an empty password,
+/// or, where an approval is needed, typed digits that are not 8 hex digits. Each would
+/// cost a step-up, and a wrong password counts towards the step-up limits.
+fn not_sent_on(form: &ApplyForm, needs_approval: bool) -> Option<&'static str> {
+    if form.password.is_empty() {
+        return Some("Enter the web login password. Nothing was approved or applied.");
+    }
+    let typed = form.typed_prefix.trim();
+    let hex_8 = typed.len() == TYPED_PREFIX_DIGITS && typed.bytes().all(|b| b.is_ascii_hexdigit());
+    if needs_approval && !hex_8 {
+        return Some(
+            "Type the first 8 characters of the plan hash shown on this page. Nothing was approved or applied.",
+        );
+    }
+    None
+}
+
+/// How many characters of the plan hash an approver types.
+const TYPED_PREFIX_DIGITS: usize = 8;
 
 /// `POST /plan/{plan_id}/apply`: on prod with no approval held, approves the plan on a
 /// grant; then applies it on a grant. Each act has its own step-up.
@@ -558,7 +675,7 @@ pub(crate) async fn submit(
     if !as_made(&held, &status) {
         return plan_not_here();
     }
-    if status.job.is_some() {
+    if has_an_apply(&status) {
         return no_store(Redirect::to(&status_path(&plan)).into_response());
     }
     let token = csrf::token_for_session(&session).await;
@@ -567,6 +684,16 @@ pub(crate) async fn submit(
             (
                 StatusCode::CONFLICT,
                 render_page(&confirm_page(&held, &status, &token, refused)),
+            )
+                .into_response(),
+        );
+    }
+
+    if let Some(said) = not_sent_on(&form, needs_approval(&status)) {
+        return no_store(
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                render_page(&confirm_page(&held, &status, &token, said)),
             )
                 .into_response(),
         );
@@ -665,9 +792,11 @@ pub(crate) async fn submit(
 }
 
 /// The answer to a refusal after the first call to the daemon. The plan's status is
-/// read again: where an apply of it exists, the status page is shown; otherwise the
-/// confirm page, built from the status as it is now, with the refusal. It says the
-/// approval was recorded only where this request recorded one.
+/// read again: where an apply of it exists, the status page is shown, and asks again
+/// while the apply runs; otherwise the confirm page, built from the status as it is
+/// now, with the refusal. A refusal that means the plan cannot be applied as it is
+/// offers no form. It says the approval was recorded only where this request recorded
+/// one.
 async fn refused_after(
     state: &WebState,
     session: &Session,
@@ -677,28 +806,51 @@ async fn refused_after(
     approved: bool,
 ) -> Response {
     let (code, wait, said) = refusal(err);
+    let told = if approved {
+        format!("The approval is recorded. The apply was not done: {said}")
+    } else {
+        said.to_owned()
+    };
     let status = match state
         .backend
         .apply_status(caller, held.summary.plan_id.clone())
         .await
     {
         Ok(status) => status,
-        Err(_) => return refused_page(err),
+        Err(_) => {
+            let page = crate::error_page(
+                code,
+                "Not applied",
+                &told,
+                "Go back to the plan and try again.",
+            );
+            return no_store(match wait {
+                Some(secs) => with_retry_after(page, secs),
+                None => page,
+            });
+        }
     };
-    if status.job.is_some() {
+    if has_an_apply(&status) {
+        let running = status
+            .job
+            .as_ref()
+            .is_some_and(|job| job.state != ApplyJobState::Ended);
+        if running && held.queued_at_ms.is_none() {
+            let mut held = held.clone();
+            held.queued_at_ms = Some(crate::session::now_unix_ms());
+            if let Err(err) = session.insert(HELD_PLAN_KEY, held).await {
+                tracing::warn!(%err, "the apply's time could not be kept in the session");
+            }
+        }
         return no_store(Redirect::to(&status_path(&held.summary.plan_id)).into_response());
     }
-    let told = if approved {
-        format!("The approval is recorded. The apply was not done: {said}")
-    } else {
-        said.to_owned()
-    };
     let token = csrf::token_for_session(session).await;
-    let page = (
-        code,
-        render_page(&confirm_page(held, &status, &token, &told)),
-    )
-        .into_response();
+    let mut shown = confirm_page(held, &status, &token, &told);
+    if plans_again(err) {
+        shown.show_form = false;
+        shown.refused = "Plan the change again from the home page.".into();
+    }
+    let page = (code, render_page(&shown)).into_response();
     no_store(match wait {
         Some(secs) => with_retry_after(page, secs),
         None => page,
@@ -719,9 +871,7 @@ pub(crate) async fn status(
     let Some(held) = the_held_plan(&session, &plan_id).await else {
         return plan_not_here();
     };
-    let within = held
-        .queued_at_ms
-        .is_some_and(|at| crate::session::now_unix_ms().saturating_sub(at) < REFRESH_FOR_MS);
+    let within = within_refresh(held.queued_at_ms, crate::session::now_unix_ms());
     let status = match state
         .backend
         .apply_status(&caller, held.summary.plan_id.clone())
@@ -754,23 +904,7 @@ pub(crate) async fn status(
             "No apply of this plan has been queued.".to_owned(),
             false,
         ),
-        Some(job) => match job.state {
-            ApplyJobState::Queued => ("Queued".into(), "Waiting for its turn.".into(), within),
-            ApplyJobState::Running => (
-                "Running".into(),
-                "Writing to the phone system.".into(),
-                within,
-            ),
-            ApplyJobState::Ended => {
-                let mut detail = ended_as(job.end).to_owned();
-                if job.end != Some(ApplyEnd::Applied) {
-                    if let Some(code) = job_code_shown(job.code.as_deref()) {
-                        detail = format!("{detail} {code}");
-                    }
-                }
-                ("Ended".into(), detail, false)
-            }
-        },
+        Some(job) => job_shown(job, within),
     };
     let b0 = status
         .job
@@ -938,17 +1072,155 @@ mod tests {
     }
 
     #[test]
-    fn only_an_applied_end_reads_as_applied() {
-        for end in [
-            None,
-            Some(ApplyEnd::NothingSent),
-            Some(ApplyEnd::MayHaveSent),
-            Some(ApplyEnd::RolledBack),
-            Some(ApplyEnd::Unterminated),
-            Some(ApplyEnd::CutShort),
-        ] {
-            assert!(!ended_as(end).starts_with("Applied"), "{end:?}");
+    fn each_end_says_what_it_leaves_on_the_phone_system() {
+        let applied = ended_as(Some(ApplyEnd::Applied));
+        assert!(applied.starts_with("Applied."), "{applied}");
+        for end in [Some(ApplyEnd::NothingSent), Some(ApplyEnd::RolledBack)] {
+            let said = ended_as(end);
+            assert!(said.starts_with("Not applied."), "{end:?}: {said}");
+            assert!(said.contains("as it was"), "{end:?}: {said}");
+            assert!(!said.contains("may have changed"), "{end:?}: {said}");
         }
-        assert!(ended_as(Some(ApplyEnd::Applied)).starts_with("Applied"));
+        let unterminated = ended_as(Some(ApplyEnd::Unterminated));
+        for part in [
+            "Not applied.",
+            "No write was sent",
+            "no recorded end",
+            "Do not apply this again blindly",
+        ] {
+            assert!(unterminated.contains(part), "{part}: {unterminated}");
+        }
+        for end in [Some(ApplyEnd::MayHaveSent), Some(ApplyEnd::CutShort), None] {
+            let said = ended_as(end);
+            for part in ["may have changed", "again blindly", "B0 backup"] {
+                assert!(said.contains(part), "{end:?} lacks {part}: {said}");
+            }
+            assert!(!said.contains("as it was"), "{end:?}: {said}");
+            assert!(!said.starts_with("Applied"), "{end:?}: {said}");
+        }
+    }
+
+    #[test]
+    fn each_known_job_code_has_its_own_line_and_an_unknown_one_is_never_shown() {
+        let known = [
+            (kxprov_api::JOB_GATE, "Live writes were not turned on."),
+            (kxprov_api::LOCKED, "The system was locked."),
+            (
+                kxprov_api::TRANSITION_BLOCKED,
+                "Writes were blocked until the move to production is verified.",
+            ),
+            (
+                kxprov_api::TRANSPORT,
+                "The phone system's line could not be opened.",
+            ),
+            (
+                kxprov_api::PROTOCOL,
+                "The phone system did not answer as expected.",
+            ),
+            (kxprov_api::JOB_BACKUP, "No backup stood behind the write."),
+        ];
+        for (code, line) in known {
+            assert_eq!(job_code_shown(Some(code)), Some(line), "{code}");
+        }
+        assert_eq!(job_code_shown(None), None);
+        let unknown = job_code_shown(Some("x_secret_detail"));
+        assert_eq!(unknown, Some(JOB_CODE_UNKNOWN));
+        assert!(!JOB_CODE_UNKNOWN.contains("x_secret_detail"));
+    }
+
+    fn a_job(state: ApplyJobState, end: Option<ApplyEnd>, code: Option<&str>) -> ApplyJobStatus {
+        ApplyJobStatus {
+            job_id: "1".into(),
+            state,
+            end,
+            code: code.map(str::to_owned),
+            b0_recorded: None,
+        }
+    }
+
+    #[test]
+    fn a_job_is_asked_again_only_while_queued_or_running_and_within_its_time() {
+        for state in [ApplyJobState::Queued, ApplyJobState::Running] {
+            assert!(job_shown(&a_job(state, None, None), true).2, "{state:?}");
+            assert!(!job_shown(&a_job(state, None, None), false).2, "{state:?}");
+        }
+        let ended = a_job(ApplyJobState::Ended, Some(ApplyEnd::MayHaveSent), None);
+        assert!(!job_shown(&ended, true).2);
+    }
+
+    #[test]
+    fn the_time_to_ask_again_ends_5_minutes_after_the_apply_was_queued() {
+        let at = 1_000_000;
+        assert!(within_refresh(Some(at), at));
+        assert!(within_refresh(Some(at), at + REFRESH_FOR_MS - 1));
+        assert!(!within_refresh(Some(at), at + REFRESH_FOR_MS));
+        assert!(!within_refresh(None, at));
+    }
+
+    #[test]
+    fn an_applied_job_names_no_code_and_another_end_names_its_code() {
+        let applied = a_job(
+            ApplyJobState::Ended,
+            Some(ApplyEnd::Applied),
+            Some(kxprov_api::LOCKED),
+        );
+        let (_, said, _) = job_shown(&applied, true);
+        assert!(!said.contains("The system was locked."), "{said}");
+        let refused = a_job(
+            ApplyJobState::Ended,
+            Some(ApplyEnd::NothingSent),
+            Some(kxprov_api::LOCKED),
+        );
+        let (_, said, _) = job_shown(&refused, true);
+        assert!(said.ends_with("The system was locked."), "{said}");
+    }
+
+    #[test]
+    fn a_refusal_of_the_plan_itself_offers_no_form() {
+        for err in [
+            E::PlanNotFound,
+            E::AmbiguousPlanPrefix,
+            E::PlanExpired,
+            E::PlanAlreadyApplied,
+            E::PlanOfAnotherToken,
+            E::PlanHashMismatch,
+            E::PlanProfileMismatch,
+            E::LiveBaseChanged,
+        ] {
+            assert!(plans_again(&err), "{err:?}");
+        }
+        for err in [
+            E::WrongPassword,
+            E::PbxTransport,
+            E::Locked,
+            E::ApprovalExpired,
+            E::GrantInvalid,
+        ] {
+            assert!(!plans_again(&err), "{err:?}");
+        }
+    }
+
+    fn a_form(password: &str, typed_prefix: &str) -> ApplyForm {
+        ApplyForm {
+            csrf: String::new(),
+            password: password.into(),
+            typed_prefix: typed_prefix.into(),
+            approve: Some("yes".into()),
+        }
+    }
+
+    #[test]
+    fn a_form_that_cannot_pass_is_not_sent_on() {
+        assert!(not_sent_on(&a_form("", ""), false).is_some());
+        assert!(not_sent_on(&a_form("", "0123abcd"), true).is_some());
+        assert!(not_sent_on(&a_form("pw", ""), false).is_none());
+        for typed in ["", "0123abc", "0123abcde", "0123abcg", "0123 abc"] {
+            assert!(
+                not_sent_on(&a_form("pw", typed), true).is_some(),
+                "{typed:?}"
+            );
+        }
+        assert!(not_sent_on(&a_form("pw", "0123ABcd"), true).is_none());
+        assert!(not_sent_on(&a_form("pw", " 0123abcd "), true).is_none());
     }
 }

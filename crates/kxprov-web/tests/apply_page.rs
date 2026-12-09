@@ -574,3 +574,274 @@ async fn a_busy_status_read_is_a_whole_page_that_asks_again() -> TestResult {
     assert!(html.contains("Check again"), "{html}");
     Ok(())
 }
+
+/// The three routes of a plan, as a session sends them: the confirm page, the form and
+/// the status page.
+async fn every_route_answers(
+    app: &axum::Router,
+    plan_id: &str,
+    cookie: &str,
+    csrf: &str,
+) -> Result<Vec<axum::response::Response>, Box<dyn std::error::Error>> {
+    let uri = format!("/plan/{plan_id}/apply");
+    Ok(vec![
+        get(app, &uri, cookie).await?,
+        post(
+            app,
+            &uri,
+            cookie,
+            format!("password={WEB_PASSWORD}&_csrf={}", form_urlencoded(csrf)),
+        )
+        .await?,
+        get(app, &format!("{uri}/status"), cookie).await?,
+    ])
+}
+
+#[tokio::test]
+async fn a_plan_the_daemon_holds_with_another_hash_or_profile_is_the_fixed_404() -> TestResult {
+    let other_hash = kxprov_mock::StatusShownAs {
+        diff_hash: Some(kxprov_api::DiffHash("ab".repeat(32))),
+        ..Default::default()
+    };
+    let other_profile = kxprov_mock::StatusShownAs {
+        profile: Some(Profile::Prod),
+        ..Default::default()
+    };
+    for status_as in [other_hash, other_profile] {
+        let mock = mock_on(Profile::Test);
+        mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+        let app = app_over(mock.clone());
+        let (cookie, csrf) = signed_in(&app).await?;
+        let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+        let page = get(&app, &format!("/plan/{plan_id}/apply"), &cookie).await?;
+        let cookie = merge_cookie_headers(&cookie, page.headers());
+        mock.test_status_as(status_as.clone()).await;
+        for resp in every_route_answers(&app, &plan_id, &cookie, &csrf).await? {
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{status_as:?}");
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        assert_eq!(mock.web_calls().await, vec![], "{status_as:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plan_a_gate_or_its_backup_refuses_gets_no_form_and_no_step_up() -> TestResult {
+    let gated = mock_on(Profile::Prod);
+    let no_backup = mock_on(Profile::Test);
+    no_backup
+        .test_status_as(kxprov_mock::StatusShownAs {
+            b0_refused: Some(kxprov_api::B0Refusal::NoBackup),
+            ..Default::default()
+        })
+        .await;
+    for (mock, says) in [
+        (gated, "Live writes are not turned on"),
+        (no_backup, "Take a backup first"),
+    ] {
+        mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+        let app = app_over(mock.clone());
+        let (cookie, csrf) = signed_in(&app).await?;
+        let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
+        let uri = format!("/plan/{plan_id}/apply");
+        let page = get(&app, &uri, &cookie).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let cookie = merge_cookie_headers(&cookie, page.headers());
+        let html = body_string(page).await;
+        assert!(!html.contains("name=\"password\""), "{html}");
+        assert!(html.contains(says), "{html}");
+        let refused = post(
+            &app,
+            &uri,
+            &cookie,
+            format!(
+                "password={WEB_PASSWORD}&typed_prefix={}&approve=yes&_csrf={}",
+                &diff_hash[..8],
+                form_urlencoded(&csrf)
+            ),
+        )
+        .await?;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert!(!body_string(refused).await.contains("name=\"password\""));
+        assert_eq!(mock.web_calls().await, vec![]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_approval_held_is_said_once_recorded_and_then_skips_the_approve_step() -> TestResult {
+    let mock = mock_on(Profile::Prod);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    mock.test_set_live_writes_approved(true).await;
+    mock.test_refuse_apply(Some((kxprov_mock::BackendError::PbxTransport, false)))
+        .await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
+    let uri = format!("/plan/{plan_id}/apply");
+    let refused = post(
+        &app,
+        &uri,
+        &cookie,
+        format!(
+            "password={WEB_PASSWORD}&typed_prefix={}&approve=yes&_csrf={}",
+            &diff_hash[..8],
+            form_urlencoded(&csrf)
+        ),
+    )
+    .await?;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let html = body_string(refused).await;
+    assert!(html.contains("The approval is recorded."), "{html}");
+    assert!(
+        html.contains("name=\"password\""),
+        "a line fault may pass: {html}"
+    );
+    assert!(!html.contains("name=\"typed_prefix\""), "{html}");
+    let calls = mock.web_calls().await.len();
+    assert_eq!(calls, 4);
+
+    let page = get(&app, &uri, &cookie).await?;
+    let html = body_string(page).await;
+    assert!(!html.contains("name=\"typed_prefix\""), "{html}");
+    assert!(html.contains("held, ready to use"), "{html}");
+
+    mock.test_refuse_apply(None).await;
+    let done = post(
+        &app,
+        &uri,
+        &cookie,
+        format!("password={WEB_PASSWORD}&_csrf={}", form_urlencoded(&csrf)),
+    )
+    .await?;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        mock.web_calls().await[calls..],
+        [WebCall::StepUp(StepUpPurpose::Apply), WebCall::ApplyOnGrant]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_apply_whose_reply_was_lost_goes_to_its_status_and_that_asks_again() -> TestResult {
+    use kxprov_api::ApplyJobState;
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    mock.test_refuse_apply(Some((kxprov_mock::BackendError::Internal, true)))
+        .await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    mock.test_show_jobs_as(ApplyJobState::Queued, None).await;
+    let lost = post(
+        &app,
+        &format!("/plan/{plan_id}/apply"),
+        &cookie,
+        format!("password={WEB_PASSWORD}&_csrf={}", form_urlencoded(&csrf)),
+    )
+    .await?;
+    assert_eq!(lost.status(), StatusCode::SEE_OTHER);
+    let status_uri = format!("/plan/{plan_id}/apply/status");
+    assert_eq!(lost.headers()[header::LOCATION], status_uri.as_str());
+    let cookie = merge_cookie_headers(&cookie, lost.headers());
+    let html = body_string(get(&app, &status_uri, &cookie).await?).await;
+    assert!(html.contains("Queued"), "{html}");
+    assert!(html.contains("http-equiv=\"refresh\""), "{html}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_plan_itself_offers_only_planning_again() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    mock.test_refuse_apply(Some((kxprov_mock::BackendError::LiveBaseChanged, false)))
+        .await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let refused = post(
+        &app,
+        &format!("/plan/{plan_id}/apply"),
+        &cookie,
+        format!("password={WEB_PASSWORD}&_csrf={}", form_urlencoded(&csrf)),
+    )
+    .await?;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(refused.headers()[header::CACHE_CONTROL], "no-store");
+    let html = body_string(refused).await;
+    assert!(!html.contains("name=\"password\""), "{html}");
+    assert!(html.contains("Plan the change again"), "{html}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plan_recorded_as_applied_with_no_job_shows_only_its_status() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let uri = format!("/plan/{plan_id}/apply");
+    let body = format!("password={WEB_PASSWORD}&_csrf={}", form_urlencoded(&csrf));
+    let first = post(&app, &uri, &cookie, body.clone()).await?;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    let cookie = merge_cookie_headers(&cookie, first.headers());
+    mock.test_status_as(kxprov_mock::StatusShownAs {
+        no_job: true,
+        ..Default::default()
+    })
+    .await;
+    let calls = mock.web_calls().await.len();
+    for resp in [
+        get(&app, &uri, &cookie).await?,
+        post(&app, &uri, &cookie, body).await?,
+    ] {
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers()[header::LOCATION],
+            format!("{uri}/status").as_str()
+        );
+    }
+    assert_eq!(mock.web_calls().await.len(), calls);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_status_read_on_the_confirm_page_is_not_cached() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    mock.test_refuse_apply_status(Some(kxprov_mock::BackendError::Internal))
+        .await;
+    let resp = get(&app, &format!("/plan/{plan_id}/apply"), &cookie).await?;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_password_or_digits_that_are_no_prefix_cost_no_step_up() -> TestResult {
+    let mock = mock_on(Profile::Prod);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    mock.test_set_live_writes_approved(true).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
+    let uri = format!("/plan/{plan_id}/apply");
+    let csrf = form_urlencoded(&csrf);
+    for body in [
+        format!(
+            "password=&typed_prefix={}&approve=yes&_csrf={csrf}",
+            &diff_hash[..8]
+        ),
+        format!("password={WEB_PASSWORD}&typed_prefix=xyz&approve=yes&_csrf={csrf}"),
+        format!("password={WEB_PASSWORD}&approve=yes&_csrf={csrf}"),
+    ] {
+        let resp = post(&app, &uri, &cookie, body.clone()).await?;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    assert_eq!(mock.web_calls().await, vec![]);
+    Ok(())
+}
