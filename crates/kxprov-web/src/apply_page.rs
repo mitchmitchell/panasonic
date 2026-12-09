@@ -1237,4 +1237,98 @@ mod tests {
         assert!(not_sent_on(&a_form("pw", "0123ABcd"), true).is_none());
         assert!(not_sent_on(&a_form("pw", " 0123abcd "), true).is_none());
     }
+
+    async fn a_held_plan_with_its_status() -> (
+        HeldPlan,
+        ApplyStatusResult,
+        std::sync::Arc<kxprov_mock::MockDaemon>,
+    ) {
+        use kxprov_api::OperationalMode;
+        use kxprov_mock::{DaemonBackend, MockDaemon, PlanChangeRequest};
+        let mock = std::sync::Arc::new(MockDaemon::with_mode_profile(
+            OperationalMode::Testing,
+            Profile::Test,
+        ));
+        let caller = CallerIdentity::Web(WebSessionIdentity::of_session_id("held-session"));
+        let summary = mock
+            .plan_change(
+                &caller,
+                PlanChangeRequest {
+                    table: 36,
+                    record: 12,
+                    field: "cid_number".into(),
+                    new_value: "5550100".into(),
+                    base_bytes: vec![],
+                    new_bytes: vec![],
+                },
+            )
+            .await
+            .expect("a plan");
+        let status = mock
+            .apply_status(&caller, summary.plan_id.clone())
+            .await
+            .expect("its status");
+        let held = HeldPlan {
+            summary,
+            profile: Profile::Test,
+            queued_at_ms: None,
+        };
+        (held, status, mock)
+    }
+
+    #[tokio::test]
+    async fn a_plan_is_held_as_made_only_where_its_id_hash_and_profile_all_agree() {
+        let (held, status, _) = a_held_plan_with_its_status().await;
+        assert!(as_made(&held, &status));
+
+        let mut other_hash = status.clone();
+        other_hash.plan.diff_hash = kxprov_api::DiffHash("0".repeat(64));
+        assert!(!as_made(&held, &other_hash), "another hash");
+
+        let mut other_profile = status.clone();
+        other_profile.plan.profile = Profile::Prod;
+        assert!(!as_made(&held, &other_profile), "another profile");
+
+        let mut other_plan = status;
+        other_plan.plan.plan_id = "0123456789abcdef0123456789abcdef"
+            .parse()
+            .expect("a plan id");
+        assert!(!as_made(&held, &other_plan), "another plan");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_whose_status_cannot_be_read_says_the_approval_only_where_one_was_recorded() {
+        use tower_sessions::MemoryStore;
+        let (held, _, mock) = a_held_plan_with_its_status().await;
+        mock.test_refuse_apply_status(Some(E::Internal)).await;
+        struct NoPassword;
+        impl crate::PasswordVerifier for NoPassword {
+            fn verify(&self, _password: &str) -> bool {
+                false
+            }
+        }
+        let state = WebState {
+            call_streams: Default::default(),
+            backend: mock,
+            admin: std::sync::Arc::new(NoPassword),
+            login_limiter: std::sync::Arc::new(crate::login_limit::LoginRateLimiter::new(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(300),
+            )),
+        };
+        let session = Session::new(None, std::sync::Arc::new(MemoryStore::default()), None);
+        let caller = CallerIdentity::Web(WebSessionIdentity::of_session_id("held-session"));
+
+        for (approved, said) in [(true, true), (false, false)] {
+            let response =
+                refused_after(&state, &session, &caller, &held, &E::GrantInvalid, approved).await;
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("a body");
+            let html = String::from_utf8_lossy(&body);
+            assert_eq!(html.contains("The approval is recorded"), said, "{html}");
+        }
+    }
 }

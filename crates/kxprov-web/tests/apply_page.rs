@@ -850,3 +850,83 @@ async fn an_empty_password_or_digits_that_are_no_prefix_cost_no_step_up() -> Tes
     assert_eq!(mock.web_calls().await, vec![]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_form_that_cannot_be_read_is_a_400_and_asks_the_daemon_nothing() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let unreadable = post(
+        &app,
+        &format!("/plan/{plan_id}/apply"),
+        &cookie,
+        format!("password=a&password=b&_csrf={}", form_urlencoded(&csrf)),
+    )
+    .await?;
+    assert_eq!(unreadable.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(mock.web_calls().await, vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn logging_out_ends_the_session_that_holds_the_plan() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let uri = format!("/plan/{plan_id}/apply");
+    assert_eq!(get(&app, &uri, &cookie).await?.status(), StatusCode::OK);
+
+    let out = post(
+        &app,
+        "/logout",
+        &cookie,
+        format!("_csrf={}", form_urlencoded(&csrf)),
+    )
+    .await?;
+    assert!(out.status().is_redirection(), "{}", out.status());
+
+    let again = get(&app, &uri, &cookie).await?;
+    assert_ne!(again.status(), StatusCode::OK);
+    assert!(!body_string(again).await.contains("name=\"password\""));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_status_of_a_plan_with_no_apply_says_so_and_not_that_it_was_applied() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let page = get(&app, &format!("/plan/{plan_id}/apply/status"), &cookie).await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    assert!(html.contains("Not applied"), "{html}");
+    assert!(
+        html.contains("No apply of this plan has been queued"),
+        "{html}"
+    );
+    assert!(!html.contains("records this plan as applied"), "{html}");
+    assert!(!html.contains("name=\"password\""), "{html}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_apply_page_names_the_profile_the_plan_was_made_for() -> TestResult {
+    for (profile, named) in [(Profile::Test, "test"), (Profile::Prod, "prod")] {
+        let mock = mock_on(profile);
+        mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+        let app = app_over(mock.clone());
+        let (cookie, csrf) = signed_in(&app).await?;
+        let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+        let page = get(&app, &format!("/plan/{plan_id}/apply"), &cookie).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = body_string(page).await;
+        assert!(html.contains(&format!("({named}, held until")), "{html}");
+    }
+    Ok(())
+}

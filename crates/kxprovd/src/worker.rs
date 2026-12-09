@@ -5063,6 +5063,31 @@ mod apply_outcome_tests {
     }
 
     #[tokio::test]
+    async fn a_restore_whose_line_will_not_open_is_refused_with_the_transport_code() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let (mut ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
+        let commands = commands_received(&ctx)?.len();
+        let pbx = ctx.config.sim_pbx.take();
+
+        let outcome = restore(
+            &ctx,
+            RestoreRequest {
+                backup_id: b0_id,
+                scope: RestoreScope::Frames(targets_of(&ctx, &plan)?),
+            },
+        )
+        .await;
+
+        ctx.config.sim_pbx = pbx;
+        assert!(
+            matches!(&outcome, JobOutcome::Err { code, .. } if code == "transport"),
+            "{outcome:?}"
+        );
+        assert_eq!(commands_received(&ctx)?.len(), commands);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_restore_that_was_cut_short_is_closed_at_the_next_start_and_locks() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;

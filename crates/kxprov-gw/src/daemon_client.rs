@@ -600,6 +600,36 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn a_daemon_that_does_not_say_whether_a_web_session_may_apply_is_read_as_not_saying() {
+        let status = |web_apply| {
+            status_from_response(kxprov_api::StatusResponse {
+                profile: Profile::Sim,
+                mode: kxprov_api::DaemonMode::ReadOnly,
+                operational_mode: kxprov_api::OperationalMode::Testing,
+                transport: "test".into(),
+                gates: kxprov_api::GateFlags {
+                    locked: false,
+                    live_writes_approved: false,
+                },
+                locked_alert: None,
+                queue_depth: 0,
+                active_job: None,
+                web_apply,
+            })
+        };
+        assert!(matches!(
+            status(None).web_apply,
+            kxprov_api::WebApply::Off {
+                reason: kxprov_api::WebApplyOff::Unknown
+            }
+        ));
+        assert!(matches!(
+            status(Some(kxprov_api::WebApply::On)).web_apply,
+            kxprov_api::WebApply::On
+        ));
+    }
+
+    #[test]
     fn a_web_caller_is_named_to_the_daemon_by_its_session_hash_and_never_by_its_session_id() {
         const SESSION_ID: &str = "pB3nY0c7mK1xQe9tZr5uWg";
         let hash = kxprov_api::SessionHash::of_session_id(SESSION_ID);
