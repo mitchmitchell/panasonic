@@ -261,6 +261,33 @@ pub(crate) fn file_fault(doing: &'static str, fault: &dyn std::fmt::Display) -> 
     api_err(kxprov_api::INTERNAL, FILE_FAULT)
 }
 
+/// The fixed message of a line to the phone system that did not open.
+pub(crate) const PBX_TRANSPORT_FAULT: &str = "the phone system's line could not be opened";
+
+/// The fixed message of a phone system that did not sign on or give a table.
+pub(crate) const PBX_PROTOCOL_FAULT: &str = "the phone system did not answer as expected";
+
+/// The answer to the check that the phone system's records are those a plan was made
+/// against. Only records that differ are `live_base_changed`. A line that did not open
+/// is `transport`, a phone system that did not answer is `protocol`, each with a fixed
+/// message and its detail logged here, and the plan store's refusal or fault is
+/// [`plan_refused`]'s answer. Every variant is named.
+pub(crate) fn live_base_refused(refused: &crate::plan_live::LiveBaseError) -> ApiErrorBody {
+    use crate::plan_live::LiveBaseError;
+    match refused {
+        LiveBaseError::Plan(plan) => plan_refused(plan),
+        LiveBaseError::Transport(_) => {
+            tracing::warn!(fault = %refused, "live base check");
+            api_err("transport", PBX_TRANSPORT_FAULT)
+        }
+        LiveBaseError::Protocol(_) => {
+            tracing::warn!(fault = %refused, "live base check");
+            api_err("protocol", PBX_PROTOCOL_FAULT)
+        }
+        LiveBaseError::Changed => api_err(kxprov_api::LIVE_BASE_CHANGED, &refused.to_string()),
+    }
+}
+
 /// The fixed message of a fault of the plan store. What the fault was is logged at the
 /// daemon only, and never answered.
 pub(crate) const PLAN_STORE_FAULT: &str = "the plan store could not be read or written";
@@ -1077,12 +1104,7 @@ async fn apply_plan(
         &params.plan_id,
         &params.diff_hash,
     )
-    .map_err(|_| {
-        api_err(
-            kxprov_api::LIVE_BASE_CHANGED,
-            "live base diff hash mismatch",
-        )
-    })?;
+    .map_err(|e| live_base_refused(&e))?;
 
     let operational = state.mode.effective(profile).operational;
     let needs_approval = write_approval_required(profile, operational);
@@ -1622,6 +1644,45 @@ mod apply_plan_tests {
         )
         .await
         .expect_err("an unknown plan never applies")
+    }
+
+    #[tokio::test]
+    async fn a_line_that_does_not_open_at_the_live_base_check_is_transport_and_no_changed_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let token = TokenId("writer".into());
+        let kind = FieldKind::CidName;
+        let pwd = state.config.password.clone();
+        let rec = {
+            let transport = open(&state.config, &state.port, "api-test").unwrap();
+            let mut client = crate::transport::client(&state.config, transport, Access::ReadOnly);
+            client.login(&pwd).unwrap();
+            let base = client.read_table(kind.table()).unwrap();
+            let patch = field_patch(kind, 4, "AP").unwrap();
+            let plan = build_plan(kind.table(), &base, &[patch], Granularity::Chunk).unwrap();
+            crate::discard::end_kxtd_session_binary(&mut client);
+            state
+                .plans
+                .put(Profile::Prod, &token, &PlanSnapshot::from(&plan), now_ms())
+                .expect("plan")
+        };
+        state.config.sim_pbx = None;
+        let err = apply_plan(
+            &state,
+            &ApplyPlanParams {
+                plan_id: rec.id.clone(),
+                diff_hash: rec.diff_hash.clone(),
+                grant: None,
+            },
+            token,
+            false,
+            None,
+        )
+        .await
+        .expect_err("a line that does not open applies nothing");
+        assert_eq!(err.code, "transport");
+        assert_eq!(err.message, super::PBX_TRANSPORT_FAULT);
     }
 
     #[tokio::test]
@@ -2800,6 +2861,41 @@ mod gate_refused_tests {
             assert_eq!(refused.request_code, request, "{gate:?}");
             assert_eq!(refused.job_code, job, "{gate:?}");
             assert!(!refused.message.is_empty(), "{gate:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_base_refused_tests {
+    use super::{live_base_refused, PBX_PROTOCOL_FAULT, PBX_TRANSPORT_FAULT, PLAN_STORE_FAULT};
+    use crate::plan_live::LiveBaseError;
+    use crate::plan_store::PlanError;
+
+    #[test]
+    fn only_records_that_differ_are_a_changed_base_and_a_fault_on_the_way_says_so() {
+        let changed = live_base_refused(&LiveBaseError::Changed);
+        assert_eq!(changed.code, kxprov_api::LIVE_BASE_CHANGED);
+
+        let line = live_base_refused(&LiveBaseError::Transport("ttyUSB9 is busy".into()));
+        assert_eq!(line.code, "transport");
+        assert_eq!(line.message, PBX_TRANSPORT_FAULT);
+
+        let answer = live_base_refused(&LiveBaseError::Protocol(kxtd1232::Error::Timeout));
+        assert_eq!(answer.code, "protocol");
+        assert_eq!(answer.message, PBX_PROTOCOL_FAULT);
+
+        let hash = live_base_refused(&LiveBaseError::Plan(PlanError::DiffMismatch));
+        assert_eq!(hash.code, kxprov_api::PLAN_HASH_MISMATCH);
+
+        let fault = live_base_refused(&LiveBaseError::Plan(PlanError::Io(std::io::Error::other(
+            "the disk named sdq1 is on fire",
+        ))));
+        assert_eq!(fault.code, kxprov_api::INTERNAL);
+        assert_eq!(fault.message, PLAN_STORE_FAULT);
+
+        for not_changed in [&line, &answer, &hash, &fault] {
+            assert_ne!(not_changed.code, kxprov_api::LIVE_BASE_CHANGED);
+            assert!(!not_changed.message.contains("ttyUSB9"));
         }
     }
 }

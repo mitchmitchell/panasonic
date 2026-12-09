@@ -336,3 +336,45 @@ async fn a_plan_refused_is_told_why_by_its_code_and_a_store_that_cannot_be_writt
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_plan_whose_records_another_apply_changed_is_told_so_and_writes_nothing() -> TestResult {
+    const OTHER: &str = "OTHER";
+
+    let root = tempfile::tempdir()?;
+    let uid = nix::unistd::getuid().as_raw();
+    let (_daemon, sock) = common::init_test_daemon(&root, uid, Profile::Test);
+    common::wait_daemon_api_ready(&sock).await;
+    let mut api = ApiClient::connect(&sock).await?;
+
+    let first = planned(&mut api).await?;
+    let second = match plan_of(&mut api, ENTRY, OTHER).await? {
+        ResponseResult::PlanChange(plan) => plan,
+        other => return Err(format!("not a plan: {other:?}").into()),
+    };
+    let queued = apply(&mut api, &second.plan_id, &second.diff_hash).await;
+    assert!(matches!(queued, Ok(ResponseResult::Job(_))), "{queued:?}");
+    let deadline = Instant::now() + DEADLINE;
+    while name_on_the_unit(&mut api).await? != OTHER {
+        if Instant::now() >= deadline {
+            return Err("the second plan was not applied".into());
+        }
+        tokio::time::sleep(BETWEEN_ASKS).await;
+    }
+
+    let stale = apply(&mut api, &first.plan_id, &first.diff_hash).await;
+    assert_eq!(
+        refused_as(&stale).map(|(code, _)| code),
+        Some(kxprov_api::LIVE_BASE_CHANGED),
+        "{stale:?}"
+    );
+    for _ in 0..4 {
+        assert_eq!(
+            name_on_the_unit(&mut api).await?,
+            OTHER,
+            "nothing was written"
+        );
+        tokio::time::sleep(BETWEEN_ASKS).await;
+    }
+    Ok(())
+}

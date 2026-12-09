@@ -243,6 +243,30 @@ async fn run_read(
     JobOutcome::ReadFields(kxprov_api::ReadFieldsResult { rows: out })
 }
 
+/// The answer to a change that could not be made into a plan. A record the table has
+/// not is `range`, and a value the field cannot take is `bad_value`, each with its
+/// cause. Anything else is not the caller's to fix: it is `internal`, with a fixed
+/// message, and its cause is logged here. `field_patch` gives no other error today.
+fn plan_not_made(refused: &kxtd1232::Error) -> JobOutcome {
+    let code = match refused {
+        kxtd1232::Error::NotAllowed(kxtd1232::error::NotAllowed::RecordOutOfRange { .. }) => {
+            kxprov_api::RANGE
+        }
+        kxtd1232::Error::Field(_) => kxprov_api::BAD_VALUE,
+        _ => {
+            tracing::error!(fault = %refused, "a change could not be made into a plan");
+            return JobOutcome::Err {
+                code: kxprov_api::INTERNAL.into(),
+                message: "the change could not be made into a plan".into(),
+            };
+        }
+    };
+    JobOutcome::Err {
+        code: code.into(),
+        message: refused.to_string(),
+    }
+}
+
 async fn run_plan(
     ctx: &WorkerCtx,
     job_id: &str,
@@ -254,19 +278,7 @@ async fn run_plan(
     let kind = field_kind_wire(params.kind);
     let patch = match field_patch(kind, params.index, &params.value) {
         Ok(p) => p,
-        Err(e) => {
-            let code = match e {
-                kxtd1232::Error::NotAllowed(kxtd1232::error::NotAllowed::RecordOutOfRange {
-                    ..
-                }) => kxprov_api::RANGE,
-                kxtd1232::Error::NotAllowed(_) => "not_allowed",
-                _ => kxprov_api::BAD_VALUE,
-            };
-            return JobOutcome::Err {
-                code: code.into(),
-                message: e.to_string(),
-            };
-        }
+        Err(e) => return plan_not_made(&e),
     };
     if let Err(e) = kxtd1232::tables::check_writable_table(kind.table()) {
         return JobOutcome::Err {
@@ -1571,9 +1583,10 @@ mod apply_outcome_tests {
             let outcome = apply(&ctx, &plan, approval).await;
 
             assert!(
-                failed_as_an_apply(&outcome, "plan"),
+                failed_as_an_apply(&outcome, "protocol"),
                 "{profile:?}: the sign-on that fails is the one for the check of the unit \
-                 against the plan, which reports every failure as the plan's: {outcome:?}"
+                 against the plan, which reports it as the phone system's and not as the \
+                 plan's: {outcome:?}"
             );
             assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
             assert!(left_unlocked(&ctx)?, "{profile:?}");
@@ -6045,5 +6058,48 @@ mod backup_job_tests {
     #[test]
     fn the_extensions_name_the_two_kinds_of_backup() {
         assert_eq!((DBH_EXTENSION, WIRE_EXTENSION), ("dbh", "wire"));
+    }
+}
+
+#[cfg(test)]
+mod plan_not_made_tests {
+    use super::plan_not_made;
+    use crate::queue::JobOutcome;
+
+    fn code_and_message(outcome: JobOutcome) -> Option<(String, String)> {
+        match outcome {
+            JobOutcome::Err { code, message } => Some((code, message)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_record_out_of_range_is_range_a_bad_value_is_bad_value_and_anything_else_internal() {
+        let range = kxtd1232::Error::from(kxtd1232::error::NotAllowed::RecordOutOfRange {
+            table: 0x24,
+            record: 9_999,
+            records: 100,
+        });
+        let told = code_and_message(plan_not_made(&range));
+        assert_eq!(
+            told.as_ref().map(|(code, _)| code.as_str()),
+            Some(kxprov_api::RANGE)
+        );
+
+        let value = kxtd1232::Error::Field(kxtd1232::error::FieldError::TooLong { max: 16 });
+        let told = code_and_message(plan_not_made(&value));
+        assert_eq!(
+            told.as_ref().map(|(code, _)| code.as_str()),
+            Some(kxprov_api::BAD_VALUE)
+        );
+
+        let told = code_and_message(plan_not_made(&kxtd1232::Error::Timeout));
+        assert_eq!(
+            told,
+            Some((
+                kxprov_api::INTERNAL.to_owned(),
+                "the change could not be made into a plan".to_owned()
+            ))
+        );
     }
 }
