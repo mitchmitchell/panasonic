@@ -299,21 +299,16 @@ const JOB_CODE_UNKNOWN: &str = "The apply reported a problem. The admin can see 
 /// The job codes the status page names. Any other code is shown as a generic line,
 /// never as the code itself.
 pub(crate) fn job_code_shown(code: Option<&str>) -> Option<&'static str> {
-    let code = code?;
-    Some(if code == kxprov_api::JOB_GATE {
-        "Live writes were not turned on."
-    } else if code == kxprov_api::LOCKED {
-        "The system was locked."
-    } else if code == kxprov_api::TRANSITION_BLOCKED {
-        "Writes were blocked until the move to production is verified."
-    } else if code == kxprov_api::TRANSPORT {
-        "The phone system's line could not be opened."
-    } else if code == kxprov_api::PROTOCOL {
-        "The phone system did not answer as expected."
-    } else if code == kxprov_api::JOB_BACKUP {
-        "No backup stood behind the write."
-    } else {
-        JOB_CODE_UNKNOWN
+    Some(match code? {
+        kxprov_api::JOB_GATE => "Live writes were not turned on.",
+        kxprov_api::LOCKED => "The system was locked.",
+        kxprov_api::TRANSITION_BLOCKED => {
+            "Writes were blocked until the move to production is verified."
+        }
+        kxprov_api::TRANSPORT => "The phone system's line could not be opened.",
+        kxprov_api::PROTOCOL => "The phone system did not answer as expected.",
+        kxprov_api::JOB_BACKUP => "No backup stood behind the write.",
+        _ => JOB_CODE_UNKNOWN,
     })
 }
 
@@ -508,6 +503,25 @@ fn job_shown(job: &ApplyJobStatus, within: bool) -> (String, String, bool) {
     }
 }
 
+/// What the status page shows of a plan with no job: applied, where the daemon records
+/// it so, and not applied otherwise. Only this record and an `Applied` end say
+/// "applied".
+fn no_job_shown(applied: bool) -> (String, String, bool) {
+    if applied {
+        (
+            "Applied".into(),
+            "Applied. The provisioning service records this plan as applied, but holds no record of its job to show here. The write log has the details.".into(),
+            false,
+        )
+    } else {
+        (
+            "Not applied".into(),
+            "No apply of this plan has been queued.".into(),
+            false,
+        )
+    }
+}
+
 fn status_path(plan_id: &PlanId) -> String {
     format!("/plan/{}/apply/status", plan_id.as_str())
 }
@@ -608,11 +622,16 @@ pub(crate) async fn confirm(
 }
 
 fn refused_page(err: &BackendError) -> Response {
-    let (code, wait, said) = refusal(err);
+    refused_page_saying(err, refusal(err).2)
+}
+
+/// The refusal page of `err`, saying `told`.
+fn refused_page_saying(err: &BackendError, told: &str) -> Response {
+    let (code, wait, _) = refusal(err);
     let page = crate::error_page(
         code,
         "Not applied",
-        said,
+        told,
         "Go back to the plan and try again.",
     );
     no_store(match wait {
@@ -629,7 +648,8 @@ fn not_sent_on(form: &ApplyForm, needs_approval: bool) -> Option<&'static str> {
         return Some("Enter the web login password. Nothing was approved or applied.");
     }
     let typed = form.typed_prefix.trim();
-    let hex_8 = typed.len() == TYPED_PREFIX_DIGITS && typed.bytes().all(|b| b.is_ascii_hexdigit());
+    let hex_8 = typed.len() == kxprov_api::TYPED_PREFIX_HEX_DIGITS
+        && typed.bytes().all(|b| b.is_ascii_hexdigit());
     if needs_approval && !hex_8 {
         return Some(
             "Type the first 8 characters of the plan hash shown on this page. Nothing was approved or applied.",
@@ -637,9 +657,6 @@ fn not_sent_on(form: &ApplyForm, needs_approval: bool) -> Option<&'static str> {
     }
     None
 }
-
-/// How many characters of the plan hash an approver types.
-const TYPED_PREFIX_DIGITS: usize = 8;
 
 /// `POST /plan/{plan_id}/apply`: on prod with no approval held, approves the plan on a
 /// grant; then applies it on a grant. Each act has its own step-up.
@@ -817,18 +834,7 @@ async fn refused_after(
         .await
     {
         Ok(status) => status,
-        Err(_) => {
-            let page = crate::error_page(
-                code,
-                "Not applied",
-                &told,
-                "Go back to the plan and try again.",
-            );
-            return no_store(match wait {
-                Some(secs) => with_retry_after(page, secs),
-                None => page,
-            });
-        }
+        Err(_) => return refused_page_saying(err, &told),
     };
     if has_an_apply(&status) {
         let running = status
@@ -899,11 +905,7 @@ pub(crate) async fn status(
         return plan_not_here();
     }
     let (state_shown, detail, refresh) = match &status.job {
-        None => (
-            "Not applied".to_owned(),
-            "No apply of this plan has been queued.".to_owned(),
-            false,
-        ),
+        None => no_job_shown(status.plan.applied_at_ms.is_some()),
         Some(job) => job_shown(job, within),
     };
     let b0 = status
@@ -1173,6 +1175,18 @@ mod tests {
         );
         let (_, said, _) = job_shown(&refused, true);
         assert!(said.ends_with("The system was locked."), "{said}");
+    }
+
+    #[test]
+    fn a_plan_with_no_job_reads_as_applied_only_where_it_is_recorded_so() {
+        let (state, said, refresh) = no_job_shown(true);
+        assert_eq!(state, "Applied");
+        assert!(said.starts_with("Applied."), "{said}");
+        assert!(!refresh);
+        let (state, said, refresh) = no_job_shown(false);
+        assert_eq!(state, "Not applied");
+        assert!(!said.contains("Applied"), "{said}");
+        assert!(!refresh);
     }
 
     #[test]

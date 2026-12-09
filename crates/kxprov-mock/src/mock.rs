@@ -57,7 +57,7 @@ pub struct StatusShownAs {
 }
 
 /// How many hex digits of a plan's hash an approver types to approve it on the web.
-const TYPED_PREFIX_HEX_DIGITS: usize = 8;
+use kxprov_api::TYPED_PREFIX_HEX_DIGITS;
 
 /// What a grant was given for: one act on one plan, for one web session.
 struct MockGrant {
@@ -764,10 +764,13 @@ impl DaemonBackend for MockDaemon {
             kxprov_api::StepUpPurpose::Apply,
         )?;
         if let Some((refusal, queued)) = inner.apply_refusal.clone() {
-            if queued {
-                Self::apply_in(&mut inner, plan_id, diff_hash)?;
-            }
+            let queued_as = if queued {
+                Self::apply_in(&mut inner, plan_id, diff_hash).map(|_| ())
+            } else {
+                Ok(())
+            };
             inner.grants.remove(&key);
+            queued_as?;
             return Err(refusal);
         }
         let job = Self::apply_in(&mut inner, plan_id, diff_hash)?;

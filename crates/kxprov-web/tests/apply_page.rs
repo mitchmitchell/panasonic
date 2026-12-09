@@ -803,6 +803,11 @@ async fn a_plan_recorded_as_applied_with_no_job_shows_only_its_status() -> TestR
         );
     }
     assert_eq!(mock.web_calls().await.len(), calls);
+    let html = body_string(get(&app, &format!("{uri}/status"), &cookie).await?).await;
+    assert!(html.contains("Applied."), "{html}");
+    assert!(html.contains("write log"), "{html}");
+    assert!(!html.contains("Not applied"), "{html}");
+    assert!(!html.contains("daemon"), "{html}");
     Ok(())
 }
 
