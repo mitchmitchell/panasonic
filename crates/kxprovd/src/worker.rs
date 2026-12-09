@@ -1617,6 +1617,66 @@ mod apply_outcome_tests {
         Ok(())
     }
 
+    /// The read of the unit's table, for the check of the unit against the plan, is
+    /// refused: that is the phone system's fault, and not a changed base.
+    #[tokio::test]
+    async fn an_apply_whose_live_table_read_is_refused_is_a_protocol_fault_and_locks_nothing(
+    ) -> TestResult {
+        for profile in EVERY_PROFILE {
+            let tmp = tempfile::tempdir()?;
+            let ctx = worker_on(&tmp, profile, true).await?;
+            let plan = planned(&ctx).await?;
+            let approval = approved(&ctx, &plan).await?;
+            inject(&ctx, Fault::ReadRefused)?;
+
+            let outcome = apply(&ctx, &plan, approval).await;
+
+            assert!(
+                failed_as_an_apply(&outcome, "protocol"),
+                "{profile:?}: a refused read of the live table is the phone system's, and \
+                 not a changed base: {outcome:?}"
+            );
+            assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
+            assert!(left_unlocked(&ctx)?, "{profile:?}");
+            assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
+            assert_eq!(
+                approval_is_back(&ctx, &plan),
+                profile == Profile::Prod,
+                "{profile:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn a_field_read() -> kxprov_api::ReadFieldsParams {
+        kxprov_api::ReadFieldsParams {
+            kind: FieldKindWire::CidName,
+            first: 0,
+            count: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_on_a_line_that_does_not_open_is_transport_and_one_the_unit_refuses_is_protocol(
+    ) -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let mut ctx = worker_on(&tmp, Profile::Prod, false).await?;
+        inject(&ctx, Fault::ReadRefused)?;
+        let refused = super::run_read(&ctx, "job-read", a_field_read()).await;
+        assert!(
+            matches!(&refused, JobOutcome::Err { code, .. } if code == kxprov_api::PROTOCOL),
+            "{refused:?}"
+        );
+
+        ctx.config.sim_pbx = None;
+        let unopened = super::run_read(&ctx, "job-read", a_field_read()).await;
+        assert!(
+            matches!(&unopened, JobOutcome::Err { code, .. } if code == kxprov_api::TRANSPORT),
+            "{unopened:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn an_apply_refused_at_the_backup_gate_sends_nothing_and_keeps_its_approval() -> TestResult
     {
