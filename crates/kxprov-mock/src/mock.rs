@@ -101,9 +101,9 @@ struct Inner {
     /// Where set, the refusal every apply on a grant answers with, and whether the
     /// apply was queued first (a reply lost after the daemon took the apply).
     apply_refusal: Option<(BackendError, bool)>,
-    /// Where set, the refusal `apply_status` answers with from the first refused apply
-    /// on a grant on.
-    status_refusal_once_apply_refused: Option<BackendError>,
+    /// Where set, the refusal `apply_status` answers with after the first refused apply
+    /// on a grant.
+    status_refusal_after_refused_apply: Option<BackendError>,
     /// The web login password a step-up checks, where web apply is on.
     web_password: Option<String>,
     /// The grants step-ups gave that are not spent, by grant.
@@ -180,11 +180,17 @@ impl MockDaemon {
         self.inner.write().await.status_as = status_as;
     }
 
-    /// Makes `apply_status` answer `refusal` from the first apply on a grant that
-    /// [`Self::test_refuse_apply`] refuses on, so that a test can see a status read that
-    /// fails right after a refused apply.
-    pub async fn test_refuse_apply_status_once_apply_refused(&self, refusal: Option<BackendError>) {
-        self.inner.write().await.status_refusal_once_apply_refused = refusal;
+    /// Makes `apply_status` answer `refusal` after the first apply on a grant that
+    /// [`Self::test_refuse_apply`] refuses, so that a test can see a status read that
+    /// fails right after a refused apply. It does nothing unless
+    /// [`Self::test_refuse_apply`] is set. Once an apply is refused, `refusal` stays for
+    /// every later status read. It takes hold also where the apply could not be queued:
+    /// then there is no apply to report, and the status read is refused all the same.
+    pub async fn test_refuse_apply_status_after_refused_apply(
+        &self,
+        refusal: Option<BackendError>,
+    ) {
+        self.inner.write().await.status_refusal_after_refused_apply = refusal;
     }
 
     /// Makes every apply on a grant answer `refusal`, after queueing the apply where
@@ -221,7 +227,7 @@ impl MockDaemon {
                 status_as: StatusShownAs::default(),
                 apply_status_refusal: None,
                 apply_refusal: None,
-                status_refusal_once_apply_refused: None,
+                status_refusal_after_refused_apply: None,
                 web_password: None,
                 grants: HashMap::new(),
                 next_grant: 0,
@@ -778,7 +784,7 @@ impl DaemonBackend for MockDaemon {
                 Ok(())
             };
             inner.grants.remove(&key);
-            if let Some(status_refusal) = inner.status_refusal_once_apply_refused.take() {
+            if let Some(status_refusal) = inner.status_refusal_after_refused_apply.take() {
                 inner.apply_status_refusal = Some(status_refusal);
             }
             queued_as?;

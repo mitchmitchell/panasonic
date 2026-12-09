@@ -938,7 +938,7 @@ async fn a_recorded_approval_is_still_said_when_the_status_cannot_be_read_again(
     mock.test_set_live_writes_approved(true).await;
     mock.test_refuse_apply(Some((kxprov_mock::BackendError::PbxTransport, false)))
         .await;
-    mock.test_refuse_apply_status_once_apply_refused(Some(kxprov_mock::BackendError::Internal))
+    mock.test_refuse_apply_status_after_refused_apply(Some(kxprov_mock::BackendError::Internal))
         .await;
     let app = app_over(mock.clone());
     let (cookie, csrf) = signed_in(&app).await?;
@@ -959,6 +959,11 @@ async fn a_recorded_approval_is_still_said_when_the_status_cannot_be_read_again(
     let html = body_string(refused).await;
     assert!(html.contains("The approval is recorded."), "{html}");
     assert!(html.contains("line could not be opened"), "{html}");
+    assert!(
+        html.contains("<h1>Not applied</h1>"),
+        "the error page, not the confirm page: {html}"
+    );
+    assert!(!html.contains("name=\"password\""), "{html}");
     Ok(())
 }
 
