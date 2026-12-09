@@ -38,6 +38,10 @@ pub enum ApplyError {
     WriteLog(#[from] WriteLogError),
     #[error("not allowed")]
     NotAllowed(#[from] kxtd1232::error::NotAllowed),
+    /// The phone system gave a table shorter than the records the plan writes. Nothing
+    /// was sent.
+    #[error("the table read is {got} bytes, and the plan writes up to byte {needed}")]
+    ShortTable { needed: usize, got: usize },
     /// The phone system's records changed since the plan was made. Nothing was sent.
     #[error("the phone system's records changed since the plan was made")]
     LiveBaseChanged,
@@ -89,7 +93,8 @@ impl ApplyError {
             | Self::NotSim
             | Self::GateForAnotherWrite
             | Self::Transport(_)
-            | Self::LiveBaseChanged => self.to_string(),
+            | Self::LiveBaseChanged
+            | Self::ShortTable { .. } => self.to_string(),
         }
     }
 }
@@ -147,6 +152,7 @@ impl From<crate::plan_live::LiveBaseError> for ApplyError {
             LiveBaseError::Plan(plan) => Self::Plan(plan),
             LiveBaseError::Transport(line) => Self::Transport(line),
             LiveBaseError::Protocol(fault) => Self::Protocol(fault),
+            LiveBaseError::ShortTable { needed, got } => Self::ShortTable { needed, got },
             LiveBaseError::Changed => Self::LiveBaseChanged,
         }
     }
@@ -385,6 +391,16 @@ mod tests {
         assert!(matches!(
             ApplyError::from(LiveBaseError::Plan(PlanError::NotFound)),
             ApplyError::Plan(PlanError::NotFound)
+        ));
+        assert!(matches!(
+            ApplyError::from(LiveBaseError::ShortTable {
+                needed: 70,
+                got: 64
+            }),
+            ApplyError::ShortTable {
+                needed: 70,
+                got: 64
+            }
         ));
     }
 

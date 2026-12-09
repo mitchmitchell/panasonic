@@ -336,6 +336,14 @@ pub const APPROVAL_PROFILE_MISMATCH: &str = "approval_profile_mismatch";
 /// a plan is never the one who made it.
 pub const APPROVER_MUST_DIFFER: &str = "approver_must_differ";
 
+/// The error code of a request refused because the line to the phone system did not
+/// open. Nothing was read or written.
+pub const TRANSPORT: &str = "transport";
+
+/// The error code of a request refused because the phone system did not answer as
+/// expected. Nothing was written.
+pub const PROTOCOL: &str = "protocol";
+
 /// The error code of a read or a plan of a record the table has not.
 pub const RANGE: &str = "range";
 
@@ -364,8 +372,8 @@ pub const ERROR_CODES_TO_THE_GATEWAY: &[&str] = &[
     RANGE,
     "not_allowed",
     "field",
-    "transport",
-    "protocol",
+    TRANSPORT,
+    PROTOCOL,
     "backup",
     "io",
     BAD_VALUE,

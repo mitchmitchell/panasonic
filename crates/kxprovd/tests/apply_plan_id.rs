@@ -368,13 +368,27 @@ async fn a_plan_whose_records_another_apply_changed_is_told_so_and_writes_nothin
         Some(kxprov_api::LIVE_BASE_CHANGED),
         "{stale:?}"
     );
-    for _ in 0..4 {
-        assert_eq!(
-            name_on_the_unit(&mut api).await?,
-            OTHER,
-            "nothing was written"
-        );
-        tokio::time::sleep(BETWEEN_ASKS).await;
-    }
+    let status = api
+        .call_auth(
+            RequestBody::ApplyStatus {
+                params: ApplyStatusParams {
+                    plan_id: first.plan_id.clone(),
+                },
+            },
+            writer(),
+        )
+        .await?;
+    let ResponseResult::ApplyStatus(status) = status else {
+        return Err(format!("not an apply status: {status:?}").into());
+    };
+    assert_eq!(
+        status.job, None,
+        "the stale plan was refused before any job was queued"
+    );
+    assert_eq!(
+        name_on_the_unit(&mut api).await?,
+        OTHER,
+        "nothing was written"
+    );
     Ok(())
 }

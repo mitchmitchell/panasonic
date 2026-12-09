@@ -178,7 +178,7 @@ fn open_client(
     access: Access,
 ) -> Result<Client<AnyTransport>, JobOutcome> {
     let transport = open(&ctx.config, &ctx.port, job_id).map_err(|e| JobOutcome::Err {
-        code: "transport".into(),
+        code: kxprov_api::TRANSPORT.into(),
         message: e,
     })?;
     Ok(crate::transport::client(&ctx.config, transport, access))
@@ -193,7 +193,7 @@ fn with_client<T>(
     f(&mut client).map_err(|e| {
         log_pbx_error(&e);
         JobOutcome::Err {
-            code: "protocol".into(),
+            code: kxprov_api::PROTOCOL.into(),
             message: e.to_string(),
         }
     })

@@ -278,11 +278,11 @@ pub(crate) fn live_base_refused(refused: &crate::plan_live::LiveBaseError) -> Ap
         LiveBaseError::Plan(plan) => plan_refused(plan),
         LiveBaseError::Transport(_) => {
             tracing::warn!(fault = %refused, "live base check");
-            api_err("transport", PBX_TRANSPORT_FAULT)
+            api_err(kxprov_api::TRANSPORT, PBX_TRANSPORT_FAULT)
         }
-        LiveBaseError::Protocol(_) => {
+        LiveBaseError::Protocol(_) | LiveBaseError::ShortTable { .. } => {
             tracing::warn!(fault = %refused, "live base check");
-            api_err("protocol", PBX_PROTOCOL_FAULT)
+            api_err(kxprov_api::PROTOCOL, PBX_PROTOCOL_FAULT)
         }
         LiveBaseError::Changed => api_err(kxprov_api::LIVE_BASE_CHANGED, &refused.to_string()),
     }
@@ -1681,7 +1681,7 @@ mod apply_plan_tests {
         )
         .await
         .expect_err("a line that does not open applies nothing");
-        assert_eq!(err.code, "transport");
+        assert_eq!(err.code, kxprov_api::TRANSPORT);
         assert_eq!(err.message, super::PBX_TRANSPORT_FAULT);
     }
 
@@ -2877,12 +2877,19 @@ mod live_base_refused_tests {
         assert_eq!(changed.code, kxprov_api::LIVE_BASE_CHANGED);
 
         let line = live_base_refused(&LiveBaseError::Transport("ttyUSB9 is busy".into()));
-        assert_eq!(line.code, "transport");
+        assert_eq!(line.code, kxprov_api::TRANSPORT);
         assert_eq!(line.message, PBX_TRANSPORT_FAULT);
 
         let answer = live_base_refused(&LiveBaseError::Protocol(kxtd1232::Error::Timeout));
-        assert_eq!(answer.code, "protocol");
+        assert_eq!(answer.code, kxprov_api::PROTOCOL);
         assert_eq!(answer.message, PBX_PROTOCOL_FAULT);
+
+        let short = live_base_refused(&LiveBaseError::ShortTable {
+            needed: 70,
+            got: 64,
+        });
+        assert_eq!(short.code, kxprov_api::PROTOCOL);
+        assert_eq!(short.message, PBX_PROTOCOL_FAULT);
 
         let hash = live_base_refused(&LiveBaseError::Plan(PlanError::DiffMismatch));
         assert_eq!(hash.code, kxprov_api::PLAN_HASH_MISMATCH);
@@ -2893,7 +2900,7 @@ mod live_base_refused_tests {
         assert_eq!(fault.code, kxprov_api::INTERNAL);
         assert_eq!(fault.message, PLAN_STORE_FAULT);
 
-        for not_changed in [&line, &answer, &hash, &fault] {
+        for not_changed in [&line, &answer, &short, &hash, &fault] {
             assert_ne!(not_changed.code, kxprov_api::LIVE_BASE_CHANGED);
             assert!(!not_changed.message.contains("ttyUSB9"));
         }
