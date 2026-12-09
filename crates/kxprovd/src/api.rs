@@ -181,7 +181,7 @@ where
         Ok(Err(e)) => Err(api_err(e.code(), &e.to_string())),
         Err(join) => {
             tracing::warn!(%join, task = what, "call log task failed");
-            Err(api_err("internal", "call log task failed"))
+            Err(api_err(kxprov_api::INTERNAL, "call log task failed"))
         }
     }
 }
@@ -1286,8 +1286,13 @@ fn map_outcome(outcome: JobOutcome) -> Result<ResponseResult, ApiErrorBody> {
         JobOutcome::ReadFields(r) => Ok(ResponseResult::ReadFields(r)),
         JobOutcome::PlanChange(r) => Ok(ResponseResult::PlanChange(r)),
         JobOutcome::BackupNow(r) => Ok(ResponseResult::BackupNow(*r)),
-        JobOutcome::ApplyPlan { .. } => Err(api_err("internal", "apply uses job_id response")),
-        JobOutcome::Restore(_) => Err(api_err("internal", "restore uses job_id response")),
+        JobOutcome::ApplyPlan { .. } => {
+            Err(api_err(kxprov_api::INTERNAL, "apply uses job_id response"))
+        }
+        JobOutcome::Restore(_) => Err(api_err(
+            kxprov_api::INTERNAL,
+            "restore uses job_id response",
+        )),
         JobOutcome::Err { code, message } => Err(api_err(&code, &message)),
     }
 }
@@ -1787,7 +1792,7 @@ mod apply_plan_tests {
             match h.await.unwrap() {
                 Ok(ResponseResult::Job(_)) => jobs += 1,
                 Ok(ResponseResult::ApplyApprovalRequired(_)) => approval_blocks += 1,
-                Err(e) if e.code == "approval" => approval_blocks += 1,
+                Err(e) if e.code == kxprov_api::APPROVAL_NOT_FOUND => approval_blocks += 1,
                 other => panic!("unexpected: {other:?}"),
             }
         }
@@ -1796,6 +1801,143 @@ mod apply_plan_tests {
             approval_blocks, 1,
             "second concurrent apply must not enqueue"
         );
+    }
+
+    fn approval_of(
+        plan_id: &kxprov_api::PlanId,
+        diff_hash: kxprov_api::DiffHash,
+        profile: Profile,
+    ) -> kxprov_api::SubmitApprovalParams {
+        kxprov_api::SubmitApprovalParams {
+            plan_id: plan_id.as_str().to_owned(),
+            diff_hash,
+            profile,
+            grant: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_told_why_its_plan_is_refused_by_a_code_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let (plan_id, diff_hash, _) = prod_plan_with_approval(&state).await;
+        let approver = || TokenId("approver".into());
+
+        let another_hash = approval_of(
+            &plan_id,
+            kxprov_api::DiffHash("0".repeat(64)),
+            Profile::Prod,
+        );
+        let told = submit_approval(&state, &another_hash, approver()).await;
+        assert_eq!(
+            told.err().map(|e| e.code),
+            Some(kxprov_api::PLAN_HASH_MISMATCH.to_owned())
+        );
+
+        let not_the_daemon_s = approval_of(&plan_id, diff_hash.clone(), Profile::Test);
+        let told = submit_approval(&state, &not_the_daemon_s, approver()).await;
+        assert_eq!(
+            told.err().map(|e| e.code),
+            Some(kxprov_api::PLAN_PROFILE_MISMATCH.to_owned())
+        );
+
+        *state.profile.write().await = Profile::Test;
+        let not_the_plan_s = approval_of(&plan_id, diff_hash, Profile::Test);
+        let told = submit_approval(&state, &not_the_plan_s, approver()).await;
+        assert_eq!(
+            told.err().map(|e| e.code),
+            Some(kxprov_api::PLAN_PROFILE_MISMATCH.to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_that_ends_unanswered_is_internal_with_a_fixed_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let unanswered = tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                drop(job);
+            }
+        });
+        let read = run_job(
+            &state,
+            JobKind::ReadFields {
+                params: kxprov_api::ReadFieldsParams {
+                    kind: kxprov_api::FieldKindWire::CidName,
+                    first: 0,
+                    count: 1,
+                },
+            },
+            Some(JobPrincipal::SyntheticRoot),
+        )
+        .await;
+        unanswered.abort();
+        let answer = read.err().unwrap();
+        assert_eq!(answer.code, kxprov_api::INTERNAL);
+        assert_eq!(answer.message, JOB_ENDED_UNANSWERED);
+    }
+
+    #[test]
+    fn a_fault_of_the_daemon_s_own_files_is_internal_and_holds_none_of_its_text() {
+        let fire = || std::io::Error::other("the disk named sdq1 is on fire");
+        let unparsed = serde_json::from_slice::<serde_json::Value>(b"{ sdq1").unwrap_err();
+        for answer in [
+            file_fault("listing backups", &fire()),
+            token_error_to_api(TokenError::Io(fire())),
+            token_error_to_api(TokenError::Json(unparsed)),
+        ] {
+            assert_eq!(answer.code, kxprov_api::INTERNAL);
+            assert_eq!(answer.message, FILE_FAULT);
+            assert!(!answer.message.contains("sdq1"));
+        }
+    }
+
+    /// The directories are made unreadable or read-only, which stops an unprivileged
+    /// user and not root: run as root, the faults do not happen and the test fails.
+    #[tokio::test]
+    async fn a_fault_listing_backups_clearing_locked_or_resetting_the_latch_is_internal() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let mode = |path: &std::path::Path, bits: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        let root = crate::peer::PeerCred {
+            uid: 1000,
+            gid: 1000,
+            pid: 1,
+        };
+
+        let backups = tmp.path().join("backups");
+        mode(&backups, 0o000);
+        let listed = list_backups(&state).await;
+        mode(&backups, 0o755);
+
+        mode(tmp.path(), 0o555);
+        let unlocked = unlock(
+            &state,
+            root,
+            UnlockParams {
+                job_id: "job".into(),
+                reason: "test".into(),
+            },
+        )
+        .await;
+        let reset = crate::step_up::reset(&state, root);
+        mode(tmp.path(), 0o755);
+
+        for (doing, answer) in [
+            ("list", listed.err()),
+            ("unlock", unlocked.err()),
+            ("reset", reset.err()),
+        ] {
+            let answer = answer.unwrap_or_else(|| panic!("{doing}: no fault"));
+            assert_eq!(answer.code, kxprov_api::INTERNAL, "{doing}");
+            assert_eq!(answer.message, FILE_FAULT, "{doing}");
+        }
     }
 }
 

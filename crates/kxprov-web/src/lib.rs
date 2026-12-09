@@ -804,6 +804,14 @@ mod pbx_error_message_tests {
             read_error_message(BackendError::QueueFull),
             QUEUE_FULL_MESSAGE
         );
+        assert_eq!(
+            read_error_message(BackendError::Internal),
+            DAEMON_FAULT_MESSAGE
+        );
+        assert_eq!(
+            plan_error_message(BackendError::QueueFull, &form),
+            QUEUE_FULL_MESSAGE
+        );
     }
 }
 

@@ -805,6 +805,38 @@ fn rewrite_the_plan(
     Ok(())
 }
 
+/// A web approval of a plan whose record changed after its grant was given is told why
+/// by the plan's own code.
+#[tokio::test]
+async fn a_web_approval_of_a_plan_changed_since_its_grant_is_told_why_by_its_code() -> TestResult {
+    let mut running = daemon(ON_PROD).await?;
+    type Change = Box<dyn FnOnce(&mut serde_json::Value)>;
+    let changes: [(Change, &str); 2] = [
+        (
+            Box::new(|record| record["diff_hash"] = serde_json::json!("0".repeat(64))),
+            kxprov_api::PLAN_HASH_MISMATCH,
+        ),
+        (
+            Box::new(|record| record["profile"] = serde_json::json!("test")),
+            kxprov_api::PLAN_PROFILE_MISMATCH,
+        ),
+    ];
+    for (change, code) in changes {
+        let plan = planned_by(&mut running.api, the_gateway()).await?;
+        let to_approve = step_up(
+            &mut running.api,
+            asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+            the_gateway(),
+        )
+        .await?;
+        rewrite_the_plan(&running.data_dir, &plan, change)?;
+        let refused =
+            approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await;
+        assert_eq!(code_of(refused)?, code);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_the_gateway_peer_may_step_up_even_with_the_gateway_token() -> TestResult {
     let mut root = daemon(Setup {

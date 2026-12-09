@@ -1201,6 +1201,24 @@ mod prod_gate_tests {
         let outcome = apply_job_prod_gate(&ctx, Profile::Test).expect("blocked");
         assert!(outcome.code == "gate", "{outcome:?}");
     }
+
+    #[tokio::test]
+    async fn a_restore_the_transition_blocks_keeps_its_own_gate_code() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let ctx = test_worker_ctx(&tmp, false);
+        ctx.gates.write().await.config.live_writes_approved = true;
+        ctx.transition
+            .set_blocked("a test blocks the move to production")?;
+        let request = crate::restore::RestoreRequest {
+            backup_id: "b0".into(),
+            scope: crate::restore::RestoreScope::Applies(Vec::new()),
+        };
+        let refused = restore_job(&ctx, "job-restore", Profile::Prod, &request)
+            .err()
+            .ok_or("the restore was not gated")?;
+        assert_eq!(refused.code, "gate");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

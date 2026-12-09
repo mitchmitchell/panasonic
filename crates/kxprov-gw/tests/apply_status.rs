@@ -278,6 +278,63 @@ async fn an_apply_s_refusals_come_back_by_their_own_codes_and_a_fault_as_interna
     Ok(())
 }
 
+/// A plan the daemon holds and cannot read is a fault of the daemon's: the gateway
+/// knows it as internal, never as an unexpected reply.
+#[tokio::test]
+async fn the_status_of_a_plan_that_cannot_be_read_comes_back_as_internal() -> TestResult {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let running = a_gateway_on_a_daemon().await?;
+    let broken = planned(&running).await?;
+    std::fs::write(
+        the_plan_file(running._dir.path(), &broken.plan_id)?,
+        b"{ not a plan",
+    )?;
+    let status = running
+        .client
+        .apply_status(&a_reader(), broken.plan_id.clone())
+        .await;
+    assert_eq!(status.err(), Some(BackendError::Internal));
+    Ok(())
+}
+
+/// Two plans of one record made against the same base: once one is applied, the other
+/// was made against records that have changed, and comes back as such.
+#[tokio::test]
+async fn a_plan_made_before_another_was_applied_comes_back_as_live_base_changed() -> TestResult {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let running = a_gateway_on_a_daemon().await?;
+    let first = planned(&running).await?;
+    let second = planned(&running).await?;
+    running
+        .client
+        .apply_plan(&a_writer(), first.plan_id.clone(), first.diff_hash.clone())
+        .await?;
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let status = running
+            .client
+            .apply_status(&a_reader(), first.plan_id.clone())
+            .await?;
+        match status.job {
+            Some(told) if told.state == ApplyJobState::Ended => break,
+            still if Instant::now() >= deadline => {
+                return Err(format!("the apply was not told as ended: {still:?}").into())
+            }
+            _ => tokio::time::sleep(BETWEEN_ASKS).await,
+        }
+    }
+    let stale = running
+        .client
+        .apply_plan(
+            &a_writer(),
+            second.plan_id.clone(),
+            second.diff_hash.clone(),
+        )
+        .await;
+    assert_eq!(stale.err(), Some(BackendError::LiveBaseChanged));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_plan_that_will_not_hold_still_comes_back_as_a_refusal_to_ask_again() -> TestResult {
     let _turn = ONE_AT_A_TIME.lock().await;

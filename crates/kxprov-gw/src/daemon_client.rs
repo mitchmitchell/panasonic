@@ -715,6 +715,23 @@ mod tests {
     }
 
     #[test]
+    fn each_code_of_a_token_a_request_or_the_daemon_s_own_fault_is_known_by_what_it_means() {
+        for (code, mapped) in [
+            ("token_required", BackendError::Unauthorized),
+            ("unauthorized", BackendError::Unauthorized),
+            ("token_revoked", BackendError::Unauthorized),
+            ("token", BackendError::Internal),
+            ("io", BackendError::Internal),
+            ("backup", BackendError::Internal),
+            ("bad_request", BackendError::BadRequest("request")),
+            ("not_allowed", BackendError::BadRequest("table")),
+            ("field", BackendError::PbxProtocol),
+        ] {
+            assert_eq!(map_remote_error(code), mapped, "{code}");
+        }
+    }
+
+    #[test]
     fn each_refusal_of_a_plan_an_approval_or_a_gate_is_known_by_its_own_code() {
         for (code, mapped) in [
             (kxprov_api::PLAN_EXPIRED, BackendError::PlanExpired),

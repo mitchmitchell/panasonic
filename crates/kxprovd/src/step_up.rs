@@ -632,7 +632,10 @@ pub async fn step_up(
         }
         Turn::Failed => {
             step_up.audited_refusal(params, "internal");
-            return Err(api_err("internal", "the password could not be checked"));
+            return Err(api_err(
+                kxprov_api::INTERNAL,
+                "the password could not be checked",
+            ));
         }
     };
 
@@ -689,7 +692,7 @@ fn grant(
         Err(NotGranted::NoRandom(why)) => {
             tracing::error!(error = %why, "no random bytes for a step-up grant");
             step_up.audited_refusal(params, "internal");
-            Err(api_err("internal", "no grant could be made"))
+            Err(api_err(kxprov_api::INTERNAL, "no grant could be made"))
         }
     }
 }
@@ -935,7 +938,7 @@ pub async fn approve_on_a_grant(
 ///
 /// # Errors
 ///
-/// `forbidden` for any peer but the root admin; `io` where the latch's file could not
+/// `forbidden` for any peer but the root admin; `internal` where the latch's file could not
 /// be written, and the latch then still holds.
 pub fn reset(
     state: &ApiState,

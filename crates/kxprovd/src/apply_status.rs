@@ -40,10 +40,10 @@ fn refusal(code: &str, message: &str) -> ApiErrorBody {
 ///
 /// # Errors
 ///
-/// `plan_not_found` where the daemon holds no such plan, and `plan` where it holds one
-/// that cannot be read. A name that is not a whole plan id never gets here: the request
-/// is refused as `invalid_plan_id` where it is read. `approvals`,
-/// `write_log` or `apply_audit` where that record cannot be read: a status that left
+/// `plan_not_found` where the daemon holds no such plan, and `internal` where it holds
+/// one that cannot be read. A name that is not a whole plan id never gets here: the request
+/// is refused as `invalid_plan_id` where it is read. `internal` where
+/// the approval book, the write log or the apply audit cannot be read: a status that left
 /// out an approval, or how the latest apply went, would pass for one of a plan that was
 /// never approved or never applied. The cause of a failed read is logged and not sent.
 /// `apply_status_busy` where apply jobs of the plan kept changing while its records
@@ -58,7 +58,7 @@ pub(crate) async fn apply_status(
         PlanError::NotFound => refusal(kxprov_api::PLAN_NOT_FOUND, "plan not found"),
         unread => {
             tracing::warn!(error = %unread, "apply_status: the plan could not be read");
-            refusal("plan", "the plan could not be read")
+            refusal(kxprov_api::INTERNAL, "the plan could not be read")
         }
     })?;
     let profile = *state.profile.read().await;
@@ -67,7 +67,7 @@ pub(crate) async fn apply_status(
         .state_of(&plan.id, &plan.diff_hash, profile, now_ms())
         .map_err(|e| {
             tracing::warn!(error = %e, "apply_status: the approval book could not be read");
-            refusal("approvals", "the approval book could not be read")
+            refusal(kxprov_api::INTERNAL, "the approval book could not be read")
         })?;
     Ok(ApplyStatusResult {
         gates: gates_now(state, profile, locked).await,
@@ -270,7 +270,7 @@ async fn latest_job(
                 .of_plan(plan_id)
                 .map_err(|e| {
                     tracing::warn!(error = %e, "apply_status: the apply audit could not be read");
-                    refusal("apply_audit", "the apply audit could not be read")
+                    refusal(kxprov_api::INTERNAL, "the apply audit could not be read")
                 })
         },
         || {
@@ -278,7 +278,7 @@ async fn latest_job(
                 .logged_applies()
                 .map_err(|e| {
                     tracing::warn!(error = %e, "apply_status: the write log could not be read");
-                    refusal("write_log", "the write log could not be read")
+                    refusal(kxprov_api::INTERNAL, "the write log could not be read")
                 })
         },
     )
