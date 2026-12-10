@@ -24,8 +24,8 @@ pub const APPLY_AUDIT_FILE: &str = "apply-audit.jsonl";
 /// The most of the file that [`ApplyAudit::load`] reads. An entry is some 250 bytes, so
 /// this holds the ends of about sixteen thousand apply jobs. A longer file is not read
 /// whole at all, and it is still appended to. `apply_status` does not read it whole: it
-/// reads it backwards from its end ([`ApplyAudit::backwards_from`]) only as far as it
-/// must, and no length refuses that.
+/// reads it backwards from its end ([`AuditBackwards`]) only as far as it must, and no
+/// length of the file refuses that.
 pub const APPLY_AUDIT_READ_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -46,11 +46,14 @@ pub enum ApplyAuditError {
     },
     #[error("line {from_the_end} from the end of the apply audit is not text: {cause}")]
     NotTextFromTheEnd {
-        /// The line, counted from one at the end, where the audit is read backwards.
+        /// The line, where the audit is read backwards: counted from one at its last
+        /// line that is not blank, and counting no blank line.
         from_the_end: usize,
         #[source]
         cause: std::str::Utf8Error,
     },
+    #[error("a line of the apply audit is longer than {limit} bytes")]
+    LineTooLong { limit: usize },
 }
 
 /// How one apply job ended.
@@ -211,35 +214,16 @@ impl ApplyAudit {
         self.append(&entry)
     }
 
-    /// Where the audit ends now, for a reading that is to see it as it is at this moment
-    /// and not what is appended while it goes on. `0` for an audit that is not there.
+    /// The audit as it is now: opened, with where it ends, for a reading that is to see
+    /// it as it is at this moment and not what is appended, or put in its place, while
+    /// the reading goes on. An audit that is not there is taken as an empty one.
     ///
     /// # Errors
     ///
     /// [`ApplyAuditError::Read`] where the path is a link or not a regular file, or it
     /// cannot be read.
-    pub fn end(&self) -> Result<u64, ApplyAuditError> {
-        crate::tail_read::end_of(&self.path).map_err(ApplyAuditError::Read)
-    }
-
-    /// The entries before `end`, newest first, read from `end` backwards in blocks of
-    /// `block` bytes. Each line is taken as [`ApplyAudit::load`] takes it, and no limit
-    /// on the file's length applies: only what the caller reads is read.
-    ///
-    /// # Errors
-    ///
-    /// [`ApplyAuditError::Read`] where the path is a link or not a regular file, or it
-    /// cannot be read.
-    pub fn backwards_from(
-        &self,
-        end: u64,
-        block: usize,
-    ) -> Result<AuditBackwards, ApplyAuditError> {
-        Ok(AuditBackwards {
-            lines: crate::tail_read::LinesBackwards::open(&self.path, end, block)
-                .map_err(ApplyAuditError::Read)?,
-            read: 0,
-        })
+    pub fn snapshot(&self) -> Result<crate::tail_read::Snapshot, ApplyAuditError> {
+        crate::tail_read::Snapshot::take(&self.path).map_err(ApplyAuditError::Read)
     }
 
     /// The ends of the apply jobs of the plan `plan_id`, oldest first.
@@ -256,32 +240,50 @@ impl ApplyAudit {
     }
 }
 
-/// The entries of the audit, newest first: see [`ApplyAudit::backwards_from`].
+/// The entries of the audit as a [`ApplyAudit::snapshot`] took it, newest first, read
+/// from its end backwards. Each line is taken as [`ApplyAudit::load`] takes it, and no
+/// limit on the file's length applies: only what the caller reads is read.
 pub struct AuditBackwards {
     lines: crate::tail_read::LinesBackwards,
-    /// How many lines were read so far.
+    /// How many lines that are not blank were read so far.
     read: usize,
 }
 
 impl AuditBackwards {
+    /// The entries of `snapshot`, read `block` bytes at a time.
+    pub fn new(snapshot: crate::tail_read::Snapshot, block: usize) -> Self {
+        Self {
+            lines: snapshot.lines_backwards(block),
+            read: 0,
+        }
+    }
+
     /// The entry before the last one given, or `None` at the start of the audit. A line
     /// cut short, in the middle of a character or not, is skipped with a warning, and a
     /// blank line is passed over, as [`ApplyAudit::load`] does.
     ///
     /// # Errors
     ///
-    /// [`ApplyAuditError::Read`] where a read fails;
+    /// [`ApplyAuditError::Read`] where a read fails; [`ApplyAuditError::LineTooLong`]
+    /// where a stretch longer than any entry has no newline;
     /// [`ApplyAuditError::NotTextFromTheEnd`] or [`ApplyAuditError::Json`] where a whole
     /// line is not an entry.
     pub fn previous(&mut self) -> Result<Option<ApplyJobEnded>, ApplyAuditError> {
         loop {
-            let Some(bytes) = self
-                .lines
-                .previous()
-                .map_err(|io| ApplyAuditError::Read(ReadRefused::Unreadable(io)))?
+            let Some(bytes) = self.lines.previous().map_err(|error| match error {
+                crate::tail_read::BackwardsError::LineTooLong { limit } => {
+                    ApplyAuditError::LineTooLong { limit }
+                }
+                crate::tail_read::BackwardsError::Io(io) => {
+                    ApplyAuditError::Read(ReadRefused::Unreadable(io))
+                }
+            })?
             else {
                 return Ok(None);
             };
+            if bytes.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
             self.read += 1;
             let line = match std::str::from_utf8(&bytes) {
                 Ok(line) => line,
@@ -333,7 +335,7 @@ mod tests {
         audit: &ApplyAudit,
     ) -> Result<Vec<ApplyJobEnded>, ApplyAuditError> {
         let mut entries = Vec::new();
-        let mut back = audit.backwards_from(audit.end()?, 3)?;
+        let mut back = AuditBackwards::new(audit.snapshot()?, 3);
         while let Some(entry) = back.previous()? {
             entries.push(entry);
         }

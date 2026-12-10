@@ -17,13 +17,14 @@ use kxprov_api::{
 
 use crate::api::ApiState;
 use crate::apply::refuse_off_the_simulator;
-use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
+use crate::apply_audit::{ApplyAudit, ApplyJobEnded, AuditBackwards};
 use crate::backup::BackupError;
 use crate::config::TransportKind;
 use crate::gates::{prod_write_gate, ProdWriteGate};
 use crate::mode::write_approval_required;
 use crate::plan_store::PlanError;
 use crate::queue::{LiveApply, PlanInQueue};
+use crate::tail_read::Snapshot;
 use crate::time::now_ms;
 use crate::write_log::{AppliesRead, LoggedApply, WriteLog, WriteLogFloor};
 
@@ -272,17 +273,10 @@ async fn latest_job(
     the_latest_job(
         plan_id,
         || state.queue.plan_in_queue(plan_id),
-        || audit_end(data_dir),
+        || audit_snapshot(data_dir),
         || write_log_back_to(data_dir, floor, crate::tail_read::BLOCK),
-        |plan_id, live, audit_end, logged| {
-            told_from_tails(
-                data_dir,
-                plan_id,
-                live,
-                audit_end,
-                logged,
-                crate::tail_read::BLOCK,
-            )
+        |plan_id, live, audit, logged| {
+            told_from_tails(plan_id, live, audit, logged, crate::tail_read::BLOCK)
         },
     )
     .await
@@ -299,51 +293,43 @@ fn write_log_unread(e: impl std::fmt::Display) -> ApiErrorBody {
     refusal(kxprov_api::INTERNAL, "the write log could not be read")
 }
 
-/// Where the apply audit ends now: the first thing a reading takes.
-fn audit_end(data_dir: &std::path::Path) -> Result<u64, ApiErrorBody> {
-    ApplyAudit::new(data_dir).end().map_err(audit_unread)
+/// The apply audit as it is now, opened with its end: the first thing a reading takes.
+fn audit_snapshot(data_dir: &std::path::Path) -> Result<Snapshot, ApiErrorBody> {
+    ApplyAudit::new(data_dir).snapshot().map_err(audit_unread)
 }
 
-/// Where the write log ends now, and its applies from `floor` to there: the second
+/// The write log as it is now, and its applies from `floor` to its end: the second
 /// thing a reading takes.
 fn write_log_back_to(
     data_dir: &std::path::Path,
     floor: Option<&WriteLogFloor>,
     block: usize,
 ) -> Result<AppliesRead, ApiErrorBody> {
-    let log = WriteLog::new(data_dir);
-    let end = log.end().map_err(write_log_unread)?;
-    log.applies_from(floor, end, block)
-        .map_err(write_log_unread)
+    let snapshot = WriteLog::new(data_dir)
+        .snapshot()
+        .map_err(write_log_unread)?;
+    WriteLog::applies_from(floor, snapshot, block).map_err(write_log_unread)
 }
 
-/// What a reading tells, from the write log read back to the floor and the audit read
-/// back from `audit_end`: the job that waits or runs, from the write log alone, or else
+/// What a reading tells, from the write log read back to the floor and the audit as
+/// its snapshot took it: the job that waits or runs, from the write log alone, or else
 /// the apply that ended last ([`ended_last`]), from what [`audit_back_to`] reads.
 fn told_from_tails(
-    data_dir: &std::path::Path,
     plan_id: &PlanId,
     live: Option<LiveApply>,
-    audit_end: Result<u64, ApiErrorBody>,
+    audit: Result<Snapshot, ApiErrorBody>,
     logged: &AppliesRead,
     block: usize,
 ) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
     if let Some(live) = live {
         return Ok(Some(not_ended(live, &logged.applies)));
     }
-    let audited = audit_back_to(
-        &ApplyAudit::new(data_dir),
-        audit_end?,
-        block,
-        plan_id,
-        logged,
-    )
-    .map_err(audit_unread)?;
+    let audited = audit_back_to(audit?, block, plan_id, logged).map_err(audit_unread)?;
     Ok(ended_last(plan_id, &audited, &logged.applies))
 }
 
 /// The entries of the audit for `plan_id` that may be the latest, oldest first, read
-/// back from `end` and no further than needed. It relies on one order, held by
+/// back from the end its snapshot took and no further than needed. It relies on one order, held by
 /// [`crate::worker`] and pinned by
 /// `worker::apply_outcome_tests::in_audit_order_the_place_of_an_entry_never_goes_back`:
 /// in the order of the audit file, the position in the write log of the entries that
@@ -365,8 +351,7 @@ fn told_from_tails(
 ///
 /// As [`crate::apply_audit::AuditBackwards::previous`].
 pub(crate) fn audit_back_to(
-    audit: &ApplyAudit,
-    end: u64,
+    audit: Snapshot,
     block: usize,
     plan_id: &PlanId,
     logged: &AppliesRead,
@@ -377,7 +362,7 @@ pub(crate) fn audit_back_to(
         .enumerate()
         .map(|(at, apply)| (apply.owner.apply_id.as_str(), at))
         .collect();
-    let mut back = audit.backwards_from(end, block)?;
+    let mut back = AuditBackwards::new(audit, block);
     let mut best: Option<usize> = None;
     let mut newest_first = Vec::new();
     while let Some(entry) = back.previous()? {
@@ -1584,9 +1569,9 @@ mod bounded_tests {
         floor: Option<&WriteLogFloor>,
         block: usize,
     ) -> Result<Option<kxprov_api::ApplyJobStatus>, String> {
-        let audit_end = super::audit_end(dir);
+        let audit = super::audit_snapshot(dir);
         let logged = write_log_back_to(dir, floor, block).map_err(|e| e.message)?;
-        told_from_tails(dir, plan, None, audit_end, &logged, block).map_err(|e| e.message)
+        told_from_tails(plan, None, audit, &logged, block).map_err(|e| e.message)
     }
 
     const ENDS: [ApplyEnd; 4] = [
@@ -1787,6 +1772,8 @@ mod bounded_tests {
         assert!(before.is_some());
 
         let records = std::cell::RefCell::new(records);
+        let interleaved: std::cell::RefCell<Option<Result<String, String>>> =
+            std::cell::RefCell::new(None);
         let latest = futures_lite_block_on(super::the_latest_job(
             &the_plan(),
             || async {
@@ -1796,18 +1783,19 @@ mod bounded_tests {
                 }
             },
             || {
-                let end = super::audit_end(dir.path());
-                let _ = applied(
-                    &mut records.borrow_mut(),
-                    &of_another_plan(),
-                    ApplyEnd::Applied,
-                );
-                end
+                let audit = super::audit_snapshot(dir.path());
+                interleaved.replace(Some(
+                    applied(
+                        &mut records.borrow_mut(),
+                        &of_another_plan(),
+                        ApplyEnd::Applied,
+                    )
+                    .map_err(|e| e.to_string()),
+                ));
+                audit
             },
             || write_log_back_to(dir.path(), Some(&floor), 9),
-            |plan_id, live, audit_end, logged| {
-                told_from_tails(dir.path(), plan_id, live, audit_end, logged, 9)
-            },
+            |plan_id, live, audit, logged| told_from_tails(plan_id, live, audit, logged, 9),
         ))
         .map_err(|e| e.message)?;
         assert_eq!(
@@ -1815,6 +1803,17 @@ mod bounded_tests {
             super::Latest::Told(before),
             "the audit's end was taken before the write log's, so the other plan's apply \
              is in the write log read and not in the audit read"
+        );
+        let job_of_the_other = interleaved
+            .into_inner()
+            .ok_or("no apply was logged between the two ends")??;
+        let the_other_is_logged = WriteLog::new(dir.path())
+            .logged_applies()?
+            .iter()
+            .any(|apply| apply.owner.job_id == job_of_the_other);
+        assert!(
+            the_other_is_logged,
+            "the apply between the ends is in the write log"
         );
         Ok(())
     }
@@ -1863,10 +1862,9 @@ mod bounded_tests {
         records.line(APPLY_AUDIT_FILE, NOT_AN_ENTRY)?;
         let logged = write_log_back_to(dir.path(), Some(&floor), 4).map_err(|e| e.message)?;
         let refused = told_from_tails(
-            dir.path(),
             &the_plan(),
             None,
-            super::audit_end(dir.path()),
+            super::audit_snapshot(dir.path()),
             &logged,
             4,
         );
@@ -1879,10 +1877,9 @@ mod bounded_tests {
             running: false,
         };
         let told = told_from_tails(
-            dir.path(),
             &the_plan(),
             Some(waits),
-            super::audit_end(dir.path()),
+            super::audit_snapshot(dir.path()),
             &logged,
             4,
         )
@@ -2028,7 +2025,7 @@ mod bounded_tests {
         let dir = tempfile::tempdir()?;
         let mut records = Records::new(dir.path());
         let floor = records.floor();
-        let its_apply = applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        let its_job = applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
         records.audited(&entry(
             &the_plan(),
             "placed nowhere",
@@ -2043,15 +2040,14 @@ mod bounded_tests {
             let told = told_bounded(dir.path(), &the_plan(), Some(&floor), block)?
                 .ok_or("nothing is told")?;
             assert_eq!(
-                told.end,
-                Some(ApplyEnd::Applied),
-                "{its_apply}, block {block}"
+                (told.job_id.as_str(), told.end),
+                (its_job.as_str(), Some(ApplyEnd::Applied)),
+                "block {block}"
             );
         }
         let logged = write_log_back_to(dir.path(), Some(&floor), 3).map_err(|e| e.message)?;
         let read = audit_back_to(
-            &ApplyAudit::new(dir.path()),
-            super::audit_end(dir.path()).map_err(|e| e.message)?,
+            super::audit_snapshot(dir.path()).map_err(|e| e.message)?,
             3,
             &the_plan(),
             &logged,

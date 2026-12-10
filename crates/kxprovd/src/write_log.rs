@@ -67,6 +67,17 @@ pub enum WriteLogError {
     TooLong(usize),
     #[error("no apply id could be drawn: {0}")]
     ApplyId(String),
+    #[error("a line of the write log is longer than {limit} bytes")]
+    LineTooLong { limit: usize },
+}
+
+impl From<crate::tail_read::BackwardsError> for WriteLogError {
+    fn from(error: crate::tail_read::BackwardsError) -> Self {
+        match error {
+            crate::tail_read::BackwardsError::Io(io) => Self::Io(io),
+            crate::tail_read::BackwardsError::LineTooLong { limit } => Self::LineTooLong { limit },
+        }
+    }
 }
 
 /// The backup recorded as B0 for an apply: the one the backup gate accepted for it.
@@ -451,15 +462,16 @@ impl WriteLog {
         Ok(applies_of(self.load()?))
     }
 
-    /// Where the log ends now, for a reading that is to see the log as it is at this
-    /// moment and not what is appended while it goes on. `0` for a log that is not there.
+    /// The log as it is now: opened, with where it ends, for a reading that is to see it
+    /// as it is at this moment and not what is appended, or put in its place, while the
+    /// reading goes on. A log that is not there is taken as an empty one.
     ///
     /// # Errors
     ///
     /// [`WriteLogError::NotRegular`] where the path is a link or not a regular file;
     /// [`WriteLogError::Io`] where it cannot be read.
-    pub fn end(&self) -> Result<u64, WriteLogError> {
-        crate::tail_read::end_of(&self.path).map_err(not_read)
+    pub fn snapshot(&self) -> Result<crate::tail_read::Snapshot, WriteLogError> {
+        crate::tail_read::Snapshot::take(&self.path).map_err(not_read)
     }
 
     /// Where the applies of the log stand now: the newest apply it holds. Read from the
@@ -469,12 +481,7 @@ impl WriteLog {
     ///
     /// As [`WriteLog::applies_from`].
     pub fn floor_now(&self) -> Result<WriteLogFloor, WriteLogError> {
-        let mut lines = crate::tail_read::LinesBackwards::open(
-            &self.path,
-            self.end()?,
-            crate::tail_read::BLOCK,
-        )
-        .map_err(not_read)?;
+        let mut lines = self.snapshot()?.lines_backwards(crate::tail_read::BLOCK);
         while let Some(line) = lines.previous()? {
             if let Some(entry) = entry_of_line(&line)? {
                 if let WriteEvent::ApplyIntent { .. } = entry.event {
@@ -489,26 +496,24 @@ impl WriteLog {
         })
     }
 
-    /// The applies of the log before `end`, from `floor` on, read from `end` backwards
-    /// in blocks of `block` bytes. With no floor, or one whose apply the log does not
+    /// The applies of the log as `snapshot` took it, from `floor` on, read from its end
+    /// backwards in blocks of `block` bytes. With no floor, or one whose apply the log does not
     /// hold, the log is read back to its start. Each line is taken as
     /// [`WriteLog::load`] takes it, and an apply is told as [`WriteLog::logged_applies`]
     /// tells it, from the entries read.
     ///
     /// # Errors
     ///
-    /// [`WriteLogError::NotRegular`] where the path is a link or not a regular file;
     /// [`WriteLogError::Io`] where a read fails or a line read is not text;
-    /// [`WriteLogError::Json`] where a whole line read is not an entry.
+    /// [`WriteLogError::LineTooLong`] where a stretch longer than any entry has no
+    /// newline; [`WriteLogError::Json`] where a whole line read is not an entry.
     pub fn applies_from(
-        &self,
         floor: Option<&WriteLogFloor>,
-        end: u64,
+        snapshot: crate::tail_read::Snapshot,
         block: usize,
     ) -> Result<AppliesRead, WriteLogError> {
         let stop_at = floor.and_then(|floor| floor.newest_apply_id.as_deref());
-        let mut lines =
-            crate::tail_read::LinesBackwards::open(&self.path, end, block).map_err(not_read)?;
+        let mut lines = snapshot.lines_backwards(block);
         let mut newest_first = Vec::new();
         let mut stopped_at_the_floor = false;
         while let Some(line) = lines.previous()? {

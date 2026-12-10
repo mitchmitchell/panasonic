@@ -2,9 +2,11 @@
 //!
 //! The apply audit and the write log are read this way where only their newest lines
 //! are wanted: a block at a time from the end, so that what is read is what is needed
-//! and not the whole file. The end is taken once, before the reading, so that lines
-//! appended while it goes on are not seen: two files read this way are read as of the
-//! moments their ends were taken.
+//! and not the whole file. A [`Snapshot`] is taken first: the file is opened and its
+//! end taken then, and the reading reads that open file up to that end. Lines appended
+//! while it goes on are not seen, and a file moved aside or put in its place meanwhile
+//! is not read: two files read this way are read as of the moments their snapshots
+//! were taken.
 //!
 //! The file is opened as [`open_regular_file_not_a_link`] opens it: a link at its path
 //! is not followed, and only a regular file is read.
@@ -18,24 +20,79 @@ use kxprov_api::bounded_read::{open_regular_file_not_a_link, ReadRefused};
 /// characters in them straddle blocks.
 pub const BLOCK: usize = 64 * 1024;
 
-/// Where a file ends now: its length. `0` for a file that is not there.
-///
-/// # Errors
-///
-/// Where the path is there and is no regular file, or is a link, or cannot be read.
-pub fn end_of(path: &Path) -> Result<u64, ReadRefused> {
-    match open_regular_file_not_a_link(path) {
-        Ok((_, metadata)) => Ok(metadata.len()),
-        Err(ReadRefused::Unreadable(none)) if none.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(refused) => Err(refused),
+/// The longest line that is read. An entry of the apply audit or the write log is some
+/// hundreds of bytes; a longer stretch with no newline is no line of either, and is
+/// refused before more of it is held. This is the most the audit was ever read whole.
+pub const MAX_LINE: usize = 4 * 1024 * 1024;
+
+/// A file as it was when this was taken: the open file and its length then.
+#[derive(Debug)]
+pub struct Snapshot {
+    /// The open file. `None` for a file that was not there.
+    file: Option<std::fs::File>,
+    end: u64,
+}
+
+impl Snapshot {
+    /// Opens the file at `path` and takes its end. A file that is not there is taken
+    /// as an empty one.
+    ///
+    /// # Errors
+    ///
+    /// Where the path is there and is no regular file, or is a link, or cannot be read.
+    pub fn take(path: &Path) -> Result<Self, ReadRefused> {
+        match open_regular_file_not_a_link(path) {
+            Ok((file, metadata)) => Ok(Self {
+                file: Some(file),
+                end: metadata.len(),
+            }),
+            Err(ReadRefused::Unreadable(none)) if none.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Self { file: None, end: 0 })
+            }
+            Err(refused) => Err(refused),
+        }
+    }
+
+    /// Where the file ended when this was taken.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// The lines of the file before its end, newest first, read `block` bytes at a
+    /// time, no line longer than [`MAX_LINE`].
+    pub fn lines_backwards(self, block: usize) -> LinesBackwards {
+        self.lines_backwards_up_to(block, MAX_LINE)
+    }
+
+    fn lines_backwards_up_to(self, block: usize, max_line: usize) -> LinesBackwards {
+        LinesBackwards {
+            unread_to: self.end,
+            file: self.file,
+            carry: Vec::new(),
+            block: block.max(1),
+            max_line,
+            done: false,
+        }
     }
 }
 
-/// The lines of a file before an end taken beforehand, newest first.
+/// Why a line was not read backwards.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BackwardsError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    /// More than `limit` bytes with no newline: no line of the file is that long.
+    #[error("a line is longer than {limit} bytes")]
+    LineTooLong { limit: usize },
+}
+
+/// The lines of a file before the end its [`Snapshot`] took, newest first.
 ///
 /// A line is what lies between two newlines, without them. The bytes after the last
-/// newline before the end are a line too: one cut short, or one being appended. The
-/// first line of the file is given last.
+/// newline before the end are a line too: one cut short, or one being appended, and an
+/// empty one in a file that ends with a newline. The first line of the file is given
+/// last. A file that was not there, or is empty, reads as a single empty line.
 pub struct LinesBackwards {
     file: Option<std::fs::File>,
     /// Where the bytes not yet read begin: what is before it is still to be read.
@@ -43,42 +100,21 @@ pub struct LinesBackwards {
     /// Bytes read and not yet given, the start of a line whose start is not yet read.
     carry: Vec<u8>,
     block: usize,
+    max_line: usize,
     /// Whether the first line of the file has been given.
     done: bool,
 }
 
 impl LinesBackwards {
-    /// The lines of the file at `path` before `end`, read `block` bytes at a time. A
-    /// file that is not there has no lines. An `end` past the file's length is taken as
-    /// its length.
-    ///
-    /// # Errors
-    ///
-    /// Where the path is there and is no regular file, or is a link, or cannot be read.
-    pub fn open(path: &Path, end: u64, block: usize) -> Result<Self, ReadRefused> {
-        let (file, end) = match open_regular_file_not_a_link(path) {
-            Ok((file, metadata)) => (Some(file), end.min(metadata.len())),
-            Err(ReadRefused::Unreadable(none)) if none.kind() == std::io::ErrorKind::NotFound => {
-                (None, 0)
-            }
-            Err(refused) => return Err(refused),
-        };
-        Ok(Self {
-            file,
-            unread_to: end,
-            carry: Vec::new(),
-            block: block.max(1),
-            done: false,
-        })
-    }
-
     /// The line before the last one given, or `None` once the first line of the file
     /// was given.
     ///
     /// # Errors
     ///
-    /// Where a read of the file fails.
-    pub fn previous(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+    /// [`BackwardsError::Io`] where a read of the file fails, and
+    /// [`BackwardsError::LineTooLong`] where more than [`MAX_LINE`] bytes were read
+    /// with no newline among them.
+    pub fn previous(&mut self) -> Result<Option<Vec<u8>>, BackwardsError> {
         loop {
             if let Some(at) = self.carry.iter().rposition(|byte| *byte == b'\n') {
                 let line = self.carry.split_off(at + 1);
@@ -91,6 +127,11 @@ impl LinesBackwards {
                 }
                 self.done = true;
                 return Ok(Some(std::mem::take(&mut self.carry)));
+            }
+            if self.carry.len() > self.max_line {
+                return Err(BackwardsError::LineTooLong {
+                    limit: self.max_line,
+                });
             }
             self.read_the_block_before()?;
         }
@@ -116,16 +157,15 @@ impl LinesBackwards {
 
 #[cfg(test)]
 mod tests {
-    use super::{end_of, LinesBackwards};
+    use super::{BackwardsError, Snapshot};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn all_backwards(
-        path: &std::path::Path,
-        end: u64,
+        snapshot: Snapshot,
         block: usize,
     ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
-        let mut lines = LinesBackwards::open(path, end, block)?;
+        let mut lines = snapshot.lines_backwards(block);
         let mut out = Vec::new();
         while let Some(line) = lines.previous()? {
             out.push(line);
@@ -143,7 +183,7 @@ mod tests {
         forwards.reverse();
         for block in 1..=text.len() + 2 {
             assert_eq!(
-                all_backwards(&path, end_of(&path)?, block)?,
+                all_backwards(Snapshot::take(&path)?, block)?,
                 forwards,
                 "block {block}"
             );
@@ -152,25 +192,64 @@ mod tests {
     }
 
     #[test]
-    fn what_was_appended_after_the_end_was_taken_is_not_read() -> TestResult {
+    fn what_was_appended_after_the_snapshot_was_taken_is_not_read() -> TestResult {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("lines");
         std::fs::write(&path, "one\ntwo\n")?;
-        let end = end_of(&path)?;
-        std::fs::write(&path, "one\ntwo\nthree\n")?;
+        let snapshot = Snapshot::take(&path)?;
+        let mut more = std::fs::OpenOptions::new().append(true).open(&path)?;
+        std::io::Write::write_all(&mut more, b"three\n")?;
         assert_eq!(
-            all_backwards(&path, end, 3)?,
+            all_backwards(snapshot, 3)?,
             vec![b"".to_vec(), b"two".to_vec(), b"one".to_vec()]
         );
         Ok(())
     }
 
     #[test]
-    fn a_file_that_is_not_there_has_no_lines_and_ends_at_nought() -> TestResult {
+    fn a_file_moved_aside_after_the_snapshot_is_the_one_read() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("absent");
-        assert_eq!(end_of(&path)?, 0);
-        assert_eq!(all_backwards(&path, 10, 4)?, vec![Vec::<u8>::new()]);
+        let path = dir.path().join("lines");
+        std::fs::write(&path, "old one\nold two\n")?;
+        let snapshot = Snapshot::take(&path)?;
+        std::fs::rename(&path, dir.path().join("aside"))?;
+        std::fs::write(&path, "a new file, longer than the old one was\n")?;
+        assert_eq!(
+            all_backwards(snapshot, 4)?,
+            vec![b"".to_vec(), b"old two".to_vec(), b"old one".to_vec()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_reads_as_one_empty_line() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let snapshot = Snapshot::take(&dir.path().join("absent"))?;
+        assert_eq!(snapshot.end(), 0);
+        assert_eq!(all_backwards(snapshot, 4)?, vec![Vec::<u8>::new()]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stretch_longer_than_a_line_may_be_is_refused_not_held() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lines");
+        let mut text = vec![b'x'; 100];
+        text.extend_from_slice(b"\nlast\n");
+        std::fs::write(&path, &text)?;
+        let mut lines = Snapshot::take(&path)?.lines_backwards_up_to(8, 40);
+        assert_eq!(lines.previous()?, Some(Vec::new()));
+        assert_eq!(lines.previous()?, Some(b"last".to_vec()));
+        assert!(matches!(
+            lines.previous(),
+            Err(BackwardsError::LineTooLong { limit: 40 })
+        ));
+        let mut short_enough = Snapshot::take(&path)?.lines_backwards_up_to(8, 200);
+        let mut all = Vec::new();
+        while let Some(line) = short_enough.previous()? {
+            all.push(line);
+        }
+        assert_eq!(all.last().map(Vec::len), Some(100));
         Ok(())
     }
 
@@ -182,9 +261,8 @@ mod tests {
         std::fs::write(&target, "secret\n")?;
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&target, &link)?;
-        assert!(end_of(&link).is_err());
-        assert!(LinesBackwards::open(&link, 7, 4).is_err());
-        assert!(LinesBackwards::open(dir.path(), 7, 4).is_err());
+        assert!(Snapshot::take(&link).is_err());
+        assert!(Snapshot::take(dir.path()).is_err());
         Ok(())
     }
 }
