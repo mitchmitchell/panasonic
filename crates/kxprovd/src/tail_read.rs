@@ -342,7 +342,7 @@ mod tests {
                         Some(vec![b'x'; length]),
                         "a line of {length} is read, block {block}"
                     );
-                } else if block == 1 {
+                } else {
                     assert!(
                         matches!(line, Err(BackwardsError::LineTooLong { limit: 40 })),
                         "a line of {length} is refused, block {block}: {line:?}"

@@ -2325,7 +2325,7 @@ mod bounded_tests {
     }
 
     /// A cut-short line longer than `MAX_LINE` is refused in both records, through the
-    /// readers the status uses, and not held whole: a shorter one is skipped as cut short.
+    /// readers the status uses, and the refusal is the line limit's, not another error.
     #[test]
     fn a_stretch_with_no_newline_past_the_most_is_refused_by_both_readers() -> TestResult {
         let mut garbage = b"{\"cut\":\"".to_vec();
@@ -2349,6 +2349,32 @@ mod bounded_tests {
                 crate::tail_read::BLOCK,
             );
             assert!(refused.is_err(), "{file}: {refused:?}");
+            let snapshot = crate::tail_read::Snapshot::take(&dir.path().join(file))?;
+            let limit = crate::tail_read::MAX_LINE;
+            if file == APPLY_AUDIT_FILE {
+                let mut audit =
+                    crate::apply_audit::AuditBackwards::new(snapshot, crate::tail_read::BLOCK);
+                let read = audit.previous();
+                assert!(
+                    matches!(
+                        read,
+                        Err(crate::apply_audit::ApplyAuditError::LineTooLong { limit: l })
+                            if l == limit
+                    ),
+                    "{file}: {read:?}"
+                );
+            } else {
+                let read = WriteLog::applies_from(Some(&floor), snapshot, crate::tail_read::BLOCK);
+                assert!(
+                    matches!(
+                        read,
+                        Err(crate::write_log::WriteLogError::LineTooLong { limit: l })
+                            if l == limit
+                    ),
+                    "{file}: {:?}",
+                    read.map(|r| r.applies.len())
+                );
+            }
         }
         Ok(())
     }
