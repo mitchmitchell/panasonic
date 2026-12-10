@@ -112,21 +112,22 @@ impl LinesBackwards {
     /// # Errors
     ///
     /// [`BackwardsError::Io`] where a read of the file fails, and
-    /// [`BackwardsError::LineTooLong`] where more than [`MAX_LINE`] bytes were read
-    /// with no newline among them.
+    /// [`BackwardsError::LineTooLong`] where the line is longer than [`MAX_LINE`]
+    /// bytes, whatever the block; no more than [`MAX_LINE`] and one block is held.
     pub fn previous(&mut self) -> Result<Option<Vec<u8>>, BackwardsError> {
         loop {
             if let Some(at) = self.carry.iter().rposition(|byte| *byte == b'\n') {
                 let line = self.carry.split_off(at + 1);
                 self.carry.truncate(at);
-                return Ok(Some(line));
+                return self.within_the_limit(line).map(Some);
             }
             if self.unread_to == 0 {
                 if self.done {
                     return Ok(None);
                 }
                 self.done = true;
-                return Ok(Some(std::mem::take(&mut self.carry)));
+                let first = std::mem::take(&mut self.carry);
+                return self.within_the_limit(first).map(Some);
             }
             if self.carry.len() > self.max_line {
                 return Err(BackwardsError::LineTooLong {
@@ -135,6 +136,17 @@ impl LinesBackwards {
             }
             self.read_the_block_before()?;
         }
+    }
+
+    /// The line, or [`BackwardsError::LineTooLong`] where it is longer than the limit,
+    /// so that the limit is the same whatever the block.
+    fn within_the_limit(&self, line: Vec<u8>) -> Result<Vec<u8>, BackwardsError> {
+        if line.len() > self.max_line {
+            return Err(BackwardsError::LineTooLong {
+                limit: self.max_line,
+            });
+        }
+        Ok(line)
     }
 
     fn read_the_block_before(&mut self) -> std::io::Result<()> {
@@ -250,6 +262,51 @@ mod tests {
             all.push(line);
         }
         assert_eq!(all.last().map(Vec::len), Some(100));
+        Ok(())
+    }
+
+    #[test]
+    fn the_limit_on_a_line_is_exact_whatever_the_block() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let limit = 40;
+        for (name, text) in [
+            (
+                "middle",
+                [b"a\n".to_vec(), vec![b'x'; limit + 1], b"\nlast\n".to_vec()].concat(),
+            ),
+            (
+                "first",
+                [vec![b'x'; limit + 1], b"\nlast\n".to_vec()].concat(),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &text)?;
+            for block in 1..=limit + 3 {
+                let mut lines = Snapshot::take(&path)?.lines_backwards_up_to(block, limit);
+                assert_eq!(lines.previous()?, Some(Vec::new()), "{name}, block {block}");
+                assert_eq!(
+                    lines.previous()?,
+                    Some(b"last".to_vec()),
+                    "{name}, block {block}"
+                );
+                assert!(
+                    matches!(
+                        lines.previous(),
+                        Err(BackwardsError::LineTooLong { limit: 40 })
+                    ),
+                    "{name}, block {block}"
+                );
+                let mut room = Snapshot::take(&path)?.lines_backwards_up_to(block, limit + 1);
+                let mut all = Vec::new();
+                while let Some(line) = room.previous()? {
+                    all.push(line);
+                }
+                assert!(
+                    all.iter().any(|line| line.len() == limit + 1),
+                    "{name}, block {block}"
+                );
+            }
+        }
         Ok(())
     }
 
