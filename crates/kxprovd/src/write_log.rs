@@ -67,6 +67,17 @@ pub enum WriteLogError {
     TooLong(usize),
     #[error("no apply id could be drawn: {0}")]
     ApplyId(String),
+    #[error("a line of the write log is longer than {limit} bytes")]
+    LineTooLong { limit: usize },
+}
+
+impl From<crate::tail_read::BackwardsError> for WriteLogError {
+    fn from(error: crate::tail_read::BackwardsError) -> Self {
+        match error {
+            crate::tail_read::BackwardsError::Io(io) => Self::Io(io),
+            crate::tail_read::BackwardsError::LineTooLong { limit } => Self::LineTooLong { limit },
+        }
+    }
 }
 
 /// The backup recorded as B0 for an apply: the one the backup gate accepted for it.
@@ -250,6 +261,8 @@ pub enum Opened {
         plan_id: String,
         diff_hash: String,
         by: Option<RecordedPrincipal>,
+        /// The id of the backup its intent recorded as B0, if it recorded one.
+        b0: Option<String>,
     },
     /// A restore. It is no apply of a plan, and the apply audit holds nothing of it.
     Restore,
@@ -279,6 +292,30 @@ pub struct LoggedApply {
     pub end: Option<ApplyEnd>,
     /// The code logged with its end, for one that did not simply apply.
     pub code: Option<String>,
+}
+
+/// Where the applies of the write log stood when a plan was made: the newest apply the
+/// log held then. No apply of that plan, and no entry of the apply audit written for it,
+/// can stand before this in the log, so a reader that wants the plan's applies reads
+/// the log back to here and no further.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteLogFloor {
+    /// The id of the newest apply in the log when the plan was made. `None` where the
+    /// log held no apply then: every apply in it is newer than the plan.
+    #[serde(default)]
+    pub newest_apply_id: Option<String>,
+}
+
+/// The applies of the write log from a floor on, as one reading found them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliesRead {
+    /// The applies, oldest first, from the floor's apply (included) to the end the
+    /// reading took. Where the floor was not found, every apply before that end.
+    pub applies: Vec<LoggedApply>,
+    /// Whether the reading stopped at the floor. `false` where the log was read to its
+    /// start: there was no floor, the floor's apply was not in the log (the log was
+    /// moved aside since the plan was made), or the floor is the start of the log.
+    pub stopped_at_the_floor: bool,
 }
 
 pub struct WriteLog {
@@ -348,6 +385,7 @@ impl WriteLog {
                     plan_id,
                     diff_hash,
                     by,
+                    b0,
                     ..
                 } => {
                     if !found.contains_key(&id) {
@@ -357,6 +395,7 @@ impl WriteLog {
                         plan_id,
                         diff_hash,
                         by,
+                        b0: b0.map(|b0| b0.backup_id),
                     };
                     found.insert(id, (entry.owner, an_apply, false, false));
                 }
@@ -420,55 +459,169 @@ impl WriteLog {
     ///
     /// As [`WriteLog::load`].
     pub fn logged_applies(&self) -> Result<Vec<LoggedApply>, WriteLogError> {
-        let mut order: Vec<String> = Vec::new();
-        let mut found: HashMap<String, LoggedApply> = HashMap::new();
-        for entry in self.load()? {
-            let id = entry.owner.apply_id.clone();
-            match entry.event {
-                WriteEvent::ApplyIntent { plan_id, b0, .. } => {
-                    if !found.contains_key(&id) {
-                        order.push(id.clone());
-                    }
-                    found.insert(
-                        id,
-                        LoggedApply {
-                            owner: entry.owner,
-                            plan_id,
-                            at_ms: entry.at_ms,
-                            b0,
-                            frames: Vec::new(),
-                            end: None,
-                            code: None,
-                        },
-                    );
-                }
-                WriteEvent::WriteIntent { target } => {
-                    if let Some(apply) = found.get_mut(&id) {
-                        if !apply.frames.contains(&target) {
-                            apply.frames.push(target);
-                        }
-                    }
-                }
-                WriteEvent::ApplyOutcome { end, code } => {
-                    if let Some(apply) = found.get_mut(&id) {
-                        apply.end = Some(end);
-                        apply.code = code;
-                    }
-                }
-                WriteEvent::WriteVerified { .. }
-                | WriteEvent::RestoreIntent { .. }
-                | WriteEvent::RestoreVerified { .. }
-                | WriteEvent::RollbackIntent { .. }
-                | WriteEvent::RollbackVerified { .. }
-                | WriteEvent::B1Digest { .. } => {}
-            }
-        }
-        Ok(order
-            .into_iter()
-            .filter_map(|id| found.remove(&id))
-            .collect())
+        Ok(applies_of(self.load()?))
     }
 
+    /// The log as it is now: opened, with where it ends, for a reading that is to see it
+    /// as it is at this moment and not what is appended, or put in its place, while the
+    /// reading goes on. A log that is not there is taken as an empty one.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteLogError::NotRegular`] where the path is a link or not a regular file;
+    /// [`WriteLogError::Io`] where it cannot be read.
+    pub fn snapshot(&self) -> Result<crate::tail_read::Snapshot, WriteLogError> {
+        crate::tail_read::Snapshot::take(&self.path).map_err(not_read)
+    }
+
+    /// Where the applies of the log stand now: the newest apply it holds. Read from the
+    /// end of the log back to the newest apply intent, and no further.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteLog::applies_from`].
+    pub fn floor_now(&self) -> Result<WriteLogFloor, WriteLogError> {
+        let mut lines = self.snapshot()?.lines_backwards(crate::tail_read::BLOCK);
+        while let Some(line) = lines.previous()? {
+            if let Some(entry) = entry_of_line(&line)? {
+                if let WriteEvent::ApplyIntent { .. } = entry.event {
+                    return Ok(WriteLogFloor {
+                        newest_apply_id: Some(entry.owner.apply_id),
+                    });
+                }
+            }
+        }
+        Ok(WriteLogFloor {
+            newest_apply_id: None,
+        })
+    }
+
+    /// The applies of the log as `snapshot` took it, from `floor` on, read from its end
+    /// backwards in blocks of `block` bytes. With no floor, or one whose apply the log does not
+    /// hold, the log is read back to its start. Each line is taken as
+    /// [`WriteLog::load`] takes it, and an apply is told as [`WriteLog::logged_applies`]
+    /// tells it, from the entries read.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteLogError::Io`] where a read fails or a line read is not text;
+    /// [`WriteLogError::LineTooLong`] where a stretch longer than any entry has no
+    /// newline; [`WriteLogError::Json`] where a whole line read is not an entry.
+    pub fn applies_from(
+        floor: Option<&WriteLogFloor>,
+        snapshot: crate::tail_read::Snapshot,
+        block: usize,
+    ) -> Result<AppliesRead, WriteLogError> {
+        let stop_at = floor.and_then(|floor| floor.newest_apply_id.as_deref());
+        let mut lines = snapshot.lines_backwards(block);
+        let mut newest_first = Vec::new();
+        let mut stopped_at_the_floor = false;
+        while let Some(line) = lines.previous()? {
+            let Some(entry) = entry_of_line(&line)? else {
+                continue;
+            };
+            let the_floor = matches!(
+                (&entry.event, stop_at),
+                (WriteEvent::ApplyIntent { .. }, Some(id)) if entry.owner.apply_id == id
+            );
+            newest_first.push(entry);
+            if the_floor {
+                stopped_at_the_floor = true;
+                break;
+            }
+        }
+        newest_first.reverse();
+        Ok(AppliesRead {
+            applies: applies_of(newest_first),
+            stopped_at_the_floor,
+        })
+    }
+}
+
+/// How a reading backwards takes a line of the log, as [`WriteLog::load`] takes it: a
+/// blank line is passed over, a line cut short is skipped with a warning, and any other
+/// line that is not an entry is an error. Text that is not UTF-8 is an error, as it is
+/// where the whole log is read as text.
+fn entry_of_line(line: &[u8]) -> Result<Option<WriteLogEntry>, WriteLogError> {
+    let text = std::str::from_utf8(line).map_err(|not_text| {
+        WriteLogError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            not_text,
+        ))
+    })?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str(text) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(e) if e.is_eof() => {
+            tracing::warn!("write log: skipping a line cut short");
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The write log's error for a file that was not read.
+fn not_read(refused: kxprov_api::bounded_read::ReadRefused) -> WriteLogError {
+    match refused {
+        kxprov_api::bounded_read::ReadRefused::Unreadable(io) => WriteLogError::Io(io),
+        _not_a_regular_file => WriteLogError::NotRegular,
+    }
+}
+
+/// Every apply of `entries`, oldest first, as [`WriteLog::logged_applies`] tells them.
+fn applies_of(entries: impl IntoIterator<Item = WriteLogEntry>) -> Vec<LoggedApply> {
+    let mut order: Vec<String> = Vec::new();
+    let mut found: HashMap<String, LoggedApply> = HashMap::new();
+    for entry in entries {
+        let id = entry.owner.apply_id.clone();
+        match entry.event {
+            WriteEvent::ApplyIntent { plan_id, b0, .. } => {
+                if !found.contains_key(&id) {
+                    order.push(id.clone());
+                }
+                found.insert(
+                    id,
+                    LoggedApply {
+                        owner: entry.owner,
+                        plan_id,
+                        at_ms: entry.at_ms,
+                        b0,
+                        frames: Vec::new(),
+                        end: None,
+                        code: None,
+                    },
+                );
+            }
+            WriteEvent::WriteIntent { target } => {
+                if let Some(apply) = found.get_mut(&id) {
+                    if !apply.frames.contains(&target) {
+                        apply.frames.push(target);
+                    }
+                }
+            }
+            WriteEvent::ApplyOutcome { end, code } => {
+                if let Some(apply) = found.get_mut(&id) {
+                    apply.end = Some(end);
+                    apply.code = code;
+                }
+            }
+            WriteEvent::WriteVerified { .. }
+            | WriteEvent::RestoreIntent { .. }
+            | WriteEvent::RestoreVerified { .. }
+            | WriteEvent::RollbackIntent { .. }
+            | WriteEvent::RollbackVerified { .. }
+            | WriteEvent::B1Digest { .. } => {}
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|id| found.remove(&id))
+        .collect()
+}
+
+impl WriteLog {
     /// The ids of the backups that must not be pruned: every backup an apply or a restore
     /// names as B0 (in its apply intent, restore intent or rollback entries) while it has
     /// no end, and, when `locked`, while it ended with the unit's state not known
@@ -1044,6 +1197,62 @@ mod tests {
             [line] => Ok(serde_json::from_str(line)?),
             lines => Err(format!("not one line: {lines:?}").into()),
         }
+    }
+
+    #[test]
+    fn the_floor_is_the_newest_intent_whatever_comes_after_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        let first = log.start_apply("j1", Profile::Test, BackupLine::Simulator)?;
+        first.record(intent())?;
+        let newest = log.start_apply("j2", Profile::Test, BackupLine::Simulator)?;
+        newest.record(intent())?;
+        newest.record(WriteEvent::WriteIntent { target: target() })?;
+        newest.ended(ApplyEnd::Applied, None)?;
+        log.start_apply("restore", Profile::Test, BackupLine::Simulator)?
+            .record(WriteEvent::RestoreIntent {
+                target: target(),
+                b0_id: "b0".into(),
+            })?;
+        assert_eq!(
+            log.floor_now()?.newest_apply_id.as_deref(),
+            Some(newest.apply_id())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_log_that_is_not_there_or_holds_no_intent_gives_a_floor_at_its_start() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        assert_eq!(log.floor_now()?.newest_apply_id, None, "not there");
+        std::fs::write(log.path(), "")?;
+        std::fs::set_permissions(log.path(), std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(log.floor_now()?.newest_apply_id, None, "empty");
+        log.start_apply("restore", Profile::Test, BackupLine::Simulator)?
+            .record(WriteEvent::RestoreIntent {
+                target: target(),
+                b0_id: "b0".into(),
+            })?;
+        assert_eq!(log.floor_now()?.newest_apply_id, None, "no intent");
+        Ok(())
+    }
+
+    #[test]
+    fn the_floor_is_read_back_to_the_newest_intent_and_no_further() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        std::fs::write(log.path(), "{\"at_ms\":\"not a time\"}\n")?;
+        std::fs::set_permissions(log.path(), std::fs::Permissions::from_mode(0o600))?;
+        let newest = log.start_apply("j1", Profile::Test, BackupLine::Simulator)?;
+        newest.record(intent())?;
+        newest.ended(ApplyEnd::Applied, None)?;
+        assert!(log.load().is_err(), "read whole, the log does not read");
+        assert_eq!(
+            log.floor_now()?.newest_apply_id.as_deref(),
+            Some(newest.apply_id())
+        );
+        Ok(())
     }
 
     #[test]
@@ -1904,6 +2113,7 @@ mod tests {
                         plan_id: "the plan".into(),
                         diff_hash: "its hash".into(),
                         by: Some(by),
+                        b0: None,
                     }
                 ),
                 (restore.apply_id().to_owned(), Opened::Restore),

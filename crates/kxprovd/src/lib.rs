@@ -46,6 +46,7 @@ pub mod smdr_reader;
 pub mod smdr_store;
 pub mod step_up;
 pub mod step_up_limit;
+pub mod tail_read;
 #[cfg(test)]
 mod test_chain;
 #[cfg(test)]

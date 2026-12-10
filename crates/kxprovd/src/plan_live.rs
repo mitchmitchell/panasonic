@@ -123,6 +123,7 @@ mod tests {
             writes: vec![write(2, 3, b"ab"), write(1, 0, b"abcd")],
             diff: Vec::new(),
             applied_at_ms: None,
+            write_log_floor: None,
         };
         assert_eq!(bytes_written_up_to(&rec), 2 * 32 + 2 * 3 + 2);
 

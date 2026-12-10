@@ -139,11 +139,25 @@ pub fn read_regular_file_not_a_link_with_metadata(
     read_file(path, limit, Links::Refused)
 }
 
-fn read_file(
+/// Opens a regular file that is not a link, for a caller that reads it in parts of its
+/// own choosing, with the metadata of the open file. The checks are those of
+/// [`read_regular_file_not_a_link`]: the path is checked before it is opened, the open
+/// does not follow a link, and the open file is checked again.
+///
+/// # Errors
+///
+/// As [`read_regular_file_not_a_link`], but for [`ReadRefused::TooLong`], which this
+/// never gives: how much is read is the caller's.
+pub fn open_regular_file_not_a_link(
     path: &Path,
-    limit: usize,
+) -> Result<(std::fs::File, std::fs::Metadata), ReadRefused> {
+    open_checked(path, Links::Refused)
+}
+
+fn open_checked(
+    path: &Path,
     links: Links,
-) -> Result<(std::fs::Metadata, Vec<u8>), ReadRefused> {
+) -> Result<(std::fs::File, std::fs::Metadata), ReadRefused> {
     let at_the_path = match links {
         Links::Followed => std::fs::metadata(path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound && is_a_link(path) {
@@ -162,6 +176,15 @@ fn read_file(
     if !of_the_open_file.is_file() {
         return Err(ReadRefused::NotAFile);
     }
+    Ok((opened, of_the_open_file))
+}
+
+fn read_file(
+    path: &Path,
+    limit: usize,
+    links: Links,
+) -> Result<(std::fs::Metadata, Vec<u8>), ReadRefused> {
+    let (opened, of_the_open_file) = open_checked(path, links)?;
     let bytes = read_within(opened, limit)
         .map_err(ReadRefused::Unreadable)?
         .ok_or(ReadRefused::TooLong { limit })?;

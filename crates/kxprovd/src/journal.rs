@@ -559,6 +559,7 @@ mod tests {
             apply_id: Some(apply_id.to_owned()),
             after: None,
             by: Some(the_writer()),
+            b0_recorded: None,
         }])
     }
 

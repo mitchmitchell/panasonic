@@ -17,15 +17,16 @@ use kxprov_api::{
 
 use crate::api::ApiState;
 use crate::apply::refuse_off_the_simulator;
-use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
+use crate::apply_audit::{ApplyAudit, ApplyJobEnded, AuditBackwards};
 use crate::backup::BackupError;
 use crate::config::TransportKind;
 use crate::gates::{prod_write_gate, ProdWriteGate};
 use crate::mode::write_approval_required;
 use crate::plan_store::PlanError;
 use crate::queue::{LiveApply, PlanInQueue};
+use crate::tail_read::Snapshot;
 use crate::time::now_ms;
-use crate::write_log::{LoggedApply, WriteLog};
+use crate::write_log::{AppliesRead, LoggedApply, WriteLog, WriteLogFloor};
 
 fn refusal(code: &str, message: &str) -> ApiErrorBody {
     ApiErrorBody {
@@ -76,7 +77,7 @@ pub(crate) async fn apply_status(
             state: approval,
         },
         b0_expected: b0_expected(state, profile),
-        job: latest_job(state, &plan.id).await?,
+        job: latest_job(state, &plan.id, plan.write_log_floor.as_ref()).await?,
         plan: PlanStatus {
             plan_id: plan.id,
             diff_hash: plan.diff_hash,
@@ -210,11 +211,12 @@ const READINGS_MAX: usize = 3;
 ///
 /// A write log that does not read refuses. An audit that does not read refuses only
 /// where no job of the plan waits or runs, since a job that does is told without it.
-async fn the_latest_job<E, Q>(
+async fn the_latest_job<A, L, E, Q>(
     plan_id: &PlanId,
     ask_the_queue: impl Fn() -> Q,
-    read_the_audit: impl Fn() -> Result<Vec<ApplyJobEnded>, E>,
-    read_the_write_log: impl Fn() -> Result<Vec<LoggedApply>, E>,
+    read_the_audit: impl Fn() -> Result<A, E>,
+    read_the_write_log: impl Fn() -> Result<L, E>,
+    told: impl Fn(&PlanId, Option<LiveApply>, Result<A, E>, &L) -> Result<Option<ApplyJobStatus>, E>,
 ) -> Result<Latest, E>
 where
     Q: std::future::Future<Output = PlanInQueue>,
@@ -225,10 +227,7 @@ where
         let logged = read_the_write_log()?;
         let after = ask_the_queue().await;
         if before.changes == after.changes {
-            return Ok(Latest::Told(match after.live {
-                Some(live) => Some(not_ended(live, &logged)),
-                None => ended_last(plan_id, &audited?, &logged),
-            }));
+            return Ok(Latest::Told(told(plan_id, after.live, audited, &logged)?));
         }
     }
     Ok(Latest::StillChanging)
@@ -258,32 +257,135 @@ fn told_or_refused(latest: Latest) -> Result<Option<ApplyJobStatus>, ApiErrorBod
 
 /// The latest apply of the plan: the job that is waiting or running, or else the one
 /// that ended last.
+///
+/// Each reading takes where the apply audit ends, and then where the write log ends,
+/// and reads no further than either: every entry of the audit before its end has the
+/// intent it names before the write log's end, as the audit is written after the write
+/// log. The write log is read back to the plan's floor ([`WriteLogFloor`]), and the
+/// audit back as far as [`audit_back_to`] goes, so a poll reads what was written since
+/// the plan was made and not the whole of either file.
 async fn latest_job(
     state: &ApiState,
     plan_id: &PlanId,
+    floor: Option<&WriteLogFloor>,
 ) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
+    let data_dir = &state.config.data_dir;
     the_latest_job(
         plan_id,
         || state.queue.plan_in_queue(plan_id),
-        || {
-            ApplyAudit::new(&state.config.data_dir)
-                .of_plan(plan_id)
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "apply_status: the apply audit could not be read");
-                    refusal(kxprov_api::INTERNAL, "the apply audit could not be read")
-                })
-        },
-        || {
-            WriteLog::new(&state.config.data_dir)
-                .logged_applies()
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "apply_status: the write log could not be read");
-                    refusal(kxprov_api::INTERNAL, "the write log could not be read")
-                })
+        || audit_snapshot(data_dir),
+        || write_log_back_to(data_dir, floor, crate::tail_read::BLOCK),
+        |plan_id, live, audit, logged| {
+            told_from_tails(plan_id, live, audit, logged, crate::tail_read::BLOCK)
         },
     )
     .await
     .and_then(told_or_refused)
+}
+
+fn audit_unread(e: impl std::fmt::Display) -> ApiErrorBody {
+    tracing::warn!(error = %e, "apply_status: the apply audit could not be read");
+    refusal(kxprov_api::INTERNAL, "the apply audit could not be read")
+}
+
+fn write_log_unread(e: impl std::fmt::Display) -> ApiErrorBody {
+    tracing::warn!(error = %e, "apply_status: the write log could not be read");
+    refusal(kxprov_api::INTERNAL, "the write log could not be read")
+}
+
+/// The apply audit as it is now, opened with its end: the first thing a reading takes.
+fn audit_snapshot(data_dir: &std::path::Path) -> Result<Snapshot, ApiErrorBody> {
+    ApplyAudit::new(data_dir).snapshot().map_err(audit_unread)
+}
+
+/// The write log as it is now, and its applies from `floor` to its end: the second
+/// thing a reading takes.
+fn write_log_back_to(
+    data_dir: &std::path::Path,
+    floor: Option<&WriteLogFloor>,
+    block: usize,
+) -> Result<AppliesRead, ApiErrorBody> {
+    let snapshot = WriteLog::new(data_dir)
+        .snapshot()
+        .map_err(write_log_unread)?;
+    WriteLog::applies_from(floor, snapshot, block).map_err(write_log_unread)
+}
+
+/// What a reading tells, from the write log read back to the floor and the audit as
+/// its snapshot took it: the job that waits or runs, from the write log alone, or else
+/// the apply that ended last ([`ended_last`]), from what [`audit_back_to`] reads.
+fn told_from_tails(
+    plan_id: &PlanId,
+    live: Option<LiveApply>,
+    audit: Result<Snapshot, ApiErrorBody>,
+    logged: &AppliesRead,
+    block: usize,
+) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
+    if let Some(live) = live {
+        return Ok(Some(not_ended(live, &logged.applies)));
+    }
+    let audited = audit_back_to(audit?, block, plan_id, logged).map_err(audit_unread)?;
+    Ok(ended_last(plan_id, &audited, &logged.applies))
+}
+
+/// The entries of the audit for `plan_id` that may be the latest, oldest first, read
+/// back from the end its snapshot took and no further than needed. It relies on one order, held by
+/// [`crate::worker`] and pinned by
+/// `worker::apply_outcome_tests::in_audit_order_the_place_of_an_entry_never_goes_back`:
+/// in the order of the audit file, the position in the write log of the entries that
+/// have one never decreases. So, read backwards, the positions never increase, and the
+/// reading stops at
+///
+/// - the first entry, of any plan, placed at an apply the write log read does not
+///   hold, where that read stopped at the plan's floor: it stands below the floor, and
+///   so does every entry before it; and
+/// - the first entry of the plan placed below the best of the plan's entries read so
+///   far: no entry before it can stand higher. Entries placed at that best are all
+///   read, since their kind and their order in the file decide between them.
+///
+/// An entry placed nowhere (no apply id and no `after`) stands below every placed one,
+/// and is read and passed to [`ended_last`] like the rest, which never takes it over a
+/// placed one.
+///
+/// # Errors
+///
+/// As [`crate::apply_audit::AuditBackwards::previous`].
+pub(crate) fn audit_back_to(
+    audit: Snapshot,
+    block: usize,
+    plan_id: &PlanId,
+    logged: &AppliesRead,
+) -> Result<Vec<ApplyJobEnded>, crate::apply_audit::ApplyAuditError> {
+    let position: std::collections::HashMap<&str, usize> = logged
+        .applies
+        .iter()
+        .enumerate()
+        .map(|(at, apply)| (apply.owner.apply_id.as_str(), at))
+        .collect();
+    let mut back = AuditBackwards::new(audit, block);
+    let mut best: Option<usize> = None;
+    let mut newest_first = Vec::new();
+    while let Some(entry) = back.previous()? {
+        let placed_at = entry.apply_id.as_deref().or(entry.after.as_deref());
+        let at = placed_at.and_then(|id| position.get(id).copied());
+        if logged.stopped_at_the_floor && placed_at.is_some() && at.is_none() {
+            break;
+        }
+        if entry.plan_id != *plan_id {
+            continue;
+        }
+        if let (Some(at), Some(best)) = (at, best) {
+            if at < best {
+                break;
+            }
+        }
+        if let Some(at) = at {
+            best = Some(best.map_or(at, |best| best.max(at)));
+        }
+        newest_first.push(entry);
+    }
+    newest_first.reverse();
+    Ok(newest_first)
 }
 
 /// An apply job that waits or runs. Once it has logged its intent, the backup that
@@ -395,7 +497,10 @@ pub(crate) fn ended_last(
                 state: ApplyJobState::Ended,
                 end: Some(ended.end),
                 code: ended.code.clone(),
-                b0_recorded: its_intent.and_then(b0_of),
+                b0_recorded: ended
+                    .b0_recorded
+                    .clone()
+                    .or_else(|| its_intent.and_then(b0_of)),
             }
         }
     })
@@ -468,6 +573,7 @@ mod tests {
             apply_id: apply_id.map(str::to_owned),
             after: None,
             by: None,
+            b0_recorded: None,
         }
     }
 
@@ -842,6 +948,9 @@ mod tests {
                     self.at("write log")
                         .map_or(Ok(Vec::new()), |m| m.write_log.clone())
                 },
+                |plan_id, live, audited, logged: &Vec<LoggedApply>| {
+                    told_from_whole_records(plan_id, live, audited, logged)
+                },
             )
             .await
         }
@@ -860,6 +969,21 @@ mod tests {
             logged("x", "ax", 40, Some("backup-x")),
             audited("x", 45, ApplyEnd::Applied, Some("ax")),
         )
+    }
+
+    /// What a reading tells from whole records: the job that waits or runs, from the write
+    /// log alone, or else the apply that ended last ([`ended_last`]), for which the audit
+    /// must have been read.
+    fn told_from_whole_records<E>(
+        plan_id: &PlanId,
+        live: Option<LiveApply>,
+        audited: Result<Vec<ApplyJobEnded>, E>,
+        logged: &[LoggedApply],
+    ) -> Result<Option<ApplyJobStatus>, E> {
+        Ok(match live {
+            Some(live) => Some(not_ended(live, logged)),
+            None => ended_last(plan_id, &audited?, logged),
+        })
     }
 
     const ONE_READING: [&str; 4] = ["queue", "audit", "write log", "queue"];
@@ -1256,5 +1380,809 @@ mod tests {
             Some("x"),
             "the other plan's apply has no end in this plan's audit and is not this plan's"
         );
+    }
+}
+
+/// The bounded reading of a plan's status against the whole one, on histories played
+/// as the worker writes them.
+#[cfg(test)]
+mod bounded_tests {
+    use std::io::Write;
+    use std::path::Path;
+
+    use kxprov_api::{ApplyEnd, BackupLine, DiffHash, PlanId, Profile};
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    use super::{audit_back_to, ended_last, told_from_tails, write_log_back_to};
+    use crate::apply_audit::{ApplyAudit, ApplyJobEnded, APPLY_AUDIT_FILE};
+    use crate::write_log::{
+        ApplyOwner, RestorePoint, WriteEvent, WriteLog, WriteLogEntry, WriteLogFloor,
+        WRITE_LOG_FILE,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The records of one data directory as a test writes them: each line as the
+    /// daemon would append it.
+    struct Records<'a> {
+        dir: &'a Path,
+        newest_apply: Option<String>,
+        next: u64,
+    }
+
+    impl<'a> Records<'a> {
+        fn new(dir: &'a Path) -> Self {
+            Self {
+                dir,
+                newest_apply: None,
+                next: 0,
+            }
+        }
+
+        fn line(&self, file: &str, line: &str) -> std::io::Result<()> {
+            let mut out = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join(file))?;
+            out.write_all(line.as_bytes())?;
+            out.write_all(b"\n")
+        }
+
+        fn logged(&self, entry: &WriteLogEntry) -> TestResult {
+            Ok(self.line(WRITE_LOG_FILE, &serde_json::to_string(entry)?)?)
+        }
+
+        fn audited(&self, entry: &ApplyJobEnded) -> TestResult {
+            Ok(self.line(APPLY_AUDIT_FILE, &serde_json::to_string(entry)?)?)
+        }
+
+        fn id(&mut self, kind: &str) -> String {
+            self.next += 1;
+            format!("{kind}{:04}", self.next)
+        }
+
+        fn floor(&self) -> WriteLogFloor {
+            WriteLogFloor {
+                newest_apply_id: self.newest_apply.clone(),
+            }
+        }
+
+        fn owner(apply_id: &str, job_id: &str) -> ApplyOwner {
+            ApplyOwner {
+                apply_id: apply_id.to_owned(),
+                job_id: job_id.to_owned(),
+                profile: Profile::Prod,
+                line: BackupLine::Simulator,
+            }
+        }
+
+        /// Logs the intent of a new apply of `plan`, and gives its apply id.
+        fn intent(
+            &mut self,
+            plan: &PlanId,
+            job_id: &str,
+            at_ms: u64,
+            b0: Option<&str>,
+        ) -> Result<String, Box<dyn std::error::Error>> {
+            let apply_id = self.id("a");
+            self.logged(&WriteLogEntry {
+                at_ms,
+                owner: Self::owner(&apply_id, job_id),
+                event: WriteEvent::ApplyIntent {
+                    plan_id: plan.as_str().to_owned(),
+                    diff_hash: "d".repeat(64),
+                    b0: b0.map(|backup_id| RestorePoint {
+                        backup_id: backup_id.to_owned(),
+                        sha256: "5".repeat(64),
+                        tables_sha256: None,
+                        profile: Profile::Prod,
+                        line: BackupLine::Simulator,
+                    }),
+                    by: None,
+                    approved_by: None,
+                },
+            })?;
+            self.newest_apply = Some(apply_id.clone());
+            Ok(apply_id)
+        }
+
+        fn outcome(&self, apply_id: &str, job_id: &str, at_ms: u64, end: ApplyEnd) -> TestResult {
+            self.logged(&WriteLogEntry {
+                at_ms,
+                owner: Self::owner(apply_id, job_id),
+                event: WriteEvent::ApplyOutcome { end, code: None },
+            })
+        }
+
+        /// A line of the write log that is no apply's.
+        fn other_line(&mut self, at_ms: u64) -> TestResult {
+            let id = self.id("r");
+            self.logged(&WriteLogEntry {
+                at_ms,
+                owner: Self::owner(&id, "restore"),
+                event: WriteEvent::B1Digest {
+                    b0_id: "b0".into(),
+                    b1_id: "b1".into(),
+                    b0_sha256: "0".repeat(64),
+                    b1_sha256: "1".repeat(64),
+                    b0_tables_sha256: None,
+                    b1_tables_sha256: None,
+                    equal: true,
+                },
+            })
+        }
+
+        /// The write log is moved aside: a new one starts empty.
+        fn moved_aside(&mut self) -> TestResult {
+            let path = self.dir.join(WRITE_LOG_FILE);
+            if path.exists() {
+                let aside = self.id("aside");
+                std::fs::rename(&path, self.dir.join(aside))?;
+            }
+            self.newest_apply = None;
+            Ok(())
+        }
+    }
+
+    fn entry(
+        plan: &PlanId,
+        job_id: &str,
+        at_ms: u64,
+        end: ApplyEnd,
+        apply_id: Option<&str>,
+        after: Option<&str>,
+        b0: Option<&str>,
+    ) -> ApplyJobEnded {
+        ApplyJobEnded {
+            at_ms,
+            job_id: job_id.to_owned(),
+            plan_id: plan.clone(),
+            diff_hash: DiffHash("d".repeat(64)),
+            profile: Profile::Prod,
+            line: BackupLine::Simulator,
+            end,
+            code: (end != ApplyEnd::Applied).then(|| "x".to_owned()),
+            apply_id: apply_id.map(str::to_owned),
+            after: after.map(str::to_owned),
+            by: None,
+            b0_recorded: b0.map(str::to_owned),
+        }
+    }
+
+    /// What the status tells of `plan` read whole, as before the floor.
+    fn told_whole(
+        dir: &Path,
+        plan: &PlanId,
+    ) -> Result<Option<kxprov_api::ApplyJobStatus>, Box<dyn std::error::Error>> {
+        Ok(ended_last(
+            plan,
+            &ApplyAudit::new(dir).of_plan(plan)?,
+            &WriteLog::new(dir).logged_applies()?,
+        ))
+    }
+
+    /// What the status tells of `plan` read back to its floor, `block` bytes at a time.
+    fn told_bounded(
+        dir: &Path,
+        plan: &PlanId,
+        floor: Option<&WriteLogFloor>,
+        block: usize,
+    ) -> Result<Option<kxprov_api::ApplyJobStatus>, String> {
+        let audit = super::audit_snapshot(dir);
+        let logged = write_log_back_to(dir, floor, block).map_err(|e| e.message)?;
+        told_from_tails(plan, None, audit, &logged, block).map_err(|e| e.message)
+    }
+
+    const ENDS: [ApplyEnd; 4] = [
+        ApplyEnd::Applied,
+        ApplyEnd::NothingSent,
+        ApplyEnd::RolledBack,
+        ApplyEnd::MayHaveSent,
+    ];
+
+    /// One history of `events` steps from `seed`, checked after every step: for every
+    /// plan made so far, the bounded reading tells what the whole one tells.
+    fn a_history_agrees(seed: u64, events: usize) -> TestResult {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let mut plans: Vec<(PlanId, Option<WriteLogFloor>)> = Vec::new();
+        let mut cut_off: Vec<(String, String, PlanId)> = Vec::new();
+        let at = |rng: &mut StdRng| rng.gen_range(1..1_000_000_u64);
+        for step in 0..events {
+            let roll = rng.gen_range(0..100);
+            if plans.is_empty() || roll < 12 {
+                let plan =
+                    PlanId::from_bytes([u8::try_from(plans.len() % 250)?.wrapping_add(1); 16]);
+                let floor = (rng.gen_range(0..10) > 0).then(|| records.floor());
+                if floor.is_none() && rng.gen_bool(0.5) {
+                    records.audited(&entry(
+                        &plan,
+                        "legacy",
+                        at(&mut rng),
+                        ApplyEnd::NothingSent,
+                        None,
+                        None,
+                        None,
+                    ))?;
+                }
+                plans.push((plan, floor));
+            } else if roll < 55 {
+                let plan = plans[rng.gen_range(0..plans.len())].0.clone();
+                for (apply_id, job_id, its_plan) in std::mem::take(&mut cut_off) {
+                    let end = if rng.gen_bool(0.5) {
+                        ApplyEnd::CutShort
+                    } else {
+                        ApplyEnd::Unterminated
+                    };
+                    records.outcome(&apply_id, &job_id, at(&mut rng), end)?;
+                    if rng.gen_range(0..10) > 0 {
+                        records.audited(&entry(
+                            &its_plan,
+                            &job_id,
+                            at(&mut rng),
+                            end,
+                            Some(&apply_id),
+                            None,
+                            None,
+                        ))?;
+                    }
+                }
+                let job_id = records.id("j");
+                let b0 = rng.gen_bool(0.7).then(|| records.id("b"));
+                let apply_id = records.intent(&plan, &job_id, at(&mut rng), b0.as_deref())?;
+                match rng.gen_range(0..10) {
+                    0 => cut_off.push((apply_id, job_id, plan)),
+                    1 => {
+                        let end = ENDS[rng.gen_range(0..ENDS.len())];
+                        records.outcome(&apply_id, &job_id, at(&mut rng), end)?;
+                    }
+                    _ => {
+                        let end = ENDS[rng.gen_range(0..ENDS.len())];
+                        records.outcome(&apply_id, &job_id, at(&mut rng), end)?;
+                        let recorded = if rng.gen_bool(0.5) {
+                            b0.as_deref()
+                        } else {
+                            None
+                        };
+                        records.audited(&entry(
+                            &plan,
+                            &job_id,
+                            at(&mut rng),
+                            end,
+                            Some(&apply_id),
+                            None,
+                            recorded,
+                        ))?;
+                    }
+                }
+            } else if roll < 80 {
+                let plan = plans[rng.gen_range(0..plans.len())].0.clone();
+                let job_id = records.id("j");
+                let after = if rng.gen_range(0..10) > 0 {
+                    records.newest_apply.clone()
+                } else {
+                    None
+                };
+                records.audited(&entry(
+                    &plan,
+                    &job_id,
+                    at(&mut rng),
+                    ApplyEnd::NothingSent,
+                    None,
+                    after.as_deref(),
+                    None,
+                ))?;
+            } else if roll < 97 {
+                records.other_line(at(&mut rng))?;
+            } else {
+                records.moved_aside()?;
+                cut_off.clear();
+            }
+            for (plan, floor) in &plans {
+                let whole = told_whole(dir.path(), plan)?;
+                let block = rng.gen_range(1..200);
+                let bounded = told_bounded(dir.path(), plan, floor.as_ref(), block)?;
+                assert_eq!(
+                    bounded, whole,
+                    "seed {seed}, step {step}, plan {plan:?}, floor {floor:?}, block {block}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The bounded reading tells what the whole one tells, on histories with applies
+    /// the audit missed, entries with no place, a write log moved aside, other plans
+    /// interleaved, and times in no order. The seeds are fixed, and a failure names its
+    /// seed.
+    #[test]
+    fn the_bounded_reading_tells_what_the_whole_one_tells() -> TestResult {
+        for seed in 0..60 {
+            a_history_agrees(seed, 60)?;
+        }
+        Ok(())
+    }
+
+    /// A plan the tests apply: its floor is where the write log stood when it was made.
+    fn the_plan() -> PlanId {
+        PlanId::from_bytes([0x5a; 16])
+    }
+
+    fn of_another_plan() -> PlanId {
+        PlanId::from_bytes([0xee; 16])
+    }
+
+    /// An apply of `plan` that ended as `end`, in both records. Gives its job id.
+    fn applied(
+        records: &mut Records<'_>,
+        plan: &PlanId,
+        end: ApplyEnd,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let job_id = records.id("j");
+        let apply_id = records.intent(plan, &job_id, 10, None)?;
+        records.outcome(&apply_id, &job_id, 11, end)?;
+        records.audited(&entry(plan, &job_id, 12, end, Some(&apply_id), None, None))?;
+        Ok(job_id)
+    }
+
+    /// A line no reader can take as an entry, and not one cut short.
+    const NOT_AN_ENTRY: &str = r#"{"at_ms":"not a time"}"#;
+
+    #[test]
+    fn a_plan_s_status_reads_neither_record_before_its_floor() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        records.line(WRITE_LOG_FILE, NOT_AN_ENTRY)?;
+        records.line(APPLY_AUDIT_FILE, NOT_AN_ENTRY)?;
+        applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+        applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+        let floor = records.floor();
+        assert!(
+            told_whole(dir.path(), &the_plan()).is_err(),
+            "read whole, the records do not read"
+        );
+
+        for block in [1, 7, crate::tail_read::BLOCK] {
+            assert_eq!(
+                told_bounded(dir.path(), &the_plan(), Some(&floor), block)?,
+                None,
+                "a fresh plan is told, block {block}"
+            );
+        }
+        let its_job = applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        let told = told_bounded(dir.path(), &the_plan(), Some(&floor), 5)?
+            .ok_or("its apply is not told")?;
+        assert_eq!((told.job_id, told.end), (its_job, Some(ApplyEnd::Applied)));
+        assert!(
+            told_bounded(dir.path(), &the_plan(), None, 5).is_err(),
+            "with no floor the records are read whole, and do not read"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_apply_logged_between_the_two_ends_a_reading_takes_changes_nothing() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let floor = records.floor();
+        applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        let before = told_bounded(dir.path(), &the_plan(), Some(&floor), 9)?;
+        assert!(before.is_some());
+
+        let records = std::cell::RefCell::new(records);
+        let interleaved: std::cell::RefCell<Option<Result<String, String>>> =
+            std::cell::RefCell::new(None);
+        let latest = futures_lite_block_on(super::the_latest_job(
+            &the_plan(),
+            || async {
+                crate::queue::PlanInQueue {
+                    live: None,
+                    changes: 0,
+                }
+            },
+            || {
+                let audit = super::audit_snapshot(dir.path());
+                interleaved.replace(Some(
+                    applied(
+                        &mut records.borrow_mut(),
+                        &of_another_plan(),
+                        ApplyEnd::Applied,
+                    )
+                    .map_err(|e| e.to_string()),
+                ));
+                audit
+            },
+            || write_log_back_to(dir.path(), Some(&floor), 9),
+            |plan_id, live, audit, logged| told_from_tails(plan_id, live, audit, logged, 9),
+        ))
+        .map_err(|e| e.message)?;
+        assert_eq!(
+            latest,
+            super::Latest::Told(before),
+            "the audit's end was taken before the write log's, so the other plan's apply \
+             is in the write log read and not in the audit read"
+        );
+        let job_of_the_other = interleaved
+            .into_inner()
+            .ok_or("no apply was logged between the two ends")??;
+        let the_other_is_logged = WriteLog::new(dir.path())
+            .logged_applies()?
+            .iter()
+            .any(|apply| apply.owner.job_id == job_of_the_other);
+        assert!(
+            the_other_is_logged,
+            "the apply between the ends is in the write log"
+        );
+        Ok(())
+    }
+
+    /// Runs a future that never waits on anything outside itself.
+    fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map(|runtime| runtime.block_on(future))
+            .unwrap_or_else(|e| panic!("no runtime: {e}"))
+    }
+
+    #[test]
+    fn an_audit_longer_than_the_whole_read_allows_is_still_told() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let floor = records.floor();
+        applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        let blank = vec![b'\n'; crate::apply_audit::APPLY_AUDIT_READ_LIMIT];
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(APPLY_AUDIT_FILE))?
+            .write_all(&blank)?;
+        assert!(
+            ApplyAudit::new(dir.path()).load().is_err(),
+            "read whole, the audit is refused as too long"
+        );
+        let told = told_bounded(
+            dir.path(),
+            &the_plan(),
+            Some(&floor),
+            crate::tail_read::BLOCK,
+        )?
+        .ok_or("nothing is told")?;
+        assert_eq!(told.end, Some(ApplyEnd::Applied));
+        Ok(())
+    }
+
+    #[test]
+    fn a_whole_line_within_the_read_that_is_no_entry_refuses_only_where_no_job_waits_or_runs(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let floor = records.floor();
+        applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        records.line(APPLY_AUDIT_FILE, NOT_AN_ENTRY)?;
+        let logged = write_log_back_to(dir.path(), Some(&floor), 4).map_err(|e| e.message)?;
+        let refused = told_from_tails(
+            &the_plan(),
+            None,
+            super::audit_snapshot(dir.path()),
+            &logged,
+            4,
+        );
+        assert_eq!(
+            refused.map_err(|e| e.code),
+            Err(kxprov_api::INTERNAL.to_owned())
+        );
+        let waits = crate::queue::LiveApply {
+            job_id: "j9".into(),
+            running: false,
+        };
+        let told = told_from_tails(
+            &the_plan(),
+            Some(waits),
+            super::audit_snapshot(dir.path()),
+            &logged,
+            4,
+        )
+        .map_err(|e| e.message)?
+        .ok_or("the job that waits is not told")?;
+        assert_eq!(
+            (told.job_id.as_str(), told.state),
+            ("j9", kxprov_api::ApplyJobState::Queued)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn b0_is_told_from_the_entry_and_else_from_the_intent() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let job_id = records.id("j");
+        let apply_id = records.intent(&the_plan(), &job_id, 10, Some("b-of-the-intent"))?;
+        records.outcome(&apply_id, &job_id, 11, ApplyEnd::Applied)?;
+        records.audited(&entry(
+            &the_plan(),
+            &job_id,
+            12,
+            ApplyEnd::Applied,
+            Some(&apply_id),
+            None,
+            None,
+        ))?;
+        let told = told_bounded(dir.path(), &the_plan(), None, 6)?.ok_or("nothing is told")?;
+        assert_eq!(
+            told.b0_recorded.as_deref(),
+            Some("b-of-the-intent"),
+            "an entry with no B0 of its own: from the write log, by the apply id"
+        );
+
+        let later = records.id("j");
+        let its_apply = records.intent(&the_plan(), &later, 20, Some("b-new"))?;
+        records.outcome(&its_apply, &later, 21, ApplyEnd::Applied)?;
+        records.audited(&entry(
+            &the_plan(),
+            &later,
+            22,
+            ApplyEnd::Applied,
+            Some(&its_apply),
+            None,
+            Some("b-new"),
+        ))?;
+        records.moved_aside()?;
+        let told = told_bounded(dir.path(), &the_plan(), None, 6)?.ok_or("nothing is told")?;
+        assert_eq!(
+            (told.job_id.as_str(), told.b0_recorded.as_deref()),
+            (later.as_str(), Some("b-new")),
+            "with the write log moved aside, from the entry itself"
+        );
+
+        let none = serde_json::to_string(&entry(
+            &the_plan(),
+            "j",
+            1,
+            ApplyEnd::Applied,
+            None,
+            None,
+            None,
+        ))?;
+        assert!(!none.contains("b0_recorded"), "{none}");
+        Ok(())
+    }
+
+    /// m1: an apply of the plan that only the write log holds, newer than every entry
+    /// the audit has for the plan, is read and told.
+    #[test]
+    fn an_apply_the_audit_missed_after_a_refusal_is_told_by_the_bounded_reading() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let floor = records.floor();
+        applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+        let newest = records.newest_apply.clone();
+        records.audited(&entry(
+            &the_plan(),
+            "turned",
+            5,
+            ApplyEnd::NothingSent,
+            None,
+            newest.as_deref(),
+            None,
+        ))?;
+        let job_id = records.id("j");
+        let missed = records.intent(&the_plan(), &job_id, 6, None)?;
+        records.outcome(&missed, &job_id, 7, ApplyEnd::MayHaveSent)?;
+        let told =
+            told_bounded(dir.path(), &the_plan(), Some(&floor), 3)?.ok_or("nothing is told")?;
+        assert_eq!(
+            (told.job_id, told.end),
+            (job_id, Some(ApplyEnd::MayHaveSent))
+        );
+        assert_eq!(
+            told_bounded(dir.path(), &the_plan(), Some(&floor), 3)?,
+            told_whole(dir.path(), &the_plan())?
+        );
+        Ok(())
+    }
+
+    /// m2: a refusal placed after an apply that was cut off, and the close of that apply
+    /// written after the refusal, stand at one position: both are read, and the refusal
+    /// is told.
+    #[test]
+    fn entries_at_one_position_are_all_read_and_the_refusal_after_a_cut_off_apply_is_told(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let floor = records.floor();
+        let job_id = records.id("j");
+        let cut_off = records.intent(&the_plan(), &job_id, 10, None)?;
+        records.audited(&entry(
+            &the_plan(),
+            "refused",
+            11,
+            ApplyEnd::NothingSent,
+            None,
+            Some(&cut_off),
+            None,
+        ))?;
+        records.outcome(&cut_off, &job_id, 12, ApplyEnd::Unterminated)?;
+        records.audited(&entry(
+            &the_plan(),
+            &job_id,
+            13,
+            ApplyEnd::Unterminated,
+            Some(&cut_off),
+            None,
+            None,
+        ))?;
+        let told =
+            told_bounded(dir.path(), &the_plan(), Some(&floor), 4)?.ok_or("nothing is told")?;
+        assert_eq!(told.job_id, "refused");
+        assert_eq!(Some(told), told_whole(dir.path(), &the_plan())?);
+        Ok(())
+    }
+
+    /// m3: an entry placed nowhere, the newest in the file, is not told over an apply.
+    #[test]
+    fn an_entry_placed_nowhere_is_never_told_over_a_placed_one() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let floor = records.floor();
+        let its_job = applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        records.audited(&entry(
+            &the_plan(),
+            "placed nowhere",
+            99,
+            ApplyEnd::NothingSent,
+            None,
+            None,
+            None,
+        ))?;
+        let block_sizes = [1, 3, 64];
+        for block in block_sizes {
+            let told = told_bounded(dir.path(), &the_plan(), Some(&floor), block)?
+                .ok_or("nothing is told")?;
+            assert_eq!(
+                (told.job_id.as_str(), told.end),
+                (its_job.as_str(), Some(ApplyEnd::Applied)),
+                "block {block}"
+            );
+        }
+        let logged = write_log_back_to(dir.path(), Some(&floor), 3).map_err(|e| e.message)?;
+        let read = audit_back_to(
+            super::audit_snapshot(dir.path()).map_err(|e| e.message)?,
+            3,
+            &the_plan(),
+            &logged,
+        )?;
+        assert_eq!(read.len(), 2, "both are read: {read:?}");
+        Ok(())
+    }
+
+    /// The job that waits or runs is told from the write log read back to the floor: a
+    /// running one with the B0 its intent recorded, a waiting one with none, as it has
+    /// logged no intent yet.
+    #[test]
+    fn a_job_that_runs_is_told_with_its_b0_and_one_that_waits_with_none() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+        let floor = records.floor();
+        let runs = records.id("j");
+        records.intent(&the_plan(), &runs, 30, Some("b-of-the-running-apply"))?;
+        let logged = write_log_back_to(dir.path(), Some(&floor), 5).map_err(|e| e.message)?;
+        let told = |live: crate::queue::LiveApply| {
+            told_from_tails(
+                &the_plan(),
+                Some(live),
+                super::audit_snapshot(dir.path()),
+                &logged,
+                5,
+            )
+            .map_err(|e| e.message)
+        };
+
+        let running = told(crate::queue::LiveApply {
+            job_id: runs.clone(),
+            running: true,
+        })?
+        .ok_or("the running job is not told")?;
+        assert_eq!(
+            (
+                running.job_id.as_str(),
+                running.state,
+                running.b0_recorded.as_deref()
+            ),
+            (
+                runs.as_str(),
+                kxprov_api::ApplyJobState::Running,
+                Some("b-of-the-running-apply")
+            )
+        );
+
+        let waiting = told(crate::queue::LiveApply {
+            job_id: "j-waits".into(),
+            running: false,
+        })?
+        .ok_or("the waiting job is not told")?;
+        assert_eq!(
+            (waiting.job_id.as_str(), waiting.state, waiting.b0_recorded),
+            ("j-waits", kxprov_api::ApplyJobState::Queued, None)
+        );
+        Ok(())
+    }
+
+    /// The write log is read back to the floor's intent and not one line further: a
+    /// line no reader can take, just before that intent, is never read.
+    #[test]
+    fn the_write_log_is_read_back_to_the_floor_s_intent_and_no_further() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        records.line(WRITE_LOG_FILE, NOT_AN_ENTRY)?;
+        applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+        let floor = records.floor();
+        let its_job = applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        for block in [1, 7, crate::tail_read::BLOCK] {
+            let told = told_bounded(dir.path(), &the_plan(), Some(&floor), block)?
+                .ok_or("nothing is told")?;
+            assert_eq!(
+                (told.job_id.as_str(), told.end),
+                (its_job.as_str(), Some(ApplyEnd::Applied)),
+                "block {block}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The audit is read back to the plan's first entry below the best of its entries
+    /// read so far, and not one line further: a line no reader can take, before that
+    /// entry, is never read.
+    #[test]
+    fn the_audit_is_read_no_further_than_the_plan_s_first_entry_below_its_best() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        records.line(APPLY_AUDIT_FILE, NOT_AN_ENTRY)?;
+        applied(&mut records, &the_plan(), ApplyEnd::RolledBack)?;
+        let newest = applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        assert!(
+            told_whole(dir.path(), &the_plan()).is_err(),
+            "read whole, the audit does not read"
+        );
+        for block in [1, 7, crate::tail_read::BLOCK] {
+            let told =
+                told_bounded(dir.path(), &the_plan(), None, block)?.ok_or("nothing is told")?;
+            assert_eq!(
+                (told.job_id.as_str(), told.end),
+                (newest.as_str(), Some(ApplyEnd::Applied)),
+                "block {block}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A cut-short line longer than `MAX_LINE` is refused in both records, through the
+    /// readers the status uses, and not held whole: a shorter one is skipped as cut short.
+    #[test]
+    fn a_stretch_with_no_newline_past_the_most_is_refused_by_both_readers() -> TestResult {
+        let mut garbage = b"{\"cut\":\"".to_vec();
+        garbage.resize(
+            crate::tail_read::MAX_LINE + 2 * crate::tail_read::BLOCK,
+            b'x',
+        );
+        for file in [APPLY_AUDIT_FILE, WRITE_LOG_FILE] {
+            let dir = tempfile::tempdir()?;
+            let mut records = Records::new(dir.path());
+            let floor = records.floor();
+            applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.path().join(file))?
+                .write_all(&garbage)?;
+            let refused = told_bounded(
+                dir.path(),
+                &the_plan(),
+                Some(&floor),
+                crate::tail_read::BLOCK,
+            );
+            assert!(refused.is_err(), "{file}: {refused:?}");
+        }
+        Ok(())
     }
 }
