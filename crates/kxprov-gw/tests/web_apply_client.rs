@@ -68,6 +68,7 @@ async fn the_gateway_client_asks_for_an_approval_then_approves_then_applies_on_g
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(sock.exists(), "daemon socket at {}", sock.display());
 
     let mut api = ApiClient::connect(&sock).await?;
     let planned = api
@@ -116,7 +117,7 @@ async fn the_gateway_client_asks_for_an_approval_then_approves_then_applies_on_g
             plan.diff_hash.clone(),
             Profile::Prod,
             to_approve.grant,
-            plan.diff_hash.0[..8].to_owned(),
+            plan.diff_hash.0[..kxprov_api::TYPED_PREFIX_HEX_DIGITS].to_owned(),
         )
         .await?;
     assert_eq!(approval.approver_token, TokenId("gateway".into()));

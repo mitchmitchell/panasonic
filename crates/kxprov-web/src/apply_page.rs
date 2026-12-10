@@ -385,6 +385,8 @@ pub(crate) struct ApplyTemplate {
     pub refused: String,
     pub show_form: bool,
     pub needs_approval: bool,
+    /// How many characters of the plan hash the approver types.
+    pub prefix_digits: usize,
     pub error: String,
     pub csrf_token: String,
 }
@@ -579,6 +581,7 @@ fn confirm_page(
         refused: refused.unwrap_or_default().into(),
         show_form: refused.is_none(),
         needs_approval: needs_approval(status),
+        prefix_digits: kxprov_api::TYPED_PREFIX_HEX_DIGITS,
         error: error.into(),
         csrf_token: csrf_token.into(),
     }
@@ -648,9 +651,9 @@ fn not_sent_on(form: &ApplyForm, needs_approval: bool) -> Option<&'static str> {
         return Some("Enter the web login password. Nothing was approved or applied.");
     }
     let typed = form.typed_prefix.trim();
-    let hex_8 = typed.len() == kxprov_api::TYPED_PREFIX_HEX_DIGITS
+    let is_prefix = typed.len() == kxprov_api::TYPED_PREFIX_HEX_DIGITS
         && typed.bytes().all(|b| b.is_ascii_hexdigit());
-    if needs_approval && !hex_8 {
+    if needs_approval && !is_prefix {
         return Some(
             "Type the first 8 characters of the plan hash shown on this page. Nothing was approved or applied.",
         );
@@ -1221,6 +1224,17 @@ mod tests {
             typed_prefix: typed_prefix.into(),
             approve: Some("yes".into()),
         }
+    }
+
+    /// The fixed messages that name how many digits to type say the number the page,
+    /// the daemon and the mock check, so they cannot drift from it.
+    #[test]
+    fn the_messages_about_the_typed_digits_name_the_length_checked() {
+        let digits = format!("first {}", kxprov_api::TYPED_PREFIX_HEX_DIGITS);
+        let typed_wrong = refusal(&E::TypedPrefixWrong).2;
+        assert!(typed_wrong.contains(&digits), "{typed_wrong}");
+        let not_sent = not_sent_on(&a_form("pw", ""), true).unwrap_or_default();
+        assert!(not_sent.contains(&digits), "{not_sent}");
     }
 
     #[test]

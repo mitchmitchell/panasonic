@@ -930,3 +930,61 @@ async fn the_apply_page_names_the_profile_the_plan_was_made_for() -> TestResult 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_recorded_approval_is_still_said_when_the_status_cannot_be_read_again() -> TestResult {
+    let mock = mock_on(Profile::Prod);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    mock.test_set_live_writes_approved(true).await;
+    mock.test_refuse_apply(Some((kxprov_mock::BackendError::PbxTransport, false)))
+        .await;
+    mock.test_refuse_apply_status_once_apply_refused(Some(kxprov_mock::BackendError::Internal))
+        .await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
+    let refused = post(
+        &app,
+        &format!("/plan/{plan_id}/apply"),
+        &cookie,
+        format!(
+            "password={WEB_PASSWORD}&typed_prefix={}&approve=yes&_csrf={}",
+            &diff_hash[..kxprov_api::TYPED_PREFIX_HEX_DIGITS],
+            form_urlencoded(&csrf)
+        ),
+    )
+    .await?;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers()[header::CACHE_CONTROL], "no-store");
+    let html = body_string(refused).await;
+    assert!(html.contains("The approval is recorded."), "{html}");
+    assert!(html.contains("line could not be opened"), "{html}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_apply_form_names_and_limits_the_typed_digits_by_the_length_checked() -> TestResult {
+    let mock = mock_on(Profile::Prod);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    mock.test_set_live_writes_approved(true).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let page = get(&app, &format!("/plan/{plan_id}/apply"), &cookie).await?;
+    let html = body_string(page).await;
+    let digits = kxprov_api::TYPED_PREFIX_HEX_DIGITS;
+    assert!(
+        html.contains(&format!(
+            "type the first {digits} characters of the plan hash shown above"
+        )),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            "First {digits} characters of the plan hash</label>"
+        )),
+        "{html}"
+    );
+    assert!(html.contains(&format!("maxlength=\"{digits}\"")), "{html}");
+    Ok(())
+}
