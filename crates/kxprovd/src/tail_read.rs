@@ -72,6 +72,7 @@ impl Snapshot {
             block: block.max(1),
             max_line,
             done: false,
+            refused: false,
         }
     }
 }
@@ -103,6 +104,8 @@ pub struct LinesBackwards {
     max_line: usize,
     /// Whether the first line of the file has been given.
     done: bool,
+    /// Whether a line too long was refused: every later call refuses it again.
+    refused: bool,
 }
 
 impl LinesBackwards {
@@ -114,7 +117,27 @@ impl LinesBackwards {
     /// [`BackwardsError::Io`] where a read of the file fails, and
     /// [`BackwardsError::LineTooLong`] where the line is longer than [`MAX_LINE`]
     /// bytes, whatever the block; no more than [`MAX_LINE`] and one block is held.
+    /// After an error the reader is done: every later call gives the same refusal for
+    /// a line too long, or `Ok(None)` after a failed read, and never a line past it.
     pub fn previous(&mut self) -> Result<Option<Vec<u8>>, BackwardsError> {
+        let given = self.next_back();
+        if given.is_err() {
+            self.carry = Vec::new();
+            self.unread_to = 0;
+            self.done = true;
+        }
+        if let Err(BackwardsError::LineTooLong { .. }) = given {
+            self.refused = true;
+        }
+        given
+    }
+
+    fn next_back(&mut self) -> Result<Option<Vec<u8>>, BackwardsError> {
+        if self.refused {
+            return Err(BackwardsError::LineTooLong {
+                limit: self.max_line,
+            });
+        }
         loop {
             if let Some(at) = self.carry.iter().rposition(|byte| *byte == b'\n') {
                 let line = self.carry.split_off(at + 1);
@@ -289,13 +312,15 @@ mod tests {
                     Some(b"last".to_vec()),
                     "{name}, block {block}"
                 );
-                assert!(
-                    matches!(
-                        lines.previous(),
-                        Err(BackwardsError::LineTooLong { limit: 40 })
-                    ),
-                    "{name}, block {block}"
-                );
+                for call in ["first", "next"] {
+                    assert!(
+                        matches!(
+                            lines.previous(),
+                            Err(BackwardsError::LineTooLong { limit: 40 })
+                        ),
+                        "{name}, block {block}, {call} call after the line"
+                    );
+                }
                 let mut room = Snapshot::take(&path)?.lines_backwards_up_to(block, limit + 1);
                 let mut all = Vec::new();
                 while let Some(line) = room.previous()? {
