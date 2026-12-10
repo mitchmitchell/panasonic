@@ -265,4 +265,34 @@ mod tests {
         assert!(Snapshot::take(dir.path()).is_err());
         Ok(())
     }
+
+    #[test]
+    fn a_line_of_exactly_the_most_is_read_and_one_byte_more_is_refused() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lines");
+        for length in [39, 40, 41, 42] {
+            let mut text = b"head\n".to_vec();
+            text.extend(vec![b'x'; length]);
+            text.push(b'\n');
+            std::fs::write(&path, &text)?;
+            for block in [1, 8, 40, 64] {
+                let mut lines = Snapshot::take(&path)?.lines_backwards_up_to(block, 40);
+                assert_eq!(lines.previous()?, Some(Vec::new()), "block {block}");
+                let line = lines.previous();
+                if length <= 40 {
+                    assert_eq!(
+                        line?,
+                        Some(vec![b'x'; length]),
+                        "a line of {length} is read, block {block}"
+                    );
+                } else if block == 1 {
+                    assert!(
+                        matches!(line, Err(BackwardsError::LineTooLong { limit: 40 })),
+                        "a line of {length} is refused, block {block}: {line:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }

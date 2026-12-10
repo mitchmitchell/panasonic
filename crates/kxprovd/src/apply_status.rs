@@ -2108,4 +2108,81 @@ mod bounded_tests {
         );
         Ok(())
     }
+
+    /// The write log is read back to the floor's intent and not one line further: a
+    /// line no reader can take, just before that intent, is never read.
+    #[test]
+    fn the_write_log_is_read_back_to_the_floor_s_intent_and_no_further() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        records.line(WRITE_LOG_FILE, NOT_AN_ENTRY)?;
+        applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+        let floor = records.floor();
+        let its_job = applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        for block in [1, 7, crate::tail_read::BLOCK] {
+            let told = told_bounded(dir.path(), &the_plan(), Some(&floor), block)?
+                .ok_or("nothing is told")?;
+            assert_eq!(
+                (told.job_id.as_str(), told.end),
+                (its_job.as_str(), Some(ApplyEnd::Applied)),
+                "block {block}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The audit is read back to the plan's first entry below the best of its entries
+    /// read so far, and not one line further: a line no reader can take, before that
+    /// entry, is never read.
+    #[test]
+    fn the_audit_is_read_no_further_than_the_plan_s_first_entry_below_its_best() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        records.line(APPLY_AUDIT_FILE, NOT_AN_ENTRY)?;
+        applied(&mut records, &the_plan(), ApplyEnd::RolledBack)?;
+        let newest = applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        assert!(
+            told_whole(dir.path(), &the_plan()).is_err(),
+            "read whole, the audit does not read"
+        );
+        for block in [1, 7, crate::tail_read::BLOCK] {
+            let told =
+                told_bounded(dir.path(), &the_plan(), None, block)?.ok_or("nothing is told")?;
+            assert_eq!(
+                (told.job_id.as_str(), told.end),
+                (newest.as_str(), Some(ApplyEnd::Applied)),
+                "block {block}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A cut-short line longer than `MAX_LINE` is refused in both records, through the
+    /// readers the status uses, and not held whole: a shorter one is skipped as cut short.
+    #[test]
+    fn a_stretch_with_no_newline_past_the_most_is_refused_by_both_readers() -> TestResult {
+        let mut garbage = b"{\"cut\":\"".to_vec();
+        garbage.resize(
+            crate::tail_read::MAX_LINE + 2 * crate::tail_read::BLOCK,
+            b'x',
+        );
+        for file in [APPLY_AUDIT_FILE, WRITE_LOG_FILE] {
+            let dir = tempfile::tempdir()?;
+            let mut records = Records::new(dir.path());
+            let floor = records.floor();
+            applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.path().join(file))?
+                .write_all(&garbage)?;
+            let refused = told_bounded(
+                dir.path(),
+                &the_plan(),
+                Some(&floor),
+                crate::tail_read::BLOCK,
+            );
+            assert!(refused.is_err(), "{file}: {refused:?}");
+        }
+        Ok(())
+    }
 }
