@@ -40,6 +40,7 @@ pub struct TransitionBlockState {
     pub alert_sent: bool,
 }
 
+#[derive(Clone)]
 pub struct TransitionBlockStore {
     path: PathBuf,
     audit: AuditLog,

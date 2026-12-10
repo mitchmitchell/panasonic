@@ -836,6 +836,7 @@ fn newest_first(meta: &BackupMeta) -> std::cmp::Reverse<u64> {
     std::cmp::Reverse(meta.created_at_ms)
 }
 
+#[derive(Clone)]
 pub struct BackupStore {
     dir: PathBuf,
     home: Profile,

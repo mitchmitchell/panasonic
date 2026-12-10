@@ -706,6 +706,31 @@ mod tests {
         Ok(())
     }
 
+    /// Read backwards, a line is counted from the last that is not blank, and a line of
+    /// only Unicode whitespace is blank as `load` takes it.
+    #[test]
+    fn read_backwards_a_line_that_is_not_text_is_counted_past_the_blank_ones() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let audit = ApplyAudit::new(dir.path());
+        audit.append(&ended("j1", 0xa, ApplyEnd::Applied))?;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(audit.path())?;
+        file.write_all(&[b'{', 0xff, b'}', b'\n'])?;
+        file.write_all("\u{a0}\n \n".as_bytes())?;
+        let mut back = AuditBackwards::new(audit.snapshot()?, 2);
+        let unread = back.previous();
+        assert!(
+            matches!(
+                &unread,
+                Err(ApplyAuditError::NotTextFromTheEnd { from_the_end: 1, cause })
+                    if cause.valid_up_to() == 1
+            ),
+            "{unread:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_line_that_is_not_text_is_an_error_that_says_which_line() -> TestResult {
         let dir = tempfile::tempdir()?;
