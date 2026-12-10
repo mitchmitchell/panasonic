@@ -77,6 +77,7 @@ fn the_end_of(closed: &OpenApply) -> Option<ApplyJobEnded> {
         plan_id,
         diff_hash,
         by,
+        b0,
     } = &closed.what
     else {
         return None;
@@ -101,6 +102,7 @@ fn the_end_of(closed: &OpenApply) -> Option<ApplyJobEnded> {
         apply_id: Some(closed.owner.apply_id.clone()),
         after: None,
         by: by.clone(),
+        b0_recorded: b0.clone(),
     })
 }
 
@@ -202,6 +204,7 @@ mod tests {
             apply_id: Some(apply_id.to_owned()),
             after: None,
             by: Some(the_writer()),
+            b0_recorded: None,
         }
     }
 

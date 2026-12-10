@@ -300,7 +300,21 @@ async fn run_plan(
     let snap = PlanSnapshot::from(&plan);
     let now = now_ms();
     let profile = *ctx.profile.read().await;
-    let rec = match ctx.plans.put(profile, &token_id, &snap, now) {
+    let floor = ctx
+        .write_log
+        .floor_now()
+        .map_err(|e| {
+            tracing::warn!(
+                error = %e,
+                "the write log could not be read for a plan's floor: its status will read \
+                 the write log and the apply audit whole"
+            );
+        })
+        .ok();
+    let rec = match ctx
+        .plans
+        .put_with_floor(profile, &token_id, &snap, now, floor)
+    {
         Ok(r) => r,
         Err(e) => {
             let refused = crate::api::plan_refused(&e);
@@ -542,6 +556,11 @@ async fn run_apply_job(
         .as_ref()
         .ok()
         .map(|begun| begun.log.apply_id().to_owned());
+    let b0_recorded = begun
+        .as_ref()
+        .ok()
+        .and_then(|begun| begun.b0.as_ref())
+        .map(|b0| b0.backup_id.clone());
     let ended = begun.and_then(|begun| finish_apply(ctx, job_id, profile, &request, begun));
     let mut audited = ApplyJobEnded {
         at_ms: now_ms(),
@@ -555,6 +574,7 @@ async fn run_apply_job(
         apply_id: logged_as,
         after: None,
         by: Some((&request.by()).into()),
+        b0_recorded,
     };
     let outcome = match ended {
         Ok((end, outcome)) => {
@@ -603,6 +623,7 @@ async fn audit_apply_not_run(
             apply_id: None,
             after: None,
             by: Some((&request.by()).into()),
+            b0_recorded: None,
         },
     )
 }
@@ -2653,6 +2674,17 @@ mod apply_outcome_tests {
     }
 
     /// The id the write log gave the apply of the apply job, if its intent was logged.
+    /// The backup the intent of job `job_id` recorded as B0, if it logged an intent that
+    /// recorded one.
+    fn b0_logged_for(ctx: &WorkerCtx, job_id: &str) -> Result<Option<String>, TestError> {
+        Ok(ctx.write_log.load()?.into_iter().find_map(|entry| {
+            match (entry.owner.job_id == job_id, entry.event) {
+                (true, WriteEvent::ApplyIntent { b0, .. }) => b0.map(|b0| b0.backup_id),
+                _ => None,
+            }
+        }))
+    }
+
     fn logged_as(ctx: &WorkerCtx) -> Result<Option<String>, TestError> {
         Ok(ctx
             .write_log
@@ -2701,6 +2733,7 @@ mod apply_outcome_tests {
             apply_id: logged_as(ctx)?,
             after: None,
             by: Some(recorded("writer")),
+            b0_recorded: b0_logged_for(ctx, job_id)?,
         }])
     }
 
@@ -3504,6 +3537,7 @@ mod apply_outcome_tests {
             apply_id: Some(apply_id.to_owned()),
             after: None,
             by: Some(recorded("writer")),
+            b0_recorded: None,
         }
     }
 
@@ -3527,6 +3561,7 @@ mod apply_outcome_tests {
             apply_id: None,
             after: None,
             by: Some(recorded("writer")),
+            b0_recorded: None,
         }
     }
 
@@ -3550,6 +3585,96 @@ mod apply_outcome_tests {
             &ApplyAudit::new(&ctx.config.data_dir).of_plan(&plan.0)?,
             &ctx.write_log.logged_applies()?,
         ))
+    }
+
+    /// The order `apply_status` relies on to read the apply audit back no further than
+    /// it must (`apply_status::audit_back_to`): in the order of the audit file, the
+    /// position in the write log of the entries that have one never decreases. The
+    /// worker writes every entry, so the worker is driven here through each way an
+    /// entry is written: an apply's end; a refusal before an intent; a refusal placed
+    /// after an apply that was cut off, and then the close of that apply before the next
+    /// one; the close at a start, by the journal's replay; and an entry written while the
+    /// write log could not be read, which has no place.
+    #[tokio::test]
+    async fn in_audit_order_the_place_of_an_entry_never_goes_back() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let profile = Profile::Test;
+        let ctx = worker_on(&tmp, profile, true).await?;
+        let plan = planned(&ctx).await?;
+        let refused_as_locked = |ctx: &WorkerCtx| -> TestResult {
+            ctx.locked.set_locked("a test locks", Some("j1"), 1)?;
+            Ok(())
+        };
+        let applied = |outcome: JobOutcome| -> TestResult {
+            match outcome {
+                JobOutcome::ApplyPlan { .. } => Ok(()),
+                other => Err(format!("not applied: {other:?}").into()),
+            }
+        };
+
+        applied(apply(&ctx, &plan, None).await)?;
+        let plan = planned(&ctx).await?;
+        refused_as_locked(&ctx)?;
+        assert!(failed_as(
+            &apply(&ctx, &plan, None).await,
+            "locked",
+            "LOCKED"
+        ));
+        ctx.locked.clear()?;
+
+        cut_off_earlier(&ctx, &plan, profile, false)?;
+        refused_as_locked(&ctx)?;
+        assert!(failed_as(
+            &apply(&ctx, &plan, None).await,
+            "locked",
+            "LOCKED"
+        ));
+        ctx.locked.clear()?;
+        applied(apply(&ctx, &plan, None).await)?;
+        let plan = planned(&ctx).await?;
+
+        cut_off_earlier(&ctx, &plan, profile, false)?;
+        ctx.journal.replay(
+            &ctx.locked,
+            &ctx.write_log,
+            &ApplyAudit::new(&ctx.config.data_dir),
+        )?;
+
+        let log_path = ctx.write_log.path().to_path_buf();
+        let aside = tmp.path().join("write-log-aside");
+        std::fs::rename(&log_path, &aside)?;
+        std::fs::create_dir(&log_path)?;
+        refused_as_locked(&ctx)?;
+        assert!(matches!(
+            apply(&ctx, &plan, None).await,
+            JobOutcome::Err { .. }
+        ));
+        ctx.locked.clear()?;
+        std::fs::remove_dir(&log_path)?;
+        std::fs::rename(&aside, &log_path)?;
+        applied(apply(&ctx, &plan, None).await)?;
+
+        let applies = ctx.write_log.logged_applies()?;
+        let position = |id: Option<&str>| {
+            id.and_then(|id| applies.iter().position(|apply| apply.owner.apply_id == id))
+        };
+        let entries = audited(&ctx)?;
+        let placed: Vec<usize> = entries
+            .iter()
+            .filter_map(|entry| position(entry.apply_id.as_deref().or(entry.after.as_deref())))
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.apply_id.is_none() && entry.after.is_none()),
+            "an entry with no place was written: {entries:?}"
+        );
+        assert!(placed.len() >= 7, "{placed:?} of {entries:?}");
+        assert!(
+            placed.windows(2).all(|two| two[0] <= two[1]),
+            "the places go back: {placed:?}"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -3577,6 +3702,7 @@ mod apply_outcome_tests {
                     closed_earlier(&plan, profile, &cut_off, ApplyEnd::Unterminated, at[0]),
                     ApplyJobEnded {
                         apply_id: Some(its_own),
+                        b0_recorded: b0_logged_for(&ctx, APPLY_JOB)?,
                         ..of_the_apply_job(&plan, profile, ApplyEnd::Applied, None, at[1])
                     },
                 ],

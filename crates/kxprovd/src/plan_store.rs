@@ -86,6 +86,12 @@ pub struct PlanRecord {
     pub diff: Vec<String>,
     #[serde(default)]
     pub applied_at_ms: Option<u64>,
+    /// Where the applies of the write log stood when the plan was made, so that its
+    /// status reads the log and the apply audit back to there and no further. Absent in
+    /// a plan made before this was recorded, and where the log could not be read then:
+    /// the status of such a plan reads both whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_log_floor: Option<crate::write_log::WriteLogFloor>,
 }
 
 pub struct PlanStore {
@@ -109,6 +115,23 @@ impl PlanStore {
         snap: &PlanSnapshot,
         now_ms: u64,
     ) -> Result<PlanRecord, PlanError> {
+        self.put_with_floor(profile, creator, snap, now_ms, None)
+    }
+
+    /// As [`PlanStore::put`], for a plan whose write log stood at `write_log_floor`
+    /// when it was made.
+    ///
+    /// # Errors
+    ///
+    /// As [`PlanStore::put`].
+    pub fn put_with_floor(
+        &self,
+        profile: Profile,
+        creator: &TokenId,
+        snap: &PlanSnapshot,
+        now_ms: u64,
+        write_log_floor: Option<crate::write_log::WriteLogFloor>,
+    ) -> Result<PlanRecord, PlanError> {
         let id = PlanId::new_random().map_err(|_| PlanError::Random)?;
         let dh = compute_diff_hash(profile, snap);
         let rec = PlanRecord {
@@ -123,6 +146,7 @@ impl PlanStore {
             writes: snap.writes.clone(),
             diff: snap.diff.clone(),
             applied_at_ms: None,
+            write_log_floor,
         };
         let data = serde_json::to_vec_pretty(&rec)?;
         crate::atomic_write::write(&self.path(&id), &data)?;
@@ -433,6 +457,7 @@ mod resolve_tests {
                 writes: vec![],
                 diff: vec![],
                 applied_at_ms: None,
+                write_log_floor: None,
             };
             std::fs::write(
                 dir.path().join(format!("{id}.json")),

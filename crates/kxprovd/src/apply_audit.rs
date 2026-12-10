@@ -21,10 +21,11 @@ use crate::write_log::{append_line, AppendRefused, WriteLog};
 /// The file's name in the daemon's data directory.
 pub const APPLY_AUDIT_FILE: &str = "apply-audit.jsonl";
 
-/// The most of the file that is read. An entry is some 250 bytes, so this holds the ends
-/// of about sixteen thousand apply jobs. A longer file is not read at all: it is still
-/// appended to, and `apply_status` says that the audit could not be read until the file
-/// is moved aside.
+/// The most of the file that [`ApplyAudit::load`] reads. An entry is some 250 bytes, so
+/// this holds the ends of about sixteen thousand apply jobs. A longer file is not read
+/// whole at all, and it is still appended to. `apply_status` does not read it whole: it
+/// reads it backwards from its end ([`ApplyAudit::backwards_from`]) only as far as it
+/// must, and no length refuses that.
 pub const APPLY_AUDIT_READ_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -40,6 +41,13 @@ pub enum ApplyAuditError {
     NotText {
         /// The line, counted from one.
         line: usize,
+        #[source]
+        cause: std::str::Utf8Error,
+    },
+    #[error("line {from_the_end} from the end of the apply audit is not text: {cause}")]
+    NotTextFromTheEnd {
+        /// The line, counted from one at the end, where the audit is read backwards.
+        from_the_end: usize,
         #[source]
         cause: std::str::Utf8Error,
     },
@@ -77,6 +85,12 @@ pub struct ApplyJobEnded {
     /// Who the apply was by. Absent in an entry written before this was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<RecordedPrincipal>,
+    /// The id of the backup the apply's intent recorded as B0, so that its status can
+    /// name it without the write log. Absent for a job that ended before its intent, for
+    /// an intent that recorded none, and in an entry written before this was recorded:
+    /// the status then finds B0 in the write log by the apply id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b0_recorded: Option<String>,
 }
 
 pub struct ApplyAudit {
@@ -197,6 +211,37 @@ impl ApplyAudit {
         self.append(&entry)
     }
 
+    /// Where the audit ends now, for a reading that is to see it as it is at this moment
+    /// and not what is appended while it goes on. `0` for an audit that is not there.
+    ///
+    /// # Errors
+    ///
+    /// [`ApplyAuditError::Read`] where the path is a link or not a regular file, or it
+    /// cannot be read.
+    pub fn end(&self) -> Result<u64, ApplyAuditError> {
+        crate::tail_read::end_of(&self.path).map_err(ApplyAuditError::Read)
+    }
+
+    /// The entries before `end`, newest first, read from `end` backwards in blocks of
+    /// `block` bytes. Each line is taken as [`ApplyAudit::load`] takes it, and no limit
+    /// on the file's length applies: only what the caller reads is read.
+    ///
+    /// # Errors
+    ///
+    /// [`ApplyAuditError::Read`] where the path is a link or not a regular file, or it
+    /// cannot be read.
+    pub fn backwards_from(
+        &self,
+        end: u64,
+        block: usize,
+    ) -> Result<AuditBackwards, ApplyAuditError> {
+        Ok(AuditBackwards {
+            lines: crate::tail_read::LinesBackwards::open(&self.path, end, block)
+                .map_err(ApplyAuditError::Read)?,
+            read: 0,
+        })
+    }
+
     /// The ends of the apply jobs of the plan `plan_id`, oldest first.
     ///
     /// # Errors
@@ -211,6 +256,66 @@ impl ApplyAudit {
     }
 }
 
+/// The entries of the audit, newest first: see [`ApplyAudit::backwards_from`].
+pub struct AuditBackwards {
+    lines: crate::tail_read::LinesBackwards,
+    /// How many lines were read so far.
+    read: usize,
+}
+
+impl AuditBackwards {
+    /// The entry before the last one given, or `None` at the start of the audit. A line
+    /// cut short, in the middle of a character or not, is skipped with a warning, and a
+    /// blank line is passed over, as [`ApplyAudit::load`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`ApplyAuditError::Read`] where a read fails;
+    /// [`ApplyAuditError::NotTextFromTheEnd`] or [`ApplyAuditError::Json`] where a whole
+    /// line is not an entry.
+    pub fn previous(&mut self) -> Result<Option<ApplyJobEnded>, ApplyAuditError> {
+        loop {
+            let Some(bytes) = self
+                .lines
+                .previous()
+                .map_err(|io| ApplyAuditError::Read(ReadRefused::Unreadable(io)))?
+            else {
+                return Ok(None);
+            };
+            self.read += 1;
+            let line = match std::str::from_utf8(&bytes) {
+                Ok(line) => line,
+                Err(cut_short) if cut_short.error_len().is_none() => {
+                    tracing::warn!(
+                        from_the_end = self.read,
+                        "apply audit: skipping a line cut short in the middle of a character"
+                    );
+                    continue;
+                }
+                Err(cause) => {
+                    return Err(ApplyAuditError::NotTextFromTheEnd {
+                        from_the_end: self.read,
+                        cause,
+                    })
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str(line) {
+                Ok(entry) => return Ok(Some(entry)),
+                Err(cut_short) if cut_short.is_eof() => {
+                    tracing::warn!(
+                        from_the_end = self.read,
+                        "apply audit: skipping a line cut short"
+                    );
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +323,26 @@ mod tests {
     use std::io::Write;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// A way to read every entry of the audit, oldest first.
+    type Reader = fn(&ApplyAudit) -> Result<Vec<ApplyJobEnded>, ApplyAuditError>;
+
+    /// The audit read backwards, a few bytes at a time so that lines and characters
+    /// straddle the blocks, and put back in file order.
+    fn backwards_in_small_blocks(
+        audit: &ApplyAudit,
+    ) -> Result<Vec<ApplyJobEnded>, ApplyAuditError> {
+        let mut entries = Vec::new();
+        let mut back = audit.backwards_from(audit.end()?, 3)?;
+        while let Some(entry) = back.previous()? {
+            entries.push(entry);
+        }
+        entries.reverse();
+        Ok(entries)
+    }
+
+    /// The tests of the file's rules run with each: the whole read and the backwards one.
+    const READERS: [Reader; 2] = [ApplyAudit::load, backwards_in_small_blocks];
 
     fn plan(named: u8) -> PlanId {
         PlanId::from_bytes([named; 16])
@@ -236,6 +361,7 @@ mod tests {
             apply_id: None,
             after: None,
             by: None,
+            b0_recorded: None,
         }
     }
 
@@ -520,6 +646,15 @@ mod tests {
 
     #[test]
     fn an_entry_appended_after_a_tail_cut_short_is_whole_and_the_audit_still_reads() -> TestResult {
+        for read in READERS {
+            an_entry_appended_after_a_tail_cut_short_is_whole_and_the_audit_still_reads_by(read)?;
+        }
+        Ok(())
+    }
+
+    fn an_entry_appended_after_a_tail_cut_short_is_whole_and_the_audit_still_reads_by(
+        read: Reader,
+    ) -> TestResult {
         const CUT_SHORT: &str = r#"{"at_ms":2,"job_id":"j2","pl"#;
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
@@ -530,7 +665,7 @@ mod tests {
             .open(audit.path())?
             .write_all(CUT_SHORT.as_bytes())?;
         assert_eq!(
-            audit.load()?,
+            read(&audit)?,
             vec![before.clone()],
             "a last line cut short is skipped"
         );
@@ -548,7 +683,7 @@ mod tests {
             "the fragment is kept as a line of its own"
         );
         assert_eq!(
-            audit.load()?,
+            read(&audit)?,
             vec![before, after.clone(), after.clone()],
             "and every whole entry is still read, those after it included"
         );
@@ -596,6 +731,17 @@ mod tests {
     #[test]
     fn a_line_cut_short_in_the_middle_of_a_character_is_skipped_like_any_cut_short_line(
     ) -> TestResult {
+        for read in READERS {
+            a_line_cut_short_in_the_middle_of_a_character_is_skipped_like_any_cut_short_line_by(
+                read,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn a_line_cut_short_in_the_middle_of_a_character_is_skipped_like_any_cut_short_line_by(
+        read: Reader,
+    ) -> TestResult {
         let dir = tempfile::tempdir()?;
         let audit = ApplyAudit::new(dir.path());
         let before = ended("j1", 0xa, ApplyEnd::Applied);
@@ -606,11 +752,11 @@ mod tests {
             .append(true)
             .open(audit.path())?
             .write_all(cut)?;
-        assert_eq!(audit.load()?, vec![before.clone()]);
+        assert_eq!(read(&audit)?, vec![before.clone()]);
 
         let after = ended("j3", 0xa, ApplyEnd::NothingSent);
         audit.append(&after)?;
-        assert_eq!(audit.load()?, vec![before, after]);
+        assert_eq!(read(&audit)?, vec![before, after]);
         Ok(())
     }
 
@@ -654,6 +800,18 @@ mod tests {
     #[test]
     fn the_file_is_the_daemons_alone_and_a_link_at_its_place_is_neither_written_nor_read(
     ) -> TestResult {
+        for read in READERS {
+            the_file_is_the_daemons_alone_and_a_link_at_its_place_is_neither_written_nor_read_by(
+                read,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn the_file_is_the_daemons_alone_and_a_link_at_its_place_is_neither_written_nor_read_by(
+        read: Reader,
+    ) -> TestResult {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir()?;
@@ -688,7 +846,7 @@ mod tests {
             as_it_was,
             "nothing was written through it"
         );
-        let read = through_a_link.load();
+        let read = read(&through_a_link);
         assert!(
             matches!(read, Err(ApplyAuditError::Read(ReadRefused::NotAFile))),
             "nothing is read through it: {read:?}"
