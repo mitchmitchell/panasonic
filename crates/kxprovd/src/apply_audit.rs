@@ -281,11 +281,12 @@ impl AuditBackwards {
             else {
                 return Ok(None);
             };
-            if bytes.iter().all(u8::is_ascii_whitespace) {
+            let decoded = std::str::from_utf8(&bytes);
+            if decoded.is_ok_and(|line| line.trim().is_empty()) {
                 continue;
             }
             self.read += 1;
-            let line = match std::str::from_utf8(&bytes) {
+            let line = match decoded {
                 Ok(line) => line,
                 Err(cut_short) if cut_short.error_len().is_none() => {
                     tracing::warn!(
@@ -301,9 +302,6 @@ impl AuditBackwards {
                     })
                 }
             };
-            if line.trim().is_empty() {
-                continue;
-            }
             match serde_json::from_str(line) {
                 Ok(entry) => return Ok(Some(entry)),
                 Err(cut_short) if cut_short.is_eof() => {

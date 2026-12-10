@@ -1335,3 +1335,68 @@ async fn an_apply_refused_for_the_lock_of_one_cut_off_before_it_is_the_latest() 
     );
     Ok(())
 }
+
+/// Applies `plan` and waits until its apply is told as ended.
+async fn applied(on: &mut Running, plan: &PlanChangeResult) -> TestResult {
+    let job_id = applying(&mut on.api, plan).await?;
+    once_ended(&mut on.api, plan, &job_id).await?;
+    Ok(())
+}
+
+/// The plan's floor, from end to end: the worker records it when it makes the plan,
+/// and the status reads the apply audit back to it and no further. A line of the audit
+/// below the floor that is no entry would refuse the status of any plan read without
+/// one, so the status of a plan made through the API answers only where the worker
+/// stored the floor and the status went by it. The write log holds no such line here:
+/// every apply reads it whole to close what an earlier one left open.
+#[tokio::test]
+async fn a_plan_made_through_the_worker_has_its_floor_and_its_status_reads_no_further() -> TestResult
+{
+    let mut on_test = daemon_on(Profile::Test).await?;
+    let earliest = planned_as(&mut on_test.api, ENTRY, "FIRST").await?;
+    applied(&mut on_test, &earliest).await?;
+    let earlier = planned_as(&mut on_test.api, ENTRY, "SECOND").await?;
+    applied(&mut on_test, &earlier).await?;
+
+    let records = on_test.data_dir(Profile::Test);
+    let audit = records.join(kxprovd::apply_audit::APPLY_AUDIT_FILE);
+    let as_it_was = std::fs::read(&audit)?;
+    let mut with_a_line_below = br#"{"at_ms":"not a time"}"#.to_vec();
+    with_a_line_below.push(b'\n');
+    with_a_line_below.extend_from_slice(&as_it_was);
+    std::fs::write(&audit, with_a_line_below)?;
+    assert!(
+        ApplyAudit::new(&records).load().is_err(),
+        "read whole, the audit does not read"
+    );
+
+    let newest_apply = WriteLog::new(&records)
+        .logged_applies()?
+        .pop()
+        .map(|apply| apply.owner.apply_id)
+        .ok_or("no apply was logged")?;
+    let plan = planned_as(&mut on_test.api, ENTRY, "THIRD").await?;
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        records
+            .join("plans")
+            .join(format!("{}.json", plan.plan_id.as_str())),
+    )?)?;
+    assert_eq!(
+        stored["write_log_floor"],
+        json!({ "newest_apply_id": newest_apply }),
+        "the worker stored the newest apply as the plan's floor"
+    );
+
+    let fresh = status_of(&mut on_test.api, &plan).await?;
+    assert_eq!(
+        fresh.job, None,
+        "a fresh plan is told, reading nothing below its floor"
+    );
+    applied(&mut on_test, &plan).await?;
+    let told = status_of(&mut on_test.api, &plan).await?;
+    assert_eq!(
+        told.job.map(|job| (job.state, job.end)),
+        Some((ApplyJobState::Ended, Some(ApplyEnd::Applied)))
+    );
+    Ok(())
+}

@@ -2673,7 +2673,6 @@ mod apply_outcome_tests {
         Ok(ApplyAudit::new(&ctx.config.data_dir).load()?)
     }
 
-    /// The id the write log gave the apply of the apply job, if its intent was logged.
     /// The backup the intent of job `job_id` recorded as B0, if it logged an intent that
     /// recorded one.
     fn b0_logged_for(ctx: &WorkerCtx, job_id: &str) -> Result<Option<String>, TestError> {
@@ -2685,6 +2684,7 @@ mod apply_outcome_tests {
         }))
     }
 
+    /// The id the write log gave the apply of the apply job, if its intent was logged.
     fn logged_as(ctx: &WorkerCtx) -> Result<Option<String>, TestError> {
         Ok(ctx
             .write_log

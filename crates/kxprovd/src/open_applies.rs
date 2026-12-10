@@ -268,6 +268,44 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_apply_is_audited_with_the_b0_its_intent_recorded() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        let audit = ApplyAudit::new(dir.path());
+        let open = log.start_apply("j1", Profile::Prod, BackupLine::Serial)?;
+        open.record(WriteEvent::ApplyIntent {
+            plan_id: the_plan().as_str().to_owned(),
+            diff_hash: "the hash".to_owned(),
+            by: Some(the_writer()),
+            approved_by: None,
+            b0: Some(crate::write_log::RestorePoint {
+                backup_id: "b-of-the-intent".to_owned(),
+                sha256: "5".repeat(64),
+                tables_sha256: None,
+                profile: Profile::Prod,
+                line: BackupLine::Serial,
+            }),
+        })?;
+        let apply_id = open.apply_id().to_owned();
+
+        assert!(matches!(
+            close_all(&log, &audit, no_lock_is_needed),
+            Ok(false)
+        ));
+
+        let entries = audit.load()?;
+        let at_ms = entries.first().map_or(0, |entry| entry.at_ms);
+        assert_eq!(
+            entries,
+            [ApplyJobEnded {
+                b0_recorded: Some("b-of-the-intent".to_owned()),
+                ..closed_as("j1", &apply_id, ApplyEnd::Unterminated, at_ms)
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn with_nothing_open_nothing_is_written() -> TestResult {
         let dir = tempfile::tempdir()?;
         let log = WriteLog::new(dir.path());

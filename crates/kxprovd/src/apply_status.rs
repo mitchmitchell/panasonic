@@ -2055,4 +2055,57 @@ mod bounded_tests {
         assert_eq!(read.len(), 2, "both are read: {read:?}");
         Ok(())
     }
+
+    /// The job that waits or runs is told from the write log read back to the floor: a
+    /// running one with the B0 its intent recorded, a waiting one with none, as it has
+    /// logged no intent yet.
+    #[test]
+    fn a_job_that_runs_is_told_with_its_b0_and_one_that_waits_with_none() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+        let floor = records.floor();
+        let runs = records.id("j");
+        records.intent(&the_plan(), &runs, 30, Some("b-of-the-running-apply"))?;
+        let logged = write_log_back_to(dir.path(), Some(&floor), 5).map_err(|e| e.message)?;
+        let told = |live: crate::queue::LiveApply| {
+            told_from_tails(
+                &the_plan(),
+                Some(live),
+                super::audit_snapshot(dir.path()),
+                &logged,
+                5,
+            )
+            .map_err(|e| e.message)
+        };
+
+        let running = told(crate::queue::LiveApply {
+            job_id: runs.clone(),
+            running: true,
+        })?
+        .ok_or("the running job is not told")?;
+        assert_eq!(
+            (
+                running.job_id.as_str(),
+                running.state,
+                running.b0_recorded.as_deref()
+            ),
+            (
+                runs.as_str(),
+                kxprov_api::ApplyJobState::Running,
+                Some("b-of-the-running-apply")
+            )
+        );
+
+        let waiting = told(crate::queue::LiveApply {
+            job_id: "j-waits".into(),
+            running: false,
+        })?
+        .ok_or("the waiting job is not told")?;
+        assert_eq!(
+            (waiting.job_id.as_str(), waiting.state, waiting.b0_recorded),
+            ("j-waits", kxprov_api::ApplyJobState::Queued, None)
+        );
+        Ok(())
+    }
 }

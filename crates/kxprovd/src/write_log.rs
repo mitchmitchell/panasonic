@@ -1200,6 +1200,62 @@ mod tests {
     }
 
     #[test]
+    fn the_floor_is_the_newest_intent_whatever_comes_after_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        let first = log.start_apply("j1", Profile::Test, BackupLine::Simulator)?;
+        first.record(intent())?;
+        let newest = log.start_apply("j2", Profile::Test, BackupLine::Simulator)?;
+        newest.record(intent())?;
+        newest.record(WriteEvent::WriteIntent { target: target() })?;
+        newest.ended(ApplyEnd::Applied, None)?;
+        log.start_apply("restore", Profile::Test, BackupLine::Simulator)?
+            .record(WriteEvent::RestoreIntent {
+                target: target(),
+                b0_id: "b0".into(),
+            })?;
+        assert_eq!(
+            log.floor_now()?.newest_apply_id.as_deref(),
+            Some(newest.apply_id())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_log_that_is_not_there_or_holds_no_intent_gives_a_floor_at_its_start() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        assert_eq!(log.floor_now()?.newest_apply_id, None, "not there");
+        std::fs::write(log.path(), "")?;
+        std::fs::set_permissions(log.path(), std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(log.floor_now()?.newest_apply_id, None, "empty");
+        log.start_apply("restore", Profile::Test, BackupLine::Simulator)?
+            .record(WriteEvent::RestoreIntent {
+                target: target(),
+                b0_id: "b0".into(),
+            })?;
+        assert_eq!(log.floor_now()?.newest_apply_id, None, "no intent");
+        Ok(())
+    }
+
+    #[test]
+    fn the_floor_is_read_back_to_the_newest_intent_and_no_further() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        std::fs::write(log.path(), "{\"at_ms\":\"not a time\"}\n")?;
+        std::fs::set_permissions(log.path(), std::fs::Permissions::from_mode(0o600))?;
+        let newest = log.start_apply("j1", Profile::Test, BackupLine::Simulator)?;
+        newest.record(intent())?;
+        newest.ended(ApplyEnd::Applied, None)?;
+        assert!(log.load().is_err(), "read whole, the log does not read");
+        assert_eq!(
+            log.floor_now()?.newest_apply_id.as_deref(),
+            Some(newest.apply_id())
+        );
+        Ok(())
+    }
+
+    #[test]
     fn an_intent_says_who_the_apply_is_by_and_who_approved_it() -> TestResult {
         let dir = tempfile::tempdir()?;
         let log = WriteLog::new(dir.path());
