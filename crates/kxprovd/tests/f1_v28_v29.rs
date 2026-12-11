@@ -160,7 +160,9 @@ async fn testing_to_production_mismatch_blocks_writes() {
     assert!(
         matches!(
             &err,
-            kxprov_api::ApiError::Remote { code, .. } if code == "transition_mismatch"
+            kxprov_api::ApiError::Remote { code, .. }
+                if kxprov_api::ApiErrorCode::from_code(code)
+                    == Some(kxprov_api::ApiErrorCode::TransitionMismatch)
         ),
         "the tables differ from the production backup's digest, which is a mismatch and not \
          a missing digest: {err:?}"

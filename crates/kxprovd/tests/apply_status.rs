@@ -514,7 +514,10 @@ async fn a_plan_file_that_does_not_read_is_told_as_that_and_no_more() -> TestRes
     let answer = asked_as(&mut on_test.api, &plan.plan_id, writer()).await;
     assert_eq!(
         refused_with(&answer),
-        Some((kxprov_api::INTERNAL, "the plan could not be read")),
+        Some((
+            kxprov_api::ApiErrorCode::Internal.as_str(),
+            "the plan could not be read"
+        )),
         "the cause would name the file: {answer:?}"
     );
     Ok(())
@@ -526,12 +529,12 @@ async fn a_record_of_applies_that_does_not_read_is_an_error_and_not_a_plan_with_
     for (record, code, message) in [
         (
             "write-log.jsonl",
-            kxprov_api::INTERNAL,
+            kxprov_api::ApiErrorCode::Internal.as_str(),
             "the write log could not be read",
         ),
         (
             "apply-audit.jsonl",
-            kxprov_api::INTERNAL,
+            kxprov_api::ApiErrorCode::Internal.as_str(),
             "the apply audit could not be read",
         ),
     ] {
@@ -636,7 +639,10 @@ async fn an_approval_book_that_does_not_read_is_an_error_and_not_a_plan_with_no_
     let answer = asked_as(&mut on_prod.api, &plan.plan_id, writer()).await;
     assert_eq!(
         refused_with(&answer),
-        Some((kxprov_api::INTERNAL, "the approval book could not be read")),
+        Some((
+            kxprov_api::ApiErrorCode::Internal.as_str(),
+            "the approval book could not be read"
+        )),
         "{answer:?}"
     );
     Ok(())

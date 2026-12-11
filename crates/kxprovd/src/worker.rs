@@ -178,7 +178,7 @@ fn open_client(
     access: Access,
 ) -> Result<Client<AnyTransport>, JobOutcome> {
     let transport = open(&ctx.config, &ctx.port, job_id).map_err(|e| JobOutcome::Err {
-        code: kxprov_api::TRANSPORT.into(),
+        code: kxprov_api::ApiErrorCode::Transport.as_str().into(),
         message: e,
     })?;
     Ok(crate::transport::client(&ctx.config, transport, access))
@@ -193,7 +193,7 @@ fn with_client<T>(
     f(&mut client).map_err(|e| {
         log_pbx_error(&e);
         JobOutcome::Err {
-            code: kxprov_api::PROTOCOL.into(),
+            code: kxprov_api::ApiErrorCode::Protocol.as_str().into(),
             message: e.to_string(),
         }
     })
@@ -207,7 +207,7 @@ async fn run_read(
     let kind = field_kind_wire(params.kind);
     if u32::from(params.first) + u32::from(params.count) > u32::from(kind.records()) {
         return JobOutcome::Err {
-            code: kxprov_api::RANGE.into(),
+            code: kxprov_api::ApiErrorCode::Range.as_str().into(),
             message: "record range out of bounds".into(),
         };
     }
@@ -250,13 +250,13 @@ async fn run_read(
 fn plan_not_made(refused: &kxtd1232::Error) -> JobOutcome {
     let code = match refused {
         kxtd1232::Error::NotAllowed(kxtd1232::error::NotAllowed::RecordOutOfRange { .. }) => {
-            kxprov_api::RANGE
+            kxprov_api::ApiErrorCode::Range.as_str()
         }
-        kxtd1232::Error::Field(_) => kxprov_api::BAD_VALUE,
+        kxtd1232::Error::Field(_) => kxprov_api::ApiErrorCode::BadValue.as_str(),
         _ => {
             tracing::error!(fault = %refused, "a change could not be made into a plan");
             return JobOutcome::Err {
-                code: kxprov_api::INTERNAL.into(),
+                code: kxprov_api::ApiErrorCode::Internal.as_str().into(),
                 message: "the change could not be made into a plan".into(),
             };
         }
@@ -677,7 +677,7 @@ fn restore_job(
         .map_err(|e| Refusal::because("write_log", format!("restore not logged: {e}")))?;
     let pwd = ctx.config.password.clone();
     let transport = open(&ctx.config, &ctx.port, job_id)
-        .map_err(|e| Refusal::because(kxprov_api::TRANSPORT, e))?;
+        .map_err(|e| Refusal::because(kxprov_api::ApiErrorCode::Transport.as_str(), e))?;
     let mut client = crate::transport::client(&ctx.config, transport, Access::ReadWrite);
     crate::transport::login(&mut client, &pwd)
         .map_err(|e| Refusal::because("restore", e.to_string()))?;
@@ -884,7 +884,7 @@ fn finish_apply(
 fn close_open_applies(ctx: &WorkerCtx, job_id: &str) -> Result<(), NothingSent> {
     if reconcile_open_applies(ctx)? {
         return Err(NothingSent::because(
-            kxprov_api::LOCKED,
+            kxprov_api::ApiErrorCode::Locked.as_str(),
             format!(
                 "daemon is LOCKED: an earlier apply logged a write and no end, before {job_id}"
             ),
@@ -909,9 +909,10 @@ fn reconcile_open_applies(ctx: &WorkerCtx) -> Result<bool, NothingSent> {
         lock_for,
     )
     .map_err(|not_closed| match not_closed {
-        crate::open_applies::NotClosed::NotLocked(e) => {
-            NothingSent::because(kxprov_api::LOCKED, format!("LOCKED not persisted: {e}"))
-        }
+        crate::open_applies::NotClosed::NotLocked(e) => NothingSent::because(
+            kxprov_api::ApiErrorCode::Locked.as_str(),
+            format!("LOCKED not persisted: {e}"),
+        ),
         crate::open_applies::NotClosed::WriteLog(e) => {
             NothingSent::because("write_log", format!("open applies not closed: {e}"))
         }
@@ -1688,14 +1689,14 @@ mod apply_outcome_tests {
         inject(&ctx, Fault::ReadRefused)?;
         let refused = super::run_read(&ctx, "job-read", a_field_read()).await;
         assert!(
-            matches!(&refused, JobOutcome::Err { code, .. } if code == kxprov_api::PROTOCOL),
+            matches!(&refused, JobOutcome::Err { code, .. } if code == kxprov_api::ApiErrorCode::Protocol.as_str()),
             "{refused:?}"
         );
 
         ctx.config.sim_pbx = None;
         let unopened = super::run_read(&ctx, "job-read", a_field_read()).await;
         assert!(
-            matches!(&unopened, JobOutcome::Err { code, .. } if code == kxprov_api::TRANSPORT),
+            matches!(&unopened, JobOutcome::Err { code, .. } if code == kxprov_api::ApiErrorCode::Transport.as_str()),
             "{unopened:?}"
         );
         Ok(())
@@ -4228,7 +4229,7 @@ mod apply_outcome_tests {
         .err()
         .ok_or("the restore went on with no lock")?;
 
-        assert_eq!(refused.code, kxprov_api::LOCKED);
+        assert_eq!(refused.code, kxprov_api::ApiErrorCode::Locked.as_str());
         assert_eq!(refused.code, "locked", "the job code on the wire");
         assert!(
             refused.message.starts_with("LOCKED not persisted"),
@@ -6360,21 +6361,21 @@ mod plan_not_made_tests {
         let told = code_and_message(plan_not_made(&range));
         assert_eq!(
             told.as_ref().map(|(code, _)| code.as_str()),
-            Some(kxprov_api::RANGE)
+            Some(kxprov_api::ApiErrorCode::Range.as_str())
         );
 
         let value = kxtd1232::Error::Field(kxtd1232::error::FieldError::TooLong { max: 16 });
         let told = code_and_message(plan_not_made(&value));
         assert_eq!(
             told.as_ref().map(|(code, _)| code.as_str()),
-            Some(kxprov_api::BAD_VALUE)
+            Some(kxprov_api::ApiErrorCode::BadValue.as_str())
         );
 
         let told = code_and_message(plan_not_made(&kxtd1232::Error::Timeout));
         assert_eq!(
             told,
             Some((
-                kxprov_api::INTERNAL.to_owned(),
+                kxprov_api::ApiErrorCode::Internal.as_str().to_owned(),
                 "the change could not be made into a plan".to_owned()
             ))
         );

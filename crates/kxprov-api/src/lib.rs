@@ -6,6 +6,7 @@
 mod apply_status;
 pub mod bounded_read;
 mod client;
+mod error_code;
 mod ids;
 mod paths;
 mod plan_hash;
@@ -21,9 +22,9 @@ mod types;
 pub use apply_status::{
     ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApplyStatusParams, ApplyStatusResult,
     ApprovalState, ApprovalStatus, B0Backup, B0Expected, B0Refusal, GateRefusal, PlanStatus,
-    APPLY_STATUS_BUSY,
 };
 pub use client::{ApiClient, ApiError, SmdrEventStream};
+pub use error_code::{ApiErrorCode, Audience};
 pub use ids::{
     Approval, DiffHash, NotAPlanId, NotASessionHash, PlanId, Profile, SessionHash, TokenId,
     WebApprover, PLAN_ID_HEX_DIGITS, SESSION_HASH_HEX_DIGITS, SESSION_HASH_SHOWN_HEX_DIGITS,
@@ -47,8 +48,7 @@ pub use smdr::{
 pub use smdr_relay::{spawn_smdr_relay, spawn_smdr_relay_with_alerts, SMDR_RELAY_BUFFER};
 pub use step_up::{
     CarriedApprovalGrant, CarriedGrant, GrantToken, StepUpParams, StepUpPassword, StepUpPurpose,
-    StepUpResetResult, StepUpResult, WebApply, WebApplyOff, BUSY, GRANT_INVALID, RATE_LIMITED,
-    STEP_UP_UNAVAILABLE, TYPED_PREFIX, TYPED_PREFIX_HEX_DIGITS, WRONG_PASSWORD,
+    StepUpResetResult, StepUpResult, WebApply, WebApplyOff, TYPED_PREFIX_HEX_DIGITS,
 };
 pub use surface::*;
 pub use tokens::{

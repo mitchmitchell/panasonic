@@ -15,33 +15,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DiffHash, PlanId, Profile, SessionHash};
 
-/// The error code of a step-up, or of a request that carries a grant, at a daemon
-/// where web apply is off. `status` says why, under `web_apply`. No password was
-/// checked and none was counted as wrong.
-pub const STEP_UP_UNAVAILABLE: &str = "step_up_unavailable";
-
-/// The error code of a step-up whose password is not the web login's.
-pub const WRONG_PASSWORD: &str = "wrong_password";
-
-/// The error code of a step-up that is refused for now because of the wrong passwords
-/// before it. The error says how long to wait, in `retry_after_secs`, and nothing of
-/// which limit made it. No password was checked.
-pub const RATE_LIMITED: &str = "rate_limited";
-
-/// The error code of a step-up that came while the daemon was checking as many
-/// passwords as it holds at once. No password was checked and none was counted as
-/// wrong; the same request may be sent again.
-pub const BUSY: &str = "busy";
-
-/// The error code of a request whose grant is not one the daemon holds for exactly
-/// that act: one it never gave, one that was used or whose time is over, or one given
-/// for another act, plan or session.
-pub const GRANT_INVALID: &str = "grant_invalid";
-
-/// The refusal of a web approval whose typed digits are not the first 8 of the plan's
-/// hash. The grant is not spent, and may be used again with the right digits.
-pub const TYPED_PREFIX: &str = "typed_prefix";
-
 /// How many hex digits of the plan's hash the admin types to approve it on the web.
 /// The page, the daemon and the mock all check against this one length.
 pub const TYPED_PREFIX_HEX_DIGITS: usize = 8;

@@ -29,7 +29,7 @@ pub enum ProdWriteGate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GateRefused {
     /// The code of a request the daemon refuses at the gate, as the caller is answered.
-    pub request_code: &'static str,
+    pub request_code: kxprov_api::ApiErrorCode,
     /// The code of a job that ends at the gate, as the apply journal, the apply audit
     /// and a job's status keep it. It is the code these have always kept, so that what
     /// was written before reads as it did.
@@ -43,18 +43,18 @@ impl ProdWriteGate {
     pub fn refused(self) -> GateRefused {
         match self {
             ProdWriteGate::LiveWrites => GateRefused {
-                request_code: kxprov_api::LIVE_WRITES_OFF,
+                request_code: kxprov_api::ApiErrorCode::LiveWritesOff,
                 job_code: kxprov_api::JOB_GATE,
                 message: "live_writes_approved is false",
             },
             ProdWriteGate::Locked => GateRefused {
-                request_code: kxprov_api::LOCKED,
-                job_code: kxprov_api::LOCKED,
+                request_code: kxprov_api::ApiErrorCode::Locked,
+                job_code: kxprov_api::ApiErrorCode::Locked.as_str(),
                 message: "daemon is LOCKED",
             },
             ProdWriteGate::TransitionMismatch => GateRefused {
-                request_code: kxprov_api::TRANSITION_BLOCKED,
-                job_code: kxprov_api::TRANSITION_BLOCKED,
+                request_code: kxprov_api::ApiErrorCode::TransitionBlocked,
+                job_code: kxprov_api::ApiErrorCode::TransitionBlocked.as_str(),
                 message: "writes blocked after testing→production mismatch",
             },
         }

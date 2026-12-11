@@ -299,15 +299,19 @@ const JOB_CODE_UNKNOWN: &str = "The apply reported a problem. The admin can see 
 /// The job codes the status page names. Any other code is shown as a generic line,
 /// never as the code itself.
 pub(crate) fn job_code_shown(code: Option<&str>) -> Option<&'static str> {
-    Some(match code? {
-        kxprov_api::JOB_GATE => "Live writes were not turned on.",
-        kxprov_api::LOCKED => "The system was locked.",
-        kxprov_api::TRANSITION_BLOCKED => {
+    use kxprov_api::ApiErrorCode as C;
+    let code = code?;
+    if code == kxprov_api::JOB_GATE {
+        return Some("Live writes were not turned on.");
+    }
+    Some(match C::from_code(code) {
+        Some(C::Locked) => "The system was locked.",
+        Some(C::TransitionBlocked) => {
             "Writes were blocked until the move to production is verified."
         }
-        kxprov_api::TRANSPORT => "The phone system's line could not be opened.",
-        kxprov_api::PROTOCOL => "The phone system did not answer as expected.",
-        kxprov_api::JOB_BACKUP => "No backup stood behind the write.",
+        Some(C::Transport) => "The phone system's line could not be opened.",
+        Some(C::Protocol) => "The phone system did not answer as expected.",
+        Some(C::Backup) => "No backup stood behind the write.",
         _ => JOB_CODE_UNKNOWN,
     })
 }
@@ -1109,17 +1113,20 @@ mod tests {
     fn each_known_job_code_has_its_own_line_and_an_unknown_one_is_never_shown() {
         let known = [
             (kxprov_api::JOB_GATE, "Live writes were not turned on."),
-            (kxprov_api::LOCKED, "The system was locked."),
             (
-                kxprov_api::TRANSITION_BLOCKED,
+                kxprov_api::ApiErrorCode::Locked.as_str(),
+                "The system was locked.",
+            ),
+            (
+                kxprov_api::ApiErrorCode::TransitionBlocked.as_str(),
                 "Writes were blocked until the move to production is verified.",
             ),
             (
-                kxprov_api::TRANSPORT,
+                kxprov_api::ApiErrorCode::Transport.as_str(),
                 "The phone system's line could not be opened.",
             ),
             (
-                kxprov_api::PROTOCOL,
+                kxprov_api::ApiErrorCode::Protocol.as_str(),
                 "The phone system did not answer as expected.",
             ),
             (kxprov_api::JOB_BACKUP, "No backup stood behind the write."),
@@ -1167,14 +1174,14 @@ mod tests {
         let applied = a_job(
             ApplyJobState::Ended,
             Some(ApplyEnd::Applied),
-            Some(kxprov_api::LOCKED),
+            Some(kxprov_api::ApiErrorCode::Locked.as_str()),
         );
         let (_, said, _) = job_shown(&applied, true);
         assert!(!said.contains("The system was locked."), "{said}");
         let refused = a_job(
             ApplyJobState::Ended,
             Some(ApplyEnd::NothingSent),
-            Some(kxprov_api::LOCKED),
+            Some(kxprov_api::ApiErrorCode::Locked.as_str()),
         );
         let (_, said, _) = job_shown(&refused, true);
         assert!(said.ends_with("The system was locked."), "{said}");

@@ -28,12 +28,8 @@ use crate::tail_read::Snapshot;
 use crate::time::now_ms;
 use crate::write_log::{AppliesRead, LoggedApply, WriteLog, WriteLogFloor};
 
-fn refusal(code: &str, message: &str) -> ApiErrorBody {
-    ApiErrorBody {
-        code: code.to_owned(),
-        message: message.to_owned(),
-        retry_after_secs: None,
-    }
+fn refusal(code: kxprov_api::ApiErrorCode, message: &str) -> ApiErrorBody {
+    ApiErrorBody::new(code, message)
 }
 
 /// Answers `apply_status` for the plan `params` names. `locked` is whether LOCKED is in
@@ -126,17 +122,23 @@ fn what_stands(
     profile: Profile,
 ) -> Result<Stands, ApiErrorBody> {
     let plan = plans.get(plan_id).map_err(|e| match e {
-        PlanError::NotFound => refusal(kxprov_api::PLAN_NOT_FOUND, "plan not found"),
+        PlanError::NotFound => refusal(kxprov_api::ApiErrorCode::PlanNotFound, "plan not found"),
         unread => {
             tracing::warn!(error = %unread, "apply_status: the plan could not be read");
-            refusal(kxprov_api::INTERNAL, "the plan could not be read")
+            refusal(
+                kxprov_api::ApiErrorCode::Internal,
+                "the plan could not be read",
+            )
         }
     })?;
     let approval = approvals
         .state_of(&plan.id, &plan.diff_hash, profile, now_ms())
         .map_err(|e| {
             tracing::warn!(error = %e, "apply_status: the approval book could not be read");
-            refusal(kxprov_api::INTERNAL, "the approval book could not be read")
+            refusal(
+                kxprov_api::ApiErrorCode::Internal,
+                "the approval book could not be read",
+            )
         })?;
     Ok(Stands {
         approval,
@@ -155,7 +157,10 @@ async fn off_the_runtime<T: Send + 'static>(
 ) -> Result<T, ApiErrorBody> {
     tokio::task::spawn_blocking(read).await.map_err(|failed| {
         tracing::warn!(error = %failed, task = what, "apply_status: a read off the runtime failed");
-        refusal(kxprov_api::INTERNAL, "the status could not be read")
+        refusal(
+            kxprov_api::ApiErrorCode::Internal,
+            "the status could not be read",
+        )
     })
 }
 
@@ -326,7 +331,7 @@ fn told_or_refused<T>(latest: Latest<T>) -> Result<T, ApiErrorBody> {
     match latest {
         Latest::Told(job) => Ok(job),
         Latest::StillChanging => Err(refusal(
-            kxprov_api::APPLY_STATUS_BUSY,
+            kxprov_api::ApiErrorCode::ApplyStatusBusy,
             "the plan's apply changed while its status was read; ask again",
         )),
     }
@@ -445,12 +450,18 @@ fn told_from_the_audit(
 
 fn audit_unread(e: impl std::fmt::Display) -> ApiErrorBody {
     tracing::warn!(error = %e, "apply_status: the apply audit could not be read");
-    refusal(kxprov_api::INTERNAL, "the apply audit could not be read")
+    refusal(
+        kxprov_api::ApiErrorCode::Internal,
+        "the apply audit could not be read",
+    )
 }
 
 fn write_log_unread(e: impl std::fmt::Display) -> ApiErrorBody {
     tracing::warn!(error = %e, "apply_status: the write log could not be read");
-    refusal(kxprov_api::INTERNAL, "the write log could not be read")
+    refusal(
+        kxprov_api::ApiErrorCode::Internal,
+        "the write log could not be read",
+    )
 }
 
 /// The write log as it is now, and its applies from `floor` to its end: the second
@@ -1349,7 +1360,10 @@ mod tests {
                 "the plan's apply changed while its status was read; ask again"
             ))
         );
-        assert_eq!(kxprov_api::APPLY_STATUS_BUSY, "apply_status_busy");
+        assert_eq!(
+            kxprov_api::ApiErrorCode::ApplyStatusBusy.as_str(),
+            "apply_status_busy"
+        );
     }
 
     #[tokio::test]
@@ -2080,7 +2094,7 @@ mod bounded_tests {
         let refused = told_from_tails(&the_plan(), None, audit_snapshot(dir.path()), &logged, 4);
         assert_eq!(
             refused.map_err(|e| e.code),
-            Err(kxprov_api::INTERNAL.to_owned())
+            Err(kxprov_api::ApiErrorCode::Internal.as_str().to_owned())
         );
         let waits = crate::queue::LiveApply {
             job_id: "j9".into(),
@@ -2120,7 +2134,7 @@ mod bounded_tests {
         let refused = told_from_tails(&the_plan(), None, audit_snapshot(dir.path()), &logged, 4);
         assert_eq!(
             refused.map_err(|e| e.code),
-            Err(kxprov_api::INTERNAL.to_owned())
+            Err(kxprov_api::ApiErrorCode::Internal.as_str().to_owned())
         );
         let waits = crate::queue::LiveApply {
             job_id: "j9".into(),
@@ -2322,7 +2336,7 @@ mod bounded_tests {
         assert_eq!(
             refused.map_err(|e| (e.code, e.message)),
             Err((
-                kxprov_api::INTERNAL.to_owned(),
+                kxprov_api::ApiErrorCode::Internal.as_str().to_owned(),
                 "the apply audit could not be read".to_owned()
             ))
         );
@@ -2760,7 +2774,11 @@ mod off_runtime_tests {
             let refused = answered
                 .err()
                 .ok_or(format!("{what}: a panicked read was told"))?;
-            assert_eq!(refused.code, kxprov_api::INTERNAL, "{what}");
+            assert_eq!(
+                refused.code,
+                kxprov_api::ApiErrorCode::Internal.as_str(),
+                "{what}"
+            );
             assert_eq!(refused.message, "the status could not be read", "{what}");
             assert!(!refused.message.contains("panic"), "{what}");
             assert!(

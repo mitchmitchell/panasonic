@@ -178,20 +178,26 @@ where
 {
     match tokio::task::spawn_blocking(read).await {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(api_err(e.code(), &e.to_string())),
+        Ok(Err(e)) => Err(api_err(
+            kxprov_api::ApiErrorCode::CallLog(e),
+            &e.to_string(),
+        )),
         Err(join) => {
             tracing::warn!(%join, task = what, "call log task failed");
-            Err(api_err(kxprov_api::INTERNAL, "call log task failed"))
+            Err(api_err(
+                kxprov_api::ApiErrorCode::Internal,
+                "call log task failed",
+            ))
         }
     }
 }
 
-pub(crate) fn api_err(code: &str, message: &str) -> ApiErrorBody {
-    ApiErrorBody {
-        code: code.into(),
-        message: message.into(),
-        retry_after_secs: None,
-    }
+/// A refusal with `code` and `message` ([`ApiErrorBody::new`]). It takes only an
+/// [`kxprov_api::ApiErrorCode`], so that every code the daemon answers with is one of
+/// its variants; the one place a code comes as a string, a job's outcome, is turned
+/// into one in [`map_outcome`].
+pub(crate) fn api_err(code: kxprov_api::ApiErrorCode, message: &str) -> ApiErrorBody {
+    ApiErrorBody::new(code, message)
 }
 
 /// The fixed message of a fault of the approval book. What the fault was is logged at
@@ -206,24 +212,35 @@ pub(crate) const APPROVAL_BOOK_FAULT: &str = "the approval book could not be rea
 pub(crate) fn approval_refused(refused: &crate::approval::ApprovalError) -> ApiErrorBody {
     use crate::approval::ApprovalError;
     match refused {
-        ApprovalError::RateLimit { retry_after_secs } => ApiErrorBody {
-            code: kxprov_api::APPROVAL_RATE_LIMITED.into(),
-            message: refused.to_string(),
-            retry_after_secs: Some(*retry_after_secs),
-        },
+        ApprovalError::RateLimit { retry_after_secs } => ApiErrorBody::with_retry_after(
+            kxprov_api::ApiErrorCode::ApprovalRateLimited,
+            refused.to_string(),
+            Some(*retry_after_secs),
+        ),
         ApprovalError::Io(_) | ApprovalError::Json(_) => {
             tracing::error!(fault = %refused, "approval book fault");
-            api_err(kxprov_api::INTERNAL, APPROVAL_BOOK_FAULT)
+            api_err(kxprov_api::ApiErrorCode::Internal, APPROVAL_BOOK_FAULT)
         }
-        ApprovalError::NotFound => api_err(kxprov_api::APPROVAL_NOT_FOUND, &refused.to_string()),
-        ApprovalError::Consumed => api_err(kxprov_api::APPROVAL_CONSUMED, &refused.to_string()),
-        ApprovalError::Expired => api_err(kxprov_api::APPROVAL_EXPIRED, &refused.to_string()),
-        ApprovalError::ProfileMismatch => {
-            api_err(kxprov_api::APPROVAL_PROFILE_MISMATCH, &refused.to_string())
-        }
-        ApprovalError::SameApprover => {
-            api_err(kxprov_api::APPROVER_MUST_DIFFER, &refused.to_string())
-        }
+        ApprovalError::NotFound => api_err(
+            kxprov_api::ApiErrorCode::ApprovalNotFound,
+            &refused.to_string(),
+        ),
+        ApprovalError::Consumed => api_err(
+            kxprov_api::ApiErrorCode::ApprovalConsumed,
+            &refused.to_string(),
+        ),
+        ApprovalError::Expired => api_err(
+            kxprov_api::ApiErrorCode::ApprovalExpired,
+            &refused.to_string(),
+        ),
+        ApprovalError::ProfileMismatch => api_err(
+            kxprov_api::ApiErrorCode::ApprovalProfileMismatch,
+            &refused.to_string(),
+        ),
+        ApprovalError::SameApprover => api_err(
+            kxprov_api::ApiErrorCode::ApproverMustDiffer,
+            &refused.to_string(),
+        ),
     }
 }
 
@@ -232,7 +249,7 @@ pub(crate) fn approval_refused(refused: &crate::approval::ApprovalError) -> ApiE
 /// is never passed on to be allowed by its token's scope.
 pub(crate) fn step_up_unavailable() -> ApiErrorBody {
     api_err(
-        kxprov_api::STEP_UP_UNAVAILABLE,
+        kxprov_api::ApiErrorCode::StepUpUnavailable,
         "web apply is off at this daemon",
     )
 }
@@ -242,7 +259,7 @@ pub(crate) fn step_up_unavailable() -> ApiErrorBody {
 /// has it, so it is the same whatever is at the path the name would have made.
 fn not_a_plan_id() -> ApiErrorBody {
     api_err(
-        kxprov_api::INVALID_PLAN_ID,
+        kxprov_api::ApiErrorCode::InvalidPlanId,
         "plan_id must be the plan's whole id: 32 hex digits in lower case",
     )
 }
@@ -258,7 +275,7 @@ pub(crate) const JOB_ENDED_UNANSWERED: &str = "a job of the daemon ended before 
 /// message. The fault is logged here, with what was being done, and is not answered.
 pub(crate) fn file_fault(doing: &'static str, fault: &dyn std::fmt::Display) -> ApiErrorBody {
     tracing::error!(%fault, doing, "file fault");
-    api_err(kxprov_api::INTERNAL, FILE_FAULT)
+    api_err(kxprov_api::ApiErrorCode::Internal, FILE_FAULT)
 }
 
 /// The fixed message of a line to the phone system that did not open.
@@ -278,13 +295,16 @@ pub(crate) fn live_base_refused(refused: &crate::plan_live::LiveBaseError) -> Ap
         LiveBaseError::Plan(plan) => plan_refused(plan),
         LiveBaseError::Transport(_) => {
             tracing::warn!(fault = %refused, "live base check");
-            api_err(kxprov_api::TRANSPORT, PBX_TRANSPORT_FAULT)
+            api_err(kxprov_api::ApiErrorCode::Transport, PBX_TRANSPORT_FAULT)
         }
         LiveBaseError::Protocol(_) | LiveBaseError::ShortTable { .. } => {
             tracing::warn!(fault = %refused, "live base check");
-            api_err(kxprov_api::PROTOCOL, PBX_PROTOCOL_FAULT)
+            api_err(kxprov_api::ApiErrorCode::Protocol, PBX_PROTOCOL_FAULT)
         }
-        LiveBaseError::Changed => api_err(kxprov_api::LIVE_BASE_CHANGED, &refused.to_string()),
+        LiveBaseError::Changed => api_err(
+            kxprov_api::ApiErrorCode::LiveBaseChanged,
+            &refused.to_string(),
+        ),
     }
 }
 
@@ -300,17 +320,17 @@ pub(crate) const PLAN_STORE_FAULT: &str = "the plan store could not be read or w
 pub(crate) fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
     use crate::plan_store::PlanError;
     let code = match refused {
-        PlanError::NotFound => kxprov_api::PLAN_NOT_FOUND,
-        PlanError::Expired => kxprov_api::PLAN_EXPIRED,
-        PlanError::AlreadyApplied => kxprov_api::PLAN_ALREADY_APPLIED,
-        PlanError::TokenMismatch => kxprov_api::PLAN_OF_ANOTHER_TOKEN,
-        PlanError::DiffMismatch => kxprov_api::PLAN_HASH_MISMATCH,
-        PlanError::ProfileMismatch => kxprov_api::PLAN_PROFILE_MISMATCH,
-        PlanError::AmbiguousPrefix => kxprov_api::AMBIGUOUS_PLAN_PREFIX,
-        PlanError::InvalidRef => kxprov_api::INVALID_PLAN_ID,
+        PlanError::NotFound => kxprov_api::ApiErrorCode::PlanNotFound,
+        PlanError::Expired => kxprov_api::ApiErrorCode::PlanExpired,
+        PlanError::AlreadyApplied => kxprov_api::ApiErrorCode::PlanAlreadyApplied,
+        PlanError::TokenMismatch => kxprov_api::ApiErrorCode::PlanOfAnotherToken,
+        PlanError::DiffMismatch => kxprov_api::ApiErrorCode::PlanHashMismatch,
+        PlanError::ProfileMismatch => kxprov_api::ApiErrorCode::PlanProfileMismatch,
+        PlanError::AmbiguousPrefix => kxprov_api::ApiErrorCode::AmbiguousPlanPrefix,
+        PlanError::InvalidRef => kxprov_api::ApiErrorCode::InvalidPlanId,
         PlanError::Io(_) | PlanError::Json(_) | PlanError::IdMismatch | PlanError::Random => {
             tracing::error!(fault = %refused, "plan store fault");
-            return api_err(kxprov_api::INTERNAL, PLAN_STORE_FAULT);
+            return api_err(kxprov_api::ApiErrorCode::Internal, PLAN_STORE_FAULT);
         }
     };
     api_err(code, &refused.to_string())
@@ -348,10 +368,14 @@ fn the_answer_to_a_line_not_taken(refused: &kxprov_api::RequestRefused) -> Respo
     let error = match refused {
         kxprov_api::RequestRefused::PlanId { .. } => not_a_plan_id(),
         kxprov_api::RequestRefused::Envelope(cause)
-        | kxprov_api::RequestRefused::Request { cause, .. } => {
-            api_err("bad_request", &what_did_not_read(cause))
-        }
-        _ => api_err("bad_request", "the line did not read as a request"),
+        | kxprov_api::RequestRefused::Request { cause, .. } => api_err(
+            kxprov_api::ApiErrorCode::BadRequest,
+            &what_did_not_read(cause),
+        ),
+        _ => api_err(
+            kxprov_api::ApiErrorCode::BadRequest,
+            "the line did not read as a request",
+        ),
     };
     err_response(refused.id().unwrap_or(NO_REQUEST_ID).to_owned(), error)
 }
@@ -467,7 +491,10 @@ async fn dispatch(
                 Err(not_a_label) => {
                     return err_response(
                         id,
-                        api_err(kxprov_api::BAD_NOTE, &bad_note_message(&not_a_label)),
+                        api_err(
+                            kxprov_api::ApiErrorCode::BadNote,
+                            &bad_note_message(&not_a_label),
+                        ),
                     )
                 }
             };
@@ -552,7 +579,7 @@ async fn dispatch(
             smdr_status(state, with_counters).await
         }
         RequestBody::SmdrSubscribe { .. } => Err(api_err(
-            "bad_request",
+            kxprov_api::ApiErrorCode::BadRequest,
             "smdr_subscribe is served only as the first request on a connection",
         )),
         #[cfg(feature = "sim-fault-triggers")]
@@ -585,7 +612,7 @@ async fn dispatch(
 #[cfg(all(kxprov_api_sim, not(feature = "sim-fault-triggers")))]
 fn method_not_built(method: &str) -> ApiErrorBody {
     api_err(
-        "bad_request",
+        kxprov_api::ApiErrorCode::BadRequest,
         &format!("unknown method {method:?}: not built into this daemon"),
     )
 }
@@ -605,11 +632,14 @@ async fn whoami(
     auth: &Option<RequestAuth>,
 ) -> Result<ResponseResult, ApiErrorBody> {
     if role == PeerRole::ReadOnly {
-        return Err(api_err("forbidden", "read-only peer"));
+        return Err(api_err(
+            kxprov_api::ApiErrorCode::Forbidden,
+            "read-only peer",
+        ));
     }
     let auth = auth
         .as_ref()
-        .ok_or_else(|| api_err("token_required", "bearer required"))?;
+        .ok_or_else(|| api_err(kxprov_api::ApiErrorCode::TokenRequired, "bearer required"))?;
     let now = now_ms();
     let verified = state
         .tokens
@@ -624,11 +654,17 @@ async fn whoami(
 #[cfg(feature = "sim-fault-triggers")]
 async fn sim_runtime_allowed(state: &ApiState) -> Result<(), ApiErrorBody> {
     if state.config.transport != crate::config::TransportKind::Sim {
-        return Err(api_err("forbidden", "sim transport only"));
+        return Err(api_err(
+            kxprov_api::ApiErrorCode::Forbidden,
+            "sim transport only",
+        ));
     }
     let profile = *state.profile.read().await;
     if profile != Profile::Sim && profile != Profile::Test {
-        return Err(api_err("forbidden", "sim/test profile only"));
+        return Err(api_err(
+            kxprov_api::ApiErrorCode::Forbidden,
+            "sim/test profile only",
+        ));
     }
     Ok(())
 }
@@ -643,10 +679,16 @@ async fn sim_trigger_busy(
 ) -> Result<ResponseResult, ApiErrorBody> {
     sim_trigger_access(state, cred, role, auth).await?;
     let Some(pbx) = state.config.sim_pbx.as_ref() else {
-        return Err(api_err("forbidden", "no sim transport"));
+        return Err(api_err(
+            kxprov_api::ApiErrorCode::Forbidden,
+            "no sim transport",
+        ));
     };
     if params.frames == 0 {
-        return Err(api_err("bad_request", "frames must be > 0"));
+        return Err(api_err(
+            kxprov_api::ApiErrorCode::BadRequest,
+            "frames must be > 0",
+        ));
     }
     pbx.lock()
         .expect("sim pbx lock")
@@ -702,13 +744,18 @@ fn verify_bearer(
 pub(crate) fn token_error_to_api(e: TokenError) -> ApiErrorBody {
     match e {
         TokenError::Unauthorized | TokenError::Revoked | TokenError::Expired => {
-            api_err("unauthorized", "invalid bearer")
+            api_err(kxprov_api::ApiErrorCode::Unauthorized, "invalid bearer")
         }
-        TokenError::ScopeDenied => api_err("forbidden", "token scope denied"),
-        TokenError::StoreUnavailable => api_err("token", "token store unavailable"),
-        TokenError::InsecurePermissions | TokenError::Invalid(_) => {
-            api_err("token", "invalid tokens configuration")
+        TokenError::ScopeDenied => {
+            api_err(kxprov_api::ApiErrorCode::Forbidden, "token scope denied")
         }
+        TokenError::StoreUnavailable => {
+            api_err(kxprov_api::ApiErrorCode::Token, "token store unavailable")
+        }
+        TokenError::InsecurePermissions | TokenError::Invalid(_) => api_err(
+            kxprov_api::ApiErrorCode::Token,
+            "invalid tokens configuration",
+        ),
         TokenError::Io(err) => file_fault("reading the tokens", &err),
         TokenError::Json(err) => file_fault("reading the tokens", &err),
     }
@@ -723,23 +770,26 @@ fn require_access(
 ) -> Result<JobPrincipal, ApiErrorBody> {
     match role {
         PeerRole::Gateway => {
-            let auth = auth
-                .as_ref()
-                .ok_or_else(|| api_err("token_required", "bearer required"))?;
+            let auth = auth.as_ref().ok_or_else(|| {
+                api_err(kxprov_api::ApiErrorCode::TokenRequired, "bearer required")
+            })?;
             verify_bearer(state, auth, need).map(JobPrincipal::Token)
         }
         PeerRole::Admin => {
             if need == Scope::Read && auth.is_none() {
                 return Ok(JobPrincipal::SyntheticRoot);
             }
-            let auth = auth
-                .as_ref()
-                .ok_or_else(|| api_err("token_required", "bearer required"))?;
+            let auth = auth.as_ref().ok_or_else(|| {
+                api_err(kxprov_api::ApiErrorCode::TokenRequired, "bearer required")
+            })?;
             verify_bearer(state, auth, need).map(JobPrincipal::Token)
         }
         PeerRole::ReadOnly => {
             if need != Scope::Read {
-                return Err(api_err("forbidden", "read-only peer"));
+                return Err(api_err(
+                    kxprov_api::ApiErrorCode::Forbidden,
+                    "read-only peer",
+                ));
             }
             Ok(JobPrincipal::SyntheticLocal { uid: cred.uid })
         }
@@ -748,7 +798,7 @@ fn require_access(
 
 fn smdr_disabled() -> ApiErrorBody {
     let e = kxprov_api::SmdrApiError::Disabled;
-    api_err(e.code(), &e.to_string())
+    api_err(kxprov_api::ApiErrorCode::CallLog(e), &e.to_string())
 }
 
 async fn smdr_query(
@@ -849,7 +899,10 @@ async fn smdr_status(
 fn require_bearer_token(principal: JobPrincipal) -> Result<TokenId, ApiErrorBody> {
     match principal {
         JobPrincipal::Token(id) => Ok(id),
-        _ => Err(api_err("token_required", "bearer required")),
+        _ => Err(api_err(
+            kxprov_api::ApiErrorCode::TokenRequired,
+            "bearer required",
+        )),
     }
 }
 
@@ -958,7 +1011,7 @@ async fn run_plan(
         .map_err(queue_err)?;
     map_outcome(
         rx.await
-            .map_err(|_| api_err(kxprov_api::INTERNAL, JOB_ENDED_UNANSWERED))?,
+            .map_err(|_| api_err(kxprov_api::ApiErrorCode::Internal, JOB_ENDED_UNANSWERED))?,
     )
 }
 
@@ -972,11 +1025,11 @@ async fn submit_approval(
         .resolve_plan_ref(&params.plan_id)
         .map_err(|e| match e {
             crate::plan_store::PlanError::AmbiguousPrefix => api_err(
-                kxprov_api::AMBIGUOUS_PLAN_PREFIX,
+                kxprov_api::ApiErrorCode::AmbiguousPlanPrefix,
                 "plan prefix matches more than one plan",
             ),
             crate::plan_store::PlanError::InvalidRef => api_err(
-                kxprov_api::INVALID_PLAN_ID,
+                kxprov_api::ApiErrorCode::InvalidPlanId,
                 "plan_id must be 32-hex id or 8-hex prefix",
             ),
             other => plan_refused(&other),
@@ -984,20 +1037,20 @@ async fn submit_approval(
     let rec = state.plans.get(&plan_id).map_err(|e| plan_refused(&e))?;
     if rec.diff_hash != params.diff_hash {
         return Err(api_err(
-            kxprov_api::PLAN_HASH_MISMATCH,
+            kxprov_api::ApiErrorCode::PlanHashMismatch,
             "diff hash mismatch",
         ));
     }
     let runtime_profile = *state.profile.read().await;
     if params.profile != runtime_profile {
         return Err(api_err(
-            kxprov_api::PLAN_PROFILE_MISMATCH,
+            kxprov_api::ApiErrorCode::PlanProfileMismatch,
             "profile mismatch",
         ));
     }
     if rec.profile != params.profile {
         return Err(api_err(
-            kxprov_api::PLAN_PROFILE_MISMATCH,
+            kxprov_api::ApiErrorCode::PlanProfileMismatch,
             "plan profile mismatch",
         ));
     }
@@ -1027,16 +1080,33 @@ pub(crate) fn apply_preflight_holder() -> String {
     format!("{APPLY_PREFLIGHT_HOLDER}-{}", crate::queue::next_job_id())
 }
 
+/// The code of a move to production that did not verify. Each is answered to the
+/// admin CLI only ([`kxprov_api::Audience::Admin`]). Every variant is named, so that a
+/// new one has to be given its code.
+fn transition_refused(e: &crate::transition::TransitionError) -> kxprov_api::ApiErrorCode {
+    use crate::transition::TransitionError as T;
+    match e {
+        T::Mismatch => kxprov_api::ApiErrorCode::TransitionMismatch,
+        T::NoDigest => kxprov_api::ApiErrorCode::TransitionNoBackup,
+        T::Protocol(_) | T::Backup(_) | T::Transport(_) | T::BlockPersist(_) | T::Table(_) => {
+            kxprov_api::ApiErrorCode::Transition
+        }
+    }
+}
+
 async fn set_mode(
     state: &ApiState,
     cred: crate::peer::PeerCred,
     params: SetModeParams,
 ) -> Result<ResponseResult, ApiErrorBody> {
     if !state.peer_policy.is_admin(cred) {
-        return Err(api_err("forbidden", "root admin required"));
+        return Err(api_err(
+            kxprov_api::ApiErrorCode::Forbidden,
+            "root admin required",
+        ));
     }
     if !state.queue.is_idle().await {
-        return Err(api_err("busy", "daemon not idle"));
+        return Err(api_err(kxprov_api::ApiErrorCode::Busy, "daemon not idle"));
     }
     if params.mode == OperationalMode::Production {
         if let Err(e) = crate::transition::verify_enter_production_or_block(
@@ -1045,19 +1115,14 @@ async fn set_mode(
             &state.backups,
             &state.transition,
         ) {
-            let code = match e {
-                crate::transition::TransitionError::Mismatch => "transition_mismatch",
-                crate::transition::TransitionError::NoDigest => "transition_no_backup",
-                _ => "transition",
-            };
-            return Err(api_err(code, &e.to_string()));
+            return Err(api_err(transition_refused(&e), &e.to_string()));
         }
         crate::discard::transition_clear_after_verified_production(&state.transition);
     }
     let (effective, profile, counter) = state
         .mode
         .set_operational(params.mode, params.profile, true)
-        .map_err(|e| api_err("mode", &e.to_string()))?;
+        .map_err(|e| api_err(kxprov_api::ApiErrorCode::Mode, &e.to_string()))?;
     *state.profile.write().await = profile;
     Ok(ResponseResult::SetMode(SetModeResult {
         mode: effective.operational,
@@ -1213,7 +1278,10 @@ async fn unlock(
     params: UnlockParams,
 ) -> Result<ResponseResult, ApiErrorBody> {
     if !state.peer_policy.is_admin(cred) {
-        return Err(api_err("forbidden", "root admin required"));
+        return Err(api_err(
+            kxprov_api::ApiErrorCode::Forbidden,
+            "root admin required",
+        ));
     }
     tracing::info!(
         reason = %params.reason,
@@ -1237,8 +1305,8 @@ fn queue_err_message(e: QueueError) -> &'static str {
 fn queue_err(e: QueueError) -> ApiErrorBody {
     api_err(
         match e {
-            QueueError::RateLimit => kxprov_api::QUEUE_FULL,
-            QueueError::Shutdown => kxprov_api::SHUTTING_DOWN,
+            QueueError::RateLimit => kxprov_api::ApiErrorCode::QueueFull,
+            QueueError::Shutdown => kxprov_api::ApiErrorCode::ShuttingDown,
         },
         queue_err_message(e),
     )
@@ -1252,7 +1320,7 @@ fn rollback_apply_approval_after_enqueue_fail(
     if let Err(e) = approvals.release_consumed(lease) {
         tracing::error!(error = %e, "approval rollback failed after enqueue failure");
         return api_err(
-            kxprov_api::INTERNAL,
+            kxprov_api::ApiErrorCode::Internal,
             "the apply was not queued, and its approval could not be given back",
         );
     }
@@ -1277,7 +1345,7 @@ async fn run_job(
         .map_err(queue_err)?;
     let outcome = rx
         .await
-        .map_err(|_| api_err(kxprov_api::INTERNAL, JOB_ENDED_UNANSWERED))?;
+        .map_err(|_| api_err(kxprov_api::ApiErrorCode::Internal, JOB_ENDED_UNANSWERED))?;
     map_outcome(outcome)
 }
 
@@ -1286,15 +1354,30 @@ fn map_outcome(outcome: JobOutcome) -> Result<ResponseResult, ApiErrorBody> {
         JobOutcome::ReadFields(r) => Ok(ResponseResult::ReadFields(r)),
         JobOutcome::PlanChange(r) => Ok(ResponseResult::PlanChange(r)),
         JobOutcome::BackupNow(r) => Ok(ResponseResult::BackupNow(*r)),
-        JobOutcome::ApplyPlan { .. } => {
-            Err(api_err(kxprov_api::INTERNAL, "apply uses job_id response"))
-        }
+        JobOutcome::ApplyPlan { .. } => Err(api_err(
+            kxprov_api::ApiErrorCode::Internal,
+            "apply uses job_id response",
+        )),
         JobOutcome::Restore(_) => Err(api_err(
-            kxprov_api::INTERNAL,
+            kxprov_api::ApiErrorCode::Internal,
             "restore uses job_id response",
         )),
-        JobOutcome::Err { code, message } => Err(api_err(&code, &message)),
+        JobOutcome::Err { code, message } => Err(api_err(job_code_answered(&code), &message)),
     }
+}
+
+/// The code a job's outcome is answered with. A job's outcome holds its code as a
+/// string, as its record does, so this is the one place a code comes to [`api_err`] as
+/// one. A string that is no code is answered `internal`, and logged: it fails closed,
+/// and is never passed on.
+fn job_code_answered(code: &str) -> kxprov_api::ApiErrorCode {
+    kxprov_api::ApiErrorCode::from_code(code).unwrap_or_else(|| {
+        tracing::warn!(
+            code,
+            "a job ended with a code that is no code of the daemon's"
+        );
+        kxprov_api::ApiErrorCode::Internal
+    })
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -1368,7 +1451,7 @@ mod apply_plan_tests {
         let lease = book.consume(&plan_id, &diff, Profile::Prod, 0).unwrap();
         std::fs::write(tmp.path().join("approvals.json"), b"{\"items\":[]}").unwrap();
         let err = rollback_apply_approval_after_enqueue_fail(&book, lease, QueueError::Shutdown);
-        assert_eq!(err.code, kxprov_api::INTERNAL);
+        assert_eq!(err.code, kxprov_api::ApiErrorCode::Internal.as_str());
         assert_eq!(
             err.message,
             "the apply was not queued, and its approval could not be given back"
@@ -1580,7 +1663,7 @@ mod apply_plan_tests {
         .await;
         assert_eq!(
             refused.err().map(|e| e.code),
-            Some(kxprov_api::GRANT_INVALID.to_owned())
+            Some(kxprov_api::ApiErrorCode::GrantInvalid.as_str().to_owned())
         );
         assert!(state
             .approvals
@@ -1686,7 +1769,7 @@ mod apply_plan_tests {
         )
         .await
         .expect_err("a line that does not open applies nothing");
-        assert_eq!(err.code, kxprov_api::TRANSPORT);
+        assert_eq!(err.code, kxprov_api::ApiErrorCode::Transport.as_str());
         assert_eq!(err.message, super::PBX_TRANSPORT_FAULT);
     }
 
@@ -1695,7 +1778,11 @@ mod apply_plan_tests {
         for profile in [Profile::Test, Profile::Sim] {
             let err =
                 apply_plan_error_on(crate::config::TransportKind::Serial, profile, false).await;
-            assert_eq!(err.code, kxprov_api::LIVE_WRITES_OFF, "{profile:?}");
+            assert_eq!(
+                err.code,
+                kxprov_api::ApiErrorCode::LiveWritesOff.as_str(),
+                "{profile:?}"
+            );
             assert_eq!(err.message, "live_writes_approved is false", "{profile:?}");
         }
     }
@@ -1704,7 +1791,11 @@ mod apply_plan_tests {
     async fn apply_plan_live_writes_gate_skips_non_prod_profiles_on_sim_transport() {
         for profile in [Profile::Test, Profile::Sim] {
             let err = apply_plan_error_on(crate::config::TransportKind::Sim, profile, false).await;
-            assert_eq!(err.code, kxprov_api::PLAN_NOT_FOUND, "{profile:?}");
+            assert_eq!(
+                err.code,
+                kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
+                "{profile:?}"
+            );
         }
     }
 
@@ -1713,7 +1804,11 @@ mod apply_plan_tests {
         for profile in [Profile::Test, Profile::Sim] {
             let err =
                 apply_plan_error_on(crate::config::TransportKind::Serial, profile, true).await;
-            assert_eq!(err.code, kxprov_api::PLAN_NOT_FOUND, "{profile:?}");
+            assert_eq!(
+                err.code,
+                kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
+                "{profile:?}"
+            );
         }
     }
 
@@ -1792,7 +1887,9 @@ mod apply_plan_tests {
             match h.await.unwrap() {
                 Ok(ResponseResult::Job(_)) => jobs += 1,
                 Ok(ResponseResult::ApplyApprovalRequired(_)) => approval_blocks += 1,
-                Err(e) if e.code == kxprov_api::APPROVAL_NOT_FOUND => approval_blocks += 1,
+                Err(e) if e.code == kxprov_api::ApiErrorCode::ApprovalNotFound.as_str() => {
+                    approval_blocks += 1
+                }
                 other => panic!("unexpected: {other:?}"),
             }
         }
@@ -1832,14 +1929,22 @@ mod apply_plan_tests {
         let told = submit_approval(&state, &another_hash, approver()).await;
         assert_eq!(
             told.err().map(|e| e.code),
-            Some(kxprov_api::PLAN_HASH_MISMATCH.to_owned())
+            Some(
+                kxprov_api::ApiErrorCode::PlanHashMismatch
+                    .as_str()
+                    .to_owned()
+            )
         );
 
         let not_the_daemon_s = approval_of(&plan_id, diff_hash.clone(), Profile::Test);
         let told = submit_approval(&state, &not_the_daemon_s, approver()).await;
         assert_eq!(
             told.err().map(|e| e.code),
-            Some(kxprov_api::PLAN_PROFILE_MISMATCH.to_owned())
+            Some(
+                kxprov_api::ApiErrorCode::PlanProfileMismatch
+                    .as_str()
+                    .to_owned()
+            )
         );
 
         *state.profile.write().await = Profile::Test;
@@ -1847,7 +1952,11 @@ mod apply_plan_tests {
         let told = submit_approval(&state, &not_the_plan_s, approver()).await;
         assert_eq!(
             told.err().map(|e| e.code),
-            Some(kxprov_api::PLAN_PROFILE_MISMATCH.to_owned())
+            Some(
+                kxprov_api::ApiErrorCode::PlanProfileMismatch
+                    .as_str()
+                    .to_owned()
+            )
         );
     }
 
@@ -1875,12 +1984,88 @@ mod apply_plan_tests {
         .await;
         unanswered.abort();
         let answer = read.err().unwrap();
-        assert_eq!(answer.code, kxprov_api::INTERNAL);
+        assert_eq!(answer.code, kxprov_api::ApiErrorCode::Internal.as_str());
         assert_eq!(answer.message, JOB_ENDED_UNANSWERED);
     }
 
     /// A plan whose job ends unanswered is answered as a read's is: `internal`, with
     /// the fixed message. `run_plan` waits on its job itself, apart from `run_job`.
+    /// Every refusal of a mode change is a code of the enum, and each is told to the
+    /// one it is for: the root check and a busy daemon by the codes the gateway knows
+    /// too, a move to production that did not verify by the admin CLI's own.
+    #[tokio::test]
+    async fn every_refusal_of_a_mode_change_is_a_code_and_the_transition_s_are_the_admin_s() {
+        use crate::transition::TransitionError as T;
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let not_root = crate::peer::PeerCred {
+            uid: 4242,
+            gid: 4242,
+            pid: 1,
+        };
+        let refused = set_mode(
+            &state,
+            not_root,
+            SetModeParams {
+                mode: OperationalMode::Production,
+                profile: Profile::Test,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            refused.code_kind(),
+            Some(kxprov_api::ApiErrorCode::Forbidden)
+        );
+        for (e, code) in [
+            (T::Mismatch, kxprov_api::ApiErrorCode::TransitionMismatch),
+            (T::NoDigest, kxprov_api::ApiErrorCode::TransitionNoBackup),
+            (
+                T::Transport("x".into()),
+                kxprov_api::ApiErrorCode::Transition,
+            ),
+            (
+                T::BlockPersist("x".into()),
+                kxprov_api::ApiErrorCode::Transition,
+            ),
+        ] {
+            assert_eq!(transition_refused(&e), code, "{e:?}");
+            assert_eq!(code.audience(), kxprov_api::Audience::Admin, "{e:?}");
+        }
+        assert_eq!(
+            kxprov_api::ApiErrorCode::Mode.audience(),
+            kxprov_api::Audience::Admin
+        );
+    }
+
+    /// A job's outcome that carries a string no code has is answered `internal`, and
+    /// never as that string.
+    #[test]
+    fn a_job_s_code_that_is_no_code_is_answered_internal() {
+        for (code, answered) in [
+            ("range", kxprov_api::ApiErrorCode::Range),
+            ("token_revoked", kxprov_api::ApiErrorCode::TokenRevoked),
+            (
+                "smdr_disabled",
+                kxprov_api::ApiErrorCode::CallLog(kxprov_api::SmdrApiError::Disabled),
+            ),
+            ("write_log", kxprov_api::ApiErrorCode::Internal),
+            ("not a code", kxprov_api::ApiErrorCode::Internal),
+            ("", kxprov_api::ApiErrorCode::Internal),
+        ] {
+            assert_eq!(job_code_answered(code), answered, "{code:?}");
+            let refused = map_outcome(JobOutcome::Err {
+                code: code.into(),
+                message: "m".into(),
+            })
+            .err()
+            .unwrap();
+            assert_eq!(refused.code, answered.as_str(), "{code:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_plan_whose_job_ends_unanswered_is_internal_with_a_fixed_message() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1903,7 +2088,7 @@ mod apply_plan_tests {
         .await;
         unanswered.abort();
         let answer = plan.err().unwrap();
-        assert_eq!(answer.code, kxprov_api::INTERNAL);
+        assert_eq!(answer.code, kxprov_api::ApiErrorCode::Internal.as_str());
         assert_eq!(answer.message, JOB_ENDED_UNANSWERED);
     }
 
@@ -1916,7 +2101,7 @@ mod apply_plan_tests {
             token_error_to_api(TokenError::Io(fire())),
             token_error_to_api(TokenError::Json(unparsed)),
         ] {
-            assert_eq!(answer.code, kxprov_api::INTERNAL);
+            assert_eq!(answer.code, kxprov_api::ApiErrorCode::Internal.as_str());
             assert_eq!(answer.message, FILE_FAULT);
             assert!(!answer.message.contains("sdq1"));
         }
@@ -1963,7 +2148,11 @@ mod apply_plan_tests {
             ("reset", reset.err()),
         ] {
             let answer = answer.unwrap_or_else(|| panic!("{doing}: no fault"));
-            assert_eq!(answer.code, kxprov_api::INTERNAL, "{doing}");
+            assert_eq!(
+                answer.code,
+                kxprov_api::ApiErrorCode::Internal.as_str(),
+                "{doing}"
+            );
             assert_eq!(answer.message, FILE_FAULT, "{doing}");
         }
     }
@@ -2225,8 +2414,11 @@ mod smdr_dispatch_tests {
             assert!(!resp.ok, "{profile:?}");
             let code = resp.error.unwrap().code;
             let want: &[&str] = match profile {
-                Profile::Prod => &[kxprov_api::LIVE_WRITES_OFF, kxprov_api::LOCKED],
-                Profile::Sim | Profile::Test => &[kxprov_api::LIVE_WRITES_OFF],
+                Profile::Prod => &[
+                    kxprov_api::ApiErrorCode::LiveWritesOff.as_str(),
+                    kxprov_api::ApiErrorCode::Locked.as_str(),
+                ],
+                Profile::Sim | Profile::Test => &[kxprov_api::ApiErrorCode::LiveWritesOff.as_str()],
             };
             assert!(want.contains(&code.as_str()), "{profile:?} got {code}");
         }
@@ -2901,19 +3093,31 @@ mod approval_refused_tests {
         let limit = approval_refused(&ApprovalError::RateLimit {
             retry_after_secs: 1_234,
         });
-        assert_eq!(limit.code, kxprov_api::APPROVAL_RATE_LIMITED);
+        assert_eq!(
+            limit.code,
+            kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str()
+        );
         assert_eq!(limit.retry_after_secs, Some(1_234));
         for (other, code) in [
-            (ApprovalError::NotFound, kxprov_api::APPROVAL_NOT_FOUND),
-            (ApprovalError::Consumed, kxprov_api::APPROVAL_CONSUMED),
-            (ApprovalError::Expired, kxprov_api::APPROVAL_EXPIRED),
+            (
+                ApprovalError::NotFound,
+                kxprov_api::ApiErrorCode::ApprovalNotFound.as_str(),
+            ),
+            (
+                ApprovalError::Consumed,
+                kxprov_api::ApiErrorCode::ApprovalConsumed.as_str(),
+            ),
+            (
+                ApprovalError::Expired,
+                kxprov_api::ApiErrorCode::ApprovalExpired.as_str(),
+            ),
             (
                 ApprovalError::ProfileMismatch,
-                kxprov_api::APPROVAL_PROFILE_MISMATCH,
+                kxprov_api::ApiErrorCode::ApprovalProfileMismatch.as_str(),
             ),
             (
                 ApprovalError::SameApprover,
-                kxprov_api::APPROVER_MUST_DIFFER,
+                kxprov_api::ApiErrorCode::ApproverMustDiffer.as_str(),
             ),
         ] {
             let answer = approval_refused(&other);
@@ -2958,20 +3162,38 @@ mod plan_refused_tests {
     #[test]
     fn every_refusal_of_the_plan_store_has_a_code_of_its_own_and_none_is_plan() {
         for (refused, code) in [
-            (PlanError::NotFound, kxprov_api::PLAN_NOT_FOUND),
-            (PlanError::Expired, kxprov_api::PLAN_EXPIRED),
-            (PlanError::AlreadyApplied, kxprov_api::PLAN_ALREADY_APPLIED),
-            (PlanError::TokenMismatch, kxprov_api::PLAN_OF_ANOTHER_TOKEN),
-            (PlanError::DiffMismatch, kxprov_api::PLAN_HASH_MISMATCH),
+            (
+                PlanError::NotFound,
+                kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
+            ),
+            (
+                PlanError::Expired,
+                kxprov_api::ApiErrorCode::PlanExpired.as_str(),
+            ),
+            (
+                PlanError::AlreadyApplied,
+                kxprov_api::ApiErrorCode::PlanAlreadyApplied.as_str(),
+            ),
+            (
+                PlanError::TokenMismatch,
+                kxprov_api::ApiErrorCode::PlanOfAnotherToken.as_str(),
+            ),
+            (
+                PlanError::DiffMismatch,
+                kxprov_api::ApiErrorCode::PlanHashMismatch.as_str(),
+            ),
             (
                 PlanError::ProfileMismatch,
-                kxprov_api::PLAN_PROFILE_MISMATCH,
+                kxprov_api::ApiErrorCode::PlanProfileMismatch.as_str(),
             ),
             (
                 PlanError::AmbiguousPrefix,
-                kxprov_api::AMBIGUOUS_PLAN_PREFIX,
+                kxprov_api::ApiErrorCode::AmbiguousPlanPrefix.as_str(),
             ),
-            (PlanError::InvalidRef, kxprov_api::INVALID_PLAN_ID),
+            (
+                PlanError::InvalidRef,
+                kxprov_api::ApiErrorCode::InvalidPlanId.as_str(),
+            ),
         ] {
             let answer = plan_refused(&refused);
             assert_eq!(answer.code, code, "{refused:?}");
@@ -2995,7 +3217,11 @@ mod plan_refused_tests {
         for fault in faults {
             let told = fault.to_string();
             let answer = plan_refused(&fault);
-            assert_eq!(answer.code, kxprov_api::INTERNAL, "{fault:?}");
+            assert_eq!(
+                answer.code,
+                kxprov_api::ApiErrorCode::Internal.as_str(),
+                "{fault:?}"
+            );
             assert_eq!(answer.message, PLAN_STORE_FAULT, "{fault:?}");
             for word in told.split_whitespace().filter(|word| word.len() > 3) {
                 assert!(
@@ -3017,18 +3243,22 @@ mod gate_refused_tests {
         for (gate, request, job) in [
             (
                 ProdWriteGate::LiveWrites,
-                kxprov_api::LIVE_WRITES_OFF,
+                kxprov_api::ApiErrorCode::LiveWritesOff.as_str(),
                 "gate",
             ),
-            (ProdWriteGate::Locked, kxprov_api::LOCKED, "locked"),
+            (
+                ProdWriteGate::Locked,
+                kxprov_api::ApiErrorCode::Locked.as_str(),
+                "locked",
+            ),
             (
                 ProdWriteGate::TransitionMismatch,
-                kxprov_api::TRANSITION_BLOCKED,
+                kxprov_api::ApiErrorCode::TransitionBlocked.as_str(),
                 "transition_blocked",
             ),
         ] {
             let refused = gate.refused();
-            assert_eq!(refused.request_code, request, "{gate:?}");
+            assert_eq!(refused.request_code.as_str(), request, "{gate:?}");
             assert_eq!(refused.job_code, job, "{gate:?}");
             assert!(!refused.message.is_empty(), "{gate:?}");
         }
@@ -3044,34 +3274,43 @@ mod live_base_refused_tests {
     #[test]
     fn only_records_that_differ_are_a_changed_base_and_a_fault_on_the_way_says_so() {
         let changed = live_base_refused(&LiveBaseError::Changed);
-        assert_eq!(changed.code, kxprov_api::LIVE_BASE_CHANGED);
+        assert_eq!(
+            changed.code,
+            kxprov_api::ApiErrorCode::LiveBaseChanged.as_str()
+        );
 
         let line = live_base_refused(&LiveBaseError::Transport("ttyUSB9 is busy".into()));
-        assert_eq!(line.code, kxprov_api::TRANSPORT);
+        assert_eq!(line.code, kxprov_api::ApiErrorCode::Transport.as_str());
         assert_eq!(line.message, PBX_TRANSPORT_FAULT);
 
         let answer = live_base_refused(&LiveBaseError::Protocol(kxtd1232::Error::Timeout));
-        assert_eq!(answer.code, kxprov_api::PROTOCOL);
+        assert_eq!(answer.code, kxprov_api::ApiErrorCode::Protocol.as_str());
         assert_eq!(answer.message, PBX_PROTOCOL_FAULT);
 
         let short = live_base_refused(&LiveBaseError::ShortTable {
             needed: 70,
             got: 64,
         });
-        assert_eq!(short.code, kxprov_api::PROTOCOL);
+        assert_eq!(short.code, kxprov_api::ApiErrorCode::Protocol.as_str());
         assert_eq!(short.message, PBX_PROTOCOL_FAULT);
 
         let hash = live_base_refused(&LiveBaseError::Plan(PlanError::DiffMismatch));
-        assert_eq!(hash.code, kxprov_api::PLAN_HASH_MISMATCH);
+        assert_eq!(
+            hash.code,
+            kxprov_api::ApiErrorCode::PlanHashMismatch.as_str()
+        );
 
         let fault = live_base_refused(&LiveBaseError::Plan(PlanError::Io(std::io::Error::other(
             "the disk named sdq1 is on fire",
         ))));
-        assert_eq!(fault.code, kxprov_api::INTERNAL);
+        assert_eq!(fault.code, kxprov_api::ApiErrorCode::Internal.as_str());
         assert_eq!(fault.message, PLAN_STORE_FAULT);
 
         for not_changed in [&line, &answer, &short, &hash, &fault] {
-            assert_ne!(not_changed.code, kxprov_api::LIVE_BASE_CHANGED);
+            assert_ne!(
+                not_changed.code,
+                kxprov_api::ApiErrorCode::LiveBaseChanged.as_str()
+            );
             assert!(!not_changed.message.contains("ttyUSB9"));
         }
     }
