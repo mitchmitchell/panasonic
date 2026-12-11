@@ -72,6 +72,7 @@ impl Snapshot {
             block: block.max(1),
             max_line,
             done: false,
+            failed: None,
         }
     }
 }
@@ -103,6 +104,36 @@ pub struct LinesBackwards {
     max_line: usize,
     /// Whether the first line of the file has been given.
     done: bool,
+    /// How a call failed, where one has: every later call fails the same way.
+    failed: Option<Failed>,
+}
+
+/// How a call of [`LinesBackwards::previous`] failed, kept so that every later call
+/// fails the same way and none gives a line past the failure or `Ok(None)`, which would
+/// read as the start of the file.
+#[derive(Debug, Clone, Copy)]
+enum Failed {
+    TooLong,
+    Io(std::io::ErrorKind),
+}
+
+impl Failed {
+    fn of(error: &BackwardsError) -> Self {
+        match error {
+            BackwardsError::Io(error) => Self::Io(error.kind()),
+            BackwardsError::LineTooLong { .. } => Self::TooLong,
+        }
+    }
+
+    fn again(self, limit: usize) -> BackwardsError {
+        match self {
+            Self::TooLong => BackwardsError::LineTooLong { limit },
+            Self::Io(kind) => BackwardsError::Io(std::io::Error::new(
+                kind,
+                "an earlier read of this file failed",
+            )),
+        }
+    }
 }
 
 impl LinesBackwards {
@@ -112,21 +143,36 @@ impl LinesBackwards {
     /// # Errors
     ///
     /// [`BackwardsError::Io`] where a read of the file fails, and
-    /// [`BackwardsError::LineTooLong`] where more than [`MAX_LINE`] bytes were read
-    /// with no newline among them.
+    /// [`BackwardsError::LineTooLong`] where the line is longer than [`MAX_LINE`]
+    /// bytes, whatever the block; no more than [`MAX_LINE`] and one block is held.
+    /// After an error the reader is done: every later call fails the same way (a
+    /// failed read again as an error of the same kind), never with a line past it or
+    /// `Ok(None)`.
     pub fn previous(&mut self) -> Result<Option<Vec<u8>>, BackwardsError> {
+        if let Some(failed) = self.failed {
+            return Err(failed.again(self.max_line));
+        }
+        let given = self.next_back();
+        if let Err(error) = &given {
+            self.failed = Some(Failed::of(error));
+        }
+        given
+    }
+
+    fn next_back(&mut self) -> Result<Option<Vec<u8>>, BackwardsError> {
         loop {
             if let Some(at) = self.carry.iter().rposition(|byte| *byte == b'\n') {
                 let line = self.carry.split_off(at + 1);
                 self.carry.truncate(at);
-                return Ok(Some(line));
+                return self.within_the_limit(line).map(Some);
             }
             if self.unread_to == 0 {
                 if self.done {
                     return Ok(None);
                 }
                 self.done = true;
-                return Ok(Some(std::mem::take(&mut self.carry)));
+                let first = std::mem::take(&mut self.carry);
+                return self.within_the_limit(first).map(Some);
             }
             if self.carry.len() > self.max_line {
                 return Err(BackwardsError::LineTooLong {
@@ -135,6 +181,17 @@ impl LinesBackwards {
             }
             self.read_the_block_before()?;
         }
+    }
+
+    /// The line, or [`BackwardsError::LineTooLong`] where it is longer than the limit,
+    /// so that the limit is the same whatever the block.
+    fn within_the_limit(&self, line: Vec<u8>) -> Result<Vec<u8>, BackwardsError> {
+        if line.len() > self.max_line {
+            return Err(BackwardsError::LineTooLong {
+                limit: self.max_line,
+            });
+        }
+        Ok(line)
     }
 
     fn read_the_block_before(&mut self) -> std::io::Result<()> {
@@ -253,6 +310,118 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn the_limit_on_a_line_is_exact_whatever_the_block() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let limit = 40;
+        for (name, text) in [
+            (
+                "middle",
+                [b"a\n".to_vec(), vec![b'x'; limit + 1], b"\nlast\n".to_vec()].concat(),
+            ),
+            (
+                "first",
+                [vec![b'x'; limit + 1], b"\nlast\n".to_vec()].concat(),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &text)?;
+            for block in 1..=limit + 3 {
+                let mut lines = Snapshot::take(&path)?.lines_backwards_up_to(block, limit);
+                assert_eq!(lines.previous()?, Some(Vec::new()), "{name}, block {block}");
+                assert_eq!(
+                    lines.previous()?,
+                    Some(b"last".to_vec()),
+                    "{name}, block {block}"
+                );
+                for call in ["first", "next"] {
+                    assert!(
+                        matches!(
+                            lines.previous(),
+                            Err(BackwardsError::LineTooLong { limit: 40 })
+                        ),
+                        "{name}, block {block}, {call} call after the line"
+                    );
+                }
+                let mut room = Snapshot::take(&path)?.lines_backwards_up_to(block, limit + 1);
+                let mut all = Vec::new();
+                while let Some(line) = room.previous()? {
+                    all.push(line);
+                }
+                assert!(
+                    all.iter().any(|line| line.len() == limit + 1),
+                    "{name}, block {block}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A stretch with no newline is refused as soon as it is longer than the limit, and so
+    /// no more than the limit and one block of it is held: the first count of whole
+    /// blocks that passes the limit, whatever the block.
+    #[test]
+    fn a_stretch_with_no_newline_is_refused_with_no_more_than_a_block_past_the_limit_held(
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lines");
+        std::fs::write(&path, vec![b'x'; 300])?;
+        for limit in [10_usize, 40] {
+            for block in 1..=13_usize {
+                let mut lines = Snapshot::take(&path)?.lines_backwards_up_to(block, limit);
+                assert!(
+                    matches!(
+                        lines.previous(),
+                        Err(BackwardsError::LineTooLong { limit: l }) if l == limit
+                    ),
+                    "limit {limit}, block {block}"
+                );
+                assert_eq!(
+                    lines.carry.len(),
+                    (limit / block + 1) * block,
+                    "limit {limit}, block {block}: held past the first block over the limit"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A read that fails, here of a file cut short under its snapshot, fails again on
+    /// every later call with an error of the same kind, even once the file could be read
+    /// again: never with a line past the failure, nor `Ok(None)`, which would read as
+    /// the start of the file.
+    #[test]
+    fn a_failed_read_fails_again_on_every_later_call() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lines");
+        let text = b"first\nsecond\nthird\n";
+        for block in [1, 4, 64] {
+            std::fs::write(&path, text)?;
+            let snapshot = Snapshot::take(&path)?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(0)?;
+            let mut lines = snapshot.lines_backwards(block);
+            let first = match lines.previous() {
+                Err(BackwardsError::Io(error)) => error.kind(),
+                other => return Err(format!("block {block}: {other:?}").into()),
+            };
+            std::fs::write(&path, text)?;
+            for call in 0..2 {
+                match lines.previous() {
+                    Err(BackwardsError::Io(error)) => assert_eq!(
+                        error.kind(),
+                        first,
+                        "block {block}, call {call} after the failure"
+                    ),
+                    other => return Err(format!("block {block}, call {call}: {other:?}").into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_or_a_directory_at_the_path_is_not_read() -> TestResult {
@@ -285,7 +454,7 @@ mod tests {
                         Some(vec![b'x'; length]),
                         "a line of {length} is read, block {block}"
                     );
-                } else if block == 1 {
+                } else {
                     assert!(
                         matches!(line, Err(BackwardsError::LineTooLong { limit: 40 })),
                         "a line of {length} is refused, block {block}: {line:?}"

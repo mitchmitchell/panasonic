@@ -55,29 +55,45 @@ pub(crate) async fn apply_status(
     params: &ApplyStatusParams,
     locked: bool,
 ) -> Result<ApplyStatusResult, ApiErrorBody> {
-    let plan = state.plans.get(&params.plan_id).map_err(|e| match e {
-        PlanError::NotFound => refusal(kxprov_api::PLAN_NOT_FOUND, "plan not found"),
-        unread => {
-            tracing::warn!(error = %unread, "apply_status: the plan could not be read");
-            refusal(kxprov_api::INTERNAL, "the plan could not be read")
-        }
-    })?;
     let profile = *state.profile.read().await;
-    let approval = state
-        .approvals
-        .state_of(&plan.id, &plan.diff_hash, profile, now_ms())
-        .map_err(|e| {
-            tracing::warn!(error = %e, "apply_status: the approval book could not be read");
-            refusal(kxprov_api::INTERNAL, "the approval book could not be read")
-        })?;
+    let live_writes_approved = state.gates.read().await.config.live_writes_approved;
+    let stands = {
+        let plans = state.plans.clone();
+        let approvals = state.approvals.clone();
+        let backups = state.backups.clone();
+        let transition = state.transition.clone();
+        let transport = state.config.transport;
+        let plan_id = params.plan_id.clone();
+        let read = move || {
+            what_stands(
+                &plans,
+                &approvals,
+                &backups,
+                &transition,
+                transport,
+                &plan_id,
+                profile,
+            )
+        };
+        #[cfg(all(test, feature = "test-util"))]
+        let read = read_hook::wrap(&state.config.data_dir, "the plan", read);
+        off_the_runtime("the plan", read).await??
+    };
+    let plan = stands.plan;
     Ok(ApplyStatusResult {
-        gates: gates_now(state, profile, locked).await,
+        gates: gates_now(
+            &state.config,
+            profile,
+            locked,
+            live_writes_approved,
+            stands.transition_blocked,
+        ),
         approval: ApprovalStatus {
             required: approval_required(profile),
-            state: approval,
+            state: stands.approval,
         },
-        b0_expected: b0_expected(state, profile),
-        job: latest_job(state, &plan.id, plan.write_log_floor.as_ref()).await?,
+        b0_expected: stands.b0_expected,
+        job: latest_job(state, &plan.id, plan.write_log_floor.clone()).await?,
         plan: PlanStatus {
             plan_id: plan.id,
             diff_hash: plan.diff_hash,
@@ -85,6 +101,61 @@ pub(crate) async fn apply_status(
             expires_at_ms: plan.expires_at_ms,
             applied_at_ms: plan.applied_at_ms,
         },
+    })
+}
+
+/// What `apply_status` reads from files other than the two records of applies, once,
+/// off the runtime: the plan, its approval, the backup gate's answer and whether the
+/// move to production blocks writes.
+struct Stands {
+    plan: crate::plan_store::PlanRecord,
+    approval: kxprov_api::ApprovalState,
+    b0_expected: Option<B0Expected>,
+    transition_blocked: bool,
+}
+
+/// Reads what [`Stands`] holds. It reads files, and runs on a blocking thread
+/// ([`off_the_runtime`]).
+fn what_stands(
+    plans: &crate::plan_store::PlanStore,
+    approvals: &crate::approval::ApprovalBook,
+    backups: &crate::backup::BackupStore,
+    transition: &crate::transition::TransitionBlockStore,
+    transport: TransportKind,
+    plan_id: &PlanId,
+    profile: Profile,
+) -> Result<Stands, ApiErrorBody> {
+    let plan = plans.get(plan_id).map_err(|e| match e {
+        PlanError::NotFound => refusal(kxprov_api::PLAN_NOT_FOUND, "plan not found"),
+        unread => {
+            tracing::warn!(error = %unread, "apply_status: the plan could not be read");
+            refusal(kxprov_api::INTERNAL, "the plan could not be read")
+        }
+    })?;
+    let approval = approvals
+        .state_of(&plan.id, &plan.diff_hash, profile, now_ms())
+        .map_err(|e| {
+            tracing::warn!(error = %e, "apply_status: the approval book could not be read");
+            refusal(kxprov_api::INTERNAL, "the approval book could not be read")
+        })?;
+    Ok(Stands {
+        approval,
+        b0_expected: b0_expected(backups, transport, profile),
+        transition_blocked: transition.writes_blocked(),
+        plan,
+    })
+}
+
+/// Runs `read`, which reads files, on a blocking thread, so that a status read never
+/// holds the runtime that serves every other request. A task that panicked, or was
+/// cancelled, is answered `internal`; what it was is logged and not sent.
+async fn off_the_runtime<T: Send + 'static>(
+    what: &'static str,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiErrorBody> {
+    tokio::task::spawn_blocking(read).await.map_err(|failed| {
+        tracing::warn!(error = %failed, task = what, "apply_status: a read off the runtime failed");
+        refusal(kxprov_api::INTERNAL, "the status could not be read")
     })
 }
 
@@ -98,21 +169,25 @@ fn approval_required(profile: Profile) -> bool {
 }
 
 /// The gates as they stand under `profile`, and the first that would refuse an apply.
-async fn gates_now(state: &ApiState, profile: Profile, locked: bool) -> ApplyGates {
-    let live_writes_approved = state.gates.read().await.config.live_writes_approved;
-    let transition_blocked = state.transition.writes_blocked();
-    let sim_only = refuse_off_the_simulator(&state.config).is_err();
+fn gates_now(
+    config: &crate::config::Config,
+    profile: Profile,
+    locked: bool,
+    live_writes_approved: bool,
+    transition_blocked: bool,
+) -> ApplyGates {
+    let sim_only = refuse_off_the_simulator(config).is_err();
     ApplyGates {
         profile,
         locked,
         live_writes_approved,
         transition_blocked,
-        line: state.config.transport.into(),
+        line: config.transport.into(),
         sim_only,
         refused_by: refused_by(
             prod_write_gate(
                 profile,
-                state.config.transport == TransportKind::Serial,
+                config.transport == TransportKind::Serial,
                 locked,
                 live_writes_approved,
                 transition_blocked,
@@ -136,11 +211,12 @@ fn refused_by(write_gate: Option<ProdWriteGate>, sim_only: bool) -> Option<GateR
 
 /// What the backup gate answers now for a write under `profile` on the daemon's line. It
 /// is the gate an apply asks, and it takes and prunes nothing.
-fn b0_expected(state: &ApiState, profile: Profile) -> Option<B0Expected> {
-    match state
-        .backups
-        .require_backup_for_write(profile, state.config.transport)
-    {
+fn b0_expected(
+    backups: &crate::backup::BackupStore,
+    transport: TransportKind,
+    profile: Profile,
+) -> Option<B0Expected> {
+    match backups.require_backup_for_write(profile, transport) {
         Ok(accepted) => accepted.backup().map(|backup| {
             B0Expected::Backup(B0Backup {
                 backup_id: backup.id.clone(),
@@ -209,25 +285,25 @@ const READINGS_MAX: usize = 3;
 /// before that entry was written, so a write log read after the audit holds every
 /// apply the audit names.
 ///
-/// A write log that does not read refuses. An audit that does not read refuses only
+/// A write log that does not read refuses. What a reading takes of the audit is passed
+/// to `told` as it is, so an audit that does not read refuses only where `told` uses it:
 /// where no job of the plan waits or runs, since a job that does is told without it.
-async fn the_latest_job<A, L, E, Q>(
-    plan_id: &PlanId,
+async fn the_latest_job<A, L, E, T, Q, R>(
     ask_the_queue: impl Fn() -> Q,
-    read_the_audit: impl Fn() -> Result<A, E>,
-    read_the_write_log: impl Fn() -> Result<L, E>,
-    told: impl Fn(&PlanId, Option<LiveApply>, Result<A, E>, &L) -> Result<Option<ApplyJobStatus>, E>,
-) -> Result<Latest, E>
+    read_the_records: impl Fn() -> R,
+    told: impl Fn(Option<LiveApply>, A, L) -> Result<T, E>,
+) -> Result<Latest<T>, E>
 where
     Q: std::future::Future<Output = PlanInQueue>,
+    R: std::future::Future<Output = Result<(A, Result<L, E>), E>>,
 {
     for _ in 0..READINGS_MAX {
         let before = ask_the_queue().await;
-        let audited = read_the_audit();
-        let logged = read_the_write_log()?;
+        let (audited, logged) = read_the_records().await?;
+        let logged = logged?;
         let after = ask_the_queue().await;
         if before.changes == after.changes {
-            return Ok(Latest::Told(told(plan_id, after.live, audited, &logged)?));
+            return Ok(Latest::Told(told(after.live, audited, logged)?));
         }
     }
     Ok(Latest::StillChanging)
@@ -235,9 +311,10 @@ where
 
 /// What [`the_latest_job`] came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Latest {
-    /// The plan's latest apply as it stood at one moment, or that it has had none.
-    Told(Option<ApplyJobStatus>),
+enum Latest<T = Option<ApplyJobStatus>> {
+    /// What a reading of one moment tells: the plan's latest apply, or that it has had
+    /// none, or what to read to tell it ([`ToBeTold`]).
+    Told(T),
     /// Apply jobs of the plan came, began or ended during every reading, so no reading
     /// was of one moment.
     StillChanging,
@@ -245,7 +322,7 @@ enum Latest {
 
 /// What the caller is told: the latest apply, or the refusal `apply_status_busy` where
 /// the plan would not hold still to be read.
-fn told_or_refused(latest: Latest) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
+fn told_or_refused<T>(latest: Latest<T>) -> Result<T, ApiErrorBody> {
     match latest {
         Latest::Told(job) => Ok(job),
         Latest::StillChanging => Err(refusal(
@@ -261,26 +338,108 @@ fn told_or_refused(latest: Latest) -> Result<Option<ApplyJobStatus>, ApiErrorBod
 /// Each reading takes where the apply audit ends, and then where the write log ends,
 /// and reads no further than either: every entry of the audit before its end has the
 /// intent it names before the write log's end, as the audit is written after the write
-/// log. The write log is read back to the plan's floor ([`WriteLogFloor`]), and the
-/// audit back as far as [`audit_back_to`] goes, so a poll reads what was written since
-/// the plan was made and not the whole of either file.
+/// log. The write log is read back to the plan's floor ([`WriteLogFloor`]). Only where
+/// no job of the plan waits or runs is the audit read, back from the end the reading
+/// took and as far as [`audit_back_to`] goes, so a poll of a running job reads no audit
+/// and a poll reads what was written since the plan was made, not the whole of either
+/// file.
 async fn latest_job(
     state: &ApiState,
     plan_id: &PlanId,
-    floor: Option<&WriteLogFloor>,
+    floor: Option<WriteLogFloor>,
 ) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
     let data_dir = &state.config.data_dir;
-    the_latest_job(
-        plan_id,
+    let to_be_told = the_latest_job(
         || state.queue.plan_in_queue(plan_id),
-        || audit_snapshot(data_dir),
-        || write_log_back_to(data_dir, floor, crate::tail_read::BLOCK),
-        |plan_id, live, audit, logged| {
-            told_from_tails(plan_id, live, audit, logged, crate::tail_read::BLOCK)
+        || {
+            let dir = data_dir.clone();
+            let floor = floor.clone();
+            let read = move || the_records(&dir, floor.as_ref(), crate::tail_read::BLOCK, || ());
+            #[cfg(all(test, feature = "test-util"))]
+            let read = read_hook::wrap(data_dir, "the records", read);
+            off_the_runtime("the records", read)
         },
+        to_be_told,
     )
     .await
-    .and_then(told_or_refused)
+    .and_then(told_or_refused)?;
+    match to_be_told {
+        ToBeTold::Now(job) => Ok(job),
+        ToBeTold::FromTheAudit { audit, logged } => {
+            let plan_id = plan_id.clone();
+            let read =
+                move || told_from_the_audit(&plan_id, audit, &logged, crate::tail_read::BLOCK);
+            #[cfg(all(test, feature = "test-util"))]
+            let read = read_hook::wrap(data_dir, "the audit", read);
+            off_the_runtime("the audit", read).await?
+        }
+    }
+}
+
+/// One reading of the two records of a plan's applies, as [`the_latest_job`] takes it:
+/// the audit's end is taken, then `between` is run, then the write log is read back to
+/// the plan's floor, and then `between` is run again. The audit is not read here: [`to_be_told`] says whether it need
+/// be. It reads files, and runs on a blocking thread ([`off_the_runtime`]).
+///
+/// `between` does nothing where the daemon reads. A test writes there, so that the
+/// order of the two steps is held by this function itself.
+fn the_records(
+    data_dir: &std::path::Path,
+    floor: Option<&WriteLogFloor>,
+    block: usize,
+    mut between: impl FnMut(),
+) -> (
+    Result<Snapshot, crate::apply_audit::ApplyAuditError>,
+    Result<AppliesRead, ApiErrorBody>,
+) {
+    let audit = ApplyAudit::new(data_dir).snapshot();
+    between();
+    let logged = write_log_back_to(data_dir, floor, block);
+    between();
+    (audit, logged)
+}
+
+/// What a reading of one moment leaves to be done to tell the plan's latest apply.
+#[derive(Debug)]
+enum ToBeTold {
+    /// Nothing: the job that waits or runs, told from the write log alone.
+    Now(Option<ApplyJobStatus>),
+    /// The audit is to be read, back from the end the reading took
+    /// ([`told_from_the_audit`]): no job of the plan waits or runs.
+    FromTheAudit {
+        audit: Snapshot,
+        logged: AppliesRead,
+    },
+}
+
+/// What a reading tells: the job that waits or runs, from the write log alone, or else
+/// that the audit is to be read. An audit whose end could not be taken refuses only
+/// here, where it is needed, and is logged only then.
+fn to_be_told(
+    live: Option<LiveApply>,
+    audit: Result<Snapshot, crate::apply_audit::ApplyAuditError>,
+    logged: AppliesRead,
+) -> Result<ToBeTold, ApiErrorBody> {
+    Ok(match live {
+        Some(live) => ToBeTold::Now(Some(not_ended(live, &logged.applies))),
+        None => ToBeTold::FromTheAudit {
+            audit: audit.map_err(audit_unread)?,
+            logged,
+        },
+    })
+}
+
+/// The apply of the plan that ended last ([`ended_last`]), from the audit read back from
+/// the end a reading took, as far as [`audit_back_to`] goes. It reads a file, and runs
+/// on a blocking thread ([`off_the_runtime`]).
+fn told_from_the_audit(
+    plan_id: &PlanId,
+    audit: Snapshot,
+    logged: &AppliesRead,
+    block: usize,
+) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
+    let audited = audit_back_to(audit, block, plan_id, logged).map_err(audit_unread)?;
+    Ok(ended_last(plan_id, &audited, &logged.applies))
 }
 
 fn audit_unread(e: impl std::fmt::Display) -> ApiErrorBody {
@@ -291,11 +450,6 @@ fn audit_unread(e: impl std::fmt::Display) -> ApiErrorBody {
 fn write_log_unread(e: impl std::fmt::Display) -> ApiErrorBody {
     tracing::warn!(error = %e, "apply_status: the write log could not be read");
     refusal(kxprov_api::INTERNAL, "the write log could not be read")
-}
-
-/// The apply audit as it is now, opened with its end: the first thing a reading takes.
-fn audit_snapshot(data_dir: &std::path::Path) -> Result<Snapshot, ApiErrorBody> {
-    ApplyAudit::new(data_dir).snapshot().map_err(audit_unread)
 }
 
 /// The write log as it is now, and its applies from `floor` to its end: the second
@@ -309,23 +463,6 @@ fn write_log_back_to(
         .snapshot()
         .map_err(write_log_unread)?;
     WriteLog::applies_from(floor, snapshot, block).map_err(write_log_unread)
-}
-
-/// What a reading tells, from the write log read back to the floor and the audit as
-/// its snapshot took it: the job that waits or runs, from the write log alone, or else
-/// the apply that ended last ([`ended_last`]), from what [`audit_back_to`] reads.
-fn told_from_tails(
-    plan_id: &PlanId,
-    live: Option<LiveApply>,
-    audit: Result<Snapshot, ApiErrorBody>,
-    logged: &AppliesRead,
-    block: usize,
-) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
-    if let Some(live) = live {
-        return Ok(Some(not_ended(live, &logged.applies)));
-    }
-    let audited = audit_back_to(audit?, block, plan_id, logged).map_err(audit_unread)?;
-    Ok(ended_last(plan_id, &audited, &logged.applies))
 }
 
 /// The entries of the audit for `plan_id` that may be the latest, oldest first, read
@@ -938,18 +1075,19 @@ mod tests {
                 changes: 0,
             };
             the_latest_job(
-                &the_plan(),
                 || async {
                     self.at("queue")
                         .map_or(nothing.clone(), |m| m.queue.clone())
                 },
-                || self.at("audit").map_or(Ok(Vec::new()), |m| m.audit.clone()),
-                || {
-                    self.at("write log")
-                        .map_or(Ok(Vec::new()), |m| m.write_log.clone())
+                || async {
+                    let audited = self.at("audit").map_or(Ok(Vec::new()), |m| m.audit.clone());
+                    let logged = self
+                        .at("write log")
+                        .map_or(Ok(Vec::new()), |m| m.write_log.clone());
+                    Ok((audited, logged))
                 },
-                |plan_id, live, audited, logged: &Vec<LoggedApply>| {
-                    told_from_whole_records(plan_id, live, audited, logged)
+                |live, audited, logged: Vec<LoggedApply>| {
+                    told_from_whole_records(&the_plan(), live, audited, &logged)
                 },
             )
             .await
@@ -1191,12 +1329,15 @@ mod tests {
     #[test]
     fn a_plan_that_would_not_hold_still_is_refused_with_a_code_of_its_own() {
         let (_, w_ended, _, _) = w_and_x();
-        assert_eq!(told_or_refused(Latest::Told(None)), Ok(None));
+        assert_eq!(
+            told_or_refused(Latest::Told(None::<ApplyJobStatus>)),
+            Ok(None)
+        );
         let w = ended_last(&the_plan(), &[w_ended], &[]);
         assert!(w.is_some());
         assert_eq!(told_or_refused(Latest::Told(w.clone())), Ok(w));
 
-        let refused = told_or_refused(Latest::StillChanging);
+        let refused = told_or_refused(Latest::<Option<ApplyJobStatus>>::StillChanging);
         assert_eq!(
             refused
                 .as_ref()
@@ -1394,12 +1535,37 @@ mod bounded_tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
-    use super::{audit_back_to, ended_last, told_from_tails, write_log_back_to};
-    use crate::apply_audit::{ApplyAudit, ApplyJobEnded, APPLY_AUDIT_FILE};
+    use super::{audit_back_to, ended_last, write_log_back_to};
+    use crate::apply_audit::{ApplyAudit, ApplyAuditError, ApplyJobEnded, APPLY_AUDIT_FILE};
+    use crate::queue::LiveApply;
+    use crate::tail_read::Snapshot;
     use crate::write_log::{
         ApplyOwner, RestorePoint, WriteEvent, WriteLog, WriteLogEntry, WriteLogFloor,
         WRITE_LOG_FILE,
     };
+
+    /// The apply audit as it is now, opened with its end, as a reading takes it first.
+    fn audit_snapshot(dir: &Path) -> Result<Snapshot, ApplyAuditError> {
+        ApplyAudit::new(dir).snapshot()
+    }
+
+    /// What a reading tells from the audit's snapshot and the write log read back to
+    /// the floor, by the two steps the daemon takes ([`super::to_be_told`], then
+    /// [`super::told_from_the_audit`] where no job is live).
+    fn told_from_tails(
+        plan_id: &PlanId,
+        live: Option<LiveApply>,
+        audit: Result<Snapshot, ApplyAuditError>,
+        logged: &crate::write_log::AppliesRead,
+        block: usize,
+    ) -> Result<Option<kxprov_api::ApplyJobStatus>, kxprov_api::ApiErrorBody> {
+        match super::to_be_told(live, audit, logged.clone())? {
+            super::ToBeTold::Now(job) => Ok(job),
+            super::ToBeTold::FromTheAudit { audit, logged } => {
+                super::told_from_the_audit(plan_id, audit, &logged, block)
+            }
+        }
+    }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1569,7 +1735,7 @@ mod bounded_tests {
         floor: Option<&WriteLogFloor>,
         block: usize,
     ) -> Result<Option<kxprov_api::ApplyJobStatus>, String> {
-        let audit = super::audit_snapshot(dir);
+        let audit = audit_snapshot(dir);
         let logged = write_log_back_to(dir, floor, block).map_err(|e| e.message)?;
         told_from_tails(plan, None, audit, &logged, block).map_err(|e| e.message)
     }
@@ -1762,51 +1928,57 @@ mod bounded_tests {
         Ok(())
     }
 
+    /// The order of the two steps of a reading is held by [`super::the_records`]
+    /// itself: an apply of another plan, logged and audited between them, is in the
+    /// write log read and not in the audit's snapshot. Were the write log read first,
+    /// that apply's audit entry would be read with no intent for it, below the floor,
+    /// and the audit read would stop there, before the plan's own entry and the B0
+    /// only it records.
     #[test]
     fn an_apply_logged_between_the_two_ends_a_reading_takes_changes_nothing() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut records = Records::new(dir.path());
+        applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+        applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
         let floor = records.floor();
-        applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
-        let before = told_bounded(dir.path(), &the_plan(), Some(&floor), 9)?;
-        assert!(before.is_some());
-
-        let records = std::cell::RefCell::new(records);
-        let interleaved: std::cell::RefCell<Option<Result<String, String>>> =
-            std::cell::RefCell::new(None);
-        let latest = futures_lite_block_on(super::the_latest_job(
+        let job = records.id("j");
+        let apply = records.intent(&the_plan(), &job, 10, None)?;
+        records.outcome(&apply, &job, 11, ApplyEnd::Applied)?;
+        records.audited(&entry(
             &the_plan(),
-            || async {
-                crate::queue::PlanInQueue {
-                    live: None,
-                    changes: 0,
-                }
-            },
-            || {
-                let audit = super::audit_snapshot(dir.path());
-                interleaved.replace(Some(
-                    applied(
-                        &mut records.borrow_mut(),
-                        &of_another_plan(),
-                        ApplyEnd::Applied,
-                    )
-                    .map_err(|e| e.to_string()),
-                ));
-                audit
-            },
-            || write_log_back_to(dir.path(), Some(&floor), 9),
-            |plan_id, live, audit, logged| told_from_tails(plan_id, live, audit, logged, 9),
-        ))
-        .map_err(|e| e.message)?;
+            &job,
+            12,
+            ApplyEnd::Applied,
+            Some(&apply),
+            None,
+            Some("b-the-audit-recorded"),
+        ))?;
+        let before = told_bounded(dir.path(), &the_plan(), Some(&floor), 9)?;
         assert_eq!(
-            latest,
-            super::Latest::Told(before),
-            "the audit's end was taken before the write log's, so the other plan's apply \
-             is in the write log read and not in the audit read"
+            before.as_ref().and_then(|told| told.b0_recorded.as_deref()),
+            Some("b-the-audit-recorded"),
+            "the B0 is told from the audit alone, so the audit entry must be read"
         );
-        let job_of_the_other = interleaved
-            .into_inner()
-            .ok_or("no apply was logged between the two ends")??;
+
+        let mut interleaved: Option<Result<String, String>> = None;
+        let (audit, logged) = super::the_records(dir.path(), Some(&floor), 9, || {
+            interleaved = Some(
+                applied(&mut records, &of_another_plan(), ApplyEnd::Applied)
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        let logged = logged.map_err(|e| e.message)?;
+        assert!(
+            logged.stopped_at_the_floor,
+            "the write log read stops at the floor, above an apply of the other plan"
+        );
+        let told = told_from_tails(&the_plan(), None, audit, &logged, 9).map_err(|e| e.message)?;
+        assert_eq!(
+            told, before,
+            "the reading takes the audit's end before it reads the write log, so the other \
+             plan's apply is in the write log read and not in the audit read"
+        );
+        let job_of_the_other = interleaved.ok_or("no apply was logged between the two ends")??;
         let the_other_is_logged = WriteLog::new(dir.path())
             .logged_applies()?
             .iter()
@@ -1818,12 +1990,53 @@ mod bounded_tests {
         Ok(())
     }
 
-    /// Runs a future that never waits on anything outside itself.
-    fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .map(|runtime| runtime.block_on(future))
-            .unwrap_or_else(|e| panic!("no runtime: {e}"))
+    /// An apply of another plan, logged and audited once after each of the two steps of
+    /// a reading, is not in what the reading tells: the audit's end is taken before the
+    /// write log is read, and the audit's end is not taken after it.
+    #[test]
+    fn an_apply_logged_after_either_step_of_a_reading_takes_changes_nothing() -> TestResult {
+        for after_step in [1_usize, 2] {
+            let dir = tempfile::tempdir()?;
+            let mut records = Records::new(dir.path());
+            applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+            applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+            let floor = records.floor();
+            let job = records.id("j");
+            let apply = records.intent(&the_plan(), &job, 10, None)?;
+            records.outcome(&apply, &job, 11, ApplyEnd::Applied)?;
+            records.audited(&entry(
+                &the_plan(),
+                &job,
+                12,
+                ApplyEnd::Applied,
+                Some(&apply),
+                None,
+                Some("b-the-audit-recorded"),
+            ))?;
+            let before = told_bounded(dir.path(), &the_plan(), Some(&floor), 9)?;
+            assert_eq!(
+                before.as_ref().and_then(|told| told.b0_recorded.as_deref()),
+                Some("b-the-audit-recorded"),
+                "the B0 is told from the audit alone, so the audit entry must be read"
+            );
+
+            let mut steps = 0_usize;
+            let mut logged_after = 0_usize;
+            let (audit, logged) = super::the_records(dir.path(), Some(&floor), 9, || {
+                steps += 1;
+                if steps == after_step
+                    && applied(&mut records, &of_another_plan(), ApplyEnd::Applied).is_ok()
+                {
+                    logged_after += 1;
+                }
+            });
+            assert_eq!((steps, logged_after), (2, 1), "after step {after_step}");
+            let logged = logged.map_err(|e| e.message)?;
+            let told =
+                told_from_tails(&the_plan(), None, audit, &logged, 9).map_err(|e| e.message)?;
+            assert_eq!(told, before, "an apply logged after step {after_step}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1861,13 +2074,7 @@ mod bounded_tests {
         applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
         records.line(APPLY_AUDIT_FILE, NOT_AN_ENTRY)?;
         let logged = write_log_back_to(dir.path(), Some(&floor), 4).map_err(|e| e.message)?;
-        let refused = told_from_tails(
-            &the_plan(),
-            None,
-            super::audit_snapshot(dir.path()),
-            &logged,
-            4,
-        );
+        let refused = told_from_tails(&the_plan(), None, audit_snapshot(dir.path()), &logged, 4);
         assert_eq!(
             refused.map_err(|e| e.code),
             Err(kxprov_api::INTERNAL.to_owned())
@@ -1879,7 +2086,47 @@ mod bounded_tests {
         let told = told_from_tails(
             &the_plan(),
             Some(waits),
-            super::audit_snapshot(dir.path()),
+            audit_snapshot(dir.path()),
+            &logged,
+            4,
+        )
+        .map_err(|e| e.message)?
+        .ok_or("the job that waits is not told")?;
+        assert_eq!(
+            (told.job_id.as_str(), told.state),
+            ("j9", kxprov_api::ApplyJobState::Queued)
+        );
+        Ok(())
+    }
+
+    /// An audit whose end could not be taken refuses only where no job of the plan waits
+    /// or runs: a job that does is told from the write log alone.
+    #[test]
+    fn an_audit_that_cannot_be_opened_refuses_only_where_no_job_waits_or_runs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let floor = records.floor();
+        applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        std::fs::remove_file(dir.path().join(APPLY_AUDIT_FILE))?;
+        std::fs::create_dir(dir.path().join(APPLY_AUDIT_FILE))?;
+        assert!(
+            audit_snapshot(dir.path()).is_err(),
+            "a directory at the audit's path is not opened"
+        );
+        let logged = write_log_back_to(dir.path(), Some(&floor), 4).map_err(|e| e.message)?;
+        let refused = told_from_tails(&the_plan(), None, audit_snapshot(dir.path()), &logged, 4);
+        assert_eq!(
+            refused.map_err(|e| e.code),
+            Err(kxprov_api::INTERNAL.to_owned())
+        );
+        let waits = crate::queue::LiveApply {
+            job_id: "j9".into(),
+            running: false,
+        };
+        let told = told_from_tails(
+            &the_plan(),
+            Some(waits),
+            audit_snapshot(dir.path()),
             &logged,
             4,
         )
@@ -2046,13 +2293,36 @@ mod bounded_tests {
             );
         }
         let logged = write_log_back_to(dir.path(), Some(&floor), 3).map_err(|e| e.message)?;
-        let read = audit_back_to(
-            super::audit_snapshot(dir.path()).map_err(|e| e.message)?,
-            3,
-            &the_plan(),
-            &logged,
-        )?;
+        let read = audit_back_to(audit_snapshot(dir.path())?, 3, &the_plan(), &logged)?;
         assert_eq!(read.len(), 2, "both are read: {read:?}");
+        Ok(())
+    }
+
+    /// A line of the audit longer than any entry, within what a reading reads, is
+    /// refused and not held, and the status answers `internal` where no job waits or
+    /// runs.
+    #[test]
+    fn a_line_too_long_within_the_read_is_answered_internal() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let floor = records.floor();
+        applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        let too_long = vec![b'x'; crate::tail_read::MAX_LINE + 1];
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(APPLY_AUDIT_FILE))?
+            .write_all(&too_long)?;
+        let (audit, logged) =
+            super::the_records(dir.path(), Some(&floor), crate::tail_read::BLOCK, || ());
+        let logged = logged.map_err(|e| e.message)?;
+        let refused = told_from_tails(&the_plan(), None, audit, &logged, crate::tail_read::BLOCK);
+        assert_eq!(
+            refused.map_err(|e| (e.code, e.message)),
+            Err((
+                kxprov_api::INTERNAL.to_owned(),
+                "the apply audit could not be read".to_owned()
+            ))
+        );
         Ok(())
     }
 
@@ -2072,7 +2342,7 @@ mod bounded_tests {
             told_from_tails(
                 &the_plan(),
                 Some(live),
-                super::audit_snapshot(dir.path()),
+                audit_snapshot(dir.path()),
                 &logged,
                 5,
             )
@@ -2158,7 +2428,7 @@ mod bounded_tests {
     }
 
     /// A cut-short line longer than `MAX_LINE` is refused in both records, through the
-    /// readers the status uses, and not held whole: a shorter one is skipped as cut short.
+    /// readers the status uses, and the refusal is the line limit's, not another error.
     #[test]
     fn a_stretch_with_no_newline_past_the_most_is_refused_by_both_readers() -> TestResult {
         let mut garbage = b"{\"cut\":\"".to_vec();
@@ -2182,6 +2452,318 @@ mod bounded_tests {
                 crate::tail_read::BLOCK,
             );
             assert!(refused.is_err(), "{file}: {refused:?}");
+            let snapshot = crate::tail_read::Snapshot::take(&dir.path().join(file))?;
+            let limit = crate::tail_read::MAX_LINE;
+            if file == APPLY_AUDIT_FILE {
+                let mut audit =
+                    crate::apply_audit::AuditBackwards::new(snapshot, crate::tail_read::BLOCK);
+                let read = audit.previous();
+                assert!(
+                    matches!(
+                        read,
+                        Err(crate::apply_audit::ApplyAuditError::LineTooLong { limit: l })
+                            if l == limit
+                    ),
+                    "{file}: {read:?}"
+                );
+            } else {
+                let read = WriteLog::applies_from(Some(&floor), snapshot, crate::tail_read::BLOCK);
+                assert!(
+                    matches!(
+                        read,
+                        Err(crate::write_log::WriteLogError::LineTooLong { limit: l })
+                            if l == limit
+                    ),
+                    "{file}: {:?}",
+                    read.map(|r| r.applies.len())
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A test's hold on the reads [`off_the_runtime`] runs, for one data directory: it can
+/// keep a read waiting until the test lets it go, or make it panic.
+#[cfg(all(test, feature = "test-util"))]
+pub(crate) mod read_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    /// What a read in the hooked directory does before it reads.
+    #[derive(Clone)]
+    pub(crate) enum Hook {
+        /// Waits until [`Gate::open`] is called.
+        Wait(Arc<Gate>),
+        /// Panics.
+        Panic,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+        waiting: Mutex<usize>,
+    }
+
+    impl Gate {
+        pub(crate) fn open(&self) {
+            if let Ok(mut open) = self.open.lock() {
+                *open = true;
+                self.opened.notify_all();
+            }
+        }
+
+        pub(crate) fn is_open(&self) -> bool {
+            self.open.lock().is_ok_and(|open| *open)
+        }
+
+        /// Whether a read has ever been held at this gate, even one let go since: a
+        /// gate is for one read, and is not used again.
+        pub(crate) fn holding(&self) -> bool {
+            self.waiting.lock().is_ok_and(|waiting| *waiting > 0)
+        }
+
+        fn hold(&self) {
+            if let Ok(mut waiting) = self.waiting.lock() {
+                *waiting += 1;
+            }
+            let Ok(mut open) = self.open.lock() else {
+                return;
+            };
+            while !*open {
+                match self.opened.wait(open) {
+                    Ok(next) => open = next,
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+
+    impl Hook {
+        pub(crate) fn run(&self) {
+            match self {
+                Self::Wait(gate) => gate.hold(),
+                Self::Panic => panic!("a test makes this read panic"),
+            }
+        }
+    }
+
+    static HOOKS: Mutex<Vec<(PathBuf, &'static str, Hook)>> = Mutex::new(Vec::new());
+
+    /// Hooks the read `what` off the runtime in `dir`, until [`clear`].
+    pub(crate) fn set(dir: &Path, what: &'static str, hook: Hook) {
+        if let Ok(mut hooks) = HOOKS.lock() {
+            hooks.retain(|(at, of, _)| !(at == dir && *of == what));
+            hooks.push((dir.to_path_buf(), what, hook));
+        }
+    }
+
+    pub(crate) fn clear(dir: &Path) {
+        if let Ok(mut hooks) = HOOKS.lock() {
+            hooks.retain(|(at, _, _)| at != dir);
+        }
+    }
+
+    /// `read`, run after the hook set for `what` in `dir`, if one is: what the daemon
+    /// passes to [`super::off_the_runtime`] in a test.
+    pub(crate) fn wrap<T>(
+        dir: &Path,
+        what: &'static str,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> impl FnOnce() -> T + Send + 'static {
+        let hook = for_read(dir, what);
+        move || {
+            if let Some(hook) = hook {
+                hook.run();
+            }
+            read()
+        }
+    }
+
+    pub(crate) fn for_read(dir: &Path, what: &str) -> Option<Hook> {
+        HOOKS
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(at, of, _)| at == dir && *of == what)
+            .map(|(_, _, hook)| hook.clone())
+    }
+}
+
+/// The status's reads run off the runtime: one held on a file read stalls no other
+/// request, and one that panics is answered `internal`. They need the daemon's test
+/// tokens, as the API's own tests of a state do.
+#[cfg(all(test, feature = "test-util"))]
+mod off_runtime_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use kxprov_api::{ApiErrorBody, ApplyStatusParams, PlanId, Profile, TokenId};
+    use tokio::sync::{mpsc, RwLock};
+
+    use super::apply_status;
+    use super::read_hook::{self, Gate, Hook};
+    use crate::api::ApiState;
+    use crate::approval::ApprovalBook;
+    use crate::backup::BackupStore;
+    use crate::config::Config;
+    use crate::gates::GateState;
+    use crate::goliath::GoliathQueue;
+    use crate::locked::LockedStore;
+    use crate::mode::ModeStore;
+    use crate::peer::PeerPolicy;
+    use crate::plan_store::{PlanSnapshot, PlanStore, StoredWrite};
+    use crate::queue::JobQueue;
+    use crate::tokens::TokenStore;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The reads a status makes off the runtime: of a plan with no job that waits or
+    /// runs, so the audit is read too.
+    const READS: [&str; 3] = ["the plan", "the records", "the audit"];
+
+    fn state_in(tmp: &tempfile::TempDir) -> Result<ApiState, Box<dyn std::error::Error>> {
+        let data = tmp.path().to_path_buf();
+        std::fs::create_dir_all(data.join("plans"))?;
+        std::fs::create_dir_all(data.join("backups"))?;
+        crate::test_util::write_integration_tokens(&data.join("tokens.json"));
+        let cfg = Config::sim_test(data.clone(), data.join("kxprovd.sock"), 1000);
+        let (tx, _rx) = mpsc::channel(4);
+        Ok(ApiState {
+            port: crate::transport::device_arbiter(&cfg),
+            smdr: Arc::new(crate::smdr_bus::SmdrLive::new()),
+            config: cfg.clone(),
+            profile: Arc::new(RwLock::new(Profile::Test)),
+            transport_label: "sim".into(),
+            gates: Arc::new(RwLock::new(GateState { config: cfg.gates })),
+            peer_policy: PeerPolicy::new(1001, 1000),
+            tokens: TokenStore::load_insecure(cfg.tokens_path.clone())?,
+            queue: Arc::new(JobQueue::new(tx)),
+            backups: BackupStore::new(data.join("backups"), Profile::Test)?,
+            plans: PlanStore::new(data.join("plans"))?,
+            approvals: ApprovalBook::new(&data),
+            locked: LockedStore::new(&data),
+            goliath: GoliathQueue::new(data.join("goliath"))?,
+            mode: ModeStore::new(&data, Profile::Test),
+            transition: crate::transition::TransitionBlockStore::new(&data),
+            step_up: crate::step_up::StepUp::open(data.join("admin-password.hash"), &data),
+        })
+    }
+
+    fn a_plan(state: &ApiState) -> Result<PlanId, Box<dyn std::error::Error>> {
+        Ok(state
+            .plans
+            .put(
+                Profile::Test,
+                &TokenId("writer".into()),
+                &PlanSnapshot {
+                    table: 0x25,
+                    record_size: 16,
+                    writes: vec![StoredWrite {
+                        table: 0x25,
+                        record: 1,
+                        word: 0,
+                        base: vec![0; 2],
+                        new: vec![1; 2],
+                    }],
+                    diff: vec!["a change".into()],
+                },
+                1,
+            )?
+            .id)
+    }
+
+    async fn status_of(
+        state: &ApiState,
+        plan_id: &PlanId,
+    ) -> Result<kxprov_api::ApplyStatusResult, ApiErrorBody> {
+        apply_status(
+            state,
+            &ApplyStatusParams {
+                plan_id: plan_id.clone(),
+            },
+            false,
+        )
+        .await
+    }
+
+    /// On a runtime of one thread, a status held on a file read does not stop another
+    /// request from being served. A read run on the runtime's thread would hold it, and
+    /// the other request would be served only once a watchdog opened the gate.
+    #[test]
+    fn a_status_held_on_a_file_read_stalls_no_other_request() -> TestResult {
+        for what in READS {
+            let held_dir = tempfile::tempdir()?;
+            let held = state_in(&held_dir)?;
+            let held_plan = a_plan(&held)?;
+            let other_dir = tempfile::tempdir()?;
+            let other = state_in(&other_dir)?;
+            let other_plan = a_plan(&other)?;
+            let gate = Arc::new(Gate::default());
+            read_hook::set(&held.config.data_dir, what, Hook::Wait(Arc::clone(&gate)));
+
+            let watchdog_opened = Arc::new(AtomicBool::new(false));
+            let watchdog = {
+                let gate = Arc::clone(&gate);
+                let opened = Arc::clone(&watchdog_opened);
+                std::thread::spawn(move || {
+                    for _ in 0..3000 {
+                        if gate.is_open() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    opened.store(true, Ordering::SeqCst);
+                    gate.open();
+                })
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let (held_told, other_served_first) = runtime.block_on(async {
+                let other_side = async {
+                    while !gate.holding() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    let served = status_of(&other, &other_plan).await.is_ok();
+                    let first = served && !watchdog_opened.load(Ordering::SeqCst);
+                    gate.open();
+                    first
+                };
+                tokio::join!(status_of(&held, &held_plan), other_side)
+            });
+            read_hook::clear(&held.config.data_dir);
+            let _ = watchdog.join();
+            assert!(
+                other_served_first,
+                "{what}: the other request waited for the held read"
+            );
+            assert!(held_told.is_ok(), "{what}: {held_told:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_read_that_panics_is_answered_internal_and_says_nothing_of_why() -> TestResult {
+        for what in READS {
+            let dir = tempfile::tempdir()?;
+            let state = state_in(&dir)?;
+            let plan_id = a_plan(&state)?;
+            read_hook::set(&state.config.data_dir, what, Hook::Panic);
+            let answered = status_of(&state, &plan_id).await;
+            read_hook::clear(&state.config.data_dir);
+            let refused = answered
+                .err()
+                .ok_or(format!("{what}: a panicked read was told"))?;
+            assert_eq!(refused.code, kxprov_api::INTERNAL, "{what}");
+            assert_eq!(refused.message, "the status could not be read", "{what}");
+            assert!(!refused.message.contains("panic"), "{what}");
+            assert!(
+                status_of(&state, &plan_id).await.is_ok(),
+                "{what}: with no hook it reads"
+            );
         }
         Ok(())
     }

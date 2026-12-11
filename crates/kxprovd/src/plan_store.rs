@@ -94,6 +94,7 @@ pub struct PlanRecord {
     pub write_log_floor: Option<crate::write_log::WriteLogFloor>,
 }
 
+#[derive(Clone)]
 pub struct PlanStore {
     dir: PathBuf,
 }

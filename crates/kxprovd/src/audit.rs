@@ -35,6 +35,7 @@ pub struct AuditEntry {
     pub detail: String,
 }
 
+#[derive(Clone)]
 pub struct AuditLog {
     path: PathBuf,
 }
