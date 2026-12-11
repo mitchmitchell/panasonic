@@ -60,7 +60,7 @@ mod tests {
     fn an_error_that_would_come_again_is_not_answered_here() {
         for stays in [
             BackendError::PlanNotFound,
-            BackendError::BadRequest("daemon"),
+            BackendError::UnexpectedReply,
             BackendError::ForbiddenScope,
             BackendError::PbxTransport,
         ] {

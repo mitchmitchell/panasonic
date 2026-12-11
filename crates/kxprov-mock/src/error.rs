@@ -40,6 +40,12 @@ pub enum BackendError {
     JobNotFound,
     #[error("invalid request: {0}")]
     BadRequest(&'static str),
+    /// The daemon answered in a way the gateway does not know: a refusal whose code it
+    /// does not map, a result of another request's kind, or a reply it could not read.
+    /// It was `BadRequest("daemon")`, and it says what it said then, word for word, so
+    /// that what a caller is told does not change with its name.
+    #[error("invalid request: daemon")]
+    UnexpectedReply,
     #[error(
         "the note is not a label, and no backup was taken: \
          a note is at most 30 bytes of printable ASCII"
@@ -151,6 +157,7 @@ impl BackendError {
             | BackendError::RecordNotFound { .. }
             | BackendError::JobNotFound
             | BackendError::BadRequest(_)
+            | BackendError::UnexpectedReply
             | BackendError::BadNote
             | BackendError::PbxTransport
             | BackendError::PbxProtocol
@@ -202,6 +209,7 @@ impl BackendError {
             | BackendError::RecordNotFound { .. }
             | BackendError::JobNotFound
             | BackendError::BadRequest(_)
+            | BackendError::UnexpectedReply
             | BackendError::BadNote
             | BackendError::PbxTransport
             | BackendError::PbxProtocol
@@ -260,10 +268,24 @@ mod tests {
             BackendError::ApplyStatusBusy,
             BackendError::StepUpBusy,
             BackendError::InvalidApproval,
-            BackendError::BadRequest("daemon"),
+            BackendError::UnexpectedReply,
         ] {
             assert_eq!(none.told_wait_secs(), None, "{none:?}");
         }
+    }
+
+    /// A reply the gateway did not know is told in the words it was told in as
+    /// `BadRequest("daemon")`: the MCP error's message is this text.
+    #[test]
+    fn an_unexpected_reply_says_what_a_bad_request_of_the_daemon_said() {
+        assert_eq!(
+            BackendError::UnexpectedReply.to_string(),
+            BackendError::BadRequest("daemon").to_string()
+        );
+        assert_eq!(
+            BackendError::UnexpectedReply.to_string(),
+            "invalid request: daemon"
+        );
     }
 
     #[test]
@@ -283,7 +305,7 @@ mod tests {
         );
         for stays in [
             BackendError::PlanNotFound,
-            BackendError::BadRequest("daemon"),
+            BackendError::UnexpectedReply,
             BackendError::ForbiddenScope,
             BackendError::PlanExpired,
             BackendError::ApprovalRateLimited {
