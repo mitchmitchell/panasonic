@@ -1879,6 +1879,34 @@ mod apply_plan_tests {
         assert_eq!(answer.message, JOB_ENDED_UNANSWERED);
     }
 
+    /// A plan whose job ends unanswered is answered as a read's is: `internal`, with
+    /// the fixed message. `run_plan` waits on its job itself, apart from `run_job`.
+    #[tokio::test]
+    async fn a_plan_whose_job_ends_unanswered_is_internal_with_a_fixed_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
+        let unanswered = tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                drop(job);
+            }
+        });
+        let plan = run_plan(
+            &state,
+            kxprov_api::PlanChangeParams {
+                kind: kxprov_api::FieldKindWire::CidName,
+                index: 0,
+                value: "X".into(),
+            },
+            TokenId("t".into()),
+        )
+        .await;
+        unanswered.abort();
+        let answer = plan.err().unwrap();
+        assert_eq!(answer.code, kxprov_api::INTERNAL);
+        assert_eq!(answer.message, JOB_ENDED_UNANSWERED);
+    }
+
     #[test]
     fn a_fault_of_the_daemon_s_own_files_is_internal_and_holds_none_of_its_text() {
         let fire = || std::io::Error::other("the disk named sdq1 is on fire");

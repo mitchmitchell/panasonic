@@ -378,8 +378,9 @@ async fn latest_job(
 
 /// One reading of the two records of a plan's applies, as [`the_latest_job`] takes it:
 /// the audit's end is taken, then `between` is run, then the write log is read back to
-/// the plan's floor, and then `between` is run again. The audit is not read here: [`to_be_told`] says whether it need
-/// be. It reads files, and runs on a blocking thread ([`off_the_runtime`]).
+/// the plan's floor, and then `between` is run again. The audit is not read here:
+/// [`to_be_told`] says whether it need be. It reads files, and runs on a blocking
+/// thread ([`off_the_runtime`]).
 ///
 /// `between` does nothing where the daemon reads. A test writes there, so that the
 /// order of the two steps is held by this function itself.
@@ -2021,16 +2022,18 @@ mod bounded_tests {
             );
 
             let mut steps = 0_usize;
-            let mut logged_after = 0_usize;
+            let mut logged_after: Option<Result<String, String>> = None;
             let (audit, logged) = super::the_records(dir.path(), Some(&floor), 9, || {
                 steps += 1;
-                if steps == after_step
-                    && applied(&mut records, &of_another_plan(), ApplyEnd::Applied).is_ok()
-                {
-                    logged_after += 1;
+                if steps == after_step {
+                    logged_after = Some(
+                        applied(&mut records, &of_another_plan(), ApplyEnd::Applied)
+                            .map_err(|e| e.to_string()),
+                    );
                 }
             });
-            assert_eq!((steps, logged_after), (2, 1), "after step {after_step}");
+            assert_eq!(steps, 2, "after step {after_step}");
+            logged_after.ok_or(format!("no apply was logged after step {after_step}"))??;
             let logged = logged.map_err(|e| e.message)?;
             let told =
                 told_from_tails(&the_plan(), None, audit, &logged, 9).map_err(|e| e.message)?;
