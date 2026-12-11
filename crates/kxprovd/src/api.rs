@@ -1368,16 +1368,17 @@ fn map_outcome(outcome: JobOutcome) -> Result<ResponseResult, ApiErrorBody> {
 
 /// The code a job's outcome is answered with. A job's outcome holds its code as a
 /// string, as its record does, so this is the one place a code comes to [`api_err`] as
-/// one. A string that is no code is answered `internal`, and logged: it fails closed,
-/// and is never passed on.
+/// one. A string that is no code, or a code no job's caller is answered with (the admin
+/// CLI's or a client's own, [`kxprov_api::ApiErrorCode::to_the_gateway`]), is answered
+/// `internal`, and logged: it fails closed, and is never passed on.
 fn job_code_answered(code: &str) -> kxprov_api::ApiErrorCode {
-    kxprov_api::ApiErrorCode::from_code(code).unwrap_or_else(|| {
-        tracing::warn!(
-            code,
-            "a job ended with a code that is no code of the daemon's"
-        );
-        kxprov_api::ApiErrorCode::Internal
-    })
+    match kxprov_api::ApiErrorCode::from_code(code) {
+        Some(known) if known.to_the_gateway() => known,
+        _ => {
+            tracing::warn!(code, "a job ended with a code no job is answered with");
+            kxprov_api::ApiErrorCode::Internal
+        }
+    }
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -1988,11 +1989,10 @@ mod apply_plan_tests {
         assert_eq!(answer.message, JOB_ENDED_UNANSWERED);
     }
 
-    /// A plan whose job ends unanswered is answered as a read's is: `internal`, with
-    /// the fixed message. `run_plan` waits on its job itself, apart from `run_job`.
     /// Every refusal of a mode change is a code of the enum, and each is told to the
-    /// one it is for: the root check and a busy daemon by the codes the gateway knows
-    /// too, a move to production that did not verify by the admin CLI's own.
+    /// one it is for: the root check and a daemon with a job queued by the codes the
+    /// gateway knows too; a move to production that did not verify, and a mode the
+    /// daemon would not take, by the admin CLI's own.
     #[tokio::test]
     async fn every_refusal_of_a_mode_change_is_a_code_and_the_transition_s_are_the_admin_s() {
         use crate::transition::TransitionError as T;
@@ -2019,6 +2019,50 @@ mod apply_plan_tests {
             refused.code_kind(),
             Some(kxprov_api::ApiErrorCode::Forbidden)
         );
+        let root = crate::peer::PeerCred {
+            uid: 1000,
+            gid: 1000,
+            pid: 1,
+        };
+        let refused = set_mode(
+            &state,
+            root,
+            SetModeParams {
+                mode: OperationalMode::Testing,
+                profile: Profile::Prod,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(refused.code_kind(), Some(kxprov_api::ApiErrorCode::Mode));
+        let (_queued, _answer) = state
+            .queue
+            .enqueue(
+                JobKind::ReadFields {
+                    params: kxprov_api::ReadFieldsParams {
+                        kind: kxprov_api::FieldKindWire::CidName,
+                        first: 0,
+                        count: 1,
+                    },
+                },
+                Some(JobPrincipal::SyntheticRoot),
+                0,
+            )
+            .await
+            .unwrap();
+        let refused = set_mode(
+            &state,
+            root,
+            SetModeParams {
+                mode: OperationalMode::Testing,
+                profile: Profile::Test,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(refused.code_kind(), Some(kxprov_api::ApiErrorCode::Busy));
         for (e, code) in [
             (T::Mismatch, kxprov_api::ApiErrorCode::TransitionMismatch),
             (T::NoDigest, kxprov_api::ApiErrorCode::TransitionNoBackup),
@@ -2028,6 +2072,14 @@ mod apply_plan_tests {
             ),
             (
                 T::BlockPersist("x".into()),
+                kxprov_api::ApiErrorCode::Transition,
+            ),
+            (
+                T::Protocol(kxtd1232::Error::Timeout),
+                kxprov_api::ApiErrorCode::Transition,
+            ),
+            (
+                T::Backup(crate::backup::BackupError::Verify),
                 kxprov_api::ApiErrorCode::Transition,
             ),
         ] {
@@ -2052,6 +2104,9 @@ mod apply_plan_tests {
                 kxprov_api::ApiErrorCode::CallLog(kxprov_api::SmdrApiError::Disabled),
             ),
             ("write_log", kxprov_api::ApiErrorCode::Internal),
+            ("mode", kxprov_api::ApiErrorCode::Internal),
+            ("transition_mismatch", kxprov_api::ApiErrorCode::Internal),
+            ("unknown", kxprov_api::ApiErrorCode::Internal),
             ("not a code", kxprov_api::ApiErrorCode::Internal),
             ("", kxprov_api::ApiErrorCode::Internal),
         ] {
@@ -2066,6 +2121,8 @@ mod apply_plan_tests {
         }
     }
 
+    /// A plan whose job ends unanswered is answered as a read's is: `internal`, with
+    /// the fixed message. `run_plan` waits on its job itself, apart from `run_job`.
     #[tokio::test]
     async fn a_plan_whose_job_ends_unanswered_is_internal_with_a_fixed_message() {
         let tmp = tempfile::tempdir().unwrap();

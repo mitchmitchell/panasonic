@@ -58,6 +58,11 @@ macro_rules! api_error_codes {
             /// The code spelled `code`, or `None` for a spelling this build does not
             /// know, as a code from a newer daemon may be. A call-log code is tried
             /// first; [`SmdrApiError::from_code`] owns no spelling of the table's.
+            ///
+            /// One call-log code shares a spelling with the table:
+            /// [`SmdrApiError::ScopeDenied`] is spelled `forbidden`, and reads back as
+            /// [`ApiErrorCode::Forbidden`], which the gateway answers as it did before
+            /// there was an enum. Every other code reads back as itself.
             pub fn from_code(code: &str) -> Option<Self> {
                 if let Some(e) = SmdrApiError::from_code(code) {
                     return Some(ApiErrorCode::CallLog(e));
@@ -174,31 +179,31 @@ api_error_codes! {
     /// the approval book takes in an hour or in a day. No approval was recorded. It is
     /// not the code of a step-up's wrong passwords, which is [`Self::RateLimited`].
     ApprovalRateLimited = "approval_rate_limited", Gateway;
-    /// an `apply_status` that got no answer because apply jobs of the
-    /// plan kept coming, beginning or ending while the plan's records were read. Nothing is
-    /// wrong with the records, and the same request may be sent again.
+    /// An `apply_status` that got no answer because apply jobs of the plan kept
+    /// coming, beginning or ending while the plan's records were read. Nothing is wrong
+    /// with the records, and the same request may be sent again.
     ApplyStatusBusy = "apply_status_busy", Gateway;
-    /// a step-up that is refused for now because of the wrong passwords
-    /// before it. The error says how long to wait, in `retry_after_secs`, and nothing of
-    /// which limit made it. No password was checked.
+    /// A step-up refused for now because of the wrong passwords before it. The error
+    /// says how long to wait, in `retry_after_secs`, and nothing of which limit made it.
+    /// No password was checked.
     RateLimited = "rate_limited", Gateway;
-    /// a step-up whose password is not the web login's.
+    /// A step-up whose password is not the web login's.
     WrongPassword = "wrong_password", Gateway;
-    /// a request whose grant is not one the daemon holds for exactly
-    /// that act: one it never gave, one that was used or whose time is over, or one given
-    /// for another act, plan or session.
+    /// A request whose grant is not one the daemon holds for exactly that act: one it
+    /// never gave, one that was used or whose time is over, or one given for another
+    /// act, plan or session.
     GrantInvalid = "grant_invalid", Gateway;
-    /// a step-up, or of a request that carries a grant, at a daemon
-    /// where web apply is off. `status` says why, under `web_apply`. No password was
-    /// checked and none was counted as wrong.
+    /// A step-up, or a request that carries a grant, at a daemon where web apply is
+    /// off. `status` says why, under `web_apply`. No password was checked and none was
+    /// counted as wrong.
     StepUpUnavailable = "step_up_unavailable", Gateway;
-    /// a step-up that came while the daemon was checking as many
-    /// passwords as it holds at once. No password was checked and none was counted as
-    /// wrong; the same request may be sent again.
-    /// It is also the admin CLI's code of a mode change refused while a job runs.
+    /// A step-up that came while the daemon was checking as many passwords as it holds
+    /// at once. No password was checked and none was counted as wrong; the same request
+    /// may be sent again. It is also the admin CLI's code of a mode change refused while
+    /// a job runs.
     Busy = "busy", Gateway;
-    /// The refusal of a web approval whose typed digits are not the first 8 of the plan's
-    /// hash. The grant is not spent, and may be used again with the right digits.
+    /// A web approval whose typed digits are not the first 8 of the plan's hash. The
+    /// grant is not spent, and may be used again with the right digits.
     TypedPrefix = "typed_prefix", Gateway;
     /// A mode change the daemon would not make.
     Mode = "mode", Admin;
@@ -246,18 +251,46 @@ mod tests {
         }
     }
 
+    /// Every call-log code reads back as the call log's, but its scope refusal, which
+    /// is spelled as the table's `forbidden` and reads back as that.
     #[test]
-    fn a_call_log_code_reads_back_as_the_call_log_s() {
-        for e in [
+    fn a_call_log_code_reads_back_as_the_call_log_s_and_its_forbidden_as_the_table_s() {
+        let every = [
+            SmdrApiError::ScopeDenied,
+            SmdrApiError::RangeTooLarge {
+                max_days: crate::MAX_RANGE_DAYS,
+            },
             SmdrApiError::BadRange,
+            SmdrApiError::BadLimit {
+                max: crate::QUERY_LIMIT_MAX,
+            },
             SmdrApiError::BadCursor,
             SmdrApiError::StoreUnavailable,
             SmdrApiError::StoreFailed,
             SmdrApiError::Disabled,
-        ] {
+            SmdrApiError::CorruptRow { id: 0 },
+        ];
+        for e in every {
+            let wanted = match e {
+                SmdrApiError::ScopeDenied => ApiErrorCode::Forbidden,
+                SmdrApiError::RangeTooLarge { .. }
+                | SmdrApiError::BadRange
+                | SmdrApiError::BadLimit { .. }
+                | SmdrApiError::BadCursor
+                | SmdrApiError::StoreUnavailable
+                | SmdrApiError::StoreFailed
+                | SmdrApiError::Disabled
+                | SmdrApiError::CorruptRow { .. } => ApiErrorCode::CallLog(e),
+            };
             assert_eq!(
                 ApiErrorCode::from_code(ApiErrorCode::CallLog(e).as_str()),
-                Some(ApiErrorCode::CallLog(e))
+                Some(wanted),
+                "{e:?}"
+            );
+            assert_eq!(
+                ApiErrorCode::CallLog(e).audience(),
+                Audience::Gateway,
+                "{e:?}"
             );
         }
     }

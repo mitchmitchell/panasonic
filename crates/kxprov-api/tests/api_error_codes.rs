@@ -112,3 +112,39 @@ fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::
     }
     Ok(())
 }
+
+/// A reply that says it failed and carries no body is the client's own `unknown`, and
+/// one that says it did not fail and carries no result is `internal`: the two codes a
+/// client makes, each of the enum.
+#[test]
+fn a_reply_with_no_body_or_no_result_is_given_the_client_s_own_code() {
+    let failed = kxprov_api::Response {
+        id: "1".into(),
+        ok: false,
+        result: None,
+        error: None,
+    };
+    let refused = failed.into_result().err();
+    assert_eq!(
+        refused.as_ref().and_then(ApiErrorBody::code_kind),
+        Some(ApiErrorCode::Unknown)
+    );
+    assert_eq!(
+        ApiErrorCode::Unknown.audience(),
+        kxprov_api::Audience::Client
+    );
+    let empty = kxprov_api::Response {
+        id: "1".into(),
+        ok: true,
+        result: None,
+        error: None,
+    };
+    assert_eq!(
+        empty
+            .into_result()
+            .err()
+            .as_ref()
+            .and_then(ApiErrorBody::code_kind),
+        Some(ApiErrorCode::Internal)
+    );
+}

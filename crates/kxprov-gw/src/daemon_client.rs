@@ -1002,6 +1002,24 @@ mod tests {
     }
 
     #[test]
+    fn a_call_log_code_and_forbidden_are_each_known_by_their_own_code() {
+        for e in [
+            kxprov_api::SmdrApiError::BadRange,
+            kxprov_api::SmdrApiError::BadCursor,
+            kxprov_api::SmdrApiError::StoreUnavailable,
+            kxprov_api::SmdrApiError::StoreFailed,
+            kxprov_api::SmdrApiError::Disabled,
+        ] {
+            assert_eq!(
+                map_remote_error(kxprov_api::ApiErrorCode::CallLog(e).as_str()),
+                BackendError::CallLog(e),
+                "{e:?}"
+            );
+        }
+        assert_eq!(map_remote_error("forbidden"), BackendError::ForbiddenScope);
+    }
+
+    #[test]
     fn a_plan_named_by_no_plan_id_is_a_bad_request_for_the_plan_id() {
         assert!(matches!(
             map_remote_error("invalid_plan_id"),
