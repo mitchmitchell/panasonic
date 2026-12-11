@@ -73,11 +73,11 @@ impl DaemonClient {
 }
 
 const UNEXPECTED_REPLY_REASON: &str =
-    "a daemon reply this gateway does not map fails closed as a bad request rather than guessing";
+    "a daemon reply this gateway does not map fails closed as an unexpected reply rather than guessing";
 
 fn unexpected_daemon_reply() -> BackendError {
     tracing::warn!(reason = UNEXPECTED_REPLY_REASON, "unexpected daemon reply");
-    BackendError::BadRequest("daemon")
+    BackendError::UnexpectedReply
 }
 
 fn daemon_auth(caller: &CallerIdentity, gateway_bearer: &str) -> (RequestAuth, Option<String>) {
@@ -112,8 +112,8 @@ fn map_api_error(err: ApiError) -> BackendError {
             }
             mapped => mapped,
         },
-        ApiError::Unexpected => BackendError::BadRequest("daemon"),
-        ApiError::Io(_) | ApiError::Json(_) => BackendError::BadRequest("daemon"),
+        ApiError::Unexpected => BackendError::UnexpectedReply,
+        ApiError::Io(_) | ApiError::Json(_) => BackendError::UnexpectedReply,
     }
 }
 
@@ -273,7 +273,7 @@ impl DaemonBackend for DaemonClient {
                 )
                 .await?;
             let ResponseResult::ReadFields(r) = result else {
-                return Err(BackendError::BadRequest("daemon"));
+                return Err(BackendError::UnexpectedReply);
             };
             for row in r.rows {
                 fields.push(kxprov_mock::FieldValue {
@@ -335,7 +335,7 @@ impl DaemonBackend for DaemonClient {
             )
             .await?;
         let ResponseResult::PlanChange(r) = result else {
-            return Err(BackendError::BadRequest("daemon"));
+            return Err(BackendError::UnexpectedReply);
         };
         let summary = if r.diff.is_empty() {
             let label = kxtd1232::tables::spec(table).map_or(record, |s| s.index_to_label(record));

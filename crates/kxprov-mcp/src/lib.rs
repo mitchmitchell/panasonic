@@ -781,7 +781,7 @@ mod api_err_tests {
         );
         for stays in [
             BackendError::PlanNotFound,
-            BackendError::BadRequest("daemon"),
+            BackendError::UnexpectedReply,
             BackendError::ForbiddenScope,
             BackendError::ApprovalRateLimited {
                 retry_after_secs: None,

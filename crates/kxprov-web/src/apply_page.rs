@@ -251,7 +251,7 @@ pub(crate) fn refusal(err: &BackendError) -> (StatusCode, Option<u64>, &'static 
             None,
             "Your sign-in is no longer good. Sign in again.",
         ),
-        E::BadRequest("daemon") => (
+        E::UnexpectedReply => (
             StatusCode::BAD_GATEWAY,
             None,
             "The service answered in a way this page does not know.",
@@ -467,6 +467,7 @@ pub(crate) fn plans_again(err: &BackendError) -> bool {
         | E::ForbiddenAdmin
         | E::Unauthorized
         | E::BadRequest(_)
+        | E::UnexpectedReply
         | E::BadNote
         | E::InvalidScopeSet
         | E::RecordNotFound { .. }
@@ -980,7 +981,7 @@ mod tests {
             (E::Internal, StatusCode::INTERNAL_SERVER_ERROR),
             (E::ForbiddenScope, StatusCode::FORBIDDEN),
             (E::Unauthorized, StatusCode::UNAUTHORIZED),
-            (E::BadRequest("daemon"), StatusCode::BAD_GATEWAY),
+            (E::UnexpectedReply, StatusCode::BAD_GATEWAY),
         ]
     }
 
