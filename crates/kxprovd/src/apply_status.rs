@@ -289,10 +289,9 @@ const READINGS_MAX: usize = 3;
 /// to `told` as it is, so an audit that does not read refuses only where `told` uses it:
 /// where no job of the plan waits or runs, since a job that does is told without it.
 async fn the_latest_job<A, L, E, T, Q, R>(
-    plan_id: &PlanId,
     ask_the_queue: impl Fn() -> Q,
     read_the_records: impl Fn() -> R,
-    told: impl Fn(&PlanId, Option<LiveApply>, A, L) -> Result<T, E>,
+    told: impl Fn(Option<LiveApply>, A, L) -> Result<T, E>,
 ) -> Result<Latest<T>, E>
 where
     Q: std::future::Future<Output = PlanInQueue>,
@@ -304,7 +303,7 @@ where
         let logged = logged?;
         let after = ask_the_queue().await;
         if before.changes == after.changes {
-            return Ok(Latest::Told(told(plan_id, after.live, audited, logged)?));
+            return Ok(Latest::Told(told(after.live, audited, logged)?));
         }
     }
     Ok(Latest::StillChanging)
@@ -351,7 +350,6 @@ async fn latest_job(
 ) -> Result<Option<ApplyJobStatus>, ApiErrorBody> {
     let data_dir = &state.config.data_dir;
     let to_be_told = the_latest_job(
-        plan_id,
         || state.queue.plan_in_queue(plan_id),
         || {
             let dir = data_dir.clone();
@@ -415,11 +413,7 @@ enum ToBeTold {
 /// What a reading tells: the job that waits or runs, from the write log alone, or else
 /// that the audit is to be read. An audit whose end could not be taken refuses only
 /// here, where it is needed, and is logged only then.
-///
-/// It takes the plan's id, as [`the_latest_job`] gives every `told`, and has no use
-/// for it: the write log read and the audit's snapshot are of the plan already.
 fn to_be_told(
-    _plan_id: &PlanId,
     live: Option<LiveApply>,
     audit: Result<Snapshot, crate::apply_audit::ApplyAuditError>,
     logged: AppliesRead,
@@ -1079,7 +1073,6 @@ mod tests {
                 changes: 0,
             };
             the_latest_job(
-                &the_plan(),
                 || async {
                     self.at("queue")
                         .map_or(nothing.clone(), |m| m.queue.clone())
@@ -1091,8 +1084,8 @@ mod tests {
                         .map_or(Ok(Vec::new()), |m| m.write_log.clone());
                     Ok((audited, logged))
                 },
-                |plan_id, live, audited, logged: Vec<LoggedApply>| {
-                    told_from_whole_records(plan_id, live, audited, &logged)
+                |live, audited, logged: Vec<LoggedApply>| {
+                    told_from_whole_records(&the_plan(), live, audited, &logged)
                 },
             )
             .await
@@ -1564,7 +1557,7 @@ mod bounded_tests {
         logged: &crate::write_log::AppliesRead,
         block: usize,
     ) -> Result<Option<kxprov_api::ApplyJobStatus>, kxprov_api::ApiErrorBody> {
-        match super::to_be_told(plan_id, live, audit, logged.clone())? {
+        match super::to_be_told(live, audit, logged.clone())? {
             super::ToBeTold::Now(job) => Ok(job),
             super::ToBeTold::FromTheAudit { audit, logged } => {
                 super::told_from_the_audit(plan_id, audit, &logged, block)
