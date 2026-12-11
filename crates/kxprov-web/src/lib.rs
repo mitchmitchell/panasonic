@@ -238,6 +238,9 @@ const PBX_TRANSPORT_MESSAGE: &str =
     "Could not open the phone system's serial port. Nothing was changed. Try again in a minute.";
 const PBX_PROTOCOL_MESSAGE: &str = "The phone system did not answer as expected, so nothing was read or changed. Try again in a minute.";
 const DAEMON_FAULT_MESSAGE: &str = "The provisioning service could not answer. Nothing about your entries was wrong, and nothing was changed. Try again, and tell the admin if it keeps happening.";
+/// What the plan and read forms say of a reply the gateway did not know. It is what
+/// they said of it as `BadRequest("daemon")`, kept word for word by the rename.
+const UNEXPECTED_REPLY_MESSAGE: &str = "Invalid input: daemon.";
 const QUEUE_FULL_MESSAGE: &str =
     "The provisioning service is busy with other work. Nothing was changed. Try again in a minute.";
 
@@ -255,6 +258,7 @@ fn plan_error_message(err: BackendError, form: &PlanForm) -> String {
             "field" => "That field is not valid for the phone table you chose.".into(),
             other => format!("Invalid input: {other}."),
         },
+        BackendError::UnexpectedReply => UNEXPECTED_REPLY_MESSAGE.into(),
         BackendError::PlanExpired => "That plan window has expired. Create a new plan.".into(),
         BackendError::PbxTransport => PBX_TRANSPORT_MESSAGE.into(),
         BackendError::PbxProtocol => PBX_PROTOCOL_MESSAGE.into(),
@@ -270,6 +274,7 @@ fn read_error_message(err: BackendError) -> String {
             "You don't have permission to read phone data with this session.".into()
         }
         BackendError::BadRequest(field) => format!("Invalid input: {field}."),
+        BackendError::UnexpectedReply => UNEXPECTED_REPLY_MESSAGE.into(),
         BackendError::PbxTransport => PBX_TRANSPORT_MESSAGE.into(),
         BackendError::PbxProtocol => PBX_PROTOCOL_MESSAGE.into(),
         BackendError::Internal => DAEMON_FAULT_MESSAGE.into(),
@@ -811,6 +816,15 @@ mod pbx_error_message_tests {
                 assert!(!told.contains("daemon"), "{err:?}: {told}");
             }
         }
+        assert_eq!(
+            plan_error_message(BackendError::UnexpectedReply, &form),
+            plan_error_message(BackendError::BadRequest("daemon"), &form),
+            "the forms say of an unexpected reply what they said before its rename"
+        );
+        assert_eq!(
+            read_error_message(BackendError::UnexpectedReply),
+            read_error_message(BackendError::BadRequest("daemon"))
+        );
         assert_eq!(
             plan_error_message(BackendError::Internal, &form),
             DAEMON_FAULT_MESSAGE

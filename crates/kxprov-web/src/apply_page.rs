@@ -251,7 +251,7 @@ pub(crate) fn refusal(err: &BackendError) -> (StatusCode, Option<u64>, &'static 
             None,
             "Your sign-in is no longer good. Sign in again.",
         ),
-        E::BadRequest("daemon") => (
+        E::UnexpectedReply => (
             StatusCode::BAD_GATEWAY,
             None,
             "The service answered in a way this page does not know.",
@@ -471,6 +471,7 @@ pub(crate) fn plans_again(err: &BackendError) -> bool {
         | E::ForbiddenAdmin
         | E::Unauthorized
         | E::BadRequest(_)
+        | E::UnexpectedReply
         | E::BadNote
         | E::InvalidScopeSet
         | E::RecordNotFound { .. }
@@ -984,7 +985,7 @@ mod tests {
             (E::Internal, StatusCode::INTERNAL_SERVER_ERROR),
             (E::ForbiddenScope, StatusCode::FORBIDDEN),
             (E::Unauthorized, StatusCode::UNAUTHORIZED),
-            (E::BadRequest("daemon"), StatusCode::BAD_GATEWAY),
+            (E::UnexpectedReply, StatusCode::BAD_GATEWAY),
         ]
     }
 
@@ -995,6 +996,18 @@ mod tests {
             assert_eq!(status, want, "{err:?}");
             assert!(!message.is_empty(), "{err:?}");
         }
+    }
+
+    #[test]
+    fn a_reply_the_page_does_not_know_is_a_502_that_says_so_with_no_wait_and_no_new_plan() {
+        let (status, retry_after, message) = refusal(&E::UnexpectedReply);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(retry_after, None);
+        assert_eq!(
+            message,
+            "The service answered in a way this page does not know."
+        );
+        assert!(!plans_again(&E::UnexpectedReply));
     }
 
     #[test]
