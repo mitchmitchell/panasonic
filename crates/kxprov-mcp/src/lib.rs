@@ -792,6 +792,13 @@ mod api_err_tests {
     }
 
     #[test]
+    fn an_unexpected_reply_is_told_over_mcp_in_the_words_it_was_told_in_as_a_bad_request() {
+        let told = api_err(BackendError::UnexpectedReply);
+        assert_eq!(told.message, "invalid request: daemon");
+        assert_eq!(told.data, None);
+    }
+
+    #[test]
     fn the_approval_books_limit_says_in_its_data_how_long_to_wait() {
         let limited = api_err(BackendError::ApprovalRateLimited {
             retry_after_secs: Some(1_234),

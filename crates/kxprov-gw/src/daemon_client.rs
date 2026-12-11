@@ -1098,4 +1098,144 @@ mod tests {
             "read-only call uses fresh connection"
         );
     }
+
+    fn a_caller() -> CallerIdentity {
+        CallerIdentity::Mcp(kxprov_mock::McpTokenIdentity {
+            token_id: kxprov_api::TokenId("t".into()),
+            agent_name: "test".into(),
+            scopes: kxprov_mock::ScopeSet::empty(),
+            bearer: "b".into(),
+        })
+    }
+
+    fn a_status_answer() -> ResponseResult {
+        ResponseResult::Status(StatusResponse {
+            profile: Profile::Sim,
+            mode: kxprov_api::DaemonMode::ReadOnly,
+            operational_mode: kxprov_api::OperationalMode::Testing,
+            transport: "test".into(),
+            gates: kxprov_api::GateFlags {
+                locked: false,
+                live_writes_approved: false,
+            },
+            locked_alert: None,
+            queue_depth: 0,
+            active_job: None,
+            web_apply: None,
+        })
+    }
+
+    async fn a_daemon_that_answers_in_turn(
+        answers: Vec<ResponseResult>,
+    ) -> (tempfile::TempDir, Arc<DaemonClient>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("kxprovd.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read, mut write) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            for answer in answers {
+                let Ok(Some(line)) = lines.next_line().await else {
+                    return;
+                };
+                let id = serde_json::from_str::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(|id| id.as_str().map(String::from)))
+                    .unwrap_or_else(|| "1".into());
+                let reply = kxprov_api::Response {
+                    id,
+                    ok: true,
+                    result: Some(answer),
+                    error: None,
+                };
+                let out = serde_json::to_string(&reply).unwrap() + "\n";
+                let _ = write.write_all(out.as_bytes()).await;
+            }
+        });
+        let client = DaemonClient::connect(&sock, "gw-bearer".into())
+            .await
+            .expect("connect");
+        (dir, client)
+    }
+
+    fn a_change_of_a_caller_id_name() -> PlanChangeRequest {
+        PlanChangeRequest {
+            table: FieldKind::CidName.table(),
+            record: 2,
+            field: FieldKind::CidName.to_string(),
+            new_value: "CHANGED".into(),
+            base_bytes: vec![],
+            new_bytes: vec![],
+        }
+    }
+
+    #[test]
+    fn a_reply_the_gateway_does_not_know_is_an_unexpected_reply_by_every_way_it_comes() {
+        assert_eq!(unexpected_daemon_reply(), BackendError::UnexpectedReply);
+        assert_eq!(
+            map_remote_error("a code the daemon does not answer the gateway with"),
+            BackendError::UnexpectedReply
+        );
+        assert_eq!(
+            map_api_error(ApiError::Unexpected),
+            BackendError::UnexpectedReply
+        );
+        assert_eq!(
+            map_api_error(ApiError::Io(std::io::Error::other("a dead socket"))),
+            BackendError::UnexpectedReply
+        );
+        assert_eq!(
+            map_api_error(ApiError::Json(serde_json::from_str::<u8>("{").unwrap_err())),
+            BackendError::UnexpectedReply
+        );
+        assert_ne!(
+            BackendError::UnexpectedReply,
+            BackendError::BadRequest("daemon")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_of_another_kind_than_a_read_asked_for_is_an_unexpected_reply() {
+        let (_dir, client) = a_daemon_that_answers_in_turn(vec![a_status_answer()]).await;
+        let read = client
+            .read_fields(
+                &a_caller(),
+                kxprov_mock::ReadFieldsRequest {
+                    table: FieldKind::CidName.table(),
+                    record: 2,
+                },
+            )
+            .await;
+        assert_eq!(read.err(), Some(BackendError::UnexpectedReply));
+    }
+
+    #[tokio::test]
+    async fn a_result_of_another_kind_than_a_plan_asked_for_is_an_unexpected_reply() {
+        let (_dir, client) = a_daemon_that_answers_in_turn(vec![
+            ResponseResult::ReadFields(kxprov_api::ReadFieldsResult {
+                rows: vec![kxprov_api::FieldRow {
+                    index: 2,
+                    value: "BEFORE".into(),
+                }],
+            }),
+            a_status_answer(),
+        ])
+        .await;
+        let planned = client
+            .plan_change(&a_caller(), a_change_of_a_caller_id_name())
+            .await;
+        assert_eq!(planned.err(), Some(BackendError::UnexpectedReply));
+    }
+
+    #[tokio::test]
+    async fn a_result_of_another_kind_than_the_read_before_a_plan_is_an_unexpected_reply() {
+        let (_dir, client) = a_daemon_that_answers_in_turn(vec![a_status_answer()]).await;
+        let planned = client
+            .plan_change(&a_caller(), a_change_of_a_caller_id_name())
+            .await;
+        assert_eq!(planned.err(), Some(BackendError::UnexpectedReply));
+    }
 }

@@ -995,6 +995,18 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_the_page_does_not_know_is_a_502_that_says_so_with_no_wait_and_no_new_plan() {
+        let (status, retry_after, message) = refusal(&E::UnexpectedReply);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(retry_after, None);
+        assert_eq!(
+            message,
+            "The service answered in a way this page does not know."
+        );
+        assert!(!plans_again(&E::UnexpectedReply));
+    }
+
+    #[test]
     fn no_refusal_an_apply_can_meet_is_called_a_bad_request() {
         for (err, _) in apply_refusals() {
             assert_ne!(refusal(&err).0, StatusCode::BAD_REQUEST, "{err:?}");
