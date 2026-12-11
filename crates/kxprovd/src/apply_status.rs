@@ -378,7 +378,7 @@ async fn latest_job(
 
 /// One reading of the two records of a plan's applies, as [`the_latest_job`] takes it:
 /// the audit's end is taken, then `between` is run, then the write log is read back to
-/// the plan's floor. The audit is not read here: [`to_be_told`] says whether it need
+/// the plan's floor, and then `between` is run again. The audit is not read here: [`to_be_told`] says whether it need
 /// be. It reads files, and runs on a blocking thread ([`off_the_runtime`]).
 ///
 /// `between` does nothing where the daemon reads. A test writes there, so that the
@@ -387,14 +387,16 @@ fn the_records(
     data_dir: &std::path::Path,
     floor: Option<&WriteLogFloor>,
     block: usize,
-    between: impl FnOnce(),
+    mut between: impl FnMut(),
 ) -> (
     Result<Snapshot, crate::apply_audit::ApplyAuditError>,
     Result<AppliesRead, ApiErrorBody>,
 ) {
     let audit = ApplyAudit::new(data_dir).snapshot();
     between();
-    (audit, write_log_back_to(data_dir, floor, block))
+    let logged = write_log_back_to(data_dir, floor, block);
+    between();
+    (audit, logged)
 }
 
 /// What a reading of one moment leaves to be done to tell the plan's latest apply.
@@ -1988,6 +1990,55 @@ mod bounded_tests {
         Ok(())
     }
 
+    /// An apply of another plan, logged and audited once after each of the two steps of
+    /// a reading, is not in what the reading tells: the audit's end is taken before the
+    /// write log is read, and the audit's end is not taken after it.
+    #[test]
+    fn an_apply_logged_after_either_step_of_a_reading_takes_changes_nothing() -> TestResult {
+        for after_step in [1_usize, 2] {
+            let dir = tempfile::tempdir()?;
+            let mut records = Records::new(dir.path());
+            applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+            applied(&mut records, &of_another_plan(), ApplyEnd::Applied)?;
+            let floor = records.floor();
+            let job = records.id("j");
+            let apply = records.intent(&the_plan(), &job, 10, None)?;
+            records.outcome(&apply, &job, 11, ApplyEnd::Applied)?;
+            records.audited(&entry(
+                &the_plan(),
+                &job,
+                12,
+                ApplyEnd::Applied,
+                Some(&apply),
+                None,
+                Some("b-the-audit-recorded"),
+            ))?;
+            let before = told_bounded(dir.path(), &the_plan(), Some(&floor), 9)?;
+            assert_eq!(
+                before.as_ref().and_then(|told| told.b0_recorded.as_deref()),
+                Some("b-the-audit-recorded"),
+                "the B0 is told from the audit alone, so the audit entry must be read"
+            );
+
+            let mut steps = 0_usize;
+            let mut logged_after = 0_usize;
+            let (audit, logged) = super::the_records(dir.path(), Some(&floor), 9, || {
+                steps += 1;
+                if steps == after_step
+                    && applied(&mut records, &of_another_plan(), ApplyEnd::Applied).is_ok()
+                {
+                    logged_after += 1;
+                }
+            });
+            assert_eq!((steps, logged_after), (2, 1), "after step {after_step}");
+            let logged = logged.map_err(|e| e.message)?;
+            let told =
+                told_from_tails(&the_plan(), None, audit, &logged, 9).map_err(|e| e.message)?;
+            assert_eq!(told, before, "an apply logged after step {after_step}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn an_audit_longer_than_the_whole_read_allows_is_still_told() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -2022,6 +2073,46 @@ mod bounded_tests {
         let floor = records.floor();
         applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
         records.line(APPLY_AUDIT_FILE, NOT_AN_ENTRY)?;
+        let logged = write_log_back_to(dir.path(), Some(&floor), 4).map_err(|e| e.message)?;
+        let refused = told_from_tails(&the_plan(), None, audit_snapshot(dir.path()), &logged, 4);
+        assert_eq!(
+            refused.map_err(|e| e.code),
+            Err(kxprov_api::INTERNAL.to_owned())
+        );
+        let waits = crate::queue::LiveApply {
+            job_id: "j9".into(),
+            running: false,
+        };
+        let told = told_from_tails(
+            &the_plan(),
+            Some(waits),
+            audit_snapshot(dir.path()),
+            &logged,
+            4,
+        )
+        .map_err(|e| e.message)?
+        .ok_or("the job that waits is not told")?;
+        assert_eq!(
+            (told.job_id.as_str(), told.state),
+            ("j9", kxprov_api::ApplyJobState::Queued)
+        );
+        Ok(())
+    }
+
+    /// An audit whose end could not be taken refuses only where no job of the plan waits
+    /// or runs: a job that does is told from the write log alone.
+    #[test]
+    fn an_audit_that_cannot_be_opened_refuses_only_where_no_job_waits_or_runs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut records = Records::new(dir.path());
+        let floor = records.floor();
+        applied(&mut records, &the_plan(), ApplyEnd::Applied)?;
+        std::fs::remove_file(dir.path().join(APPLY_AUDIT_FILE))?;
+        std::fs::create_dir(dir.path().join(APPLY_AUDIT_FILE))?;
+        assert!(
+            audit_snapshot(dir.path()).is_err(),
+            "a directory at the audit's path is not opened"
+        );
         let logged = write_log_back_to(dir.path(), Some(&floor), 4).map_err(|e| e.message)?;
         let refused = told_from_tails(&the_plan(), None, audit_snapshot(dir.path()), &logged, 4);
         assert_eq!(

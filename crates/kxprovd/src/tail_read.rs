@@ -128,7 +128,10 @@ impl Failed {
     fn again(self, limit: usize) -> BackwardsError {
         match self {
             Self::TooLong => BackwardsError::LineTooLong { limit },
-            Self::Io(kind) => BackwardsError::Io(std::io::Error::from(kind)),
+            Self::Io(kind) => BackwardsError::Io(std::io::Error::new(
+                kind,
+                "an earlier read of this file failed",
+            )),
         }
     }
 }
