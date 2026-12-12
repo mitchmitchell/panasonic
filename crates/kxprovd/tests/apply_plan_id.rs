@@ -273,7 +273,7 @@ async fn a_plan_the_daemon_does_not_hold_is_told_by_a_code_of_its_own() -> TestR
     let held = apply(&mut api, &plan.plan_id, &DiffHash("0".repeat(64))).await;
     assert_eq!(
         refused_as(&held).map(|(code, _)| code),
-        Some(kxprov_api::PLAN_HASH_MISMATCH),
+        Some(kxprov_api::ApiErrorCode::PlanHashMismatch.as_str()),
         "a plan that is held and is not given is another code: {held:?}"
     );
     Ok(())
@@ -316,7 +316,7 @@ async fn a_plan_refused_is_told_why_by_its_code_and_a_store_that_cannot_be_writt
     let too_long = plan_of(&mut api, ENTRY, &"N".repeat(200)).await;
     assert_eq!(
         refused_as(&too_long).map(|(code, _)| code),
-        Some(kxprov_api::BAD_VALUE),
+        Some(kxprov_api::ApiErrorCode::BadValue.as_str()),
         "{too_long:?}"
     );
 
@@ -329,7 +329,7 @@ async fn a_plan_refused_is_told_why_by_its_code_and_a_store_that_cannot_be_writt
     assert_eq!(
         refused_as(&unwritten),
         Some((
-            kxprov_api::INTERNAL,
+            kxprov_api::ApiErrorCode::Internal.as_str(),
             "the plan store could not be read or written"
         )),
         "{unwritten:?}"
@@ -365,7 +365,7 @@ async fn a_plan_whose_records_another_apply_changed_is_told_so_and_writes_nothin
     let stale = apply(&mut api, &first.plan_id, &first.diff_hash).await;
     assert_eq!(
         refused_as(&stale).map(|(code, _)| code),
-        Some(kxprov_api::LIVE_BASE_CHANGED),
+        Some(kxprov_api::ApiErrorCode::LiveBaseChanged.as_str()),
         "{stale:?}"
     );
     let status = api

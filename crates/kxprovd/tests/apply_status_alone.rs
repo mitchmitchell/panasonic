@@ -354,7 +354,11 @@ async fn a_plan_that_will_not_hold_still_is_refused_as_busy_and_is_told_once_it_
     for nth in 0..TIMES_ASKED {
         match asked(&mut api, &plan.plan_id).await {
             Err(kxprov_api::ApiError::Remote { code, message, .. }) => {
-                assert_eq!(code, kxprov_api::APPLY_STATUS_BUSY, "{nth}: {message}");
+                assert_eq!(
+                    code,
+                    kxprov_api::ApiErrorCode::ApplyStatusBusy.as_str(),
+                    "{nth}: {message}"
+                );
                 assert_eq!(
                     message, "the plan's apply changed while its status was read; ask again",
                     "{nth}"

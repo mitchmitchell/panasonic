@@ -5,7 +5,7 @@ mod common;
 
 use kxprov_api::{
     resolve_profile_data_dir, ApiClient, ApiError, BackupInfo, BackupNowParams, Profile,
-    RequestAuth, RequestBody, ResponseResult, BAD_NOTE,
+    RequestAuth, RequestBody, ResponseResult,
 };
 use kxtd1232::dbh_header::{DEFAULT_LABEL, LABEL_LEN};
 use std::path::PathBuf;
@@ -151,7 +151,7 @@ async fn a_note_that_is_not_a_label_is_refused_and_no_backup_is_taken() -> TestR
         let Err(ApiError::Remote { code, message, .. }) = refused else {
             return Err(format!("{note:?} was not refused: {refused:?}").into());
         };
-        assert_eq!(code, BAD_NOTE, "{note:?}");
+        assert_eq!(code, kxprov_api::ApiErrorCode::BadNote.as_str(), "{note:?}");
         assert_eq!(
             message,
             format!("the note is not a label, and no backup was taken: {why}"),
@@ -184,7 +184,10 @@ async fn a_refusal_never_repeats_the_note() -> TestResult {
         return Err("a note longer than a label was taken".into());
     };
     let said = refusal.to_string();
-    assert!(said.contains(BAD_NOTE), "{said}");
+    assert!(
+        said.contains(kxprov_api::ApiErrorCode::BadNote.as_str()),
+        "{said}"
+    );
     assert!(!said.contains("NOT-TO-BE-REPEATED"), "{said}");
     Ok(())
 }
@@ -199,7 +202,8 @@ async fn a_note_is_looked_at_only_once_the_caller_may_take_a_backup() -> TestRes
             return Err(format!("a reader took a backup: {refused:?}").into());
         };
         assert_ne!(
-            code, BAD_NOTE,
+            code,
+            kxprov_api::ApiErrorCode::BadNote.as_str(),
             "{note:?}: a caller that may not take a backup is not told what its note is"
         );
     }

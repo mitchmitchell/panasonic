@@ -5,7 +5,7 @@
 //!
 //! 1. The peer is the gateway, and its bearer is the token `tokens.json` names as the
 //!    gateway's (`gateway_token_id`). Where the file names none, or names one that is
-//!    revoked or gone, a step-up is [`kxprov_api::STEP_UP_UNAVAILABLE`].
+//!    revoked or gone, a step-up is [`kxprov_api::ApiErrorCode::StepUpUnavailable`].
 //! 2. The plan is held, has not expired, has not been applied, and has the hash and the
 //!    profile the request names, which is the daemon's profile. A grant to apply is
 //!    only for a plan the gateway's token made: a web apply is of web plans only. A
@@ -249,7 +249,7 @@ impl StepUp {
                 plan_id.as_str()
             ),
             &Who::Session(session.clone()),
-            kxprov_api::GRANT_INVALID,
+            kxprov_api::ApiErrorCode::GrantInvalid.as_str(),
         );
     }
 
@@ -463,13 +463,11 @@ pub fn purpose_of(purpose: StepUpPurpose) -> Purpose {
 }
 
 fn rate_limited(limited: RateLimited) -> ApiErrorBody {
-    ApiErrorBody {
-        retry_after_secs: Some(limited.retry_after_secs),
-        ..api_err(
-            kxprov_api::RATE_LIMITED,
-            "too many wrong passwords: wait before trying again",
-        )
-    }
+    ApiErrorBody::with_retry_after(
+        kxprov_api::ApiErrorCode::RateLimited,
+        "too many wrong passwords: wait before trying again",
+        Some(limited.retry_after_secs),
+    )
 }
 
 /// The gateway's token, where the bearer of `auth` is it, from a gateway peer.
@@ -478,19 +476,22 @@ fn rate_limited(limited: RateLimited) -> ApiErrorBody {
 ///
 /// `forbidden` for a peer that is not the gateway, or a bearer that is not the
 /// gateway's token; the token store's refusal for a bearer it does not take;
-/// [`kxprov_api::STEP_UP_UNAVAILABLE`] where `tokens.json` names no usable gateway
-/// token.
+/// [`kxprov_api::ApiErrorCode::StepUpUnavailable`] where `tokens.json` names no usable
+/// gateway token.
 pub fn the_gateway_bearer(
     state: &ApiState,
     role: PeerRole,
     auth: &Option<RequestAuth>,
 ) -> Result<TokenId, ApiErrorBody> {
     if role != PeerRole::Gateway {
-        return Err(api_err("forbidden", "only the gateway may ask for this"));
+        return Err(api_err(
+            kxprov_api::ApiErrorCode::Forbidden,
+            "only the gateway may ask for this",
+        ));
     }
     let auth = auth
         .as_ref()
-        .ok_or_else(|| api_err("token_required", "bearer required"))?;
+        .ok_or_else(|| api_err(kxprov_api::ApiErrorCode::TokenRequired, "bearer required"))?;
     let bearer = state
         .tokens
         .verify_bearer_identity(&auth.bearer, now_ms())
@@ -500,7 +501,7 @@ pub fn the_gateway_bearer(
     match gateway {
         GatewayToken::Named(id) if id == bearer.id => Ok(id),
         GatewayToken::Named(_) => Err(api_err(
-            "forbidden",
+            kxprov_api::ApiErrorCode::Forbidden,
             "only the gateway's own token may ask for this",
         )),
         GatewayToken::NotNamed | GatewayToken::Revoked(_) | GatewayToken::Gone(_) => {
@@ -545,12 +546,12 @@ async fn the_plan_may_be_stepped_up(
         Some(PlanError::DiffMismatch)
     } else if plan.profile != params.profile || params.profile != daemon_profile {
         return Err(api_err(
-            kxprov_api::PLAN_PROFILE_MISMATCH,
+            kxprov_api::ApiErrorCode::PlanProfileMismatch,
             "the plan is not of the profile asked for, or not of this daemon's",
         ));
     } else if params.purpose == StepUpPurpose::Apply && plan.creator_token != *gateway {
         return Err(api_err(
-            "forbidden",
+            kxprov_api::ApiErrorCode::Forbidden,
             "a web apply is only of a plan the web made",
         ));
     } else {
@@ -564,10 +565,10 @@ async fn the_plan_may_be_stepped_up(
 /// # Errors
 ///
 /// What [`the_gateway_bearer`] and the plan rules refuse, before the password is
-/// checked; [`kxprov_api::RATE_LIMITED`] with `retry_after_secs`;
-/// [`kxprov_api::BUSY`] where the gate is full or the grants are;
-/// [`kxprov_api::STEP_UP_UNAVAILABLE`] where there is no web login hash to check
-/// against; [`kxprov_api::WRONG_PASSWORD`].
+/// checked; [`kxprov_api::ApiErrorCode::RateLimited`] with `retry_after_secs`;
+/// [`kxprov_api::ApiErrorCode::Busy`] where the gate is full or the grants are;
+/// [`kxprov_api::ApiErrorCode::StepUpUnavailable`] where there is no web login hash to
+/// check against; [`kxprov_api::ApiErrorCode::WrongPassword`].
 pub async fn step_up(
     state: &ApiState,
     cred: crate::peer::PeerCred,
@@ -587,7 +588,7 @@ pub async fn step_up(
         return Err(refused);
     }
     if let Err(limited) = step_up.limiter.may_try(&params.session, Instant::now()) {
-        step_up.audited_refusal(params, kxprov_api::RATE_LIMITED);
+        step_up.audited_refusal(params, kxprov_api::ApiErrorCode::RateLimited.as_str());
         return Err(rate_limited(limited));
     }
 
@@ -620,20 +621,20 @@ pub async fn step_up(
             checked
         }
         Turn::Done(InTurn::Limited(limited)) => {
-            step_up.audited_refusal(params, kxprov_api::RATE_LIMITED);
+            step_up.audited_refusal(params, kxprov_api::ApiErrorCode::RateLimited.as_str());
             return Err(rate_limited(limited));
         }
         Turn::Busy => {
-            step_up.audited_refusal(params, kxprov_api::BUSY);
+            step_up.audited_refusal(params, kxprov_api::ApiErrorCode::Busy.as_str());
             return Err(api_err(
-                kxprov_api::BUSY,
+                kxprov_api::ApiErrorCode::Busy,
                 "passwords are being checked: try again in a moment",
             ));
         }
         Turn::Failed => {
             step_up.audited_refusal(params, "internal");
             return Err(api_err(
-                kxprov_api::INTERNAL,
+                kxprov_api::ApiErrorCode::Internal,
                 "the password could not be checked",
             ));
         }
@@ -642,14 +643,17 @@ pub async fn step_up(
     match checked {
         Checked::NoHash(why) => {
             step_up.note_the_hash(Some(&why));
-            step_up.audited_refusal(params, kxprov_api::STEP_UP_UNAVAILABLE);
+            step_up.audited_refusal(params, kxprov_api::ApiErrorCode::StepUpUnavailable.as_str());
             Err(step_up_unavailable())
         }
         Checked::Wrong => {
             step_up.note_the_hash(None);
-            step_up.audited(params, Ended::Refused(kxprov_api::WRONG_PASSWORD));
+            step_up.audited(
+                params,
+                Ended::Refused(kxprov_api::ApiErrorCode::WrongPassword.as_str()),
+            );
             Err(api_err(
-                kxprov_api::WRONG_PASSWORD,
+                kxprov_api::ApiErrorCode::WrongPassword,
                 "that is not the web login password",
             ))
         }
@@ -683,16 +687,19 @@ fn grant(
             }))
         }
         Err(NotGranted::TooManyOutstanding) => {
-            step_up.audited_refusal(params, kxprov_api::BUSY);
+            step_up.audited_refusal(params, kxprov_api::ApiErrorCode::Busy.as_str());
             Err(api_err(
-                kxprov_api::BUSY,
+                kxprov_api::ApiErrorCode::Busy,
                 "too many grants are outstanding: try again when one is used or ends",
             ))
         }
         Err(NotGranted::NoRandom(why)) => {
             tracing::error!(error = %why, "no random bytes for a step-up grant");
             step_up.audited_refusal(params, "internal");
-            Err(api_err(kxprov_api::INTERNAL, "no grant could be made"))
+            Err(api_err(
+                kxprov_api::ApiErrorCode::Internal,
+                "no grant could be made",
+            ))
         }
     }
 }
@@ -718,7 +725,7 @@ fn alert_what_was_set_off(set_off: SetOff) {
 /// It does not say why: the audit does.
 pub fn grant_invalid() -> ApiErrorBody {
     api_err(
-        kxprov_api::GRANT_INVALID,
+        kxprov_api::ApiErrorCode::GrantInvalid,
         "the grant is not good for this request: step up again",
     )
 }
@@ -809,19 +816,19 @@ fn the_approval_on_the_grant_may_go_on(
     let plan = state.plans.get(plan_id).map_err(|e| plan_refused(&e))?;
     if plan.diff_hash != params.diff_hash {
         return Err(api_err(
-            kxprov_api::PLAN_HASH_MISMATCH,
+            kxprov_api::ApiErrorCode::PlanHashMismatch,
             "diff hash mismatch",
         ));
     }
     if params.profile != profile || plan.profile != profile {
         return Err(api_err(
-            kxprov_api::PLAN_PROFILE_MISMATCH,
+            kxprov_api::ApiErrorCode::PlanProfileMismatch,
             "profile mismatch",
         ));
     }
     if !is_the_typed_prefix_of(&carried.typed_diff_prefix, &plan.diff_hash) {
         return Err(api_err(
-            kxprov_api::TYPED_PREFIX,
+            kxprov_api::ApiErrorCode::TypedPrefix,
             "the typed digits are not the first 8 of the plan's hash",
         ));
     }
@@ -859,7 +866,7 @@ pub async fn approve_on_a_grant(
     let gateway = the_gateway_bearer_audited(state, cred, auth, AuditKind::GrantRefused, &head)?;
     let plan_id = parsed.map_err(|_| {
         api_err(
-            kxprov_api::INVALID_PLAN_ID,
+            kxprov_api::ApiErrorCode::InvalidPlanId,
             "an approval on the web names the plan by its whole id",
         )
     })?;
@@ -944,7 +951,10 @@ pub fn reset(
     cred: crate::peer::PeerCred,
 ) -> Result<ResponseResult, ApiErrorBody> {
     if !state.peer_policy.is_admin(cred) {
-        return Err(api_err("forbidden", "root admin required"));
+        return Err(api_err(
+            kxprov_api::ApiErrorCode::Forbidden,
+            "root admin required",
+        ));
     }
     let limiter = &state.step_up.limiter;
     let was_latched = limiter.latched();

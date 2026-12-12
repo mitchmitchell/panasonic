@@ -243,7 +243,7 @@ async fn the_approval_books_limit_reaches_a_token_approver_by_its_own_code() {
     for answer in refused {
         match answer {
             Err(kxprov_api::ApiError::Remote { code, .. }) => {
-                assert_eq!(code, kxprov_api::APPROVAL_RATE_LIMITED);
+                assert_eq!(code, kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str());
             }
             other => panic!("not refused by the limit: {other:?}"),
         }

@@ -410,11 +410,18 @@ mod tests {
             std::fs::write(&path, text)?;
             for call in 0..2 {
                 match lines.previous() {
-                    Err(BackwardsError::Io(error)) => assert_eq!(
-                        error.kind(),
-                        first,
-                        "block {block}, call {call} after the failure"
-                    ),
+                    Err(BackwardsError::Io(error)) => {
+                        assert_eq!(
+                            error.kind(),
+                            first,
+                            "block {block}, call {call} after the failure"
+                        );
+                        assert_eq!(
+                            error.to_string(),
+                            "an earlier read of this file failed",
+                            "block {block}, call {call} says it echoes the first failure"
+                        );
+                    }
                     other => return Err(format!("block {block}, call {call}: {other:?}").into()),
                 }
             }

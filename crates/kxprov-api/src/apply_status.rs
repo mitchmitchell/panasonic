@@ -9,11 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BackupLine, DiffHash, PlanId, Profile};
 
-/// The error code of an `apply_status` that got no answer because apply jobs of the
-/// plan kept coming, beginning or ending while the plan's records were read. Nothing is
-/// wrong with the records, and the same request may be sent again.
-pub const APPLY_STATUS_BUSY: &str = "apply_status_busy";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyStatusParams {
     /// The plan's whole id. A prefix is not taken.

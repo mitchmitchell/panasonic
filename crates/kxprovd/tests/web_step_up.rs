@@ -260,7 +260,10 @@ async fn a_wrong_password_is_refused_and_five_of_them_refuse_the_session_and_not
         .await;
         assert_eq!(
             refused(answer)?,
-            (kxprov_api::WRONG_PASSWORD.to_owned(), None),
+            (
+                kxprov_api::ApiErrorCode::WrongPassword.as_str().to_owned(),
+                None
+            ),
             "{nth}"
         );
     }
@@ -272,7 +275,7 @@ async fn a_wrong_password_is_refused_and_five_of_them_refuse_the_session_and_not
         )
         .await,
     )?;
-    assert_eq!(code, kxprov_api::RATE_LIMITED);
+    assert_eq!(code, kxprov_api::ApiErrorCode::RateLimited.as_str());
     assert!(
         wait.is_some_and(|secs| secs > 0 && secs <= 15 * 60),
         "{wait:?}"
@@ -284,7 +287,11 @@ async fn a_wrong_password_is_refused_and_five_of_them_refuse_the_session_and_not
             the_gateway(),
         )
         .await;
-        assert_eq!(refused(again)?.0, kxprov_api::RATE_LIMITED, "{nth}");
+        assert_eq!(
+            refused(again)?.0,
+            kxprov_api::ApiErrorCode::RateLimited.as_str(),
+            "{nth}"
+        );
     }
 
     step_up(
@@ -347,7 +354,10 @@ async fn with_no_gateway_token_named_a_step_up_is_unavailable_and_status_says_wh
         the_gateway(),
     )
     .await;
-    assert_eq!(refused(answer)?.0, kxprov_api::STEP_UP_UNAVAILABLE);
+    assert_eq!(
+        refused(answer)?.0,
+        kxprov_api::ApiErrorCode::StepUpUnavailable.as_str()
+    );
     Ok(())
 }
 
@@ -378,7 +388,12 @@ async fn with_no_web_login_hash_a_step_up_is_unavailable_and_is_not_a_wrong_pass
         .await;
         assert_eq!(
             refused(answer)?,
-            (kxprov_api::STEP_UP_UNAVAILABLE.to_owned(), None),
+            (
+                kxprov_api::ApiErrorCode::StepUpUnavailable
+                    .as_str()
+                    .to_owned(),
+                None
+            ),
             "{nth}: never rate limited, since nothing was counted"
         );
     }
@@ -423,19 +438,19 @@ async fn a_step_up_for_another_hash_or_profile_or_no_plan_is_refused_before_the_
     another_hash.diff_hash = DiffHash("0".repeat(64));
     assert_eq!(
         refused(step_up(&mut running.api, another_hash, the_gateway()).await)?.0,
-        kxprov_api::PLAN_HASH_MISMATCH
+        kxprov_api::ApiErrorCode::PlanHashMismatch.as_str()
     );
     let mut another_profile = asked(&plan, StepUpPurpose::Apply, WRONG, "s1");
     another_profile.profile = Profile::Prod;
     assert_eq!(
         refused(step_up(&mut running.api, another_profile, the_gateway()).await)?.0,
-        kxprov_api::PLAN_PROFILE_MISMATCH
+        kxprov_api::ApiErrorCode::PlanProfileMismatch.as_str()
     );
     let mut no_plan = asked(&plan, StepUpPurpose::Apply, WRONG, "s1");
     no_plan.plan_id = kxprov_api::PlanId::from_bytes([9; 16]);
     assert_eq!(
         refused(step_up(&mut running.api, no_plan, the_gateway()).await)?.0,
-        kxprov_api::PLAN_NOT_FOUND
+        kxprov_api::ApiErrorCode::PlanNotFound.as_str()
     );
     let audit = the_audit(&running.data_dir)?;
     assert!(!audit.contains("wrong_password"), "{audit}");
@@ -532,7 +547,10 @@ async fn a_web_apply_on_its_grant_is_queued_once_and_is_recorded_as_by_the_web_a
     let queued = apply_on(&mut running.api, &plan, Some(carried(&granted, "s1"))).await?;
     assert!(matches!(queued, ResponseResult::Job(_)), "{queued:?}");
     let again = apply_on(&mut running.api, &plan, Some(carried(&granted, "s1"))).await;
-    assert_eq!(code_of(again)?, kxprov_api::GRANT_INVALID);
+    assert_eq!(
+        code_of(again)?,
+        kxprov_api::ApiErrorCode::GrantInvalid.as_str()
+    );
 
     ended(&mut running.api, &plan).await?;
     let records = all_the_records(&running.data_dir)?;
@@ -567,11 +585,14 @@ async fn a_grant_carried_from_another_session_or_for_another_act_is_refused_and_
     )
     .await?;
     let from_another = apply_on(&mut running.api, &plan, Some(carried(&granted, "s2"))).await;
-    assert_eq!(code_of(from_another)?, kxprov_api::GRANT_INVALID);
+    assert_eq!(
+        code_of(from_another)?,
+        kxprov_api::ApiErrorCode::GrantInvalid.as_str()
+    );
     let from_its_own = apply_on(&mut running.api, &plan, Some(carried(&granted, "s1"))).await;
     assert_eq!(
         code_of(from_its_own)?,
-        kxprov_api::GRANT_INVALID,
+        kxprov_api::ApiErrorCode::GrantInvalid.as_str(),
         "a grant used for what it is not for is taken away"
     );
 
@@ -582,14 +603,20 @@ async fn a_grant_carried_from_another_session_or_for_another_act_is_refused_and_
     )
     .await?;
     let applied_on_it = apply_on(&mut running.api, &plan, Some(carried(&to_approve, "s1"))).await;
-    assert_eq!(code_of(applied_on_it)?, kxprov_api::GRANT_INVALID);
+    assert_eq!(
+        code_of(applied_on_it)?,
+        kxprov_api::ApiErrorCode::GrantInvalid.as_str()
+    );
 
     let made_up = StepUpResult {
         grant: kxprov_api::GrantToken::new("0".repeat(64)),
         expires_in_secs: 120,
     };
     let unknown = apply_on(&mut running.api, &plan, Some(carried(&made_up, "s1"))).await;
-    assert_eq!(code_of(unknown)?, kxprov_api::GRANT_INVALID);
+    assert_eq!(
+        code_of(unknown)?,
+        kxprov_api::ApiErrorCode::GrantInvalid.as_str()
+    );
 
     let audit = the_audit(&running.data_dir)?;
     assert!(audit.contains("grant=not_for_this"), "{audit}");
@@ -692,7 +719,10 @@ async fn on_prod_the_web_admin_approves_with_the_typed_prefix_and_then_applies()
     assert_eq!(web.session, SessionHash::of_session_id("s1"));
     assert_eq!(approved.approval.approver_token, TokenId("gateway".into()));
     let again = approve_on(&mut running.api, &plan, &to_approve, &head).await;
-    assert_eq!(code_of(again)?, kxprov_api::GRANT_INVALID);
+    assert_eq!(
+        code_of(again)?,
+        kxprov_api::ApiErrorCode::GrantInvalid.as_str()
+    );
 
     let to_apply = step_up(
         &mut running.api,
@@ -733,7 +763,10 @@ async fn a_web_approval_names_the_plan_by_its_whole_id() -> TestResult {
             the_gateway(),
         )
         .await;
-    assert_eq!(code_of(by_prefix)?, kxprov_api::INVALID_PLAN_ID);
+    assert_eq!(
+        code_of(by_prefix)?,
+        kxprov_api::ApiErrorCode::InvalidPlanId.as_str()
+    );
     approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await?;
     Ok(())
 }
@@ -759,7 +792,7 @@ async fn only_root_may_reset_the_latch_and_the_reset_turns_web_apply_back_on() -
         )
         .await,
     )?;
-    assert_eq!(code, kxprov_api::RATE_LIMITED);
+    assert_eq!(code, kxprov_api::ApiErrorCode::RateLimited.as_str());
     assert_eq!(wait, Some(24 * 60 * 60));
 
     let mut root = daemon(Setup {
@@ -814,11 +847,11 @@ async fn a_web_approval_of_a_plan_changed_since_its_grant_is_told_why_by_its_cod
     let changes: [(Change, &str); 2] = [
         (
             Box::new(|record| record["diff_hash"] = serde_json::json!("0".repeat(64))),
-            kxprov_api::PLAN_HASH_MISMATCH,
+            kxprov_api::ApiErrorCode::PlanHashMismatch.as_str(),
         ),
         (
             Box::new(|record| record["profile"] = serde_json::json!("test")),
-            kxprov_api::PLAN_PROFILE_MISMATCH,
+            kxprov_api::ApiErrorCode::PlanProfileMismatch.as_str(),
         ),
     ];
     for (change, code) in changes {
@@ -870,7 +903,10 @@ async fn an_expired_plan_an_applied_plan_and_a_plan_of_another_profile_are_refus
         the_gateway(),
     )
     .await;
-    assert_eq!(refused(answer)?.0, kxprov_api::PLAN_EXPIRED);
+    assert_eq!(
+        refused(answer)?.0,
+        kxprov_api::ApiErrorCode::PlanExpired.as_str()
+    );
 
     let of_prod = planned_by(&mut running.api, the_gateway()).await?;
     rewrite_the_plan(&running.data_dir, &of_prod, |record| {
@@ -884,7 +920,7 @@ async fn an_expired_plan_an_applied_plan_and_a_plan_of_another_profile_are_refus
     .await;
     assert_eq!(
         refused(answer)?.0,
-        kxprov_api::PLAN_PROFILE_MISMATCH,
+        kxprov_api::ApiErrorCode::PlanProfileMismatch.as_str(),
         "a plan of prod, asked for as prod, is not of this daemon's profile"
     );
 
@@ -903,7 +939,10 @@ async fn an_expired_plan_an_applied_plan_and_a_plan_of_another_profile_are_refus
         the_gateway(),
     )
     .await;
-    assert_eq!(refused(answer)?.0, kxprov_api::PLAN_ALREADY_APPLIED);
+    assert_eq!(
+        refused(answer)?.0,
+        kxprov_api::ApiErrorCode::PlanAlreadyApplied.as_str()
+    );
 
     let audit = the_audit(&running.data_dir)?;
     assert!(!audit.contains("wrong_password"), "{audit}");
@@ -924,7 +963,7 @@ async fn a_right_password_clears_its_sessions_count_of_wrong_ones() -> TestResul
             .await;
             assert_eq!(
                 refused(answer)?.0,
-                kxprov_api::WRONG_PASSWORD,
+                kxprov_api::ApiErrorCode::WrongPassword.as_str(),
                 "round {round}, {nth}"
             );
         }
@@ -948,7 +987,10 @@ async fn a_web_approval_with_no_good_grant_is_refused_on_the_grant_before_anythi
         expires_in_secs: 120,
     };
     let refused = approve_on(&mut running.api, &plan, &made_up, "not hex!").await;
-    assert_eq!(code_of(refused)?, kxprov_api::GRANT_INVALID);
+    assert_eq!(
+        code_of(refused)?,
+        kxprov_api::ApiErrorCode::GrantInvalid.as_str()
+    );
     Ok(())
 }
 
@@ -978,7 +1020,7 @@ async fn a_grant_to_approve_is_given_back_when_the_approval_book_refuses() -> Te
         let refused = approve_on(&mut running.api, &plan, &granted, &plan.diff_hash.0[..8]).await;
         assert_eq!(
             code_of(refused)?,
-            kxprov_api::APPROVAL_RATE_LIMITED,
+            kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str(),
             "{nth}: the book's hour is used up, and the grant is still good"
         );
     }
@@ -987,7 +1029,7 @@ async fn a_grant_to_approve_is_given_back_when_the_approval_book_refuses() -> Te
         "act=approve plan={} session={} reason={}",
         plan.plan_id.as_str(),
         SessionHash::of_session_id("s1").shown(),
-        kxprov_api::APPROVAL_RATE_LIMITED
+        kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str()
     );
     let entries = audit
         .lines()
@@ -1039,7 +1081,10 @@ async fn the_book_refusal_of_a_web_approval_is_a_grant_refused_entry_that_ends_a
     let typed = &plan.diff_hash.0[..8];
     for _ in 0..2 {
         let refused = approve_on(&mut running.api, &plan, &granted, typed).await;
-        assert_eq!(code_of(refused)?, kxprov_api::APPROVAL_RATE_LIMITED);
+        assert_eq!(
+            code_of(refused)?,
+            kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str()
+        );
     }
 
     let audit = the_audit(&running.data_dir)?;
@@ -1048,7 +1093,9 @@ async fn the_book_refusal_of_a_web_approval_is_a_grant_refused_entry_that_ends_a
     for line in audit.lines() {
         let entry: serde_json::Value = serde_json::from_str(line)?;
         let detail = entry["detail"].as_str().unwrap_or_default();
-        if detail.starts_with(&head) && detail.contains(kxprov_api::APPROVAL_RATE_LIMITED) {
+        if detail.starts_with(&head)
+            && detail.contains(kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str())
+        {
             entries.push(entry);
         }
     }
@@ -1064,7 +1111,7 @@ async fn the_book_refusal_of_a_web_approval_is_a_grant_refused_entry_that_ends_a
         format!(
             "{head} session={} reason={}",
             SessionHash::of_session_id("s1").shown(),
-            kxprov_api::APPROVAL_RATE_LIMITED
+            kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str()
         )
     );
     let hash = hash_of(PASSWORD)?;
@@ -1152,7 +1199,7 @@ async fn a_fault_of_the_approval_book_is_internal_with_none_of_its_text_and_is_n
     for answer in answers {
         match answer {
             Err(ApiError::Remote { code, message, .. }) => {
-                assert_eq!(code, kxprov_api::INTERNAL);
+                assert_eq!(code, kxprov_api::ApiErrorCode::Internal.as_str());
                 assert_eq!(message, "the approval book could not be read or written");
             }
             other => {
@@ -1278,7 +1325,7 @@ async fn the_grants_given_under_one_gateway_token_are_dropped_when_another_is_na
         .await;
     assert_eq!(
         code_of(by_the_new_gateway)?,
-        kxprov_api::GRANT_INVALID,
+        kxprov_api::ApiErrorCode::GrantInvalid.as_str(),
         "a grant given under the old gateway token is not used under the new one"
     );
     let audit = the_audit(&running.data_dir)?;
@@ -1297,12 +1344,15 @@ async fn no_outcome_of_a_step_up_puts_a_password_the_hash_or_a_grant_in_the_audi
         the_gateway(),
     )
     .await;
-    assert_eq!(refused(wrong)?.0, kxprov_api::WRONG_PASSWORD);
+    assert_eq!(
+        refused(wrong)?.0,
+        kxprov_api::ApiErrorCode::WrongPassword.as_str()
+    );
     let mut another_hash = asked(&plan, StepUpPurpose::Apply, PASSWORD, "s2");
     another_hash.diff_hash = DiffHash("0".repeat(64));
     assert_eq!(
         refused(step_up(&mut running.api, another_hash, the_gateway()).await)?.0,
-        kxprov_api::PLAN_HASH_MISMATCH
+        kxprov_api::ApiErrorCode::PlanHashMismatch.as_str()
     );
     let granted = step_up(
         &mut running.api,
@@ -1342,7 +1392,11 @@ async fn wrong_passwords_that_wait_their_turn_together_are_counted_no_further_th
             the_gateway(),
         )
         .await;
-        assert_eq!(refused(answer)?.0, kxprov_api::WRONG_PASSWORD, "{nth}");
+        assert_eq!(
+            refused(answer)?.0,
+            kxprov_api::ApiErrorCode::WrongPassword.as_str(),
+            "{nth}"
+        );
     }
 
     let slow = argon2::Params::new(8192, 3, 1, None).map_err(|e| e.to_string())?;
@@ -1384,13 +1438,13 @@ async fn wrong_passwords_that_wait_their_turn_together_are_counted_no_further_th
     let codes = [refused(a)?.0, refused(b)?.0, refused(c)?.0];
     let counted = codes
         .iter()
-        .filter(|code| code.as_str() == kxprov_api::WRONG_PASSWORD)
+        .filter(|code| code.as_str() == kxprov_api::ApiErrorCode::WrongPassword.as_str())
         .count();
     assert_eq!(counted, 1, "{codes:?}");
     assert_eq!(
         codes
             .iter()
-            .filter(|code| code.as_str() == kxprov_api::RATE_LIMITED)
+            .filter(|code| code.as_str() == kxprov_api::ApiErrorCode::RateLimited.as_str())
             .count(),
         2,
         "{codes:?}"
@@ -1448,7 +1502,11 @@ async fn a_grant_to_apply_is_not_spent_on_a_plan_that_is_refused() -> TestResult
 
     for nth in 0..2 {
         let refused = apply_on(&mut running.api, &plan, Some(carried(&second, "s2"))).await;
-        assert_eq!(code_of(refused)?, kxprov_api::PLAN_ALREADY_APPLIED, "{nth}");
+        assert_eq!(
+            code_of(refused)?,
+            kxprov_api::ApiErrorCode::PlanAlreadyApplied.as_str(),
+            "{nth}"
+        );
     }
     Ok(())
 }
@@ -1471,7 +1529,11 @@ async fn wrong_passwords_of_many_sessions_that_wait_their_turn_together_are_coun
             the_gateway(),
         )
         .await;
-        assert_eq!(refused(answer)?.0, kxprov_api::WRONG_PASSWORD, "{nth}");
+        assert_eq!(
+            refused(answer)?.0,
+            kxprov_api::ApiErrorCode::WrongPassword.as_str(),
+            "{nth}"
+        );
     }
 
     let slow = argon2::Params::new(8192, 3, 1, None).map_err(|e| e.to_string())?;
@@ -1513,7 +1575,7 @@ async fn wrong_passwords_of_many_sessions_that_wait_their_turn_together_are_coun
     let codes = [refused(a)?.0, refused(b)?.0, refused(c)?.0];
     let counted = codes
         .iter()
-        .filter(|code| code.as_str() == kxprov_api::WRONG_PASSWORD)
+        .filter(|code| code.as_str() == kxprov_api::ApiErrorCode::WrongPassword.as_str())
         .count();
     assert_eq!(
         counted, 1,
@@ -1522,7 +1584,7 @@ async fn wrong_passwords_of_many_sessions_that_wait_their_turn_together_are_coun
     assert_eq!(
         codes
             .iter()
-            .filter(|code| code.as_str() == kxprov_api::RATE_LIMITED)
+            .filter(|code| code.as_str() == kxprov_api::ApiErrorCode::RateLimited.as_str())
             .count(),
         2,
         "{codes:?}"
@@ -1550,7 +1612,10 @@ async fn refusals_before_the_bearer_and_after_the_grant_of_a_web_approval_are_au
     )
     .await?;
     let wrong_digits = approve_on(&mut running.api, &plan, &to_approve, "zzzzzzzz").await;
-    assert_eq!(code_of(wrong_digits)?, kxprov_api::TYPED_PREFIX);
+    assert_eq!(
+        code_of(wrong_digits)?,
+        kxprov_api::ApiErrorCode::TypedPrefix.as_str()
+    );
 
     let audit = the_audit(&running.data_dir)?;
     let uid = nix::unistd::getuid().as_raw();

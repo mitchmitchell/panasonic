@@ -61,11 +61,23 @@ fn enveloped(body: RequestBody) -> RequestEnvelope {
 
 #[test]
 fn the_codes_are_the_ones_a_caller_goes_by() {
-    assert_eq!(kxprov_api::STEP_UP_UNAVAILABLE, "step_up_unavailable");
-    assert_eq!(kxprov_api::WRONG_PASSWORD, "wrong_password");
-    assert_eq!(kxprov_api::RATE_LIMITED, "rate_limited");
-    assert_eq!(kxprov_api::BUSY, "busy");
-    assert_eq!(kxprov_api::GRANT_INVALID, "grant_invalid");
+    assert_eq!(
+        kxprov_api::ApiErrorCode::StepUpUnavailable.as_str(),
+        "step_up_unavailable"
+    );
+    assert_eq!(
+        kxprov_api::ApiErrorCode::WrongPassword.as_str(),
+        "wrong_password"
+    );
+    assert_eq!(
+        kxprov_api::ApiErrorCode::RateLimited.as_str(),
+        "rate_limited"
+    );
+    assert_eq!(kxprov_api::ApiErrorCode::Busy.as_str(), "busy");
+    assert_eq!(
+        kxprov_api::ApiErrorCode::GrantInvalid.as_str(),
+        "grant_invalid"
+    );
 }
 
 #[test]
@@ -355,7 +367,7 @@ fn an_answer_to_a_step_up_reads_back_as_one_and_no_other_answer_does() -> TestRe
 #[test]
 fn an_error_says_how_long_to_wait_only_where_there_is_a_wait() -> TestResult {
     let wrong = ApiErrorBody {
-        code: kxprov_api::WRONG_PASSWORD.into(),
+        code: kxprov_api::ApiErrorCode::WrongPassword.as_str().into(),
         message: "the password is not the web login's".into(),
         retry_after_secs: None,
     };
@@ -372,7 +384,7 @@ fn an_error_says_how_long_to_wait_only_where_there_is_a_wait() -> TestResult {
     );
 
     let limited = ApiErrorBody {
-        code: kxprov_api::RATE_LIMITED.into(),
+        code: kxprov_api::ApiErrorCode::RateLimited.as_str().into(),
         message: "too many wrong passwords".into(),
         retry_after_secs: Some(900),
     };
