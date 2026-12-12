@@ -29,8 +29,9 @@ fn plans_held(data: &Path) -> Result<usize, TestError> {
     if !plans.exists() {
         return Ok(0);
     }
-    Ok(std::fs::read_dir(plans)?
-        .filter_map(Result::ok)
+    let entries = std::fs::read_dir(plans)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(entries
+        .iter()
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .count())
 }

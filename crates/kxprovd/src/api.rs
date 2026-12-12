@@ -72,6 +72,12 @@ async fn handle_conn(
         line.clear();
         let n = reader.read_line(&mut line).await?;
         if !is_a_whole_line(n, &line) {
+            if n > 0 {
+                tracing::debug!(
+                    bytes = n,
+                    "a request line was cut off by the end of its connection, and was not acted on"
+                );
+            }
             break;
         }
         let env = match kxprov_api::read_request(line.trim()) {
