@@ -1,4 +1,5 @@
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use fs2::FileExt;
 use kxtd1232::smdr::{parse_line, DateOrder, Direction, ParsedLine, SmdrLine, SmdrRecord};
 use rusqlite::{params, Connection};
 use std::fs::{self, OpenOptions};
@@ -69,6 +70,59 @@ pub struct PruneReport {
     pub journals: usize,
 }
 
+/// Name a new call-log database is built under, so readers never see `smdr.db` before its schema.
+pub const SMDR_DB_STAGING_NAME: &str = "smdr.db.staging";
+/// Lock file held while a new call-log database is built, so concurrent opens build it once.
+pub const SMDR_DB_BUILD_LOCK_NAME: &str = "smdr.db.build-lock";
+
+fn hold_build_lock(dir: &Path) -> std::io::Result<fs::File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(FILE_MODE)
+        .open(dir.join(SMDR_DB_BUILD_LOCK_NAME))?;
+    lock.lock_exclusive()?;
+    Ok(lock)
+}
+
+fn ensure_db_published(dir: &Path, db_path: &Path) -> Result<(), SmdrStoreError> {
+    if db_path.try_exists()? {
+        return Ok(());
+    }
+    let _held = hold_build_lock(dir)?;
+    if db_path.try_exists()? {
+        return Ok(());
+    }
+    publish_new_db(dir, db_path)
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn publish_new_db(dir: &Path, db_path: &Path) -> Result<(), SmdrStoreError> {
+    let staging = dir.join(SMDR_DB_STAGING_NAME);
+    let staging_journal = dir.join(format!("{SMDR_DB_STAGING_NAME}-journal"));
+    remove_if_present(&staging)?;
+    remove_if_present(&staging_journal)?;
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(FILE_MODE)
+        .open(&staging)?;
+    fs::set_permissions(&staging, fs::Permissions::from_mode(FILE_MODE))?;
+    let built = Connection::open(&staging)?;
+    built.execute_batch(SCHEMA)?;
+    built.close().map_err(|(_, e)| e)?;
+    fs::rename(&staging, db_path)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 pub struct SmdrStore {
     dir: PathBuf,
     db: Connection,
@@ -94,11 +148,7 @@ impl SmdrStore {
         fs::create_dir_all(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(DIR_MODE))?;
         let db_path = dir.join(SMDR_DB_NAME);
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(FILE_MODE)
-            .open(&db_path)?;
+        ensure_db_published(&dir, &db_path)?;
         fs::set_permissions(&db_path, fs::Permissions::from_mode(FILE_MODE))?;
         let db = Connection::open(&db_path)?;
         db.execute_batch(SCHEMA)?;
