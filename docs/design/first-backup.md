@@ -399,14 +399,14 @@ file into the prod data directory or edits a `profile` field. Backups are files 
 root can write, and no check the daemon makes on its own disk holds against root.
 
 An apply does not take a backup of its own in the same session; that stays open as #159.
-Writes over the serial line are refused with `NotSim` on every profile in any case.
+Writes over the serial line need `live_writes_approved` on every profile, and a backup taken on the serial line (#197).
 
 ## An apply that sent nothing keeps its approval
 
 On the prod profile an apply runs on an approval, which is spent when the request is
 accepted. If the job then ends before its first write frame, the approval is given
 back and the same plan can be applied again without a second approval. That covers a
-refusal at the job's own gates (LOCKED, the backup gate, the simulator-only rule), a
+refusal at the job's own gates (LOCKED, the backup gate), a
 journal that cannot be written, and every step of the apply before the first write
 frame: the plan, the check of the unit against the plan, opening the line, signing on.
 

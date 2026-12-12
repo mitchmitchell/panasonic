@@ -284,7 +284,6 @@ async fn off_prod_a_plan_needs_no_approval_and_its_apply_records_the_backup_ther
             live_writes_approved: false,
             transition_blocked: false,
             line: BackupLine::Simulator,
-            sim_only: false,
             profile: Profile::Test,
             refused_by: None,
         },
@@ -888,11 +887,11 @@ async fn a_plan_put_in(root: &Path, profile: Profile) -> Result<PlanChangeResult
 }
 
 #[tokio::test]
-async fn on_a_serial_line_live_writes_are_the_gate_and_then_the_simulator_only_refusal(
+async fn on_a_serial_line_live_writes_are_the_one_gate_and_an_apply_runs_there_once_on(
 ) -> TestResult {
     for (live_writes_approved, the_gate) in [
-        (false, GateRefusal::LiveWritesNotApproved),
-        (true, GateRefusal::SimOnly),
+        (false, Some(GateRefusal::LiveWritesNotApproved)),
+        (true, None),
     ] {
         let root = tempfile::tempdir()?;
         let plan = a_plan_put_in(root.path(), Profile::Test).await?;
@@ -910,9 +909,8 @@ async fn on_a_serial_line_live_writes_are_the_gate_and_then_the_simulator_only_r
                 live_writes_approved,
                 transition_blocked: false,
                 line: BackupLine::Serial,
-                sim_only: true,
                 profile: Profile::Test,
-                refused_by: Some(the_gate),
+                refused_by: the_gate,
             }
         );
         assert_eq!(status.plan.plan_id, plan.plan_id);

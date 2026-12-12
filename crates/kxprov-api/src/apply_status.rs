@@ -52,9 +52,6 @@ pub struct ApplyGates {
     pub transition_blocked: bool,
     /// The line the daemon is on.
     pub line: BackupLine,
-    /// Whether an apply is refused on this daemon's line because applies run on the
-    /// simulator only.
-    pub sim_only: bool,
     /// The profile the daemon runs. The gates, the approval and the expected backup of
     /// this answer are asked under it. An apply of a plan made under another profile
     /// ([`PlanStatus::profile`]) is refused.
@@ -79,8 +76,6 @@ pub enum GateRefusal {
     LiveWritesNotApproved,
     /// Writes are blocked after a switch to Production that did not match.
     TransitionBlocked,
-    /// An apply runs on the simulator only, and the daemon is on another line.
-    SimOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

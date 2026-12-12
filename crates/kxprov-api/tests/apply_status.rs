@@ -52,7 +52,6 @@ fn untouched() -> ApplyStatusResult {
             live_writes_approved: true,
             transition_blocked: false,
             line: BackupLine::Simulator,
-            sim_only: false,
             profile: Profile::Test,
             refused_by: None,
         },
@@ -199,7 +198,6 @@ fn the_least_reply_is_sent_with_no_backup_and_no_job_and_comes_back_as_itself() 
                     "live_writes_approved": true,
                     "transition_blocked": false,
                     "line": "simulator",
-                    "sim_only": false,
                     "profile": "test",
                 },
                 "approval": { "required": false, "state": "none" },
@@ -235,7 +233,6 @@ fn the_fullest_reply_is_sent_under_these_names_and_comes_back_as_itself() -> Tes
                     "live_writes_approved": true,
                     "transition_blocked": false,
                     "line": "simulator",
-                    "sim_only": false,
                     "profile": "prod",
                     "refused_by": "locked",
                 },
@@ -296,7 +293,6 @@ fn a_reply_carries_these_fields_and_no_others() -> TestResult {
         "gates.locked",
         "gates.profile",
         "gates.refused_by",
-        "gates.sim_only",
         "gates.transition_blocked",
         "job",
         "job.b0_recorded",
@@ -375,7 +371,6 @@ fn a_gate_a_job_state_and_an_end_are_each_sent_by_name() -> TestResult {
             "live_writes_not_approved",
         ),
         (GateRefusal::TransitionBlocked, "transition_blocked"),
-        (GateRefusal::SimOnly, "sim_only"),
     ] {
         assert_eq!(serde_json::to_value(gate)?, json!(name));
         assert_eq!(serde_json::from_value::<GateRefusal>(json!(name))?, gate);

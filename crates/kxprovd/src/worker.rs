@@ -1,6 +1,4 @@
-use crate::apply::{
-    lock_on_apply_failure, refuse_off_the_simulator, run_apply, ApplyError, ApplyFailure,
-};
+use crate::apply::{lock_on_apply_failure, run_apply, ApplyError, ApplyFailure};
 use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
 use crate::approval::{ApprovalBook, ConsumedApproval};
 use crate::backup::{image_from_wire, BackupForWrite, BackupStore, Saved, Taken};
@@ -665,8 +663,6 @@ fn restore_job(
     profile: Profile,
     request: &RestoreRequest,
 ) -> Result<RestoreDone, Refusal> {
-    refuse_off_the_simulator(&ctx.config)
-        .map_err(|e| Refusal::because(kxprov_api::JobErrorCode::Restore, e.to_string()))?;
     let live_writes = ctx
         .gates
         .try_read()
@@ -799,8 +795,6 @@ fn begin_apply<'a>(
     {
         return Err(NothingSent(refused));
     }
-    refuse_off_the_simulator(&ctx.config)
-        .map_err(|e| NothingSent::because(kxprov_api::JobErrorCode::Apply, e.to_string()))?;
     let backup = backup_gate(ctx, profile)?;
     let b0 = backup
         .backup()
@@ -1911,7 +1905,8 @@ mod apply_outcome_tests {
     }
 
     #[tokio::test]
-    async fn off_the_simulator_an_apply_is_refused_before_anything_is_journaled() -> TestResult {
+    async fn on_the_serial_line_an_apply_backed_only_by_a_simulator_backup_is_refused_before_anything_is_journaled(
+    ) -> TestResult {
         let tmp = tempfile::tempdir()?;
         let mut ctx = worker_on(&tmp, Profile::Prod, true).await?;
         let plan = planned(&ctx).await?;
@@ -1922,7 +1917,7 @@ mod apply_outcome_tests {
         let outcome = apply(&ctx, &plan, approval).await;
 
         assert!(
-            failed_as_an_apply(&outcome, "simulator-only"),
+            failed_as_an_apply(&outcome, "no backup here was taken on the serial line"),
             "{outcome:?}"
         );
         assert!(ctx.journal.load()?.is_empty());
@@ -5284,7 +5279,8 @@ mod apply_outcome_tests {
     }
 
     #[tokio::test]
-    async fn off_the_simulator_a_restore_is_refused_before_anything_is_logged() -> TestResult {
+    async fn on_the_serial_line_a_restore_from_a_simulator_backup_is_refused_before_anything_is_logged(
+    ) -> TestResult {
         let tmp = tempfile::tempdir()?;
         let (mut ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
         let commands = commands_received(&ctx)?.len();
@@ -5302,9 +5298,11 @@ mod apply_outcome_tests {
 
         assert!(
             matches!(&outcome, JobOutcome::Err { code, message }
-                if *code == kxprov_api::JobErrorCode::Restore && message.contains("simulator-only")),
+                if *code == kxprov_api::JobErrorCode::Restore
+                    && message.contains("on another line than this one")),
             "{outcome:?}"
         );
+        assert!(!ctx.locked.in_force().locked);
         assert_eq!(commands_received(&ctx)?.len(), commands);
         assert_eq!(ctx.write_log.load()?.len(), logged);
         Ok(())

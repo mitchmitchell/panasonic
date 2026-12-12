@@ -16,7 +16,6 @@ use kxprov_api::{
 };
 
 use crate::api::ApiState;
-use crate::apply::refuse_off_the_simulator;
 use crate::apply_audit::{ApplyAudit, ApplyJobEnded, AuditBackwards};
 use crate::backup::BackupError;
 use crate::config::TransportKind;
@@ -181,35 +180,28 @@ fn gates_now(
     live_writes_approved: bool,
     transition_blocked: bool,
 ) -> ApplyGates {
-    let sim_only = refuse_off_the_simulator(config).is_err();
     ApplyGates {
         profile,
         locked,
         live_writes_approved,
         transition_blocked,
         line: config.transport.into(),
-        sim_only,
-        refused_by: refused_by(
-            prod_write_gate(
-                profile,
-                config.transport == TransportKind::Serial,
-                locked,
-                live_writes_approved,
-                transition_blocked,
-            ),
-            sim_only,
-        ),
+        refused_by: refused_by(prod_write_gate(
+            profile,
+            config.transport == TransportKind::Serial,
+            locked,
+            live_writes_approved,
+            transition_blocked,
+        )),
     }
 }
 
-/// The first gate that refuses an apply, in the order an apply meets them: the write
-/// gate its request is checked by, then the refusal off the simulator its job runs into.
-fn refused_by(write_gate: Option<ProdWriteGate>, sim_only: bool) -> Option<GateRefusal> {
+/// The gate that refuses an apply: the write gate its request is checked by.
+fn refused_by(write_gate: Option<ProdWriteGate>) -> Option<GateRefusal> {
     match write_gate {
         Some(ProdWriteGate::Locked) => Some(GateRefusal::Locked),
         Some(ProdWriteGate::LiveWrites) => Some(GateRefusal::LiveWritesNotApproved),
         Some(ProdWriteGate::TransitionMismatch) => Some(GateRefusal::TransitionBlocked),
-        None if sim_only => Some(GateRefusal::SimOnly),
         None => None,
     }
 }
@@ -789,23 +781,20 @@ mod tests {
     }
 
     #[test]
-    fn the_write_gate_refuses_before_the_refusal_off_the_simulator() {
-        for sim_only in [false, true] {
-            assert_eq!(
-                refused_by(Some(ProdWriteGate::Locked), sim_only),
-                Some(GateRefusal::Locked)
-            );
-            assert_eq!(
-                refused_by(Some(ProdWriteGate::LiveWrites), sim_only),
-                Some(GateRefusal::LiveWritesNotApproved)
-            );
-            assert_eq!(
-                refused_by(Some(ProdWriteGate::TransitionMismatch), sim_only),
-                Some(GateRefusal::TransitionBlocked)
-            );
-        }
-        assert_eq!(refused_by(None, true), Some(GateRefusal::SimOnly));
-        assert_eq!(refused_by(None, false), None);
+    fn each_write_gate_is_told_as_its_own_refusal() {
+        assert_eq!(
+            refused_by(Some(ProdWriteGate::Locked)),
+            Some(GateRefusal::Locked)
+        );
+        assert_eq!(
+            refused_by(Some(ProdWriteGate::LiveWrites)),
+            Some(GateRefusal::LiveWritesNotApproved)
+        );
+        assert_eq!(
+            refused_by(Some(ProdWriteGate::TransitionMismatch)),
+            Some(GateRefusal::TransitionBlocked)
+        );
+        assert_eq!(refused_by(None), None);
     }
 
     #[test]

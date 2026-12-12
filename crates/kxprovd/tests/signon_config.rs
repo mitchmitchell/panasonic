@@ -101,9 +101,12 @@ fn empty_or_unknown_signon_fields_are_refused() {
     assert!(matches!(err, ConfigError::Json(_)), "{err}");
 }
 
+/// An apply on the serial line is no longer refused for being off the simulator: it
+/// goes on to the plan's own checks, and a plan that is not there is refused there,
+/// before any port is opened and before any write is meant.
 #[test]
-fn apply_is_refused_on_the_serial_transport_before_any_io() -> Result<(), Box<dyn std::error::Error>>
-{
+fn apply_on_the_serial_transport_meets_the_plan_check_before_any_io(
+) -> Result<(), Box<dyn std::error::Error>> {
     let d = tempfile::tempdir()?;
     let s = d.path().join("signon.json");
     write_mode(&s, FIXTURE_SIGNON, 0o600);
@@ -129,7 +132,12 @@ fn apply_is_refused_on_the_serial_transport_before_any_io() -> Result<(), Box<dy
             },
         );
         assert!(
-            matches!(refused, Err(ApplyFailure::NothingSent(ApplyError::NotSim))),
+            matches!(
+                refused,
+                Err(ApplyFailure::NothingSent(ApplyError::Plan(
+                    kxprovd::plan_store::PlanError::NotFound
+                )))
+            ),
             "{profile:?}: {refused:?}"
         );
         assert!(

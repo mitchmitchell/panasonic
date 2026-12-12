@@ -79,7 +79,6 @@ async fn off_prod_a_plan_is_told_before_its_apply_and_after_it() -> TestResult {
             live_writes_approved: false,
             transition_blocked: false,
             line: BackupLine::Simulator,
-            sim_only: false,
             profile: Profile::Test,
             refused_by: None,
         }

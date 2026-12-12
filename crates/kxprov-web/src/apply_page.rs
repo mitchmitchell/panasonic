@@ -353,9 +353,6 @@ fn gate_refused_as(refused: GateRefusal) -> &'static str {
         GateRefusal::TransitionBlocked => {
             "Writes are blocked until the move to production is verified."
         }
-        GateRefusal::SimOnly => {
-            "Applying runs on the simulator only, and the service is on another line."
-        }
     }
 }
 
@@ -1143,7 +1140,14 @@ mod tests {
             ]
             .map(web_apply_off_as),
         );
-        shown.push(gate_refused_as(GateRefusal::SimOnly));
+        shown.extend(
+            [
+                GateRefusal::Locked,
+                GateRefusal::LiveWritesNotApproved,
+                GateRefusal::TransitionBlocked,
+            ]
+            .map(gate_refused_as),
+        );
         for message in shown {
             assert!(!message.contains("daemon"), "{message}");
         }

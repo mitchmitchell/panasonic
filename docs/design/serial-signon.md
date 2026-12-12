@@ -92,9 +92,9 @@ The shared port runs at 9600, so a serial open fails if `link_baud` is set to an
 
 When the job ends, the device sends BYE (and end-binary first if needed), drops DTR, flushes input and restores 9600, and only then releases the lease, so SMDR resumes on a line holding no programming bytes.
 
-## Apply stays simulator-only
+## Apply on the serial line
 
-`run_apply` returns `ApplyError::NotSim` on any non-sim transport before it opens the port, whatever `gates.live_writes_approved` says. `crates/kxprovd/tests/signon_config.rs` covers this.
+Since #197 an apply and a restore run on the serial line through the same path as on the simulator. On the serial line every profile needs `gates.live_writes_approved`. An apply also needs a backup taken on the serial line, and a restore one taken on this line and profile. All of these refuse before the port is opened. `crates/kxprovd/tests/signon_config.rs` checks that a serial apply reaches the plan's own checks before any I/O.
 
 ## Errors
 
