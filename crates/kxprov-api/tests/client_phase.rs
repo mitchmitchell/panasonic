@@ -100,9 +100,11 @@ async fn a_line_that_is_not_a_reply_is_json() -> TestResult {
     Ok(())
 }
 
-/// The request and its newline go in one write, so that no daemon reads half of one.
+/// A request reaches the daemon as a whole line, ended by its newline: the daemon
+/// reads it as one line and parses it. Without the newline the daemon would wait on
+/// the line and the client on the reply, so the call is timed, and a hang fails.
 #[tokio::test]
-async fn a_request_is_written_whole_with_its_newline() -> TestResult {
+async fn a_request_reaches_the_daemon_as_a_whole_line() -> TestResult {
     let dir = tempfile::tempdir()?;
     let (line_tx, line_rx) = tokio::sync::oneshot::channel();
     let sock = a_daemon_that(dir.path(), |stream| async move {
@@ -111,8 +113,11 @@ async fn a_request_is_written_whole_with_its_newline() -> TestResult {
     })
     .await;
     let mut client = ApiClient::connect(&sock).await?;
-    let _ = client.call(RequestBody::Status).await;
-    let line = line_rx.await?.ok_or("no line was read")?;
+    let in_time = std::time::Duration::from_secs(5);
+    let _ = tokio::time::timeout(in_time, client.call(RequestBody::Status)).await?;
+    let line = tokio::time::timeout(in_time, line_rx)
+        .await??
+        .ok_or("no line was read")?;
     let sent: serde_json::Value = serde_json::from_str(&line)?;
     assert_eq!(sent["id"], "1");
     Ok(())

@@ -61,8 +61,15 @@ impl DaemonClient {
             Ok(r) => return Ok(r),
             Err(ApiError::NotSent(_)) => false,
             Err(e @ ApiError::Lost(_)) if body.is_mutating() => {
-                if let Ok(fresh) = ApiClient::connect(&self.socket_path).await {
-                    *guard = fresh;
+                match ApiClient::connect(&self.socket_path).await {
+                    Ok(fresh) => *guard = fresh,
+                    Err(ApiError::NotSent(io)) => tracing::debug!(
+                        kind = ?io.kind(),
+                        "a reply was lost, and the connection for the next request could not be made"
+                    ),
+                    Err(_) => tracing::debug!(
+                        "a reply was lost, and the connection for the next request could not be made"
+                    ),
                 }
                 return Err(map_api_error(e));
             }
@@ -157,7 +164,8 @@ fn map_api_error(err: ApiError) -> BackendError {
             }
             mapped => mapped,
         },
-        ApiError::Unexpected => unexpected_daemon_reply(UnexpectedSource::IdMismatch),
+        ApiError::IdMismatch => unexpected_daemon_reply(UnexpectedSource::IdMismatch),
+        ApiError::WrongResultKind => unexpected_daemon_reply(UnexpectedSource::WrongResultKind),
         ApiError::Json(e) => unexpected_daemon_reply(UnexpectedSource::Unreadable {
             category: e.classify(),
             line: e.line(),
@@ -1279,7 +1287,11 @@ mod tests {
             BackendError::UnexpectedReply
         );
         assert_eq!(
-            map_api_error(ApiError::Unexpected),
+            map_api_error(ApiError::IdMismatch),
+            BackendError::UnexpectedReply
+        );
+        assert_eq!(
+            map_api_error(ApiError::WrongResultKind),
             BackendError::UnexpectedReply
         );
         assert_eq!(
@@ -1314,27 +1326,27 @@ mod tests {
     /// A daemon that takes its connections in turn, doing with each what `script`
     /// says, and counts the requests delivered to it: read whole from the socket. The
     /// answer to a request is a job for an apply and a status for anything else.
-    async fn a_scripted_daemon(
-        script: Vec<OnConnection>,
-    ) -> (
-        tempfile::TempDir,
-        std::path::PathBuf,
-        Arc<std::sync::atomic::AtomicUsize>,
-    ) {
+    async fn a_scripted_daemon(script: Vec<OnConnection>) -> Scripted {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("kxprovd.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed = Arc::new(tokio::sync::Notify::new());
         let counted = Arc::clone(&delivered);
+        let taken = Arc::clone(&accepted);
+        let told = Arc::clone(&closed);
         tokio::spawn(async move {
             for step in script {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
+                taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let OnConnection::CloseUnread = step {
                     drop(stream);
+                    told.notify_one();
                     continue;
                 }
                 let (read, mut write) = stream.into_split();
@@ -1348,14 +1360,13 @@ mod tests {
                 }
                 let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let id = request["id"].as_str().unwrap().to_owned();
-                let result =
-                    if request["body"]["type"] == "apply_plan" || line.contains("apply_plan") {
-                        ResponseResult::Job(kxprov_api::JobRef {
-                            job_id: "job-1".into(),
-                        })
-                    } else {
-                        a_status_answer()
-                    };
+                let result = if request["method"] == "apply_plan" {
+                    ResponseResult::Job(kxprov_api::JobRef {
+                        job_id: "job-1".into(),
+                    })
+                } else {
+                    a_status_answer()
+                };
                 let reply = kxprov_api::Response {
                     id,
                     ok: true,
@@ -1367,7 +1378,39 @@ mod tests {
                 let _ = lines.next_line().await;
             }
         });
-        (dir, sock, delivered)
+        Scripted {
+            dir,
+            sock,
+            delivered,
+            accepted,
+            closed,
+        }
+    }
+
+    /// A scripted daemon: its socket, what it counts, and the word it gives when it has
+    /// closed a connection unread.
+    struct Scripted {
+        dir: tempfile::TempDir,
+        sock: std::path::PathBuf,
+        delivered: Arc<std::sync::atomic::AtomicUsize>,
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+        closed: Arc<tokio::sync::Notify>,
+    }
+
+    impl Scripted {
+        async fn a_client(&self) -> Arc<DaemonClient> {
+            DaemonClient::connect(&self.sock, "gw-bearer".into())
+                .await
+                .unwrap()
+        }
+
+        fn delivered(&self) -> usize {
+            delivered(&self.delivered)
+        }
+
+        fn accepted(&self) -> usize {
+            delivered(&self.accepted)
+        }
     }
 
     fn delivered(count: &std::sync::atomic::AtomicUsize) -> usize {
@@ -1384,17 +1427,22 @@ mod tests {
             .await
     }
 
-    /// A connection that went stale, the daemon restarted since: the apply is not sent
-    /// on it, so it is sent once more on a new one, delivered exactly once, and done.
-    /// A writer of log lines into a buffer a test reads.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+    thread_local! {
+        /// The log lines written on this thread, where a test is capturing them.
+        static CAPTURED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    }
 
-    impl std::io::Write for Captured {
+    /// A writer of log lines into this thread's capture, where there is one, and
+    /// nowhere where there is none.
+    struct IntoThisThread;
+
+    impl std::io::Write for IntoThisThread {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if let Ok(mut held) = self.0.lock() {
-                held.extend_from_slice(buf);
-            }
+            CAPTURED.with(|held| {
+                if let Some(held) = held.borrow_mut().as_mut() {
+                    held.extend_from_slice(buf);
+                }
+            });
             Ok(buf.len())
         }
 
@@ -1403,25 +1451,38 @@ mod tests {
         }
     }
 
+    /// Captures what is logged on this thread while `body` runs. One subscriber is
+    /// installed for the whole test process, so that every callsite, on every
+    /// thread, is always of interest: none is cached as of no interest by a test
+    /// that ran first with no subscriber, and none drops an event here.
+    async fn logged_while<F: std::future::Future<Output = ()>>(body: F) -> String {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| IntoThisThread)
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other test installs a subscriber");
+        });
+        CAPTURED.with(|held| *held.borrow_mut() = Some(Vec::new()));
+        body.await;
+        let held = CAPTURED.with(|held| held.borrow_mut().take().unwrap_or_default());
+        String::from_utf8(held).unwrap()
+    }
+
     /// What the gateway logs of a reply it does not take says what was wrong with it,
     /// and none of what it held: not the daemon's message, not a value serde would
-    /// quote, not the bearer, not the audit string.
+    /// quote, not the caller's bearer, not the gateway's, not the audit string, not
+    /// the socket's path.
     #[tokio::test(flavor = "current_thread")]
     async fn a_reply_not_taken_is_logged_by_what_was_wrong_and_never_by_what_it_held() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
         const MARKER: &str = "MARKER-0f9e";
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .finish();
-        let _logging = tracing::subscriber::set_default(subscriber);
-
         let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("kxprovd.sock");
+        let sock = dir.path().join(format!("{MARKER}.sock"));
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         tokio::spawn(async move {
             let Ok((stream, _)) = listener.accept().await else {
@@ -1442,18 +1503,26 @@ mod tests {
                 let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
             }
         });
-        let bearer = format!("gw-bearer-{MARKER}");
-        let client = DaemonClient::connect(&sock, bearer).await.unwrap();
-        let caller = a_caller();
-        assert_eq!(
-            client.status(&caller).await.err(),
-            Some(BackendError::UnexpectedReply)
-        );
-        assert_eq!(
-            client.status(&caller).await.err(),
-            Some(BackendError::UnexpectedReply)
-        );
-        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let caller = CallerIdentity::Mcp(kxprov_mock::McpTokenIdentity {
+            token_id: kxprov_api::TokenId("t".into()),
+            agent_name: "test".into(),
+            scopes: kxprov_mock::ScopeSet::empty(),
+            bearer: format!("caller-bearer-{MARKER}"),
+        });
+        let logged = logged_while(async {
+            let client = DaemonClient::connect(&sock, format!("gw-bearer-{MARKER}"))
+                .await
+                .unwrap();
+            assert_eq!(
+                client.status(&caller).await.err(),
+                Some(BackendError::UnexpectedReply)
+            );
+            assert_eq!(
+                client.status(&caller).await.err(),
+                Some(BackendError::UnexpectedReply)
+            );
+        })
+        .await;
         assert!(logged.contains("UnknownCode"), "{logged}");
         assert!(logged.contains("Unreadable"), "{logged}");
         assert!(
@@ -1467,17 +1536,17 @@ mod tests {
         );
     }
 
+    /// A connection that went stale, the daemon restarted since: the apply is not sent
+    /// on it, so it is sent once more on a new one, delivered exactly once, and done.
     #[tokio::test]
     async fn an_apply_on_a_stale_connection_is_sent_on_a_new_one_and_delivered_once() {
-        let (_dir, sock, count) =
-            a_scripted_daemon(vec![OnConnection::CloseUnread, OnConnection::Answer]).await;
-        let client = DaemonClient::connect(&sock, "gw-bearer".into())
-            .await
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let daemon = a_scripted_daemon(vec![OnConnection::CloseUnread, OnConnection::Answer]).await;
+        let client = daemon.a_client().await;
+        daemon.closed.notified().await;
         let applied = an_apply(&client).await;
         assert!(applied.is_ok(), "{:?}", applied.err());
-        assert_eq!(delivered(&count), 1);
+        assert_eq!(daemon.delivered(), 1);
+        assert_eq!(daemon.accepted(), 2);
     }
 
     /// The daemon read the apply and closed with no reply: it may have been carried
@@ -1485,27 +1554,37 @@ mod tests {
     /// request goes on a new connection.
     #[tokio::test]
     async fn an_apply_whose_reply_is_lost_is_not_sent_again() {
-        let (_dir, sock, count) =
+        let daemon =
             a_scripted_daemon(vec![OnConnection::ReadAndClose, OnConnection::Answer]).await;
-        let client = DaemonClient::connect(&sock, "gw-bearer".into())
-            .await
-            .unwrap();
+        let client = daemon.a_client().await;
         assert_eq!(an_apply(&client).await.err(), Some(BackendError::ReplyLost));
-        assert_eq!(delivered(&count), 1, "the apply was not sent again");
+        assert_eq!(daemon.delivered(), 1, "the apply was not sent again");
         assert!(client.status(&a_caller()).await.is_ok());
-        assert_eq!(delivered(&count), 2);
+        assert_eq!(daemon.delivered(), 2);
+    }
+
+    /// An apply sent once more because its first connection was stale, whose reply is
+    /// then lost: it reached the daemon, so it is a lost reply and not a daemon
+    /// unreachable, and it is not sent a third time.
+    #[tokio::test]
+    async fn an_apply_sent_once_more_whose_reply_is_lost_is_a_reply_lost() {
+        let daemon =
+            a_scripted_daemon(vec![OnConnection::CloseUnread, OnConnection::ReadAndClose]).await;
+        let client = daemon.a_client().await;
+        daemon.closed.notified().await;
+        assert_eq!(an_apply(&client).await.err(), Some(BackendError::ReplyLost));
+        assert_eq!(daemon.delivered(), 1);
+        assert_eq!(daemon.accepted(), 2, "no third connection was made for it");
     }
 
     /// A read whose reply is lost is sent once more, on a new connection.
     #[tokio::test]
     async fn a_read_whose_reply_is_lost_is_sent_once_more() {
-        let (_dir, sock, count) =
+        let daemon =
             a_scripted_daemon(vec![OnConnection::ReadAndClose, OnConnection::Answer]).await;
-        let client = DaemonClient::connect(&sock, "gw-bearer".into())
-            .await
-            .unwrap();
+        let client = daemon.a_client().await;
         assert!(client.status(&a_caller()).await.is_ok());
-        assert_eq!(delivered(&count), 2);
+        assert_eq!(daemon.delivered(), 2);
     }
 
     /// Where the send fails twice, the daemon is unreachable: for an apply, sent on a
@@ -1513,29 +1592,25 @@ mod tests {
     /// is lost twice.
     #[tokio::test]
     async fn a_send_that_fails_twice_is_a_daemon_unreachable() {
-        let (dir, sock, count) = a_scripted_daemon(vec![OnConnection::CloseUnread]).await;
-        let client = DaemonClient::connect(&sock, "gw-bearer".into())
-            .await
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        std::fs::remove_file(&sock).unwrap();
+        let daemon = a_scripted_daemon(vec![OnConnection::CloseUnread]).await;
+        let client = daemon.a_client().await;
+        daemon.closed.notified().await;
+        std::fs::remove_file(&daemon.sock).unwrap();
         assert_eq!(
             an_apply(&client).await.err(),
             Some(BackendError::DaemonUnreachable)
         );
-        assert_eq!(delivered(&count), 0);
-        drop(dir);
+        assert_eq!(daemon.delivered(), 0);
+        drop(daemon.dir);
 
-        let (_dir, sock, count) =
+        let daemon =
             a_scripted_daemon(vec![OnConnection::ReadAndClose, OnConnection::ReadAndClose]).await;
-        let client = DaemonClient::connect(&sock, "gw-bearer".into())
-            .await
-            .unwrap();
+        let client = daemon.a_client().await;
         assert_eq!(
             client.status(&a_caller()).await.err(),
             Some(BackendError::DaemonUnreachable)
         );
-        assert_eq!(delivered(&count), 2);
+        assert_eq!(daemon.delivered(), 2);
     }
 
     #[tokio::test]

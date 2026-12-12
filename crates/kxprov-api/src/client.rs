@@ -30,8 +30,12 @@ pub enum ApiError {
         /// How long the daemon says to wait, where the refusal lifts by waiting.
         retry_after_secs: Option<u64>,
     },
-    #[error("unexpected response")]
-    Unexpected,
+    /// A reply came back under another id than the request's.
+    #[error("a reply to another request")]
+    IdMismatch,
+    /// A reply came back whole, of a kind the request does not answer with.
+    #[error("a reply of another kind")]
+    WrongResultKind,
 }
 
 pub struct ApiClient {
@@ -96,7 +100,7 @@ impl ApiClient {
         }
         let resp: Response = serde_json::from_str(buf.trim())?;
         if resp.id != id {
-            return Err(ApiError::Unexpected);
+            return Err(ApiError::IdMismatch);
         }
         resp.into_result().map_err(|e| ApiError::Remote {
             code: e.code,
@@ -150,7 +154,7 @@ impl ApiClient {
                     line: String::new(),
                 },
             )),
-            _not_a_subscription_ack => Err(ApiError::Unexpected),
+            _not_a_subscription_ack => Err(ApiError::WrongResultKind),
         }
     }
 }

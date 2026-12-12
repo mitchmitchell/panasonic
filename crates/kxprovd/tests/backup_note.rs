@@ -53,7 +53,7 @@ async fn backup_now(
 ) -> Result<BackupInfo, ApiError> {
     match client.call_auth(with_note(note), Some(auth)).await? {
         ResponseResult::BackupNow(done) => Ok(done.backup),
-        _ => Err(ApiError::Unexpected),
+        _ => Err(ApiError::WrongResultKind),
     }
 }
 
