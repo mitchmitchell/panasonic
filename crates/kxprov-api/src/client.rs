@@ -38,6 +38,25 @@ pub enum ApiError {
     WrongResultKind,
 }
 
+impl ApiError {
+    /// The kind of the socket's failure, for [`ApiError::NotSent`] and
+    /// [`ApiError::Lost`]: what may be logged of it, since the kind holds nothing of
+    /// what was sent or received.
+    pub fn io_kind(&self) -> Option<std::io::ErrorKind> {
+        match self {
+            Self::NotSent(e) | Self::Lost(e) => Some(e.kind()),
+            Self::Json(_) | Self::Remote { .. } | Self::IdMismatch | Self::WrongResultKind => None,
+        }
+    }
+}
+
+/// Whether what `read_line` gave, `read` bytes into `line`, is a whole line to take: one
+/// ended by its newline. A reply cut off by the end of the connection is a reply lost,
+/// not a reply that does not parse, since the daemon may have carried out the request.
+fn is_a_whole_reply(read: usize, line: &str) -> bool {
+    read > 0 && line.ends_with('\n')
+}
+
 pub struct ApiClient {
     write: tokio::net::unix::OwnedWriteHalf,
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
@@ -95,7 +114,7 @@ impl ApiClient {
             .read_line(&mut buf)
             .await
             .map_err(ApiError::Lost)?;
-        if read == 0 {
+        if !is_a_whole_reply(read, &buf) {
             return Err(ApiError::Lost(std::io::ErrorKind::UnexpectedEof.into()));
         }
         let resp: Response = serde_json::from_str(buf.trim())?;
@@ -121,14 +140,16 @@ impl SmdrEventStream {
     /// Next event, or `Ok(None)` when the daemon closed the stream.
     pub async fn next_event(&mut self) -> Result<Option<crate::SmdrStreamEvent>, ApiError> {
         self.line.clear();
-        if self
+        let read = self
             .reader
             .read_line(&mut self.line)
             .await
-            .map_err(ApiError::Lost)?
-            == 0
-        {
+            .map_err(ApiError::Lost)?;
+        if read == 0 {
             return Ok(None);
+        }
+        if !is_a_whole_reply(read, &self.line) {
+            return Err(ApiError::Lost(std::io::ErrorKind::UnexpectedEof.into()));
         }
         Ok(Some(serde_json::from_str(self.line.trim())?))
     }

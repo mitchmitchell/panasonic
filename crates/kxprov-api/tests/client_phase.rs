@@ -78,6 +78,28 @@ async fn a_daemon_that_reads_and_closes_loses_the_reply_and_it_is_no_json_error(
     Ok(())
 }
 
+/// A reply cut off before its newline by the end of the connection is a reply lost,
+/// not a line that does not parse: the daemon read the request.
+#[tokio::test]
+async fn a_reply_cut_off_before_its_newline_is_lost() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let sock = a_daemon_that(dir.path(), |stream| async move {
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let _request = lines.next_line().await;
+        let _ = write.write_all(br#"{"id":"1","ok":true"#).await;
+    })
+    .await;
+    let mut client = ApiClient::connect(&sock).await?;
+    let called = client.call(RequestBody::Status).await;
+    assert!(
+        matches!(&called, Err(ApiError::Lost(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+        "{:?}",
+        called.err()
+    );
+    Ok(())
+}
+
 /// A line that came back and is not a reply is the one [`ApiError::Json`].
 #[tokio::test]
 async fn a_line_that_is_not_a_reply_is_json() -> TestResult {
