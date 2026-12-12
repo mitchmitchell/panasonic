@@ -8,6 +8,7 @@ pub mod bounded_read;
 mod client;
 mod error_code;
 mod ids;
+mod job_code;
 mod paths;
 mod plan_hash;
 mod protocol;
@@ -29,6 +30,7 @@ pub use ids::{
     Approval, DiffHash, NotAPlanId, NotASessionHash, PlanId, Profile, SessionHash, TokenId,
     WebApprover, PLAN_ID_HEX_DIGITS, SESSION_HASH_HEX_DIGITS, SESSION_HASH_SHOWN_HEX_DIGITS,
 };
+pub use job_code::{JobErrorCode, PlanRefused};
 pub use paths::{
     goliath_dir, mode_counter_path, production_layout, profile_data_dir, profile_dir_name,
     profile_epoch_counter_path, resolve_profile_data_dir, sim_passed_path, ADMIN_PASSWORD_HASH,

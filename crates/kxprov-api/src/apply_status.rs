@@ -160,6 +160,17 @@ pub struct ApplyJobStatus {
     pub b0_recorded: Option<String>,
 }
 
+impl ApplyJobStatus {
+    /// The code, read: `None` where the job reported none, `Ok` of a code this build
+    /// knows, and `Err` of the spelling as it came where it knows none, as a code from a
+    /// newer daemon may be. It is the one reader of [`Self::code`], so that a spelling
+    /// it cannot read is never lost on the way to whoever shows it.
+    pub fn code_kind(&self) -> Option<Result<crate::JobErrorCode, &str>> {
+        let code = self.code.as_deref()?;
+        Some(crate::JobErrorCode::from_code(code).ok_or(code))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyJobState {
