@@ -71,7 +71,7 @@ async fn handle_conn(
     loop {
         line.clear();
         let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        if !is_a_whole_line(n, &line) {
             break;
         }
         let env = match kxprov_api::read_request(line.trim()) {
@@ -88,6 +88,14 @@ async fn handle_conn(
         write_response(&mut write_half, &resp).await?;
     }
     Ok(())
+}
+
+/// Whether what `read_line` gave, `n` bytes into `line`, is a request to act on: a
+/// line ended by its newline. A line cut off by the end of the connection is never
+/// acted on, so that a client whose write failed part way can say truly that nothing
+/// it sent was carried out.
+fn is_a_whole_line(n: usize, line: &str) -> bool {
+    n > 0 && line.ends_with('\n')
 }
 
 /// Serves one call-log subscription until the client goes away. Reads SQLite and the

@@ -41,11 +41,17 @@ pub enum BackendError {
     #[error("invalid request: {0}")]
     BadRequest(&'static str),
     /// The daemon answered in a way the gateway does not know: a refusal whose code it
-    /// does not map, a result of another request's kind, or a reply it could not read.
-    /// It was `BadRequest("daemon")`, and it says what it said then, word for word, so
-    /// that what a caller is told does not change with its name.
-    #[error("invalid request: daemon")]
+    /// does not map, a result of another request's kind, or a line it could not read.
+    /// Nothing about the request was wrong, and its message does not say so.
+    #[error("the daemon's reply was not understood")]
     UnexpectedReply,
+    /// The gateway could not reach the daemon, on a second try too: nothing was sent.
+    #[error("the gateway could not reach the daemon; nothing was sent")]
+    DaemonUnreachable,
+    /// The daemon stopped answering after a request that writes was sent: it may have
+    /// been carried out, and it was not sent again.
+    #[error("the daemon stopped answering after the request was sent; its outcome is unknown")]
+    ReplyLost,
     #[error(
         "the note is not a label, and no backup was taken: \
          a note is at most 30 bytes of printable ASCII"
@@ -158,6 +164,8 @@ impl BackendError {
             | BackendError::JobNotFound
             | BackendError::BadRequest(_)
             | BackendError::UnexpectedReply
+            | BackendError::DaemonUnreachable
+            | BackendError::ReplyLost
             | BackendError::BadNote
             | BackendError::PbxTransport
             | BackendError::PbxProtocol
@@ -210,6 +218,8 @@ impl BackendError {
             | BackendError::JobNotFound
             | BackendError::BadRequest(_)
             | BackendError::UnexpectedReply
+            | BackendError::DaemonUnreachable
+            | BackendError::ReplyLost
             | BackendError::BadNote
             | BackendError::PbxTransport
             | BackendError::PbxProtocol
@@ -265,6 +275,8 @@ mod tests {
             assert_eq!(limit.told_wait_secs(), told, "{limit:?}");
         }
         for none in [
+            BackendError::DaemonUnreachable,
+            BackendError::ReplyLost,
             BackendError::ApplyStatusBusy,
             BackendError::StepUpBusy,
             BackendError::InvalidApproval,
@@ -274,18 +286,34 @@ mod tests {
         }
     }
 
-    /// A reply the gateway did not know is told in the words it was told in as
-    /// `BadRequest("daemon")`: the MCP error's message is this text.
+    /// A reply the gateway did not know, a daemon it could not reach and a reply lost
+    /// after a write was sent are each told in words of their own, which blame no
+    /// request and say whether anything was sent: the MCP error's message is this text.
     #[test]
-    fn an_unexpected_reply_says_what_a_bad_request_of_the_daemon_said() {
-        assert_eq!(
-            BackendError::UnexpectedReply.to_string(),
-            BackendError::BadRequest("daemon").to_string()
-        );
-        assert_eq!(
-            BackendError::UnexpectedReply.to_string(),
-            "invalid request: daemon"
-        );
+    fn a_failure_between_the_gateway_and_the_daemon_says_what_happened_and_blames_no_request() {
+        for (err, said) in [
+            (
+                BackendError::UnexpectedReply,
+                "the daemon's reply was not understood",
+            ),
+            (
+                BackendError::DaemonUnreachable,
+                "the gateway could not reach the daemon; nothing was sent",
+            ),
+            (
+                BackendError::ReplyLost,
+                "the daemon stopped answering after the request was sent; its outcome is unknown",
+            ),
+        ] {
+            assert_eq!(err.to_string(), said);
+            assert!(!said.contains("invalid request"), "{err:?}");
+            assert_ne!(err, BackendError::BadRequest("daemon"));
+            assert_eq!(err.ask_again_after(), None, "{err:?}");
+            assert_eq!(err.told_wait_secs(), None, "{err:?}");
+        }
+        assert!(!BackendError::ReplyLost
+            .to_string()
+            .contains("nothing was sent"));
     }
 
     #[test]
@@ -306,6 +334,8 @@ mod tests {
         for stays in [
             BackendError::PlanNotFound,
             BackendError::UnexpectedReply,
+            BackendError::DaemonUnreachable,
+            BackendError::ReplyLost,
             BackendError::ForbiddenScope,
             BackendError::PlanExpired,
             BackendError::ApprovalRateLimited {

@@ -791,11 +791,30 @@ mod api_err_tests {
         }
     }
 
+    /// A failure between the gateway and the daemon is told over MCP in words that
+    /// blame no request, with no data: none of the three is an invitation to send the
+    /// request again, and `ReplyLost` above all, since its apply may have been carried
+    /// out.
     #[test]
-    fn an_unexpected_reply_is_told_over_mcp_in_the_words_it_was_told_in_as_a_bad_request() {
-        let told = api_err(BackendError::UnexpectedReply);
-        assert_eq!(told.message, "invalid request: daemon");
-        assert_eq!(told.data, None);
+    fn a_failure_between_the_gateway_and_the_daemon_is_told_over_mcp_with_no_data() {
+        for (err, said) in [
+            (
+                BackendError::UnexpectedReply,
+                "the daemon's reply was not understood",
+            ),
+            (
+                BackendError::DaemonUnreachable,
+                "the gateway could not reach the daemon; nothing was sent",
+            ),
+            (
+                BackendError::ReplyLost,
+                "the daemon stopped answering after the request was sent; its outcome is unknown",
+            ),
+        ] {
+            let told = api_err(err.clone());
+            assert_eq!(told.message, said, "{err:?}");
+            assert_eq!(told.data, None, "{err:?}");
+        }
     }
 
     #[test]

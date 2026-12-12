@@ -110,6 +110,15 @@ fn with_retry_after(mut response: Response, secs: u64) -> Response {
     response
 }
 
+/// What the apply page says where the service could not be reached: nothing was sent.
+const DAEMON_UNREACHABLE_LINE: &str =
+    "The service could not be reached. Nothing was sent. Try again in a moment.";
+
+/// What the apply page says where the service stopped answering after the apply was
+/// sent: it may have been carried out, so the page never says nothing was sent, and
+/// sends the operator to the plan's status before an apply again.
+const REPLY_LOST_LINE: &str = "The service stopped answering after the request was sent, so it may have been carried out. Check the plan's status before applying again.";
+
 /// How a refusal from the daemon is answered on the apply page: its HTTP status, the
 /// wait to tell where there is one, and what the page says. The daemon's own words are
 /// never shown. Every variant is named, so that a new one has to be given its answer.
@@ -256,6 +265,12 @@ pub(crate) fn refusal(err: &BackendError) -> (StatusCode, Option<u64>, &'static 
             None,
             "The service answered in a way this page does not know.",
         ),
+        E::DaemonUnreachable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(RETRY_AFTER_UNTOLD_SECS),
+            DAEMON_UNREACHABLE_LINE,
+        ),
+        E::ReplyLost => (StatusCode::BAD_GATEWAY, None, REPLY_LOST_LINE),
         E::BadRequest(_)
         | E::BadNote
         | E::InvalidScopeSet
@@ -487,6 +502,8 @@ pub(crate) fn plans_again(err: &BackendError) -> bool {
         | E::Unauthorized
         | E::BadRequest(_)
         | E::UnexpectedReply
+        | E::DaemonUnreachable
+        | E::ReplyLost
         | E::BadNote
         | E::InvalidScopeSet
         | E::RecordNotFound { .. }
@@ -1001,6 +1018,8 @@ mod tests {
             (E::ForbiddenScope, StatusCode::FORBIDDEN),
             (E::Unauthorized, StatusCode::UNAUTHORIZED),
             (E::UnexpectedReply, StatusCode::BAD_GATEWAY),
+            (E::DaemonUnreachable, StatusCode::SERVICE_UNAVAILABLE),
+            (E::ReplyLost, StatusCode::BAD_GATEWAY),
         ]
     }
 
@@ -1023,6 +1042,28 @@ mod tests {
             "The service answered in a way this page does not know."
         );
         assert!(!plans_again(&E::UnexpectedReply));
+    }
+
+    /// A daemon the gateway could not reach is a 503 with the page's own wait, and says
+    /// nothing was sent; a reply lost after the apply was sent is a 502 with no wait,
+    /// and never says nothing was sent, but to check the plan's status first. Neither
+    /// offers only a new plan.
+    #[test]
+    fn a_daemon_not_reached_and_a_reply_lost_each_say_only_what_is_true() {
+        let (status, retry_after, message) = refusal(&E::DaemonUnreachable);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after, Some(RETRY_AFTER_UNTOLD_SECS));
+        assert_eq!(
+            message,
+            "The service could not be reached. Nothing was sent. Try again in a moment."
+        );
+        let (status, retry_after, message) = refusal(&E::ReplyLost);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(retry_after, None);
+        assert!(!message.contains("Nothing was sent"), "{message}");
+        assert!(message.contains("Check the plan's status"), "{message}");
+        assert!(!plans_again(&E::DaemonUnreachable));
+        assert!(!plans_again(&E::ReplyLost));
     }
 
     #[test]

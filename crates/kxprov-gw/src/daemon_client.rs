@@ -36,6 +36,17 @@ impl DaemonClient {
         }))
     }
 
+    /// Sends `body` to the daemon, by the phase a failure of the socket came in
+    /// ([`ApiError::NotSent`] or [`ApiError::Lost`]):
+    ///
+    /// - not sent, any request: nothing was delivered, so the gateway reconnects and
+    ///   sends once more. A daemon restarted since the last request is reached so, and a
+    ///   request is still delivered at most once. If that fails too, the daemon is
+    ///   [`BackendError::DaemonUnreachable`].
+    /// - lost, a request that reads: it is sent once more on a new connection, and if
+    ///   that fails, the daemon is unreachable.
+    /// - lost, a request that writes: it may have been carried out, so it is never sent
+    ///   again: [`BackendError::ReplyLost`]. The connection is made anew for the next.
     async fn call(
         &self,
         caller: &CallerIdentity,
@@ -43,29 +54,43 @@ impl DaemonClient {
     ) -> Result<ResponseResult, BackendError> {
         let (auth, audit) = daemon_auth(caller, &self.gateway_bearer);
         let mut guard = self.client.lock().await;
-        match guard
+        let first = guard
             .call_auth_audit(body.clone(), Some(auth.clone()), audit.clone())
-            .await
-        {
-            Ok(r) => Ok(r),
-            Err(e @ ApiError::Io(_)) => {
-                drop(guard);
-                if body.is_mutating() {
-                    if let Ok(fresh) = ApiClient::connect(&self.socket_path).await {
-                        let mut guard = self.client.lock().await;
-                        *guard = fresh;
-                    }
-                    return Err(map_api_error(e));
+            .await;
+        let lost = match first {
+            Ok(r) => return Ok(r),
+            Err(ApiError::NotSent(_)) => false,
+            Err(e @ ApiError::Lost(_)) if body.is_mutating() => {
+                match ApiClient::connect(&self.socket_path).await {
+                    Ok(fresh) => *guard = fresh,
+                    Err(ApiError::NotSent(io)) => tracing::debug!(
+                        kind = ?io.kind(),
+                        "a reply was lost, and the connection for the next request could not be made"
+                    ),
+                    Err(_) => tracing::debug!(
+                        "a reply was lost, and the connection for the next request could not be made"
+                    ),
                 }
-                let fresh = ApiClient::connect(&self.socket_path)
-                    .await
-                    .map_err(map_api_error)?;
-                let mut guard = self.client.lock().await;
-                *guard = fresh;
-                guard
-                    .call_auth_audit(body, Some(auth), audit)
-                    .await
-                    .map_err(map_api_error)
+                return Err(map_api_error(e));
+            }
+            Err(ApiError::Lost(_)) => true,
+            Err(e) => return Err(map_api_error(e)),
+        };
+        tracing::info!(
+            phase = if lost { "lost" } else { "not_sent" },
+            "the daemon's connection failed: reconnecting to send once more"
+        );
+        *guard = match ApiClient::connect(&self.socket_path).await {
+            Ok(fresh) => fresh,
+            Err(e) => return Err(map_api_error(e)),
+        };
+        let mutating = body.is_mutating();
+        match guard.call_auth_audit(body, Some(auth), audit).await {
+            Ok(r) => Ok(r),
+            Err(e @ ApiError::Lost(_)) if mutating => Err(map_api_error(e)),
+            Err(ApiError::NotSent(e)) | Err(ApiError::Lost(e)) => {
+                tracing::warn!(kind = ?e.kind(), "the daemon could not be reached on a second send");
+                Err(BackendError::DaemonUnreachable)
             }
             Err(e) => Err(map_api_error(e)),
         }
@@ -75,8 +100,35 @@ impl DaemonClient {
 const UNEXPECTED_REPLY_REASON: &str =
     "a daemon reply this gateway does not map fails closed as an unexpected reply rather than guessing";
 
-fn unexpected_daemon_reply() -> BackendError {
-    tracing::warn!(reason = UNEXPECTED_REPLY_REASON, "unexpected daemon reply");
+/// Why a reply of the daemon's was not one the gateway takes. It is logged as a typed
+/// field, so that a log line says what was wrong with a reply and never what the reply
+/// held: no body, no message of the daemon's, no value serde quoted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnexpectedSource {
+    /// A refusal whose code this build does not know.
+    UnknownCode,
+    /// A refusal by a code the daemon answers only the admin CLI with, or that only a
+    /// client makes.
+    AdminOnlyCode,
+    /// A result of another request's kind than the one asked.
+    WrongResultKind,
+    /// A reply under another request's id.
+    IdMismatch,
+    /// A line that is not a reply, by serde's category of what was wrong and where.
+    Unreadable {
+        category: serde_json::error::Category,
+        line: usize,
+        column: usize,
+    },
+}
+
+/// [`BackendError::UnexpectedReply`], logged with what was wrong with the reply.
+fn unexpected_daemon_reply(source: UnexpectedSource) -> BackendError {
+    tracing::warn!(
+        reason = UNEXPECTED_REPLY_REASON,
+        source = ?source,
+        "unexpected daemon reply"
+    );
     BackendError::UnexpectedReply
 }
 
@@ -112,8 +164,25 @@ fn map_api_error(err: ApiError) -> BackendError {
             }
             mapped => mapped,
         },
-        ApiError::Unexpected => BackendError::UnexpectedReply,
-        ApiError::Io(_) | ApiError::Json(_) => BackendError::UnexpectedReply,
+        ApiError::IdMismatch => unexpected_daemon_reply(UnexpectedSource::IdMismatch),
+        ApiError::WrongResultKind => unexpected_daemon_reply(UnexpectedSource::WrongResultKind),
+        ApiError::Json(e) => unexpected_daemon_reply(UnexpectedSource::Unreadable {
+            category: e.classify(),
+            line: e.line(),
+            column: e.column(),
+        }),
+        ApiError::NotSent(e) => {
+            tracing::warn!(phase = "not_sent", kind = ?e.kind(), "the daemon could not be reached");
+            BackendError::DaemonUnreachable
+        }
+        ApiError::Lost(e) => {
+            tracing::warn!(
+                phase = "lost",
+                kind = ?e.kind(),
+                "the daemon stopped answering after the request was sent"
+            );
+            BackendError::ReplyLost
+        }
     }
 }
 
@@ -124,7 +193,10 @@ fn map_api_error(err: ApiError) -> BackendError {
 fn map_remote_error(code: &str) -> BackendError {
     match kxprov_api::ApiErrorCode::from_code(code) {
         Some(code) => map_code(code),
-        None => unexpected_daemon_reply(),
+        None => {
+            tracing::warn!(code, "a refusal by a code this gateway does not know");
+            unexpected_daemon_reply(UnexpectedSource::UnknownCode)
+        }
     }
 }
 
@@ -177,7 +249,7 @@ fn map_code(code: kxprov_api::ApiErrorCode) -> BackendError {
         C::Busy => BackendError::StepUpBusy,
         C::TypedPrefix => BackendError::TypedPrefixWrong,
         C::Mode | C::Transition | C::TransitionMismatch | C::TransitionNoBackup | C::Unknown => {
-            unexpected_daemon_reply()
+            unexpected_daemon_reply(UnexpectedSource::AdminOnlyCode)
         }
     }
 }
@@ -227,7 +299,7 @@ impl DaemonBackend for DaemonClient {
     async fn status(&self, caller: &CallerIdentity) -> Result<DaemonStatus, BackendError> {
         match self.call(caller, RequestBody::Status).await? {
             ResponseResult::Status(s) => Ok(status_from_response(s)),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -236,7 +308,7 @@ impl DaemonBackend for DaemonClient {
             ResponseResult::ListBackups(r) => Ok(BackupList {
                 backups: r.backups.into_iter().map(backup_from_api).collect(),
             }),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -255,7 +327,7 @@ impl DaemonBackend for DaemonClient {
             .await?
         {
             ResponseResult::BackupNow(r) => Ok(backup_from_api(r.backup)),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -283,7 +355,7 @@ impl DaemonBackend for DaemonClient {
                 )
                 .await?;
             let ResponseResult::ReadFields(r) = result else {
-                return Err(BackendError::UnexpectedReply);
+                return Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind));
             };
             for row in r.rows {
                 fields.push(kxprov_mock::FieldValue {
@@ -330,7 +402,7 @@ impl DaemonBackend for DaemonClient {
                 .find(|row| row.index == u32::from(record))
                 .map(|row| row.value)
                 .ok_or(BackendError::RecordNotFound { table, record })?,
-            _ => return Err(unexpected_daemon_reply()),
+            _ => return Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         };
         let result = self
             .call(
@@ -345,7 +417,7 @@ impl DaemonBackend for DaemonClient {
             )
             .await?;
         let ResponseResult::PlanChange(r) = result else {
-            return Err(BackendError::UnexpectedReply);
+            return Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind));
         };
         let summary = if r.diff.is_empty() {
             let label = kxtd1232::tables::spec(table).map_or(record, |s| s.index_to_label(record));
@@ -388,7 +460,7 @@ impl DaemonBackend for DaemonClient {
             .await?
         {
             ResponseResult::SubmitApproval(r) => Ok(r.approval),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -417,7 +489,7 @@ impl DaemonBackend for DaemonClient {
                 message: String::new(),
             }),
             ResponseResult::ApplyApprovalRequired(r) => Err(BackendError::ApprovalRequired(r)),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -444,7 +516,7 @@ impl DaemonBackend for DaemonClient {
             .await?
         {
             ResponseResult::StepUp(granted) => Ok(granted),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -477,7 +549,7 @@ impl DaemonBackend for DaemonClient {
             .await?
         {
             ResponseResult::SubmitApproval(r) => Ok(r.approval),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -511,7 +583,7 @@ impl DaemonBackend for DaemonClient {
                 message: String::new(),
             }),
             ResponseResult::ApplyApprovalRequired(r) => Err(BackendError::ApprovalRequired(r)),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -530,7 +602,7 @@ impl DaemonBackend for DaemonClient {
             .await?
         {
             ResponseResult::ApplyStatus(status) => Ok(status),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -551,7 +623,7 @@ impl DaemonBackend for DaemonClient {
     ) -> Result<kxprov_api::SmdrPage, BackendError> {
         match self.call(caller, RequestBody::SmdrQuery { params }).await? {
             ResponseResult::SmdrPage(p) => Ok(p),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -561,7 +633,7 @@ impl DaemonBackend for DaemonClient {
     ) -> Result<kxprov_api::SmdrStatus, BackendError> {
         match self.call(caller, RequestBody::SmdrStatus).await? {
             ResponseResult::SmdrStatus(s) => Ok(s),
-            _ => Err(unexpected_daemon_reply()),
+            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
 
@@ -843,7 +915,7 @@ mod tests {
         for code in kxprov_api::ApiErrorCode::ALL {
             let mapped = map_remote_error(code.as_str());
             assert_eq!(
-                mapped == unexpected_daemon_reply(),
+                mapped == BackendError::UnexpectedReply,
                 !code.to_the_gateway(),
                 "{code:?}: {mapped:?}"
             );
@@ -877,7 +949,7 @@ mod tests {
             );
             assert_eq!(
                 map_remote_error(retired),
-                unexpected_daemon_reply(),
+                BackendError::UnexpectedReply,
                 "{retired}"
             );
         }
@@ -896,7 +968,7 @@ mod tests {
             C::Unknown,
         ] {
             assert!(!code.to_the_gateway(), "{code:?}");
-            assert_eq!(map_code(code), unexpected_daemon_reply(), "{code:?}");
+            assert_eq!(map_code(code), BackendError::UnexpectedReply, "{code:?}");
         }
     }
 
@@ -1113,93 +1185,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn apply_plan_io_sends_exactly_one_request_and_reconnects() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        use kxprov_api::{
-            DaemonMode, DiffHash, GateFlags, OperationalMode, PlanId, Profile, Scope,
-        };
-        use kxprov_mock::{McpTokenIdentity, ScopeSet};
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("kxprovd.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let reqs = Arc::clone(&requests);
-        tokio::spawn(async move {
-            while reqs.load(Ordering::SeqCst) < 2 {
-                let (mut stream, _) = listener.accept().await.expect("accept");
-                let n = reqs.fetch_add(1, Ordering::SeqCst);
-                let mut line = String::new();
-                let mut reader = tokio::io::BufReader::new(&mut stream);
-                let _ = reader.read_line(&mut line).await;
-                if n == 0 {
-                    drop(stream);
-                    continue;
-                }
-                let id = serde_json::from_str::<serde_json::Value>(&line)
-                    .ok()
-                    .and_then(|v| v.get("id").and_then(|id| id.as_str().map(String::from)))
-                    .unwrap_or_else(|| "1".into());
-                let resp = kxprov_api::Response {
-                    id,
-                    ok: true,
-                    result: Some(kxprov_api::ResponseResult::Status(
-                        kxprov_api::StatusResponse {
-                            profile: Profile::Sim,
-                            mode: DaemonMode::ReadOnly,
-                            operational_mode: OperationalMode::Testing,
-                            transport: "test".into(),
-                            gates: GateFlags {
-                                locked: false,
-                                live_writes_approved: false,
-                            },
-                            locked_alert: None,
-                            queue_depth: 0,
-                            active_job: None,
-                            web_apply: None,
-                        },
-                    )),
-                    error: None,
-                };
-                let out = serde_json::to_string(&resp).unwrap() + "\n";
-                let _ = stream.write_all(out.as_bytes()).await;
-            }
-        });
-
-        let client = DaemonClient::connect(&sock, "gw-bearer".into())
-            .await
-            .expect("connect");
-        let caller = CallerIdentity::Mcp(McpTokenIdentity {
-            token_id: kxprov_api::TokenId("t".into()),
-            agent_name: "test".into(),
-            scopes: ScopeSet::empty().with(Scope::Write),
-            bearer: "b".into(),
-        });
-        let apply_err = client
-            .apply_plan(
-                &caller,
-                PlanId::from_bytes([1; 16]),
-                DiffHash("hash".into()),
-            )
-            .await;
-        assert!(apply_err.is_err(), "expected I/O error after dropped read");
-        assert_eq!(requests.load(Ordering::SeqCst), 1, "single mutating send");
-
-        client
-            .status(&caller)
-            .await
-            .expect("status after reconnect");
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            2,
-            "read-only call uses fresh connection"
-        );
-    }
-
     fn a_caller() -> CallerIdentity {
         CallerIdentity::Mcp(kxprov_mock::McpTokenIdentity {
             token_id: kxprov_api::TokenId("t".into()),
@@ -1293,18 +1278,29 @@ mod tests {
 
     #[test]
     fn a_reply_the_gateway_does_not_know_is_an_unexpected_reply_by_every_way_it_comes() {
-        assert_eq!(unexpected_daemon_reply(), BackendError::UnexpectedReply);
+        assert_eq!(
+            unexpected_daemon_reply(UnexpectedSource::WrongResultKind),
+            BackendError::UnexpectedReply
+        );
         assert_eq!(
             map_remote_error("a code the daemon does not answer the gateway with"),
             BackendError::UnexpectedReply
         );
         assert_eq!(
-            map_api_error(ApiError::Unexpected),
+            map_api_error(ApiError::IdMismatch),
             BackendError::UnexpectedReply
         );
         assert_eq!(
-            map_api_error(ApiError::Io(std::io::Error::other("a dead socket"))),
+            map_api_error(ApiError::WrongResultKind),
             BackendError::UnexpectedReply
+        );
+        assert_eq!(
+            map_api_error(ApiError::NotSent(std::io::ErrorKind::BrokenPipe.into())),
+            BackendError::DaemonUnreachable
+        );
+        assert_eq!(
+            map_api_error(ApiError::Lost(std::io::ErrorKind::UnexpectedEof.into())),
+            BackendError::ReplyLost
         );
         assert_eq!(
             map_api_error(ApiError::Json(serde_json::from_str::<u8>("{").unwrap_err())),
@@ -1314,6 +1310,307 @@ mod tests {
             BackendError::UnexpectedReply,
             BackendError::BadRequest("daemon")
         );
+    }
+
+    /// What a scripted daemon does with one connection.
+    #[derive(Debug, Clone, Copy)]
+    enum OnConnection {
+        /// Closes it before reading anything: a daemon gone since the last request.
+        CloseUnread,
+        /// Reads one request, counts it delivered, and closes with no reply.
+        ReadAndClose,
+        /// Reads one request, counts it delivered, and answers it.
+        Answer,
+    }
+
+    /// A daemon that takes its connections in turn, doing with each what `script`
+    /// says, and counts the requests delivered to it: read whole from the socket. The
+    /// answer to a request is a job for an apply and a status for anything else.
+    async fn a_scripted_daemon(script: Vec<OnConnection>) -> Scripted {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("kxprovd.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed = Arc::new(tokio::sync::Notify::new());
+        let counted = Arc::clone(&delivered);
+        let taken = Arc::clone(&accepted);
+        let told = Arc::clone(&closed);
+        tokio::spawn(async move {
+            for step in script {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let OnConnection::CloseUnread = step {
+                    drop(stream);
+                    told.notify_one();
+                    continue;
+                }
+                let (read, mut write) = stream.into_split();
+                let mut lines = tokio::io::BufReader::new(read).lines();
+                let Ok(Some(line)) = lines.next_line().await else {
+                    continue;
+                };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let OnConnection::ReadAndClose = step {
+                    continue;
+                }
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = request["id"].as_str().unwrap().to_owned();
+                let result = if request["method"] == "apply_plan" {
+                    ResponseResult::Job(kxprov_api::JobRef {
+                        job_id: "job-1".into(),
+                    })
+                } else {
+                    a_status_answer()
+                };
+                let reply = kxprov_api::Response {
+                    id,
+                    ok: true,
+                    result: Some(result),
+                    error: None,
+                };
+                let out = serde_json::to_string(&reply).unwrap() + "\n";
+                let _ = write.write_all(out.as_bytes()).await;
+                let _ = lines.next_line().await;
+            }
+        });
+        Scripted {
+            dir,
+            sock,
+            delivered,
+            accepted,
+            closed,
+        }
+    }
+
+    /// A scripted daemon: its socket, what it counts, and the word it gives when it has
+    /// closed a connection unread.
+    struct Scripted {
+        dir: tempfile::TempDir,
+        sock: std::path::PathBuf,
+        delivered: Arc<std::sync::atomic::AtomicUsize>,
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+        closed: Arc<tokio::sync::Notify>,
+    }
+
+    impl Scripted {
+        async fn a_client(&self) -> Arc<DaemonClient> {
+            DaemonClient::connect(&self.sock, "gw-bearer".into())
+                .await
+                .unwrap()
+        }
+
+        fn delivered(&self) -> usize {
+            delivered(&self.delivered)
+        }
+
+        fn accepted(&self) -> usize {
+            delivered(&self.accepted)
+        }
+    }
+
+    fn delivered(count: &std::sync::atomic::AtomicUsize) -> usize {
+        count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn an_apply(client: &DaemonClient) -> Result<ApplyJob, BackendError> {
+        client
+            .apply_plan(
+                &a_caller(),
+                kxprov_api::PlanId::from_bytes([1; 16]),
+                kxprov_api::DiffHash("hash".into()),
+            )
+            .await
+    }
+
+    thread_local! {
+        /// The log lines written on this thread, where a test is capturing them.
+        static CAPTURED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A writer of log lines into this thread's capture, where there is one, and
+    /// nowhere where there is none.
+    struct IntoThisThread;
+
+    impl std::io::Write for IntoThisThread {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            CAPTURED.with(|held| {
+                if let Some(held) = held.borrow_mut().as_mut() {
+                    held.extend_from_slice(buf);
+                }
+            });
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Captures what is logged on this thread while `body` runs. One subscriber is
+    /// installed for the whole test process, so that every callsite, on every
+    /// thread, is always of interest: none is cached as of no interest by a test
+    /// that ran first with no subscriber, and none drops an event here.
+    async fn logged_while<F: std::future::Future<Output = ()>>(body: F) -> String {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| IntoThisThread)
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other test installs a subscriber");
+        });
+        CAPTURED.with(|held| *held.borrow_mut() = Some(Vec::new()));
+        body.await;
+        let held = CAPTURED.with(|held| held.borrow_mut().take().unwrap_or_default());
+        String::from_utf8(held).unwrap()
+    }
+
+    /// What the gateway logs of a reply it does not take says what was wrong with it,
+    /// and none of what it held: not the daemon's message, not a value serde would
+    /// quote, not the caller's bearer, not the gateway's, not the audit string, not
+    /// the socket's path.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reply_not_taken_is_logged_by_what_was_wrong_and_never_by_what_it_held() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        const MARKER: &str = "MARKER-0f9e";
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join(format!("{MARKER}.sock"));
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read, mut write) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let replies = [
+                format!(
+                    r#"{{"id":"1","ok":false,"error":{{"code":"x_unknown","message":"{MARKER} in the message"}}}}"#
+                ),
+                format!(r#"{{"id":"2","ok":"{MARKER} where a yes or no is"}}"#),
+            ];
+            for reply in replies {
+                if lines.next_line().await.ok().flatten().is_none() {
+                    return;
+                }
+                let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+        let caller = CallerIdentity::Mcp(kxprov_mock::McpTokenIdentity {
+            token_id: kxprov_api::TokenId("t".into()),
+            agent_name: "test".into(),
+            scopes: kxprov_mock::ScopeSet::empty(),
+            bearer: format!("caller-bearer-{MARKER}"),
+        });
+        let logged = logged_while(async {
+            let client = DaemonClient::connect(&sock, format!("gw-bearer-{MARKER}"))
+                .await
+                .unwrap();
+            assert_eq!(
+                client.status(&caller).await.err(),
+                Some(BackendError::UnexpectedReply)
+            );
+            assert_eq!(
+                client.status(&caller).await.err(),
+                Some(BackendError::UnexpectedReply)
+            );
+        })
+        .await;
+        assert!(logged.contains("UnknownCode"), "{logged}");
+        assert!(logged.contains("Unreadable"), "{logged}");
+        assert!(
+            logged.contains("x_unknown"),
+            "the unknown code's spelling may be told"
+        );
+        assert!(!logged.contains(MARKER), "{logged}");
+        assert!(
+            !logged.contains("mcp:"),
+            "the audit string is not logged: {logged}"
+        );
+    }
+
+    /// A connection that went stale, the daemon restarted since: the apply is not sent
+    /// on it, so it is sent once more on a new one, delivered exactly once, and done.
+    #[tokio::test]
+    async fn an_apply_on_a_stale_connection_is_sent_on_a_new_one_and_delivered_once() {
+        let daemon = a_scripted_daemon(vec![OnConnection::CloseUnread, OnConnection::Answer]).await;
+        let client = daemon.a_client().await;
+        daemon.closed.notified().await;
+        let applied = an_apply(&client).await;
+        assert!(applied.is_ok(), "{:?}", applied.err());
+        assert_eq!(daemon.delivered(), 1);
+        assert_eq!(daemon.accepted(), 2);
+    }
+
+    /// The daemon read the apply and closed with no reply: it may have been carried
+    /// out, so it is a lost reply, delivered once and never sent again. The next
+    /// request goes on a new connection.
+    #[tokio::test]
+    async fn an_apply_whose_reply_is_lost_is_not_sent_again() {
+        let daemon =
+            a_scripted_daemon(vec![OnConnection::ReadAndClose, OnConnection::Answer]).await;
+        let client = daemon.a_client().await;
+        assert_eq!(an_apply(&client).await.err(), Some(BackendError::ReplyLost));
+        assert_eq!(daemon.delivered(), 1, "the apply was not sent again");
+        assert!(client.status(&a_caller()).await.is_ok());
+        assert_eq!(daemon.delivered(), 2);
+    }
+
+    /// An apply sent once more because its first connection was stale, whose reply is
+    /// then lost: it reached the daemon, so it is a lost reply and not a daemon
+    /// unreachable, and it is not sent a third time.
+    #[tokio::test]
+    async fn an_apply_sent_once_more_whose_reply_is_lost_is_a_reply_lost() {
+        let daemon =
+            a_scripted_daemon(vec![OnConnection::CloseUnread, OnConnection::ReadAndClose]).await;
+        let client = daemon.a_client().await;
+        daemon.closed.notified().await;
+        assert_eq!(an_apply(&client).await.err(), Some(BackendError::ReplyLost));
+        assert_eq!(daemon.delivered(), 1);
+        assert_eq!(daemon.accepted(), 2, "no third connection was made for it");
+    }
+
+    /// A read whose reply is lost is sent once more, on a new connection.
+    #[tokio::test]
+    async fn a_read_whose_reply_is_lost_is_sent_once_more() {
+        let daemon =
+            a_scripted_daemon(vec![OnConnection::ReadAndClose, OnConnection::Answer]).await;
+        let client = daemon.a_client().await;
+        assert!(client.status(&a_caller()).await.is_ok());
+        assert_eq!(daemon.delivered(), 2);
+    }
+
+    /// Where the send fails twice, the daemon is unreachable: for an apply, sent on a
+    /// stale connection and then to a daemon that is gone, and for a read whose reply
+    /// is lost twice.
+    #[tokio::test]
+    async fn a_send_that_fails_twice_is_a_daemon_unreachable() {
+        let daemon = a_scripted_daemon(vec![OnConnection::CloseUnread]).await;
+        let client = daemon.a_client().await;
+        daemon.closed.notified().await;
+        std::fs::remove_file(&daemon.sock).unwrap();
+        assert_eq!(
+            an_apply(&client).await.err(),
+            Some(BackendError::DaemonUnreachable)
+        );
+        assert_eq!(daemon.delivered(), 0);
+        drop(daemon.dir);
+
+        let daemon =
+            a_scripted_daemon(vec![OnConnection::ReadAndClose, OnConnection::ReadAndClose]).await;
+        let client = daemon.a_client().await;
+        assert_eq!(
+            client.status(&a_caller()).await.err(),
+            Some(BackendError::DaemonUnreachable)
+        );
+        assert_eq!(daemon.delivered(), 2);
     }
 
     #[tokio::test]

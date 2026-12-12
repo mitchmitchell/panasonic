@@ -61,6 +61,8 @@ mod tests {
         for stays in [
             BackendError::PlanNotFound,
             BackendError::UnexpectedReply,
+            BackendError::DaemonUnreachable,
+            BackendError::ReplyLost,
             BackendError::ForbiddenScope,
             BackendError::PbxTransport,
         ] {
