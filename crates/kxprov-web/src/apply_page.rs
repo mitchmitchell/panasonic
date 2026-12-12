@@ -1185,6 +1185,23 @@ mod tests {
         assert!(!JOB_CODE_GENERIC.contains("x_secret_detail"));
     }
 
+    /// The web half of the daemon's test of a code no build knows, told over the API
+    /// as it is on disk: the status of such an apply is shown with the generic line,
+    /// and the code is not.
+    #[test]
+    fn an_apply_told_with_a_code_no_build_knows_shows_the_generic_line_and_not_the_code() {
+        let told = a_job(
+            ApplyJobState::Ended,
+            Some(ApplyEnd::NothingSent),
+            Some("from_a_newer_build"),
+        );
+        let (state, detail, again) = job_shown(&told, true);
+        assert_eq!(state, "Ended");
+        assert!(detail.ends_with(JOB_CODE_GENERIC), "{detail}");
+        assert!(!detail.contains("from_a_newer_build"), "{detail}");
+        assert!(!again);
+    }
+
     fn a_job(state: ApplyJobState, end: Option<ApplyEnd>, code: Option<&str>) -> ApplyJobStatus {
         ApplyJobStatus {
             job_id: "1".into(),

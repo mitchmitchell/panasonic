@@ -1406,3 +1406,36 @@ async fn a_plan_made_through_the_worker_has_its_floor_and_its_status_reads_no_fu
     );
     Ok(())
 }
+
+/// A code no build of the daemon knows, in the apply audit, is passed on over the API as
+/// it is on disk: the status does not parse it, and only whoever shows it reads it,
+/// with [`ApplyJobStatus::code_kind`], as a spelling it does not know.
+#[tokio::test]
+async fn a_code_no_build_knows_in_the_audit_is_told_over_the_api_as_it_is_on_disk() -> TestResult {
+    let mut on_test = daemon_on(Profile::Test).await?;
+    let plan = planned(&mut on_test.api).await?;
+    let job_id = applying(&mut on_test.api, &plan).await?;
+    once_ended(&mut on_test.api, &plan, &job_id).await?;
+
+    let records = on_test.data_dir(Profile::Test);
+    let audit = records.join(kxprovd::apply_audit::APPLY_AUDIT_FILE);
+    let as_it_was = std::fs::read_to_string(&audit)?;
+    let from_a_newer_build = as_it_was.replace(
+        r#""end":"applied""#,
+        r#""end":"nothing_sent","code":"from_a_newer_build""#,
+    );
+    assert_ne!(
+        from_a_newer_build, as_it_was,
+        "the apply's end was not in the audit"
+    );
+    std::fs::write(&audit, from_a_newer_build)?;
+
+    let told = status_of(&mut on_test.api, &plan)
+        .await?
+        .job
+        .ok_or("no job was told")?;
+    assert_eq!(told.job_id, job_id);
+    assert_eq!(told.code.as_deref(), Some("from_a_newer_build"));
+    assert_eq!(told.code_kind(), Some(Err("from_a_newer_build")));
+    Ok(())
+}

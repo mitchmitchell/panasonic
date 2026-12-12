@@ -322,13 +322,13 @@ async fn run_plan(
     {
         Ok(r) => r,
         Err(e) => {
-            let refused = crate::api::plan_refused(&e);
+            let refused = crate::api::plan_refusal(&e);
             return JobOutcome::Err {
-                code: crate::api::plan_refusal(&e).map_or(
+                code: refused.map_or(
                     kxprov_api::JobErrorCode::Internal,
                     kxprov_api::JobErrorCode::Plan,
                 ),
-                message: refused.message,
+                message: crate::api::plan_refused_message(refused, &e),
             };
         }
     };
@@ -4306,11 +4306,7 @@ mod apply_outcome_tests {
         .ok_or("the restore went on with no lock")?;
 
         assert_eq!(refused.code, kxprov_api::JobErrorCode::Locked);
-        assert_eq!(
-            refused.code,
-            kxprov_api::JobErrorCode::Locked,
-            "the job code on the wire"
-        );
+        assert_eq!(refused.code.as_str(), "locked", "the job code on the wire");
         assert!(
             refused.message.starts_with("LOCKED not persisted"),
             "{}",
