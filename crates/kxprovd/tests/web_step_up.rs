@@ -182,9 +182,7 @@ async fn step_up(
 ) -> Result<StepUpResult, ApiError> {
     match api.call_auth(RequestBody::StepUp { params }, by).await? {
         ResponseResult::StepUp(granted) => Ok(granted),
-        other => Err(ApiError::Io(std::io::Error::other(format!(
-            "not a step-up: {other:?}"
-        )))),
+        _not_a_step_up => Err(ApiError::Unexpected),
     }
 }
 

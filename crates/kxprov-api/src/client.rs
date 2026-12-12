@@ -4,10 +4,23 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+/// How a call to the daemon failed.
+///
+/// A failure of the socket is told by when it came, since that says what the daemon
+/// may have done: [`ApiError::NotSent`] before the whole request was written, so no
+/// daemon could act on it, and [`ApiError::Lost`] after, so it may have been carried
+/// out. [`ApiError::Json`] is only a line that came back and did not parse.
 #[derive(Debug, Error)]
 pub enum ApiError {
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
+    /// The socket could not be connected to, or the request could not be written:
+    /// nothing reached a daemon that could act on it.
+    #[error("not sent: {0}")]
+    NotSent(std::io::Error),
+    /// The request was written, and no reply came: the socket failed while it was
+    /// read, or closed (`UnexpectedEof`). The daemon may have carried it out.
+    #[error("reply lost: {0}")]
+    Lost(std::io::Error),
+    /// A line came back and is not a reply, or the request could not be made one.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("api {code}: {message}")]
@@ -29,7 +42,7 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, ApiError> {
-        let stream = UnixStream::connect(path).await?;
+        let stream = UnixStream::connect(path).await.map_err(ApiError::NotSent)?;
         let (read, write) = stream.into_split();
         Ok(Self {
             write,
@@ -64,13 +77,23 @@ impl ApiClient {
             audit,
             body,
         };
-        let line = serde_json::to_string(&env)?;
-        self.write.write_all(line.as_bytes()).await?;
-        self.write.write_all(b"\n").await?;
-        self.write.flush().await?;
+        let mut line = serde_json::to_string(&env)?;
+        line.push('\n');
+        self.write
+            .write_all(line.as_bytes())
+            .await
+            .map_err(ApiError::NotSent)?;
+        self.write.flush().await.map_err(ApiError::NotSent)?;
 
         let mut buf = String::new();
-        self.reader.read_line(&mut buf).await?;
+        let read = self
+            .reader
+            .read_line(&mut buf)
+            .await
+            .map_err(ApiError::Lost)?;
+        if read == 0 {
+            return Err(ApiError::Lost(std::io::ErrorKind::UnexpectedEof.into()));
+        }
         let resp: Response = serde_json::from_str(buf.trim())?;
         if resp.id != id {
             return Err(ApiError::Unexpected);
@@ -94,7 +117,13 @@ impl SmdrEventStream {
     /// Next event, or `Ok(None)` when the daemon closed the stream.
     pub async fn next_event(&mut self) -> Result<Option<crate::SmdrStreamEvent>, ApiError> {
         self.line.clear();
-        if self.reader.read_line(&mut self.line).await? == 0 {
+        if self
+            .reader
+            .read_line(&mut self.line)
+            .await
+            .map_err(ApiError::Lost)?
+            == 0
+        {
             return Ok(None);
         }
         Ok(Some(serde_json::from_str(self.line.trim())?))
