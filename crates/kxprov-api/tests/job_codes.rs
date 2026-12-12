@@ -4,15 +4,15 @@
 #[test]
 fn the_job_codes_are_the_words_the_daemon_has_always_written() {
     for (code, word) in [
-        (kxprov_api::JOB_GATE, "gate"),
-        (kxprov_api::JOB_BACKUP, "backup"),
-        (kxprov_api::ApiErrorCode::Locked.as_str(), "locked"),
+        (kxprov_api::JobErrorCode::Gate.as_str(), "gate"),
+        (kxprov_api::JobErrorCode::Backup.as_str(), "backup"),
+        (kxprov_api::JobErrorCode::Locked.as_str(), "locked"),
         (
-            kxprov_api::ApiErrorCode::TransitionBlocked.as_str(),
+            kxprov_api::JobErrorCode::TransitionBlocked.as_str(),
             "transition_blocked",
         ),
-        (kxprov_api::ApiErrorCode::Transport.as_str(), "transport"),
-        (kxprov_api::ApiErrorCode::Protocol.as_str(), "protocol"),
+        (kxprov_api::JobErrorCode::Transport.as_str(), "transport"),
+        (kxprov_api::JobErrorCode::Protocol.as_str(), "protocol"),
     ] {
         assert_eq!(code, word);
     }

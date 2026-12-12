@@ -148,3 +148,23 @@ fn a_reply_with_no_body_or_no_result_is_given_the_client_s_own_code() {
         Some(ApiErrorCode::Internal)
     );
 }
+
+/// An apply's status reads its code by [`kxprov_api::ApplyJobStatus::code_kind`]: none,
+/// a code this build knows, or the spelling as it came.
+#[test]
+fn an_apply_s_code_reads_back_and_an_unknown_one_is_kept_as_it_came() {
+    use kxprov_api::{ApplyJobState, ApplyJobStatus, JobErrorCode};
+    let status = |code: Option<&str>| ApplyJobStatus {
+        job_id: "j1".into(),
+        state: ApplyJobState::Ended,
+        end: None,
+        code: code.map(str::to_owned),
+        b0_recorded: None,
+    };
+    assert_eq!(status(None).code_kind(), None);
+    for code in JobErrorCode::every() {
+        assert_eq!(status(Some(code.as_str())).code_kind(), Some(Ok(code)));
+    }
+    let newer = status(Some("from_a_newer_daemon"));
+    assert_eq!(newer.code_kind(), Some(Err("from_a_newer_daemon")));
+}

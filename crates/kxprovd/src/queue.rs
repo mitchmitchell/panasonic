@@ -169,7 +169,7 @@ pub enum JobOutcome {
     },
     Restore(crate::restore::RestoreDone),
     Err {
-        code: String,
+        code: kxprov_api::JobErrorCode,
         message: String,
     },
 }

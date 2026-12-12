@@ -318,22 +318,35 @@ pub(crate) const PLAN_STORE_FAULT: &str = "the plan store could not be read or w
 /// its detail is logged here. Every variant is named, so that a new one has to be given
 /// its answer.
 pub(crate) fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
+    match plan_refusal(refused) {
+        Some(code) => api_err(code.to_api(), &refused.to_string()),
+        None => api_err(kxprov_api::ApiErrorCode::Internal, PLAN_STORE_FAULT),
+    }
+}
+
+/// Why the plan store refused, or `None` for a fault of the store's own, which is
+/// logged here and answered `internal` with [`PLAN_STORE_FAULT`]. It is the one match
+/// on a [`crate::plan_store::PlanError`]: a request is answered by [`plan_refused`],
+/// and the job of a plan ends with [`kxprov_api::JobErrorCode::Plan`] of it.
+pub(crate) fn plan_refusal(
+    refused: &crate::plan_store::PlanError,
+) -> Option<kxprov_api::PlanRefused> {
     use crate::plan_store::PlanError;
-    let code = match refused {
-        PlanError::NotFound => kxprov_api::ApiErrorCode::PlanNotFound,
-        PlanError::Expired => kxprov_api::ApiErrorCode::PlanExpired,
-        PlanError::AlreadyApplied => kxprov_api::ApiErrorCode::PlanAlreadyApplied,
-        PlanError::TokenMismatch => kxprov_api::ApiErrorCode::PlanOfAnotherToken,
-        PlanError::DiffMismatch => kxprov_api::ApiErrorCode::PlanHashMismatch,
-        PlanError::ProfileMismatch => kxprov_api::ApiErrorCode::PlanProfileMismatch,
-        PlanError::AmbiguousPrefix => kxprov_api::ApiErrorCode::AmbiguousPlanPrefix,
-        PlanError::InvalidRef => kxprov_api::ApiErrorCode::InvalidPlanId,
+    use kxprov_api::PlanRefused as R;
+    Some(match refused {
+        PlanError::NotFound => R::PlanNotFound,
+        PlanError::Expired => R::PlanExpired,
+        PlanError::AlreadyApplied => R::PlanAlreadyApplied,
+        PlanError::TokenMismatch => R::PlanOfAnotherToken,
+        PlanError::DiffMismatch => R::PlanHashMismatch,
+        PlanError::ProfileMismatch => R::PlanProfileMismatch,
+        PlanError::AmbiguousPrefix => R::AmbiguousPlanPrefix,
+        PlanError::InvalidRef => R::InvalidPlanId,
         PlanError::Io(_) | PlanError::Json(_) | PlanError::IdMismatch | PlanError::Random => {
             tracing::error!(fault = %refused, "plan store fault");
-            return api_err(kxprov_api::ApiErrorCode::Internal, PLAN_STORE_FAULT);
+            return None;
         }
-    };
-    api_err(code, &refused.to_string())
+    })
 }
 
 /// The id a refusal is sent under where the line it answers gave none that could be
@@ -1362,22 +1375,7 @@ fn map_outcome(outcome: JobOutcome) -> Result<ResponseResult, ApiErrorBody> {
             kxprov_api::ApiErrorCode::Internal,
             "restore uses job_id response",
         )),
-        JobOutcome::Err { code, message } => Err(api_err(job_code_answered(&code), &message)),
-    }
-}
-
-/// The code a job's outcome is answered with. A job's outcome holds its code as a
-/// string, as its record does, so this is the one place a code comes to [`api_err`] as
-/// one. A string that is no code, or a code no job's caller is answered with (the admin
-/// CLI's or a client's own, [`kxprov_api::ApiErrorCode::to_the_gateway`]), is answered
-/// `internal`, and logged: it fails closed, and is never passed on.
-fn job_code_answered(code: &str) -> kxprov_api::ApiErrorCode {
-    match kxprov_api::ApiErrorCode::from_code(code) {
-        Some(known) if known.to_the_gateway() => known,
-        _ => {
-            tracing::warn!(code, "a job ended with a code no job is answered with");
-            kxprov_api::ApiErrorCode::Internal
-        }
+        JobOutcome::Err { code, message } => Err(api_err(code.to_api(), &message)),
     }
 }
 
@@ -2090,35 +2088,6 @@ mod apply_plan_tests {
             kxprov_api::ApiErrorCode::Mode.audience(),
             kxprov_api::Audience::Admin
         );
-    }
-
-    /// A job's outcome that carries a string no code has is answered `internal`, and
-    /// never as that string.
-    #[test]
-    fn a_job_s_code_that_is_no_code_is_answered_internal() {
-        for (code, answered) in [
-            ("range", kxprov_api::ApiErrorCode::Range),
-            ("token_revoked", kxprov_api::ApiErrorCode::TokenRevoked),
-            (
-                "smdr_disabled",
-                kxprov_api::ApiErrorCode::CallLog(kxprov_api::SmdrApiError::Disabled),
-            ),
-            ("write_log", kxprov_api::ApiErrorCode::Internal),
-            ("mode", kxprov_api::ApiErrorCode::Internal),
-            ("transition_mismatch", kxprov_api::ApiErrorCode::Internal),
-            ("unknown", kxprov_api::ApiErrorCode::Internal),
-            ("not a code", kxprov_api::ApiErrorCode::Internal),
-            ("", kxprov_api::ApiErrorCode::Internal),
-        ] {
-            assert_eq!(job_code_answered(code), answered, "{code:?}");
-            let refused = map_outcome(JobOutcome::Err {
-                code: code.into(),
-                message: "m".into(),
-            })
-            .err()
-            .unwrap();
-            assert_eq!(refused.code, answered.as_str(), "{code:?}");
-        }
     }
 
     /// A plan whose job ends unanswered is answered as a read's is: `internal`, with
@@ -3316,7 +3285,7 @@ mod gate_refused_tests {
         ] {
             let refused = gate.refused();
             assert_eq!(refused.request_code.as_str(), request, "{gate:?}");
-            assert_eq!(refused.job_code, job, "{gate:?}");
+            assert_eq!(refused.job_code.as_str(), job, "{gate:?}");
             assert!(!refused.message.is_empty(), "{gate:?}");
         }
     }

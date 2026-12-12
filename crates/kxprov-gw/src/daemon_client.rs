@@ -1226,14 +1226,24 @@ mod tests {
         })
     }
 
+    /// A daemon that answers each request it reads with the next of `answers`, under
+    /// the request's own id, and counts what it answered. A test asserts the count, so
+    /// that it passes because the gateway took an answer for what it is, and never
+    /// because this daemon broke: a request with no id it can read ends it unanswered.
     async fn a_daemon_that_answers_in_turn(
         answers: Vec<ResponseResult>,
-    ) -> (tempfile::TempDir, Arc<DaemonClient>) {
+    ) -> (
+        tempfile::TempDir,
+        Arc<DaemonClient>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("kxprovd.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&answered);
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
             let (read, mut write) = stream.into_split();
@@ -1242,10 +1252,13 @@ mod tests {
                 let Ok(Some(line)) = lines.next_line().await else {
                     return;
                 };
-                let id = serde_json::from_str::<serde_json::Value>(&line)
+                let Some(id) = serde_json::from_str::<serde_json::Value>(&line)
                     .ok()
                     .and_then(|v| v.get("id").and_then(|id| id.as_str().map(String::from)))
-                    .unwrap_or_else(|| "1".into());
+                else {
+                    return;
+                };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let reply = kxprov_api::Response {
                     id,
                     ok: true,
@@ -1259,7 +1272,12 @@ mod tests {
         let client = DaemonClient::connect(&sock, "gw-bearer".into())
             .await
             .expect("connect");
-        (dir, client)
+        (dir, client, answered)
+    }
+
+    /// How many requests [`a_daemon_that_answers_in_turn`] answered.
+    fn answered(count: &std::sync::atomic::AtomicUsize) -> usize {
+        count.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn a_change_of_a_caller_id_name() -> PlanChangeRequest {
@@ -1300,7 +1318,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_result_of_another_kind_than_a_read_asked_for_is_an_unexpected_reply() {
-        let (_dir, client) = a_daemon_that_answers_in_turn(vec![a_status_answer()]).await;
+        let (_dir, client, served) = a_daemon_that_answers_in_turn(vec![a_status_answer()]).await;
         let read = client
             .read_fields(
                 &a_caller(),
@@ -1311,11 +1329,12 @@ mod tests {
             )
             .await;
         assert_eq!(read.err(), Some(BackendError::UnexpectedReply));
+        assert_eq!(answered(&served), 1);
     }
 
     #[tokio::test]
     async fn a_result_of_another_kind_than_a_plan_asked_for_is_an_unexpected_reply() {
-        let (_dir, client) = a_daemon_that_answers_in_turn(vec![
+        let (_dir, client, served) = a_daemon_that_answers_in_turn(vec![
             ResponseResult::ReadFields(kxprov_api::ReadFieldsResult {
                 rows: vec![kxprov_api::FieldRow {
                     index: 2,
@@ -1329,14 +1348,16 @@ mod tests {
             .plan_change(&a_caller(), a_change_of_a_caller_id_name())
             .await;
         assert_eq!(planned.err(), Some(BackendError::UnexpectedReply));
+        assert_eq!(answered(&served), 2);
     }
 
     #[tokio::test]
     async fn a_result_of_another_kind_than_the_read_before_a_plan_is_an_unexpected_reply() {
-        let (_dir, client) = a_daemon_that_answers_in_turn(vec![a_status_answer()]).await;
+        let (_dir, client, served) = a_daemon_that_answers_in_turn(vec![a_status_answer()]).await;
         let planned = client
             .plan_change(&a_caller(), a_change_of_a_caller_id_name())
             .await;
         assert_eq!(planned.err(), Some(BackendError::UnexpectedReply));
+        assert_eq!(answered(&served), 1);
     }
 }

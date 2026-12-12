@@ -256,16 +256,6 @@ impl BackupNowParams {
     }
 }
 
-/// The code an apply job's record gives where live writes were not approved when the
-/// job ran. Nothing was written. A job's record names a gate as
-/// [`ApiErrorCode::Locked`] and [`ApiErrorCode::TransitionBlocked`] too, and a line
-/// that did not open as [`ApiErrorCode::Transport`].
-pub const JOB_GATE: &str = "gate";
-
-/// The code an apply job's record gives where no backup stood behind its write.
-/// Nothing was written.
-pub const JOB_BACKUP: &str = "backup";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyPlanParams {
     pub plan_id: PlanId,

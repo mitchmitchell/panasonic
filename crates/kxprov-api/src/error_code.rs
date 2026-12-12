@@ -62,7 +62,10 @@ macro_rules! api_error_codes {
             /// One call-log code shares a spelling with the table:
             /// [`SmdrApiError::ScopeDenied`] is spelled `forbidden`, and reads back as
             /// [`ApiErrorCode::Forbidden`], which the gateway answers as it did before
-            /// there was an enum. Every other code reads back as itself.
+            /// there was an enum. Every other code reads back by its spelling. A
+            /// call-log code reads back with [`SmdrApiError::from_code`]'s own field
+            /// values, and the wire carries the spelling alone: a `CorruptRow`'s id, or
+            /// a limit the peer's build has, is not carried.
             pub fn from_code(code: &str) -> Option<Self> {
                 if let Some(e) = SmdrApiError::from_code(code) {
                     return Some(ApiErrorCode::CallLog(e));
@@ -251,28 +254,31 @@ mod tests {
         }
     }
 
-    /// Every call-log code reads back as the call log's, but its scope refusal, which
-    /// is spelled as the table's `forbidden` and reads back as that.
+    /// Every call-log code reads back by its spelling as the call log's, but its scope
+    /// refusal, which is spelled as the table's `forbidden` and reads back as that. The
+    /// fields of a call-log code are not carried: a `CorruptRow` of id 7 reads back as
+    /// `SmdrApiError::from_code` makes it, so the two are compared by their spelling.
     #[test]
-    fn a_call_log_code_reads_back_as_the_call_log_s_and_its_forbidden_as_the_table_s() {
+    fn a_call_log_code_reads_back_by_its_spelling_and_its_forbidden_as_the_table_s() {
         let every = [
             SmdrApiError::ScopeDenied,
-            SmdrApiError::RangeTooLarge {
-                max_days: crate::MAX_RANGE_DAYS,
-            },
+            SmdrApiError::RangeTooLarge { max_days: 1 },
             SmdrApiError::BadRange,
-            SmdrApiError::BadLimit {
-                max: crate::QUERY_LIMIT_MAX,
-            },
+            SmdrApiError::BadLimit { max: 1 },
             SmdrApiError::BadCursor,
             SmdrApiError::StoreUnavailable,
             SmdrApiError::StoreFailed,
             SmdrApiError::Disabled,
-            SmdrApiError::CorruptRow { id: 0 },
+            SmdrApiError::CorruptRow { id: 7 },
         ];
         for e in every {
-            let wanted = match e {
-                SmdrApiError::ScopeDenied => ApiErrorCode::Forbidden,
+            let read = ApiErrorCode::from_code(ApiErrorCode::CallLog(e).as_str());
+            assert_eq!(read.map(ApiErrorCode::as_str), Some(e.code()), "{e:?}");
+            let is_the_call_log_s = matches!(read, Some(ApiErrorCode::CallLog(_)));
+            match e {
+                SmdrApiError::ScopeDenied => {
+                    assert_eq!(read, Some(ApiErrorCode::Forbidden));
+                }
                 SmdrApiError::RangeTooLarge { .. }
                 | SmdrApiError::BadRange
                 | SmdrApiError::BadLimit { .. }
@@ -280,13 +286,8 @@ mod tests {
                 | SmdrApiError::StoreUnavailable
                 | SmdrApiError::StoreFailed
                 | SmdrApiError::Disabled
-                | SmdrApiError::CorruptRow { .. } => ApiErrorCode::CallLog(e),
-            };
-            assert_eq!(
-                ApiErrorCode::from_code(ApiErrorCode::CallLog(e).as_str()),
-                Some(wanted),
-                "{e:?}"
-            );
+                | SmdrApiError::CorruptRow { .. } => assert!(is_the_call_log_s, "{e:?}"),
+            }
             assert_eq!(
                 ApiErrorCode::CallLog(e).audience(),
                 Audience::Gateway,

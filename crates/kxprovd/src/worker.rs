@@ -67,7 +67,7 @@ pub async fn run_worker(
 /// Why the worker will not run a job: the code and the message its caller is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TurnedAway {
-    code: &'static str,
+    code: kxprov_api::JobErrorCode,
     message: &'static str,
 }
 
@@ -86,12 +86,12 @@ fn refused_for_its_token(
     let stale = job.token_epoch < queue_jobs.token_epoch(token_id);
     match tokens.is_revoked(token_id) {
         Ok(revoked) if stale || revoked => Some(TurnedAway {
-            code: "token_revoked",
+            code: kxprov_api::JobErrorCode::TokenRevoked,
             message: "bearer token was revoked",
         }),
         Ok(_) => None,
         Err(_) => Some(TurnedAway {
-            code: "token",
+            code: kxprov_api::JobErrorCode::Token,
             message: "token store unavailable",
         }),
     }
@@ -114,7 +114,7 @@ async fn turn_away(
     crate::discard::send_job_outcome_best_effort(
         job.reply,
         JobOutcome::Err {
-            code: refused.code.into(),
+            code: refused.code,
             message: refused.message.into(),
         },
     );
@@ -129,16 +129,21 @@ async fn execute_job(
     let label = kind.label();
     let (outcome, recorded) = execute_job_inner(ctx, job_id, kind).await;
     if let JobOutcome::Err { code, message } = &outcome {
-        log_job_failure(job_id, label, code, message);
+        log_job_failure(job_id, label, *code, message);
     }
     (outcome, recorded)
 }
 
-pub(crate) fn log_job_failure(job_id: &str, label: &str, code: &str, message: &str) {
+pub(crate) fn log_job_failure(
+    job_id: &str,
+    label: &str,
+    code: kxprov_api::JobErrorCode,
+    message: &str,
+) {
     tracing::warn!(
         job_id,
         job = label,
-        code,
+        code = code.as_str(),
         message_bytes = message.len(),
         "job failed"
     );
@@ -178,7 +183,7 @@ fn open_client(
     access: Access,
 ) -> Result<Client<AnyTransport>, JobOutcome> {
     let transport = open(&ctx.config, &ctx.port, job_id).map_err(|e| JobOutcome::Err {
-        code: kxprov_api::ApiErrorCode::Transport.as_str().into(),
+        code: kxprov_api::JobErrorCode::Transport,
         message: e,
     })?;
     Ok(crate::transport::client(&ctx.config, transport, access))
@@ -193,7 +198,7 @@ fn with_client<T>(
     f(&mut client).map_err(|e| {
         log_pbx_error(&e);
         JobOutcome::Err {
-            code: kxprov_api::ApiErrorCode::Protocol.as_str().into(),
+            code: kxprov_api::JobErrorCode::Protocol,
             message: e.to_string(),
         }
     })
@@ -207,7 +212,7 @@ async fn run_read(
     let kind = field_kind_wire(params.kind);
     if u32::from(params.first) + u32::from(params.count) > u32::from(kind.records()) {
         return JobOutcome::Err {
-            code: kxprov_api::ApiErrorCode::Range.as_str().into(),
+            code: kxprov_api::JobErrorCode::Range,
             message: "record range out of bounds".into(),
         };
     }
@@ -230,7 +235,7 @@ async fn run_read(
             Ok(v) => v,
             Err(e) => {
                 return JobOutcome::Err {
-                    code: "field".into(),
+                    code: kxprov_api::JobErrorCode::Field,
                     message: e.to_string(),
                 };
             }
@@ -250,19 +255,19 @@ async fn run_read(
 fn plan_not_made(refused: &kxtd1232::Error) -> JobOutcome {
     let code = match refused {
         kxtd1232::Error::NotAllowed(kxtd1232::error::NotAllowed::RecordOutOfRange { .. }) => {
-            kxprov_api::ApiErrorCode::Range.as_str()
+            kxprov_api::JobErrorCode::Range
         }
-        kxtd1232::Error::Field(_) => kxprov_api::ApiErrorCode::BadValue.as_str(),
+        kxtd1232::Error::Field(_) => kxprov_api::JobErrorCode::BadValue,
         _ => {
             tracing::error!(fault = %refused, "a change could not be made into a plan");
             return JobOutcome::Err {
-                code: kxprov_api::ApiErrorCode::Internal.as_str().into(),
+                code: kxprov_api::JobErrorCode::Internal,
                 message: "the change could not be made into a plan".into(),
             };
         }
     };
     JobOutcome::Err {
-        code: code.into(),
+        code,
         message: refused.to_string(),
     }
 }
@@ -282,7 +287,7 @@ async fn run_plan(
     };
     if let Err(e) = kxtd1232::tables::check_writable_table(kind.table()) {
         return JobOutcome::Err {
-            code: "not_allowed".into(),
+            code: kxprov_api::JobErrorCode::NotAllowed,
             message: e.to_string(),
         };
     }
@@ -319,7 +324,10 @@ async fn run_plan(
         Err(e) => {
             let refused = crate::api::plan_refused(&e);
             return JobOutcome::Err {
-                code: refused.code,
+                code: crate::api::plan_refusal(&e).map_or(
+                    kxprov_api::JobErrorCode::Internal,
+                    kxprov_api::JobErrorCode::Plan,
+                ),
                 message: refused.message,
             };
         }
@@ -378,20 +386,18 @@ async fn backup_job(
             temp_path: temp.display().to_string(),
         },
     );
-    let failed = |code: &str, message: String| JobOutcome::Err {
-        code: code.into(),
-        message,
-    };
+    let failed =
+        |code: kxprov_api::JobErrorCode, message: String| JobOutcome::Err { code, message };
     let pwd = ctx.config.password.clone();
     let transport = match open(&ctx.config, &ctx.port, job_id) {
         Ok(t) => t,
-        Err(e) => return failed("transport", e),
+        Err(e) => return failed(kxprov_api::JobErrorCode::Transport, e),
     };
     let mut client = crate::transport::client(&ctx.config, transport, Access::ReadOnly);
     let wait = ctx.read_backoff;
     let wire = match BackupStore::read_full_backup(&mut client, &pwd, &mut |ms| wait(ms)) {
         Ok(w) => w,
-        Err(e) => return failed("backup", e.to_string()),
+        Err(e) => return failed(kxprov_api::JobErrorCode::Backup, e.to_string()),
     };
     let commit = BackupCommit {
         temp: &temp,
@@ -438,7 +444,7 @@ struct BackupCommit<'a> {
 fn commit_backup(
     ctx: &WorkerCtx,
     commit: BackupCommit<'_>,
-) -> Result<Saved, (&'static str, String)> {
+) -> Result<Saved, (kxprov_api::JobErrorCode, String)> {
     let BackupCommit {
         temp,
         wire,
@@ -446,13 +452,23 @@ fn commit_backup(
         operational_mode,
         profile,
     } = commit;
-    let image = image_from_wire(wire, label).map_err(|e| ("backup", e.to_string()))?;
+    let image = image_from_wire(wire, label)
+        .map_err(|e| (kxprov_api::JobErrorCode::Backup, e.to_string()))?;
     let in_use = ctx
         .write_log
         .backups_in_use(ctx.locked.in_force().locked)
-        .map_err(|e| ("write_log", format!("backups in use not read: {e}")))?;
-    crate::atomic_write::create_private(temp, image.bytes())
-        .map_err(|e| ("io", format!("temp backup write failed: {:?}", e.kind())))?;
+        .map_err(|e| {
+            (
+                kxprov_api::JobErrorCode::WriteLog,
+                format!("backups in use not read: {e}"),
+            )
+        })?;
+    crate::atomic_write::create_private(temp, image.bytes()).map_err(|e| {
+        (
+            kxprov_api::JobErrorCode::Io,
+            format!("temp backup write failed: {:?}", e.kind()),
+        )
+    })?;
     let saved = ctx.backups.save_verified_keeping(
         &image,
         &ctx.goliath,
@@ -464,7 +480,7 @@ fn commit_backup(
         &in_use,
     );
     crate::discard::remove_leftover_best_effort(temp);
-    saved.map_err(|e| ("backup", e.to_string()))
+    saved.map_err(|e| (kxprov_api::JobErrorCode::Backup, e.to_string()))
 }
 
 fn apply_job_approval_gate(
@@ -483,7 +499,7 @@ fn apply_job_approval_gate(
         return None;
     }
     Some(Refusal::because(
-        "approval",
+        kxprov_api::JobErrorCode::Approval,
         "apply approval was not consumed before job ran",
     ))
 }
@@ -509,12 +525,12 @@ fn apply_job_prod_gate(ctx: &WorkerCtx, profile: Profile) -> Option<Refusal> {
 /// Why an apply job failed: the code and the message it reports.
 #[derive(Debug, PartialEq, Eq)]
 struct Refusal {
-    code: &'static str,
+    code: kxprov_api::JobErrorCode,
     message: String,
 }
 
 impl Refusal {
-    fn because(code: &'static str, message: impl Into<String>) -> Self {
+    fn because(code: kxprov_api::JobErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -525,7 +541,7 @@ impl Refusal {
 impl From<Refusal> for JobOutcome {
     fn from(refusal: Refusal) -> Self {
         Self::Err {
-            code: refusal.code.into(),
+            code: refusal.code,
             message: refusal.message,
         }
     }
@@ -537,7 +553,7 @@ impl From<Refusal> for JobOutcome {
 struct NothingSent(Refusal);
 
 impl NothingSent {
-    fn because(code: &'static str, message: impl Into<String>) -> Self {
+    fn because(code: kxprov_api::JobErrorCode, message: impl Into<String>) -> Self {
         Self(Refusal::because(code, message))
     }
 }
@@ -584,7 +600,7 @@ async fn run_apply_job(
         Err(NothingSent(refusal)) => give_approval_back(&ctx.approvals, request.approval, refusal),
     };
     if let JobOutcome::Err { code, .. } = &outcome {
-        audited.code = Some(code.clone());
+        audited.code = Some(code.as_str().to_owned());
     }
     let recorded = crate::end_recorded::the_end_of_an_apply_job_recorded(
         &ApplyAudit::new(&ctx.config.data_dir),
@@ -602,7 +618,7 @@ async fn audit_apply_not_run(
     ctx: &WorkerCtx,
     job_id: &str,
     kind: JobKind,
-    code: &str,
+    code: kxprov_api::JobErrorCode,
 ) -> crate::end_recorded::EndRecorded {
     let request = match crate::end_recorded::EndRecorded::unless_an_apply(kind) {
         crate::end_recorded::Parted::NoApply(_, recorded) => return recorded,
@@ -619,7 +635,7 @@ async fn audit_apply_not_run(
             profile: *ctx.profile.read().await,
             line: ctx.config.transport.into(),
             end: ApplyEnd::NothingSent,
-            code: Some(code.to_owned()),
+            code: Some(code.as_str().to_owned()),
             apply_id: None,
             after: None,
             by: Some((&request.by()).into()),
@@ -650,7 +666,7 @@ fn restore_job(
     request: &RestoreRequest,
 ) -> Result<RestoreDone, Refusal> {
     refuse_off_the_simulator(&ctx.config)
-        .map_err(|e| Refusal::because("restore", e.to_string()))?;
+        .map_err(|e| Refusal::because(kxprov_api::JobErrorCode::Restore, e.to_string()))?;
     let live_writes = ctx
         .gates
         .try_read()
@@ -663,35 +679,47 @@ fn restore_job(
         ctx.transition.writes_blocked(),
     ) {
         return Err(Refusal::because(
-            kxprov_api::JOB_GATE,
+            kxprov_api::JobErrorCode::Gate,
             gate.refused().message,
         ));
     }
     let line = ctx.config.transport.into();
     let planned = plan_restore(request, &ctx.write_log, &ctx.backups, profile, line)
-        .map_err(|e| Refusal::because("restore", e.to_string()))?;
+        .map_err(|e| Refusal::because(kxprov_api::JobErrorCode::Restore, e.to_string()))?;
     reconcile_open_applies(ctx).map_err(|NothingSent(refusal)| refusal)?;
     let log = ctx
         .write_log
         .start_apply(job_id, profile, line)
-        .map_err(|e| Refusal::because("write_log", format!("restore not logged: {e}")))?;
+        .map_err(|e| {
+            Refusal::because(
+                kxprov_api::JobErrorCode::WriteLog,
+                format!("restore not logged: {e}"),
+            )
+        })?;
     let pwd = ctx.config.password.clone();
     let transport = open(&ctx.config, &ctx.port, job_id)
-        .map_err(|e| Refusal::because(kxprov_api::ApiErrorCode::Transport.as_str(), e))?;
+        .map_err(|e| Refusal::because(kxprov_api::JobErrorCode::Transport, e))?;
     let mut client = crate::transport::client(&ctx.config, transport, Access::ReadWrite);
     crate::transport::login(&mut client, &pwd)
-        .map_err(|e| Refusal::because("restore", e.to_string()))?;
+        .map_err(|e| Refusal::because(kxprov_api::JobErrorCode::Restore, e.to_string()))?;
     let kind = WriteBackKind::Restore {
         b0_id: planned.b0.backup_id.clone(),
     };
     if let Err(failed) = write_back(&mut client, &log, &kind, &planned.frames) {
         if failed.intended == 0 {
-            return Err(Refusal::because("write_log", failed.to_string()));
+            return Err(Refusal::because(
+                kxprov_api::JobErrorCode::WriteLog,
+                failed.to_string(),
+            ));
         }
         let message = failed.to_string();
         let locked = lock_on_apply_failure(&ctx.locked, &message, job_id);
         let refusal = Refusal::because(
-            if locked.is_ok() { "restore" } else { "locked" },
+            if locked.is_ok() {
+                kxprov_api::JobErrorCode::Restore
+            } else {
+                kxprov_api::JobErrorCode::Locked
+            },
             if locked.is_ok() {
                 message
             } else {
@@ -704,7 +732,10 @@ fn restore_job(
     if let Err(e) = log.ended(ApplyEnd::Applied, None) {
         let message = format!("the restore's end was not written to the write log: {e}");
         crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &message, job_id);
-        return Err(Refusal::because("write_log", message));
+        return Err(Refusal::because(
+            kxprov_api::JobErrorCode::WriteLog,
+            message,
+        ));
     }
     Ok(RestoreDone {
         backup_id: planned.b0.backup_id,
@@ -769,7 +800,7 @@ fn begin_apply<'a>(
         return Err(NothingSent(refused));
     }
     refuse_off_the_simulator(&ctx.config)
-        .map_err(|e| NothingSent::because("apply", e.to_string()))?;
+        .map_err(|e| NothingSent::because(kxprov_api::JobErrorCode::Apply, e.to_string()))?;
     let backup = backup_gate(ctx, profile)?;
     let b0 = backup
         .backup()
@@ -778,7 +809,12 @@ fn begin_apply<'a>(
     let log = ctx
         .write_log
         .start_apply(job_id, profile, ctx.config.transport.into())
-        .map_err(|e| NothingSent::because("write_log", format!("apply intent not logged: {e}")))?;
+        .map_err(|e| {
+            NothingSent::because(
+                kxprov_api::JobErrorCode::WriteLog,
+                format!("apply intent not logged: {e}"),
+            )
+        })?;
     log.record(WriteEvent::ApplyIntent {
         plan_id: request.plan_id.as_str().to_string(),
         diff_hash: request.diff_hash.0.clone(),
@@ -786,7 +822,12 @@ fn begin_apply<'a>(
         by: Some((&request.by()).into()),
         approved_by: request.approved_by().map(RecordedPrincipal::from),
     })
-    .map_err(|e| NothingSent::because("write_log", format!("apply intent not logged: {e}")))?;
+    .map_err(|e| {
+        NothingSent::because(
+            kxprov_api::JobErrorCode::WriteLog,
+            format!("apply intent not logged: {e}"),
+        )
+    })?;
     Ok(BegunApply { log, backup, b0 })
 }
 
@@ -820,7 +861,10 @@ fn finish_apply(
         .map_err(|e| {
             logged_nothing_sent(
                 &log,
-                Refusal::because("journal", format!("ApplyStart not persisted: {e}")),
+                Refusal::because(
+                    kxprov_api::JobErrorCode::Journal,
+                    format!("ApplyStart not persisted: {e}"),
+                ),
             )
         })?;
     let applied = run_apply(
@@ -841,12 +885,14 @@ fn finish_apply(
         Ok(_blocks) => Ok((ApplyEnd::Applied, close_applied(ctx, job_id, request, &log))),
         Err(ApplyFailure::NothingSent(refused)) => Err(logged_nothing_sent(
             &log,
-            journal_apply_abort(ctx, job_id)
-                .unwrap_or_else(|| Refusal::because("apply", refused.report())),
+            journal_apply_abort(ctx, job_id).unwrap_or_else(|| {
+                Refusal::because(kxprov_api::JobErrorCode::Apply, refused.report())
+            }),
         )),
         Err(ApplyFailure::RolledBack(failed)) => {
-            let rolled_back = journal_apply_abort(ctx, job_id)
-                .unwrap_or_else(|| Refusal::because("apply", failed.report()));
+            let rolled_back = journal_apply_abort(ctx, job_id).unwrap_or_else(|| {
+                Refusal::because(kxprov_api::JobErrorCode::Apply, failed.report())
+            });
             Ok((
                 ApplyEnd::RolledBack,
                 logged_end(&log, ApplyEnd::RolledBack, rolled_back).into(),
@@ -860,15 +906,16 @@ fn finish_apply(
                         &log,
                         ApplyEnd::MayHaveSent,
                         Refusal::because(
-                            "locked",
+                            kxprov_api::JobErrorCode::Locked,
                             "apply failed and LOCKED could not be persisted",
                         ),
                     )
                     .into(),
                 ));
             }
-            let may_have_sent = journal_apply_abort(ctx, job_id)
-                .unwrap_or_else(|| Refusal::because("apply", failed.report()));
+            let may_have_sent = journal_apply_abort(ctx, job_id).unwrap_or_else(|| {
+                Refusal::because(kxprov_api::JobErrorCode::Apply, failed.report())
+            });
             Ok((
                 ApplyEnd::MayHaveSent,
                 logged_end(&log, ApplyEnd::MayHaveSent, may_have_sent).into(),
@@ -884,7 +931,7 @@ fn finish_apply(
 fn close_open_applies(ctx: &WorkerCtx, job_id: &str) -> Result<(), NothingSent> {
     if reconcile_open_applies(ctx)? {
         return Err(NothingSent::because(
-            kxprov_api::ApiErrorCode::Locked.as_str(),
+            kxprov_api::JobErrorCode::Locked,
             format!(
                 "daemon is LOCKED: an earlier apply logged a write and no end, before {job_id}"
             ),
@@ -910,12 +957,13 @@ fn reconcile_open_applies(ctx: &WorkerCtx) -> Result<bool, NothingSent> {
     )
     .map_err(|not_closed| match not_closed {
         crate::open_applies::NotClosed::NotLocked(e) => NothingSent::because(
-            kxprov_api::ApiErrorCode::Locked.as_str(),
+            kxprov_api::JobErrorCode::Locked,
             format!("LOCKED not persisted: {e}"),
         ),
-        crate::open_applies::NotClosed::WriteLog(e) => {
-            NothingSent::because("write_log", format!("open applies not closed: {e}"))
-        }
+        crate::open_applies::NotClosed::WriteLog(e) => NothingSent::because(
+            kxprov_api::JobErrorCode::WriteLog,
+            format!("open applies not closed: {e}"),
+        ),
     })
 }
 
@@ -947,7 +995,12 @@ fn logged_nothing_sent(log: &JobWriteLog<'_>, refusal: Refusal) -> NothingSent {
 fn backup_gate(ctx: &WorkerCtx, profile: Profile) -> Result<BackupForWrite, NothingSent> {
     ctx.backups
         .require_backup_for_write(profile, ctx.config.transport)
-        .map_err(|e| NothingSent::because("apply", ApplyError::Backup(e).report()))
+        .map_err(|e| {
+            NothingSent::because(
+                kxprov_api::JobErrorCode::Apply,
+                ApplyError::Backup(e).report(),
+            )
+        })
 }
 
 /// Records an apply whose every write was sent and read back: its end goes to the write
@@ -964,7 +1017,7 @@ fn close_applied(
         let msg = format!("the applied end was not written to the write log: {e}");
         crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &msg, job_id);
         return JobOutcome::Err {
-            code: "write_log".into(),
+            code: kxprov_api::JobErrorCode::WriteLog,
             message: msg,
         };
     }
@@ -972,7 +1025,7 @@ fn close_applied(
         let msg = format!("mark_applied failed: {e}");
         crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &msg, job_id);
         return JobOutcome::Err {
-            code: "apply".into(),
+            code: kxprov_api::JobErrorCode::Apply,
             message: msg,
         };
     }
@@ -980,7 +1033,7 @@ fn close_applied(
         let msg = format!("journal truncate failed: {e}");
         crate::discard::lock_on_apply_failure_best_effort(&ctx.locked, &msg, job_id);
         return JobOutcome::Err {
-            code: "apply".into(),
+            code: kxprov_api::JobErrorCode::Apply,
             message: msg,
         };
     }
@@ -997,9 +1050,12 @@ fn journal_apply_abort(ctx: &WorkerCtx, job_id: &str) -> Option<Refusal> {
     let aborted = ctx.journal.append(&JournalEntry::ApplyAbort {
         job_id: job_id.to_string(),
     });
-    aborted
-        .err()
-        .map(|e| Refusal::because("journal", format!("ApplyAbort not persisted: {e}")))
+    aborted.err().map(|e| {
+        Refusal::because(
+            kxprov_api::JobErrorCode::Journal,
+            format!("ApplyAbort not persisted: {e}"),
+        )
+    })
 }
 
 /// What a reply says of the backup `meta`, which is in `store`. `label` is the label
@@ -1086,7 +1142,7 @@ mod prod_gate_tests {
         drop(guard);
         let out = cap.text();
         assert!(
-            matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"),
+            matches!(outcome, JobOutcome::Err { ref code, .. } if *code == kxprov_api::JobErrorCode::Backup),
             "{outcome:?}"
         );
         assert!(out.contains("login failed"), "{out}");
@@ -1107,7 +1163,7 @@ mod prod_gate_tests {
         )
         .await;
         assert!(
-            matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"),
+            matches!(outcome, JobOutcome::Err { ref code, .. } if *code == kxprov_api::JobErrorCode::Backup),
             "{outcome:?}"
         );
         let started: Vec<String> = ctx
@@ -1136,7 +1192,7 @@ mod prod_gate_tests {
         )
         .await;
         assert!(
-            matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"),
+            matches!(outcome, JobOutcome::Err { ref code, .. } if *code == kxprov_api::JobErrorCode::Backup),
             "{outcome:?}"
         );
         let journaled = ctx.journal.load().unwrap();
@@ -1171,7 +1227,10 @@ mod prod_gate_tests {
         let diff = kxprov_api::DiffHash("d".into());
         let outcome =
             apply_job_approval_gate(&ctx, Profile::Prod, &plan_id, &diff).expect("blocked");
-        assert!(outcome.code == "approval", "{outcome:?}");
+        assert!(
+            outcome.code == kxprov_api::JobErrorCode::Approval,
+            "{outcome:?}"
+        );
     }
 
     #[tokio::test]
@@ -1179,7 +1238,10 @@ mod prod_gate_tests {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = test_worker_ctx(&tmp, true);
         let outcome = apply_job_prod_gate(&ctx, Profile::Prod).expect("blocked");
-        assert!(outcome.code == "locked", "{outcome:?}");
+        assert!(
+            outcome.code == kxprov_api::JobErrorCode::Locked,
+            "{outcome:?}"
+        );
     }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1190,7 +1252,10 @@ mod prod_gate_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = test_worker_ctx(&tmp, true);
             let outcome = apply_job_prod_gate(&ctx, profile).ok_or("the apply was not gated")?;
-            assert!(outcome.code == "locked", "{profile:?}: {outcome:?}");
+            assert!(
+                outcome.code == kxprov_api::JobErrorCode::Locked,
+                "{profile:?}: {outcome:?}"
+            );
         }
         Ok(())
     }
@@ -1212,7 +1277,10 @@ mod prod_gate_tests {
             let ctx = test_worker_ctx(&tmp, false);
             std::fs::write(tmp.path().join("locked.json"), b"not json")?;
             let outcome = apply_job_prod_gate(&ctx, profile).ok_or("the apply was not gated")?;
-            assert!(outcome.code == "locked", "{profile:?}: {outcome:?}");
+            assert!(
+                outcome.code == kxprov_api::JobErrorCode::Locked,
+                "{profile:?}: {outcome:?}"
+            );
         }
         Ok(())
     }
@@ -1224,7 +1292,10 @@ mod prod_gate_tests {
         ctx.config.transport = crate::config::TransportKind::Serial;
         ctx.gates.write().await.config.live_writes_approved = false;
         let outcome = apply_job_prod_gate(&ctx, Profile::Test).expect("blocked");
-        assert!(outcome.code == "gate", "{outcome:?}");
+        assert!(
+            outcome.code == kxprov_api::JobErrorCode::Gate,
+            "{outcome:?}"
+        );
     }
 
     #[tokio::test]
@@ -1241,7 +1312,7 @@ mod prod_gate_tests {
         let refused = restore_job(&ctx, "job-restore", Profile::Prod, &request)
             .err()
             .ok_or("the restore was not gated")?;
-        assert_eq!(refused.code, "gate");
+        assert_eq!(refused.code, kxprov_api::JobErrorCode::Gate);
         Ok(())
     }
 }
@@ -1303,7 +1374,12 @@ mod log_redaction_tests {
         let message = err.to_string();
         let out = captured(|| {
             log_pbx_error(&err);
-            log_job_failure("job-1", "read_fields", "protocol", &message);
+            log_job_failure(
+                "job-1",
+                "read_fields",
+                kxprov_api::JobErrorCode::Protocol,
+                &message,
+            );
         });
         assert!(out.contains("pbx error"), "{out}");
         assert!(out.contains("error_kind=\"UnexpectedReply\""), "{out}");
@@ -1482,7 +1558,7 @@ mod apply_outcome_tests {
     fn failed_as(outcome: &JobOutcome, as_code: &str, saying: &str) -> bool {
         matches!(
             outcome,
-            JobOutcome::Err { code, message } if code == as_code && message.contains(saying)
+            JobOutcome::Err { code, message } if code.as_str() == as_code && message.contains(saying)
         )
     }
 
@@ -1689,14 +1765,14 @@ mod apply_outcome_tests {
         inject(&ctx, Fault::ReadRefused)?;
         let refused = super::run_read(&ctx, "job-read", a_field_read()).await;
         assert!(
-            matches!(&refused, JobOutcome::Err { code, .. } if code == kxprov_api::ApiErrorCode::Protocol.as_str()),
+            matches!(&refused, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Protocol),
             "{refused:?}"
         );
 
         ctx.config.sim_pbx = None;
         let unopened = super::run_read(&ctx, "job-read", a_field_read()).await;
         assert!(
-            matches!(&unopened, JobOutcome::Err { code, .. } if code == kxprov_api::ApiErrorCode::Transport.as_str()),
+            matches!(&unopened, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Transport),
             "{unopened:?}"
         );
         Ok(())
@@ -1807,8 +1883,8 @@ mod apply_outcome_tests {
         let ctx = worker_on(&tmp, Profile::Prod, false).await?;
         let plan = planned(&ctx).await?;
         let approval = approved(&ctx, &plan).await?.ok_or("no approval")?;
-        let why = || Refusal::because("backup", "why");
-        let says_only_why = |outcome: &JobOutcome| matches!(outcome, JobOutcome::Err { code, message } if code == "backup" && message == "why");
+        let why = || Refusal::because(kxprov_api::JobErrorCode::Backup, "why");
+        let says_only_why = |outcome: &JobOutcome| matches!(outcome, JobOutcome::Err { code, message } if *code == kxprov_api::JobErrorCode::Backup && message == "why");
 
         let with_none = give_approval_back(&ctx.approvals, None, why());
         assert!(says_only_why(&with_none), "{with_none:?}");
@@ -2211,7 +2287,7 @@ mod apply_outcome_tests {
             let outcome = apply(&ctx, &plan, approval).await;
 
             assert!(
-                matches!(&outcome, JobOutcome::Err { code, .. } if code == "locked"),
+                matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Locked),
                 "{profile:?}: {outcome:?}"
             );
             assert_eq!(ctx.journal.load()?.len(), journal_before, "{profile:?}");
@@ -4043,7 +4119,7 @@ mod apply_outcome_tests {
 
         assert!(
             matches!(&outcome, JobOutcome::Err { code, message }
-                if code == "restore" && message.starts_with("write log:")),
+                if *code == kxprov_api::JobErrorCode::Restore && message.starts_with("write log:")),
             "{outcome:?}"
         );
         assert!(ctx.locked.in_force().locked);
@@ -4067,7 +4143,7 @@ mod apply_outcome_tests {
         drop(refused_appends);
 
         assert!(
-            matches!(&outcome, JobOutcome::Err { code, .. } if code == "write_log"),
+            matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::WriteLog),
             "{outcome:?}"
         );
         assert!(ctx.locked.in_force().locked);
@@ -4097,7 +4173,7 @@ mod apply_outcome_tests {
 
         assert!(
             matches!(&outcome, JobOutcome::Err { code, message }
-                if code == "restore" && message.contains("another line")),
+                if *code == kxprov_api::JobErrorCode::Restore && message.contains("another line")),
             "{outcome:?}"
         );
         assert_eq!(commands_received(&ctx)?.len(), before);
@@ -4229,8 +4305,12 @@ mod apply_outcome_tests {
         .err()
         .ok_or("the restore went on with no lock")?;
 
-        assert_eq!(refused.code, kxprov_api::ApiErrorCode::Locked.as_str());
-        assert_eq!(refused.code, "locked", "the job code on the wire");
+        assert_eq!(refused.code, kxprov_api::JobErrorCode::Locked);
+        assert_eq!(
+            refused.code,
+            kxprov_api::JobErrorCode::Locked,
+            "the job code on the wire"
+        );
         assert!(
             refused.message.starts_with("LOCKED not persisted"),
             "{}",
@@ -4346,7 +4426,7 @@ mod apply_outcome_tests {
                 let outcome = apply(&ctx, &plan, approval).await;
 
                 assert!(
-                    matches!(&outcome, JobOutcome::Err { code, .. } if code == "apply"),
+                    matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Apply),
                     "{profile:?} {fault:?}: {outcome:?}"
                 );
                 assert_eq!(
@@ -4506,7 +4586,7 @@ mod apply_outcome_tests {
             let outcome = apply(&ctx, &plan, approval).await;
 
             assert!(
-                matches!(&outcome, JobOutcome::Err { code, .. } if code == "apply"),
+                matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Apply),
                 "{profile:?}: {outcome:?}"
             );
             assert!(!ctx.locked.in_force().locked, "{profile:?}");
@@ -4685,7 +4765,7 @@ mod apply_outcome_tests {
             let approval = approved(&ctx, &next).await?;
             let refused = apply(&ctx, &next, approval).await;
             assert!(
-                matches!(&refused, JobOutcome::Err { code, .. } if code == "locked"),
+                matches!(&refused, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Locked),
                 "{profile:?}: an ordinary apply is refused while LOCKED: {refused:?}"
             );
 
@@ -4731,7 +4811,7 @@ mod apply_outcome_tests {
         .await;
 
         assert!(
-            matches!(&outcome, JobOutcome::Err { code, .. } if code == "gate"),
+            matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Gate),
             "{outcome:?}"
         );
         assert_eq!(commands_received(&ctx)?.len(), before);
@@ -4850,7 +4930,7 @@ mod apply_outcome_tests {
 
             assert!(
                 matches!(&outcome, JobOutcome::Err { code, message }
-                    if code == "restore" && message.contains(saying)),
+                    if *code == kxprov_api::JobErrorCode::Restore && message.contains(saying)),
                 "{label}: {outcome:?}"
             );
             assert_eq!(
@@ -4893,7 +4973,7 @@ mod apply_outcome_tests {
 
         assert!(
             matches!(&outcome, JobOutcome::Err { code, message }
-                if code == "restore" && message.contains("no backup that counts")),
+                if *code == kxprov_api::JobErrorCode::Restore && message.contains("no backup that counts")),
             "{outcome:?}"
         );
         assert_eq!(commands_received(&ctx)?.len(), before);
@@ -4923,7 +5003,7 @@ mod apply_outcome_tests {
 
         assert!(
             matches!(&outcome, JobOutcome::Err { code, message }
-                if code == "restore" && message.contains("another profile")),
+                if *code == kxprov_api::JobErrorCode::Restore && message.contains("another profile")),
             "{outcome:?}"
         );
         assert_eq!(commands_received(&ctx)?.len(), before);
@@ -5054,7 +5134,7 @@ mod apply_outcome_tests {
 
             assert!(
                 matches!(&outcome, JobOutcome::Err { code, message }
-                    if code == "restore" && message.contains("recorded no B0")),
+                    if *code == kxprov_api::JobErrorCode::Restore && message.contains("recorded no B0")),
                 "{label}: {outcome:?}"
             );
             assert_eq!(commands_received(&ctx)?.len(), commands, "{label}");
@@ -5100,7 +5180,7 @@ mod apply_outcome_tests {
 
         assert!(
             matches!(&outcome, JobOutcome::Err { code, message }
-                if code == "restore" && message.contains("another backup as B0")),
+                if *code == kxprov_api::JobErrorCode::Restore && message.contains("another backup as B0")),
             "{outcome:?}"
         );
         assert_eq!(commands_received(&ctx)?.len(), commands);
@@ -5163,7 +5243,7 @@ mod apply_outcome_tests {
 
             assert!(
                 matches!(&outcome, JobOutcome::Err { code, message }
-                    if code == "restore" && message.contains("read-back mismatch")),
+                    if *code == kxprov_api::JobErrorCode::Restore && message.contains("read-back mismatch")),
                 "{profile:?}: {outcome:?}"
             );
             assert_ne!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
@@ -5199,7 +5279,7 @@ mod apply_outcome_tests {
         drop(refused_appends);
 
         assert!(
-            matches!(&outcome, JobOutcome::Err { code, .. } if code == "write_log"),
+            matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::WriteLog),
             "{outcome:?}"
         );
         assert_eq!(write_frames_received(&ctx)?, writes);
@@ -5226,7 +5306,7 @@ mod apply_outcome_tests {
 
         assert!(
             matches!(&outcome, JobOutcome::Err { code, message }
-                if code == "restore" && message.contains("simulator-only")),
+                if *code == kxprov_api::JobErrorCode::Restore && message.contains("simulator-only")),
             "{outcome:?}"
         );
         assert_eq!(commands_received(&ctx)?.len(), commands);
@@ -5252,7 +5332,7 @@ mod apply_outcome_tests {
 
         ctx.config.sim_pbx = pbx;
         assert!(
-            matches!(&outcome, JobOutcome::Err { code, .. } if code == "transport"),
+            matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Transport),
             "{outcome:?}"
         );
         assert_eq!(commands_received(&ctx)?.len(), commands);
@@ -5405,7 +5485,7 @@ mod apply_outcome_tests {
             let outcome = apply(&ctx, &plan, approval).await;
 
             assert!(
-                matches!(&outcome, JobOutcome::Err { code, .. } if code == "apply"),
+                matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Apply),
                 "{profile:?}: {outcome:?}"
             );
             assert_eq!(unit_table(&ctx, 0x25)?, base, "{profile:?}");
@@ -5970,7 +6050,7 @@ mod backup_job_tests {
         let JobOutcome::Err { code, message } = outcome else {
             return Err("the backup should have failed".into());
         };
-        assert_eq!(code, "backup");
+        assert_eq!(code, kxprov_api::JobErrorCode::Backup);
         assert!(message.contains("gave up after 3 attempts"), "{message}");
         assert_eq!(
             simulator(&ctx, |pbx| pbx.pending_faults())?,
@@ -6012,7 +6092,7 @@ mod backup_job_tests {
         let JobOutcome::Err { code, message } = outcome else {
             return Err("the backup should have failed".into());
         };
-        assert_eq!(code, "backup");
+        assert_eq!(code, kxprov_api::JobErrorCode::Backup);
         assert!(message.starts_with("protocol: "), "{message}");
         assert!(!message.contains("gave up"), "{message}");
         assert_eq!(logs.matches("login failed").count(), 1, "{logs}");
@@ -6081,7 +6161,7 @@ mod backup_job_tests {
             let Err((code, message)) = commit_backup(&ctx, commit) else {
                 return Err("a backup with a wrong-length table was saved".into());
             };
-            assert_eq!(code, "backup");
+            assert_eq!(code, kxprov_api::JobErrorCode::Backup);
             assert!(
                 message.starts_with(&format!("table {:#04x} is ", spec.id)),
                 "{message}"
@@ -6105,7 +6185,9 @@ mod backup_job_tests {
             &Label::default(),
         )
         .await;
-        assert!(matches!(outcome, JobOutcome::Err { ref code, .. } if code == "backup"));
+        assert!(
+            matches!(outcome, JobOutcome::Err { ref code, .. } if *code == kxprov_api::JobErrorCode::Backup)
+        );
         assert!(partials(&ctx)?.is_empty());
         let partial = ctx.config.profile_data_dir().join("job-unsaved.partial");
         assert!(observed::under(tmp.path())
@@ -6346,7 +6428,7 @@ mod plan_not_made_tests {
 
     fn code_and_message(outcome: JobOutcome) -> Option<(String, String)> {
         match outcome {
-            JobOutcome::Err { code, message } => Some((code, message)),
+            JobOutcome::Err { code, message } => Some((code.as_str().to_owned(), message)),
             _ => None,
         }
     }

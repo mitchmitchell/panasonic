@@ -293,26 +293,41 @@ pub(crate) fn ended_as(end: Option<ApplyEnd>) -> &'static str {
     }
 }
 
-/// What the status page says of a job code it does not know.
-const JOB_CODE_UNKNOWN: &str = "The apply reported a problem. The admin can see the details.";
+/// What the status page says of a job code that has no line of its own: a fault of the
+/// daemon's, for which the operator asks the admin whatever it was, and a spelling this
+/// build does not know. The code itself is never shown.
+const JOB_CODE_GENERIC: &str = "The apply reported a problem. The admin can see the details.";
 
-/// The job codes the status page names. Any other code is shown as a generic line,
-/// never as the code itself.
-pub(crate) fn job_code_shown(code: Option<&str>) -> Option<&'static str> {
-    use kxprov_api::ApiErrorCode as C;
-    let code = code?;
-    if code == kxprov_api::JOB_GATE {
-        return Some("Live writes were not turned on.");
-    }
-    Some(match C::from_code(code) {
-        Some(C::Locked) => "The system was locked.",
-        Some(C::TransitionBlocked) => {
-            "Writes were blocked until the move to production is verified."
-        }
-        Some(C::Transport) => "The phone system's line could not be opened.",
-        Some(C::Protocol) => "The phone system did not answer as expected.",
-        Some(C::Backup) => "No backup stood behind the write.",
-        _ => JOB_CODE_UNKNOWN,
+/// What the status page says of the code `job` reported, or `None` where it reported
+/// none. Every code is named, so a new one does not compile here until it is placed;
+/// a spelling this build does not know is shown as [`JOB_CODE_GENERIC`], never as
+/// itself.
+pub(crate) fn job_code_shown(job: &ApplyJobStatus) -> Option<&'static str> {
+    use kxprov_api::JobErrorCode as C;
+    let Ok(code) = job.code_kind()? else {
+        return Some(JOB_CODE_GENERIC);
+    };
+    Some(match code {
+        C::Gate => "Live writes were not turned on.",
+        C::Locked => "The system was locked.",
+        C::TransitionBlocked => "Writes were blocked until the move to production is verified.",
+        C::Transport => "The phone system's line could not be opened.",
+        C::Protocol => "The phone system did not answer as expected.",
+        C::Backup => "No backup stood behind the write.",
+        C::WriteLog
+        | C::Apply
+        | C::Journal
+        | C::Restore
+        | C::Approval
+        | C::Field
+        | C::NotAllowed
+        | C::Range
+        | C::BadValue
+        | C::Io
+        | C::Token
+        | C::TokenRevoked
+        | C::Internal
+        | C::Plan(_) => JOB_CODE_GENERIC,
     })
 }
 
@@ -501,7 +516,7 @@ fn job_shown(job: &ApplyJobStatus, within: bool) -> (String, String, bool) {
         ApplyJobState::Ended => {
             let mut detail = ended_as(job.end).to_owned();
             if job.end != Some(ApplyEnd::Applied) {
-                if let Some(code) = job_code_shown(job.code.as_deref()) {
+                if let Some(code) = job_code_shown(job) {
                     detail = format!("{detail} {code}");
                 }
             }
@@ -1122,35 +1137,52 @@ mod tests {
         }
     }
 
+    /// The codes an apply ends with that have a line of their own have it; the job's
+    /// own faults, and every other code, are the generic line, each named; and a
+    /// spelling this build does not know is the generic line, never itself.
     #[test]
     fn each_known_job_code_has_its_own_line_and_an_unknown_one_is_never_shown() {
+        use kxprov_api::JobErrorCode as C;
+        let shown = |code: &str| {
+            job_code_shown(&a_job(
+                ApplyJobState::Ended,
+                Some(ApplyEnd::NothingSent),
+                Some(code),
+            ))
+        };
         let known = [
-            (kxprov_api::JOB_GATE, "Live writes were not turned on."),
+            ("gate", "Live writes were not turned on."),
+            ("locked", "The system was locked."),
             (
-                kxprov_api::ApiErrorCode::Locked.as_str(),
-                "The system was locked.",
-            ),
-            (
-                kxprov_api::ApiErrorCode::TransitionBlocked.as_str(),
+                "transition_blocked",
                 "Writes were blocked until the move to production is verified.",
             ),
-            (
-                kxprov_api::ApiErrorCode::Transport.as_str(),
-                "The phone system's line could not be opened.",
-            ),
-            (
-                kxprov_api::ApiErrorCode::Protocol.as_str(),
-                "The phone system did not answer as expected.",
-            ),
-            (kxprov_api::JOB_BACKUP, "No backup stood behind the write."),
+            ("transport", "The phone system's line could not be opened."),
+            ("protocol", "The phone system did not answer as expected."),
+            ("backup", "No backup stood behind the write."),
         ];
         for (code, line) in known {
-            assert_eq!(job_code_shown(Some(code)), Some(line), "{code}");
+            assert_eq!(shown(code), Some(line), "{code}");
         }
-        assert_eq!(job_code_shown(None), None);
-        let unknown = job_code_shown(Some("x_secret_detail"));
-        assert_eq!(unknown, Some(JOB_CODE_UNKNOWN));
-        assert!(!JOB_CODE_UNKNOWN.contains("x_secret_detail"));
+        for code in [C::WriteLog, C::Apply, C::Journal, C::Restore, C::Approval] {
+            assert_eq!(shown(code.as_str()), Some(JOB_CODE_GENERIC), "{code:?}");
+        }
+        for code in C::every() {
+            let line = shown(code.as_str());
+            let named = known.iter().any(|(spelled, _)| *spelled == code.as_str());
+            assert_eq!(line == Some(JOB_CODE_GENERIC), !named, "{code:?}");
+        }
+        assert_eq!(
+            job_code_shown(&a_job(
+                ApplyJobState::Ended,
+                Some(ApplyEnd::NothingSent),
+                None
+            )),
+            None
+        );
+        let unknown = shown("x_secret_detail");
+        assert_eq!(unknown, Some(JOB_CODE_GENERIC));
+        assert!(!JOB_CODE_GENERIC.contains("x_secret_detail"));
     }
 
     fn a_job(state: ApplyJobState, end: Option<ApplyEnd>, code: Option<&str>) -> ApplyJobStatus {
