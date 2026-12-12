@@ -2789,3 +2789,138 @@ mod off_runtime_tests {
         Ok(())
     }
 }
+
+/// The codes an apply's end is recorded with, on disk, as they have always been spelled,
+/// and one no build knows.
+#[cfg(test)]
+mod job_code_records {
+    use kxprov_api::{ApplyEnd, BackupLine, JobErrorCode, PlanId, Profile};
+
+    use crate::apply_audit::{ApplyAudit, APPLY_AUDIT_FILE};
+    use crate::write_log::{JobWriteLog, WriteEvent, WriteLog, WRITE_LOG_FILE};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// An apply of the plan of these lines, begun and its intent logged.
+    fn an_apply_begun<'a>(
+        log: &'a WriteLog,
+        job_id: &str,
+    ) -> Result<JobWriteLog<'a>, Box<dyn std::error::Error>> {
+        let apply = log.start_apply(job_id, Profile::Sim, BackupLine::Simulator)?;
+        apply.record(WriteEvent::ApplyIntent {
+            plan_id: PlanId::from_bytes([0x0a; 16]).as_str().to_owned(),
+            diff_hash: "d".to_owned(),
+            by: None,
+            approved_by: None,
+            b0: None,
+        })?;
+        Ok(apply)
+    }
+
+    /// Every code an apply or a restore can record its end with, by the spelling on
+    /// disk, written out, and the code it reads back as. A code that only answers a
+    /// request (`field`, `not_allowed`, `range`, `bad_value`, `io`, `internal` and the
+    /// plan store's) is never recorded with an apply's end, and is not here.
+    const RECORDED: [(&str, JobErrorCode); 13] = [
+        ("gate", JobErrorCode::Gate),
+        ("write_log", JobErrorCode::WriteLog),
+        ("apply", JobErrorCode::Apply),
+        ("journal", JobErrorCode::Journal),
+        ("restore", JobErrorCode::Restore),
+        ("approval", JobErrorCode::Approval),
+        ("locked", JobErrorCode::Locked),
+        ("transition_blocked", JobErrorCode::TransitionBlocked),
+        ("transport", JobErrorCode::Transport),
+        ("protocol", JobErrorCode::Protocol),
+        ("backup", JobErrorCode::Backup),
+        ("token", JobErrorCode::Token),
+        ("token_revoked", JobErrorCode::TokenRevoked),
+    ];
+
+    /// A line of the apply audit as it has always been written, with `code`.
+    fn an_audit_line(job_id: &str, code: &str) -> String {
+        format!(
+            concat!(
+                r#"{{"at_ms":1,"job_id":"{}","plan_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","#,
+                r#""diff_hash":"d","profile":"sim","line":"simulator","end":"nothing_sent","#,
+                r#""code":"{}"}}"#,
+            ),
+            job_id, code
+        )
+    }
+
+    /// An audit written before C2, line by line, reads back each code by the spelling
+    /// it was written with, and each spelling is the code it names.
+    #[test]
+    fn an_audit_of_every_recorded_code_reads_as_it_was_written() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let lines: Vec<String> = RECORDED
+            .iter()
+            .enumerate()
+            .map(|(nth, (spelled, _))| an_audit_line(&format!("j{nth}"), spelled))
+            .collect();
+        std::fs::write(dir.path().join(APPLY_AUDIT_FILE), lines.join("\n") + "\n")?;
+        let read = ApplyAudit::new(dir.path()).load()?;
+        assert_eq!(read.len(), RECORDED.len());
+        for (ended, (spelled, code)) in read.iter().zip(RECORDED) {
+            assert_eq!(ended.code.as_deref(), Some(spelled));
+            assert_eq!(JobErrorCode::from_code(spelled), Some(code), "{spelled}");
+        }
+        Ok(())
+    }
+
+    /// The write log records each code's end by the spelling it always had: the line
+    /// the writer writes carries it, written out here, and the log reads it back.
+    #[test]
+    fn the_write_log_records_every_code_by_the_spelling_it_always_had() -> TestResult {
+        for (spelled, code) in RECORDED {
+            let dir = tempfile::tempdir()?;
+            let log = WriteLog::new(dir.path());
+            let apply = an_apply_begun(&log, "j1")?;
+            apply.ended(ApplyEnd::NothingSent, Some(code))?;
+            let text = std::fs::read_to_string(dir.path().join(WRITE_LOG_FILE))?;
+            let last = text.lines().last().ok_or("no line")?;
+            assert!(
+                last.contains(&format!(r#""code":"{spelled}""#)),
+                "{spelled}: {last}"
+            );
+            let applies = log.logged_applies()?;
+            let ended = applies.last().ok_or("no apply")?;
+            assert_eq!(ended.code.as_deref(), Some(spelled));
+        }
+        Ok(())
+    }
+
+    /// A code no build knows, on disk, still reads, and the status passes its spelling
+    /// on as it came: only the page reads it, and shows the generic line.
+    #[test]
+    fn a_code_no_build_knows_is_read_and_passed_on_as_it_came() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join(APPLY_AUDIT_FILE),
+            an_audit_line("j1", "from_a_newer_build") + "\n",
+        )?;
+        let read = ApplyAudit::new(dir.path()).load()?;
+        assert_eq!(read[0].code.as_deref(), Some("from_a_newer_build"));
+        let plan = PlanId::from_bytes([0x0a; 16]);
+        let told = super::ended_last(&plan, &read, &[]).ok_or("no status")?;
+        assert_eq!(told.code.as_deref(), Some("from_a_newer_build"));
+        assert_eq!(told.code_kind(), Some(Err("from_a_newer_build")));
+
+        let log = WriteLog::new(dir.path());
+        let apply = an_apply_begun(&log, "j2")?;
+        apply.ended(ApplyEnd::NothingSent, Some(JobErrorCode::Apply))?;
+        let text = std::fs::read_to_string(dir.path().join(WRITE_LOG_FILE))?;
+        let newer = text
+            .trim_end()
+            .replace(r#""code":"apply""#, r#""code":"from_a_newer_build""#);
+        assert_ne!(newer, text.trim_end(), "the outcome line was not found");
+        std::fs::write(dir.path().join(WRITE_LOG_FILE), newer + "\n")?;
+        let applies = log.logged_applies()?;
+        assert_eq!(
+            applies.last().and_then(|apply| apply.code.as_deref()),
+            Some("from_a_newer_build")
+        );
+        Ok(())
+    }
+}

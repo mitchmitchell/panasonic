@@ -798,10 +798,14 @@ impl JobWriteLog<'_> {
     /// # Errors
     ///
     /// As [`WriteLog::append`].
-    pub fn ended(&self, end: ApplyEnd, code: Option<&str>) -> Result<(), WriteLogError> {
+    pub fn ended(
+        &self,
+        end: ApplyEnd,
+        code: Option<kxprov_api::JobErrorCode>,
+    ) -> Result<(), WriteLogError> {
         self.record(WriteEvent::ApplyOutcome {
             end,
-            code: code.map(str::to_string),
+            code: code.map(|code| code.as_str().to_owned()),
         })
     }
 }
@@ -1396,7 +1400,7 @@ mod tests {
         let path = dir.path().join(WRITE_LOG_FILE);
         let log = WriteLog::new(dir.path());
         let job = log.start_apply("job-1", Profile::Sim, BackupLine::Simulator)?;
-        job.ended(ApplyEnd::NothingSent, Some("apply"))?;
+        job.ended(ApplyEnd::NothingSent, Some(kxprov_api::JobErrorCode::Apply))?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
         let before = std::fs::read(&path)?;
 
@@ -1456,7 +1460,7 @@ mod tests {
         std::fs::write(&path, &torn)?;
 
         job.record(WriteEvent::WriteIntent { target: target() })?;
-        job.ended(ApplyEnd::NothingSent, Some("apply"))?;
+        job.ended(ApplyEnd::NothingSent, Some(kxprov_api::JobErrorCode::Apply))?;
 
         let text = std::fs::read_to_string(&path)?;
         assert!(text.starts_with(&format!("{torn}\n")), "{text}");
@@ -1537,7 +1541,7 @@ mod tests {
         let rolled_back = log.start_apply("j1", Profile::Prod, BackupLine::Simulator)?;
         rolled_back.record(of("first"))?;
         rolled_back.record(WriteEvent::WriteIntent { target: target() })?;
-        rolled_back.ended(ApplyEnd::RolledBack, Some("apply"))?;
+        rolled_back.ended(ApplyEnd::RolledBack, Some(kxprov_api::JobErrorCode::Apply))?;
         let applied = log.start_apply("j2", Profile::Prod, BackupLine::Simulator)?;
         applied.record(of("second"))?;
         applied.ended(ApplyEnd::Applied, None)?;

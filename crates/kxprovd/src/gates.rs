@@ -32,8 +32,11 @@ pub struct GateRefused {
     pub request_code: kxprov_api::ApiErrorCode,
     /// The code of a job that ends at the gate, as the apply journal, the apply audit
     /// and a job's status keep it. It is the code these have always kept, so that what
-    /// was written before reads as it did.
-    pub job_code: &'static str,
+    /// was written before reads as it did. For the live-writes gate it is not the
+    /// request's spelling: a request is told `live_writes_off`, a job's record keeps
+    /// `gate` ([`kxprov_api::JobErrorCode::Gate`]). Both stay, since `gate` is on disk;
+    /// they are not to be made one.
+    pub job_code: kxprov_api::JobErrorCode,
     /// The message of the refusal, which names the gate and nothing else.
     pub message: &'static str,
 }
@@ -44,17 +47,17 @@ impl ProdWriteGate {
         match self {
             ProdWriteGate::LiveWrites => GateRefused {
                 request_code: kxprov_api::ApiErrorCode::LiveWritesOff,
-                job_code: kxprov_api::JOB_GATE,
+                job_code: kxprov_api::JobErrorCode::Gate,
                 message: "live_writes_approved is false",
             },
             ProdWriteGate::Locked => GateRefused {
                 request_code: kxprov_api::ApiErrorCode::Locked,
-                job_code: kxprov_api::ApiErrorCode::Locked.as_str(),
+                job_code: kxprov_api::JobErrorCode::Locked,
                 message: "daemon is LOCKED",
             },
             ProdWriteGate::TransitionMismatch => GateRefused {
                 request_code: kxprov_api::ApiErrorCode::TransitionBlocked,
-                job_code: kxprov_api::ApiErrorCode::TransitionBlocked.as_str(),
+                job_code: kxprov_api::JobErrorCode::TransitionBlocked,
                 message: "writes blocked after testing→production mismatch",
             },
         }
