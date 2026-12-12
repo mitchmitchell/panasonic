@@ -2818,10 +2818,25 @@ mod job_code_records {
     }
 
     /// Every code an apply or a restore can record its end with, by the spelling on
-    /// disk, written out, and the code it reads back as. A code that only answers a
-    /// request (`field`, `not_allowed`, `range`, `bad_value`, `io`, `internal` and the
-    /// plan store's) is never recorded with an apply's end, and is not here.
-    const RECORDED: [(&str, JobErrorCode); 13] = [
+    /// disk, written out, and the code it reads back as. Traced through the worker at
+    /// 2ba3324:
+    ///
+    /// - the apply audit, an apply job's end (`run_apply_job` and `turn_away`): `gate`,
+    ///   `locked` and `transition_blocked` (its gate), `approval`, `apply` (also a
+    ///   backup that could not stand behind it), `write_log`, `journal`, and `token`
+    ///   and `token_revoked` (turned away);
+    /// - the write log, an apply's end (`logged_end` in `finish_apply`): `journal`,
+    ///   `apply`, `locked`;
+    /// - the write log, a restore's end (`logged_end` in `restore_job`): `restore`,
+    ///   `locked`.
+    ///
+    /// Ten in all. An apply or a restore left open, by a line that did not open after
+    /// it began for one, is closed by the next job with no code. `transport`,
+    /// `protocol` and `backup`, which the apply page has lines for, are never recorded
+    /// with an apply's end; a code that only answers a request (`field`,
+    /// `not_allowed`, `range`, `bad_value`, `io`, `internal`, the plan store's) is
+    /// never recorded at all.
+    const RECORDED: [(&str, JobErrorCode); 10] = [
         ("gate", JobErrorCode::Gate),
         ("write_log", JobErrorCode::WriteLog),
         ("apply", JobErrorCode::Apply),
@@ -2830,9 +2845,6 @@ mod job_code_records {
         ("approval", JobErrorCode::Approval),
         ("locked", JobErrorCode::Locked),
         ("transition_blocked", JobErrorCode::TransitionBlocked),
-        ("transport", JobErrorCode::Transport),
-        ("protocol", JobErrorCode::Protocol),
-        ("backup", JobErrorCode::Backup),
         ("token", JobErrorCode::Token),
         ("token_revoked", JobErrorCode::TokenRevoked),
     ];

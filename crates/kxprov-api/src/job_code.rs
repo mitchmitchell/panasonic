@@ -290,6 +290,20 @@ mod tests {
         );
     }
 
+    /// A job answers its caller only by a code the gateway may be told: a code the
+    /// admin CLI or a client keeps to itself never comes from a job, even if one is
+    /// added to the shared table.
+    #[test]
+    fn every_code_a_job_answers_with_is_one_the_gateway_may_be_told() {
+        for code in JobErrorCode::every() {
+            assert!(
+                code.to_api().to_the_gateway(),
+                "{code:?}: {:?}",
+                code.to_api()
+            );
+        }
+    }
+
     #[test]
     fn only_six_codes_are_the_job_s_own() {
         assert_eq!(

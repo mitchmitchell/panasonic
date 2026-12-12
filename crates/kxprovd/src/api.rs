@@ -318,9 +318,23 @@ pub(crate) const PLAN_STORE_FAULT: &str = "the plan store could not be read or w
 /// its detail is logged here. Every variant is named, so that a new one has to be given
 /// its answer.
 pub(crate) fn plan_refused(refused: &crate::plan_store::PlanError) -> ApiErrorBody {
-    match plan_refusal(refused) {
-        Some(code) => api_err(code.to_api(), &refused.to_string()),
-        None => api_err(kxprov_api::ApiErrorCode::Internal, PLAN_STORE_FAULT),
+    let refusal = plan_refusal(refused);
+    api_err(
+        refusal.map_or(kxprov_api::ApiErrorCode::Internal, |code| code.to_api()),
+        &plan_refused_message(refusal, refused),
+    )
+}
+
+/// The message of a plan the store refused, from [`plan_refusal`]'s answer, which is
+/// asked once: the store's own words for a refusal, and [`PLAN_STORE_FAULT`] for a
+/// fault, which `plan_refusal` has logged already.
+pub(crate) fn plan_refused_message(
+    refusal: Option<kxprov_api::PlanRefused>,
+    refused: &crate::plan_store::PlanError,
+) -> String {
+    match refusal {
+        Some(_) => refused.to_string(),
+        None => PLAN_STORE_FAULT.to_owned(),
     }
 }
 
