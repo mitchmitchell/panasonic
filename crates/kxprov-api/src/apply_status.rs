@@ -72,8 +72,8 @@ pub struct ApplyGates {
 pub enum GateRefusal {
     /// The daemon is LOCKED.
     Locked,
-    /// Never sent since #197: `live_writes_approved` gates no write on any profile or
-    /// line. Kept on the wire until #224 decides its removal.
+    /// The daemon never sends it since #197: `live_writes_approved` gates no write on
+    /// any profile or line. Kept on the wire until #224 decides its removal.
     LiveWritesNotApproved,
     /// Writes are blocked after a switch to Production that did not match.
     TransitionBlocked,

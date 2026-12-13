@@ -1253,7 +1253,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_whose_status_cannot_be_read_is_not_cached_and_says_no_approval() {
+    async fn a_refusal_whose_status_cannot_be_read_is_not_cached_and_says_why() {
         use tower_sessions::MemoryStore;
         let (held, _, mock) = a_held_plan_with_its_status().await;
         mock.test_refuse_apply_status(Some(E::Internal)).await;
@@ -1282,6 +1282,6 @@ mod tests {
             .await
             .expect("a body");
         let html = String::from_utf8_lossy(&body);
-        assert!(!html.contains("The approval is recorded"), "{html}");
+        assert!(html.contains(refusal(&E::GrantInvalid).2), "{html}");
     }
 }

@@ -1409,7 +1409,10 @@ async fn the_gateway_s_bearer_from_another_peer_does_not_apply_with_no_grant() -
     .await?;
     let plan = planned_by(&mut running.api, the_gateway()).await?;
     let refused = apply_on(&mut running.api, &plan, None).await;
-    assert!(code_of(refused).is_ok());
+    assert_eq!(
+        code_of(refused)?,
+        kxprov_api::ApiErrorCode::Forbidden.as_str()
+    );
     assert_eq!(the_job_of(&mut running.api, &plan).await?, None);
     Ok(())
 }

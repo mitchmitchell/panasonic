@@ -465,10 +465,8 @@ With this version a plan made on the dashboard can be applied from the web.
   device, over the tailnet (`tailscale serve`) or the site LAN listener. The gateway
   reaches `kxprovd` only over its Unix socket, as the gateway role with the gateway
   bearer, and the daemon is the only writer. Bots still apply with their own MCP token
-  and cannot use this page. The page asks for the web login password again for each
-  act; signing in is not enough. Where the plan needs an approval (on prod) it also
-  asks for the first 8 hex digits of the plan's hash and a tick that says the change
-  was read.
+  and cannot use this page. Since #197 the page asks for nothing but the signed-in
+  session: one Apply button, with no second password, no typed hash and no tick.
 - **What turns it on.** `tokens.json` names the gateway's token
   (`kxprov token set-gateway <id>`). Since #197 nothing else does: the web login
   password's file, the step-up latch and `live_writes_approved` play no part. Merging or
