@@ -469,10 +469,10 @@ With this version a plan made on the dashboard can be applied from the web.
   act; signing in is not enough. Where the plan needs an approval (on prod) it also
   asks for the first 8 hex digits of the plan's hash and a tick that says the change
   was read.
-- **What turns it on.** All of these: `tokens.json` names the gateway's token
-  (`kxprov token set-gateway <id>`); the web login password's file is in place, as the
-  section above says; and no step-up latch is set. `live_writes_approved` plays no part
-  since #197. Merging or upgrading turns none of them on.
+- **What turns it on.** `tokens.json` names the gateway's token
+  (`kxprov token set-gateway <id>`). Since #197 nothing else does: the web login
+  password's file, the step-up latch and `live_writes_approved` play no part. Merging or
+  upgrading does not name the token.
 - **Where the link shows.** The dashboard's plan panel links to the apply page when
   `status` says `web_apply` is `on`. Otherwise the panel says why applying from the
   page is off, and nothing links to it.

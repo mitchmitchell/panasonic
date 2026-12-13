@@ -244,6 +244,34 @@ async fn an_apply_on_prod_needs_no_password_and_no_approval() -> TestResult {
     Ok(())
 }
 
+/// The signed-in session is all an apply asks, so an apply posted by no session is
+/// sent to sign in and asks the daemon nothing.
+#[tokio::test]
+async fn an_apply_posted_with_no_session_is_sent_to_sign_in_and_asks_nothing() -> TestResult {
+    let mock = mock_on(Profile::Test);
+    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
+    let app = app_over(mock.clone());
+    let (cookie, csrf) = signed_in(&app).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
+    let answered = post(
+        &app,
+        &format!("/plan/{plan_id}/apply"),
+        "",
+        format!("_csrf={}", form_urlencoded(&csrf)),
+    )
+    .await?;
+    assert!(answered.status().is_redirection(), "{}", answered.status());
+    assert!(
+        answered.headers()[header::LOCATION]
+            .to_str()?
+            .starts_with("/login"),
+        "{:?}",
+        answered.headers()[header::LOCATION]
+    );
+    assert_eq!(mock.web_calls().await, vec![]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_plan_this_session_did_not_make_or_a_bad_id_is_the_same_404() -> TestResult {
     let mock = mock_on(Profile::Test);

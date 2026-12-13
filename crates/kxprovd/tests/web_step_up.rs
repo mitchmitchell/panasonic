@@ -360,8 +360,7 @@ async fn with_no_gateway_token_named_a_step_up_is_unavailable_and_status_says_wh
 }
 
 #[tokio::test]
-async fn with_no_web_login_hash_a_step_up_is_unavailable_and_is_not_a_wrong_password() -> TestResult
-{
+async fn with_no_web_login_hash_a_web_apply_is_on_and_a_step_up_is_unavailable() -> TestResult {
     let mut running = daemon(Setup {
         gateway_named: true,
         hash: false,
@@ -372,10 +371,12 @@ async fn with_no_web_login_hash_a_step_up_is_unavailable_and_is_not_a_wrong_pass
     .await?;
     assert_eq!(
         web_apply(&mut running.api).await?,
-        Some(WebApply::Off {
-            reason: WebApplyOff::NoAdminHash
-        })
+        Some(WebApply::On),
+        "a web apply asks no password of its own, so the hash plays no part"
     );
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let applied = apply_on(&mut running.api, &plan, None).await?;
+    assert!(matches!(applied, ResponseResult::Job(_)), "{applied:?}");
     let plan = planned_by(&mut running.api, the_gateway()).await?;
     for nth in 0..6 {
         let answer = step_up(
@@ -789,9 +790,8 @@ async fn only_root_may_reset_the_latch_and_the_reset_turns_web_apply_back_on() -
     .await?;
     assert_eq!(
         web_apply(&mut root.api).await?,
-        Some(WebApply::Off {
-            reason: WebApplyOff::StepUpLatched
-        })
+        Some(WebApply::On),
+        "the latch plays no part in a web apply"
     );
     let ResponseResult::StepUpReset(first) = reset(&mut root.api).await? else {
         return Err("not a reset".into());
@@ -1295,17 +1295,122 @@ async fn the_gateway_applies_a_plan_it_made_with_no_grant_on_any_profile() -> Te
     Ok(())
 }
 
+/// The latest apply job of `plan`, as `apply_status` tells it to the gateway.
+async fn the_job_of(
+    api: &mut ApiClient,
+    plan: &PlanChangeResult,
+) -> Result<Option<kxprov_api::ApplyJobStatus>, TestError> {
+    match api
+        .call_auth(
+            RequestBody::ApplyStatus {
+                params: kxprov_api::ApplyStatusParams {
+                    plan_id: plan.plan_id.clone(),
+                },
+            },
+            the_gateway(),
+        )
+        .await?
+    {
+        ResponseResult::ApplyStatus(status) => Ok(status.job),
+        other => Err(format!("not an apply status: {other:?}").into()),
+    }
+}
+
+/// Applies `plan` from the gateway peer with `auth` and no grant.
+async fn applied_with(
+    api: &mut ApiClient,
+    plan: &PlanChangeResult,
+    auth: Option<RequestAuth>,
+) -> Result<ResponseResult, ApiError> {
+    api.call_auth(
+        RequestBody::ApplyPlan {
+            params: kxprov_api::ApplyPlanParams {
+                plan_id: plan.plan_id.clone(),
+                diff_hash: plan.diff_hash.clone(),
+                grant: None,
+            },
+        },
+        auth,
+    )
+    .await
+}
+
 /// The gateway's own token applies only a plan the gateway made: a plan another token
-/// made is refused, and the request is not queued.
+/// made is refused as that, and nothing is queued.
 #[tokio::test]
 async fn the_gateway_cannot_apply_a_plan_another_token_made() -> TestResult {
     let mut running = daemon(AS_IT_SHOULD_BE).await?;
     let plan = planned_by(&mut running.api, the_writer()).await?;
     let refused = apply_on(&mut running.api, &plan, None).await;
-    assert!(
-        matches!(&refused, Err(ApiError::Remote { .. })),
-        "{refused:?}"
+    assert_eq!(
+        code_of(refused)?,
+        kxprov_api::ApiErrorCode::PlanOfAnotherToken.as_str()
     );
+    assert_eq!(the_job_of(&mut running.api, &plan).await?, None);
+    Ok(())
+}
+
+/// From the gateway peer, only the gateway's own token applies a plan the gateway made
+/// with no grant: another write token is refused as not the plan's maker, and no bearer
+/// at all is refused for want of one. Nothing is queued either way.
+#[tokio::test]
+async fn from_the_gateway_peer_no_other_bearer_applies_a_plan_the_gateway_made() -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let by_the_writer = applied_with(&mut running.api, &plan, the_writer()).await;
+    assert_eq!(
+        code_of(by_the_writer)?,
+        kxprov_api::ApiErrorCode::PlanOfAnotherToken.as_str()
+    );
+    let with_no_bearer = applied_with(&mut running.api, &plan, None).await;
+    assert_eq!(
+        code_of(with_no_bearer)?,
+        kxprov_api::ApiErrorCode::TokenRequired.as_str()
+    );
+    assert_eq!(the_job_of(&mut running.api, &plan).await?, None);
+    Ok(())
+}
+
+/// A locked daemon refuses the gateway's apply with no grant as it refuses every write,
+/// and on prod a switch to Production that did not match refuses it too. Nothing is
+/// queued.
+#[tokio::test]
+async fn the_gateway_s_apply_with_no_grant_meets_the_lock_and_the_transition_check() -> TestResult {
+    let mut running = daemon(ON_PROD).await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+
+    let lock = kxprovd::locked::LockedStore::new(&running.data_dir);
+    lock.set_locked("a rollback failed", Some("j1"), 1)?;
+    let locked = apply_on(&mut running.api, &plan, None).await;
+    assert_eq!(code_of(locked)?, kxprov_api::ApiErrorCode::Locked.as_str());
+    lock.clear()?;
+
+    let transition = kxprovd::transition::TransitionBlockStore::new(&running.data_dir);
+    transition.set_blocked("the unit is not as the Production backup has it")?;
+    let blocked = apply_on(&mut running.api, &plan, None).await;
+    assert_eq!(
+        code_of(blocked)?,
+        kxprov_api::ApiErrorCode::TransitionBlocked.as_str()
+    );
+    transition.clear()?;
+
+    assert_eq!(the_job_of(&mut running.api, &plan).await?, None);
+    Ok(())
+}
+
+/// The gateway's bearer from a peer that is not the gateway does not take the no-grant
+/// path: the request is checked for the write scope the gateway's token does not hold.
+#[tokio::test]
+async fn the_gateway_s_bearer_from_another_peer_does_not_apply_with_no_grant() -> TestResult {
+    let mut running = daemon(Setup {
+        peer_is_admin: true,
+        ..AS_IT_SHOULD_BE
+    })
+    .await?;
+    let plan = planned_by(&mut running.api, the_gateway()).await?;
+    let refused = apply_on(&mut running.api, &plan, None).await;
+    assert!(code_of(refused).is_ok());
+    assert_eq!(the_job_of(&mut running.api, &plan).await?, None);
     Ok(())
 }
 

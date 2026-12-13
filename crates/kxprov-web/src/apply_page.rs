@@ -1,13 +1,12 @@
-//! The web apply page (#39 (c)): a signed-in web session applies the plan it made, and
-//! on the prod profile approves it first, each act on a grant its step-up for that act
-//! gave.
+//! The web apply page (#39 (c)): a signed-in web session applies the plan it made. The
+//! signed-in session is all an apply asks: there is no second password and no approval
+//! step (#197).
 //!
 //! The page shows the plan this session made at `POST /plan` and holds in the session
 //! ([`HeldPlan`]), and nothing else: the diff comes from that plan, and whether it can be
-//! applied comes from [`DaemonBackend::apply_status`]. What an approval and an apply are
-//! of (the plan id, its hash and its profile) is taken from the session and checked
-//! against the daemon, never from the form. The form carries the password, and on prod
-//! the typed digits and the tick box, and its CSRF token.
+//! applied comes from [`DaemonBackend::apply_status`]. What an apply is of (the plan id,
+//! its hash and its profile) is taken from the session and checked against the daemon,
+//! never from the form. The form carries its CSRF token and nothing else.
 
 use askama::Template;
 use axum::extract::rejection::FormRejection;
@@ -712,7 +711,7 @@ pub(crate) async fn submit(
             }
             no_store(Redirect::to(&status_path(&plan)).into_response())
         }
-        Err(err) => refused_after(&state, &session, &caller, &held, &err, false).await,
+        Err(err) => refused_after(&state, &session, &caller, &held, &err).await,
     }
 }
 
@@ -720,29 +719,22 @@ pub(crate) async fn submit(
 /// read again: where an apply of it exists, the status page is shown, and asks again
 /// while the apply runs; otherwise the confirm page, built from the status as it is
 /// now, with the refusal. A refusal that means the plan cannot be applied as it is
-/// offers no form. It says the approval was recorded only where this request recorded
-/// one.
+/// offers no form.
 async fn refused_after(
     state: &WebState,
     session: &Session,
     caller: &CallerIdentity,
     held: &HeldPlan,
     err: &BackendError,
-    approved: bool,
 ) -> Response {
-    let (code, wait, said) = refusal(err);
-    let told = if approved {
-        format!("The approval is recorded. The apply was not done: {said}")
-    } else {
-        said.to_owned()
-    };
+    let (code, wait, told) = refusal(err);
     let status = match state
         .backend
         .apply_status(caller, held.summary.plan_id.clone())
         .await
     {
         Ok(status) => status,
-        Err(_) => return refused_page_saying(err, &told),
+        Err(_) => return refused_page_saying(err, told),
     };
     if has_an_apply(&status) {
         let running = status
@@ -759,7 +751,7 @@ async fn refused_after(
         return no_store(Redirect::to(&status_path(&held.summary.plan_id)).into_response());
     }
     let token = csrf::token_for_session(session).await;
-    let mut shown = confirm_page(held, &status, &token, &told);
+    let mut shown = confirm_page(held, &status, &token, told);
     if plans_again(err) {
         shown.show_form = false;
         shown.refused = "Plan the change again from the home page.".into();
@@ -1261,7 +1253,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_whose_status_cannot_be_read_says_the_approval_only_where_one_was_recorded() {
+    async fn a_refusal_whose_status_cannot_be_read_is_not_cached_and_says_no_approval() {
         use tower_sessions::MemoryStore;
         let (held, _, mock) = a_held_plan_with_its_status().await;
         mock.test_refuse_apply_status(Some(E::Internal)).await;
@@ -1284,15 +1276,12 @@ mod tests {
         let session = Session::new(None, std::sync::Arc::new(MemoryStore::default()), None);
         let caller = CallerIdentity::Web(WebSessionIdentity::of_session_id("held-session"));
 
-        for (approved, said) in [(true, true), (false, false)] {
-            let response =
-                refused_after(&state, &session, &caller, &held, &E::GrantInvalid, approved).await;
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("a body");
-            let html = String::from_utf8_lossy(&body);
-            assert_eq!(html.contains("The approval is recorded"), said, "{html}");
-        }
+        let response = refused_after(&state, &session, &caller, &held, &E::GrantInvalid).await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        let html = String::from_utf8_lossy(&body);
+        assert!(!html.contains("The approval is recorded"), "{html}");
     }
 }
