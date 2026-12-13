@@ -6,9 +6,9 @@ mod common;
 use kxprov_api::{
     resolve_profile_data_dir, ApiClient, ApiError, ApplyEnd, ApplyGates, ApplyJobState,
     ApplyJobStatus, ApplyPlanParams, ApplyStatusParams, ApplyStatusResult, ApprovalState,
-    ApprovalStatus, B0Backup, B0Expected, BackupInfo, BackupLine, BackupNowParams, FieldKindWire,
-    GateRefusal, OperationalMode, PlanChangeParams, PlanChangeResult, PlanId, Profile,
-    ReadFieldsParams, RequestBody, ResponseResult, SetModeParams, SubmitApprovalParams,
+    ApprovalStatus, B0Backup, BackupInfo, BackupLine, BackupNowParams, FieldKindWire, GateRefusal,
+    OperationalMode, PlanChangeParams, PlanChangeResult, PlanId, Profile, ReadFieldsParams,
+    RequestBody, ResponseResult, SetModeParams, SubmitApprovalParams,
 };
 use kxprovd::apply_audit::ApplyAudit;
 use kxprovd::config::{Config, TransportKind};
@@ -256,12 +256,47 @@ fn refused_with(answer: &Result<ResponseResult, ApiError>) -> Option<(&str, &str
     }
 }
 
-fn the_backup(taken: &BackupInfo) -> Option<B0Expected> {
-    Some(B0Expected::Backup(B0Backup {
+fn the_backup(taken: &BackupInfo) -> Option<B0Backup> {
+    Some(B0Backup {
         backup_id: taken.id.clone(),
         taken_at_ms: taken.created_at_ms,
         label: Some(NOTE.into()),
-    }))
+    })
+}
+
+/// With no backup, the reply names no B0 and does not say the backups are unlisted.
+/// When they cannot be listed it says so, and names no B0 and no path. Once a backup is
+/// taken and they can be listed again, it names that backup.
+#[tokio::test]
+async fn b0_unlisted_says_only_that_the_backups_could_not_be_listed() -> TestResult {
+    for profile in [Profile::Test, Profile::Prod] {
+        let mut running = daemon_on(profile).await?;
+        let data_dir = running.data_dir(profile);
+        let api = &mut running.api;
+        let plan = planned(api).await?;
+
+        let none_taken = status_of(api, &plan).await?;
+        assert_eq!(none_taken.b0_expected, None, "{profile:?}");
+        assert!(
+            !none_taken.b0_unlisted,
+            "{profile:?}: no backup is not unlisted"
+        );
+
+        let put_back = backups_unlistable(&data_dir)?;
+        let unlisted = status_of(api, &plan).await;
+        put_back()?;
+        let unlisted = unlisted?;
+        assert_eq!(unlisted.b0_expected, None, "{profile:?}");
+        assert!(unlisted.b0_unlisted, "{profile:?}");
+        let sent = serde_json::to_string(&unlisted)?;
+        assert!(!sent.contains(&*data_dir.to_string_lossy()), "{sent}");
+
+        let taken = taken_with_a_note(api).await?;
+        let listed = status_of(api, &plan).await?;
+        assert_eq!(listed.b0_expected, the_backup(&taken), "{profile:?}");
+        assert!(!listed.b0_unlisted, "{profile:?}");
+    }
+    Ok(())
 }
 
 #[tokio::test]

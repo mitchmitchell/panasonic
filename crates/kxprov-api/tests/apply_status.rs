@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use kxprov_api::{
     ApplyApprovalRequiredResult, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus,
     ApplyPlanAwaitingStatus, ApplyStatusParams, ApplyStatusResult, ApprovalState, ApprovalStatus,
-    B0Backup, B0Expected, B0Refusal, BackupLine, DiffHash, GateRefusal, JobRef, PlanId, PlanStatus,
-    Profile, RequestBody, RequestEnvelope, Response, ResponseResult,
+    B0Backup, BackupLine, DiffHash, GateRefusal, JobRef, PlanId, PlanStatus, Profile, RequestBody,
+    RequestEnvelope, Response, ResponseResult,
 };
 use serde_json::{json, Value};
 
@@ -59,6 +59,7 @@ fn untouched() -> ApplyStatusResult {
             state: ApprovalState::None,
         },
         b0_expected: None,
+        b0_unlisted: false,
         job: None,
     }
 }
@@ -84,11 +85,12 @@ fn applied() -> ApplyStatusResult {
                 expires_at_ms: 1_700_000_600_000,
             },
         },
-        b0_expected: Some(B0Expected::Backup(B0Backup {
+        b0_expected: Some(B0Backup {
             backup_id: "00112233aabbccdd".into(),
             taken_at_ms: 1_700_000_000_000,
             label: Some("BEFORE THE MOVE".into()),
-        })),
+        }),
+        b0_unlisted: false,
         job: Some(ApplyJobStatus {
             apply_id: None,
             job_id: "j4".into(),
@@ -297,9 +299,8 @@ fn a_reply_carries_these_fields_and_no_others() -> TestResult {
     for status in [
         applied(),
         ApplyStatusResult {
-            b0_expected: Some(B0Expected::Refused {
-                refused: B0Refusal::NoBackup,
-            }),
+            b0_expected: None,
+            b0_unlisted: true,
             ..applied()
         },
     ] {
@@ -314,8 +315,8 @@ fn a_reply_carries_these_fields_and_no_others() -> TestResult {
         "b0_expected",
         "b0_expected.backup_id",
         "b0_expected.label",
-        "b0_expected.refused",
         "b0_expected.taken_at_ms",
+        "b0_unlisted",
         "gates",
         "gates.line",
         "gates.locked",
@@ -363,30 +364,41 @@ fn where_the_approval_stands_is_sent_as_one_of_three() -> TestResult {
 }
 
 #[test]
-fn the_backup_gate_answers_with_a_backup_or_with_why_there_is_none() -> TestResult {
-    for (refused, name) in [
-        (B0Refusal::NoBackup, "no_backup"),
-        (B0Refusal::NoSerialBackup, "no_serial_backup"),
-        (B0Refusal::NoSimulatorBackup, "no_simulator_backup"),
-        (B0Refusal::NoProdProfileBackup, "no_prod_profile_backup"),
-        (B0Refusal::NotListed, "not_listed"),
-    ] {
-        let answer = B0Expected::Refused { refused };
-        let sent = serde_json::to_value(&answer)?;
-        assert_eq!(sent, json!({ "refused": name }));
-        assert_eq!(serde_json::from_value::<B0Expected>(sent)?, answer);
-    }
-    let with_no_label = B0Expected::Backup(B0Backup {
+fn b0_is_a_backup_and_b0_unlisted_is_sent_only_when_true() -> TestResult {
+    let with_no_label = B0Backup {
         backup_id: "00112233aabbccdd".into(),
         taken_at_ms: 5,
         label: None,
-    });
+    };
     let sent = serde_json::to_value(&with_no_label)?;
     assert_eq!(
         sent,
         json!({ "backup_id": "00112233aabbccdd", "taken_at_ms": 5 })
     );
-    assert_eq!(serde_json::from_value::<B0Expected>(sent)?, with_no_label);
+    assert_eq!(serde_json::from_value::<B0Backup>(sent)?, with_no_label);
+
+    let unlisted = ApplyStatusResult {
+        b0_unlisted: true,
+        ..untouched()
+    };
+    let sent = serde_json::to_value(&unlisted)?;
+    assert_eq!(sent["b0_unlisted"], json!(true));
+    assert_eq!(sent.get("b0_expected"), None);
+    assert_eq!(serde_json::from_value::<ApplyStatusResult>(sent)?, unlisted);
+    let listed = serde_json::to_value(untouched())?;
+    assert_eq!(listed.get("b0_unlisted"), None, "false is not sent");
+    assert!(!serde_json::from_value::<ApplyStatusResult>(listed)?.b0_unlisted);
+    Ok(())
+}
+
+/// The daemon and the gateway are deployed together. A reply from a daemon from before
+/// #224 that still spells a refusal of B0 does not read as a backup or as no B0: it
+/// fails, so a mismatched deploy is seen.
+#[test]
+fn a_b0_refusal_from_an_older_daemon_fails_to_read() -> TestResult {
+    let mut older = serde_json::to_value(untouched())?;
+    older["b0_expected"] = json!({ "refused": "no_backup" });
+    assert!(serde_json::from_value::<ApplyStatusResult>(older).is_err());
     Ok(())
 }
 

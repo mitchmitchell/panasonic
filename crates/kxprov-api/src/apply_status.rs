@@ -21,12 +21,18 @@ pub struct ApplyStatusResult {
     pub gates: ApplyGates,
     pub approval: ApprovalStatus,
     /// The backup an apply would record as B0 if it started now, under the profile the
-    /// daemon runs and on its line. Absent where none counts: no apply needs one.
-    /// [`B0Expected::Refused`] only says the backups could not be listed. An apply looks
-    /// again when it runs and records its own answer: that one is
-    /// [`ApplyJobStatus::b0_recorded`].
+    /// daemon runs and on its line. Absent where no backup counts (no apply needs one),
+    /// and absent when the backups could not be listed, which
+    /// [`ApplyStatusResult::b0_unlisted`] tells apart. An apply looks again when it runs
+    /// and records its own answer: that one is [`ApplyJobStatus::b0_recorded`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub b0_expected: Option<B0Expected>,
+    pub b0_expected: Option<B0Backup>,
+    /// True only when the daemon could not list its backups, so it cannot say which
+    /// backup would be B0. It does not mean a backup is missing: with no backup that
+    /// counts, this is false and `b0_expected` is absent. The reason is logged by the
+    /// daemon and not sent, because it names a path. Absent in a reply means false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub b0_unlisted: bool,
     /// The latest apply of the plan, if there has been one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<ApplyJobStatus>,
@@ -96,14 +102,6 @@ pub enum ApprovalState {
     Consumed,
 }
 
-/// What the backup gate answers for a write under the daemon's profile on its line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum B0Expected {
-    Backup(B0Backup),
-    Refused { refused: B0Refusal },
-}
-
 /// A backup that stands behind a write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct B0Backup {
@@ -112,22 +110,6 @@ pub struct B0Backup {
     /// The label its file holds, as [`crate::BackupInfo::label`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-}
-
-/// Why no backup stands behind a write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum B0Refusal {
-    /// No backup counts here at all.
-    NoBackup,
-    /// None that counts was taken over a serial line.
-    NoSerialBackup,
-    /// None that counts was taken on the simulator.
-    NoSimulatorBackup,
-    /// Backups were taken on this line, and none of them under the prod profile.
-    NoProdProfileBackup,
-    /// The backups could not be listed.
-    NotListed,
 }
 
 /// The latest apply of a plan.

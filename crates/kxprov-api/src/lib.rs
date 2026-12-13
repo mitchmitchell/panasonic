@@ -22,7 +22,7 @@ mod types;
 
 pub use apply_status::{
     ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApplyStatusParams, ApplyStatusResult,
-    ApprovalState, ApprovalStatus, B0Backup, B0Expected, B0Refusal, GateRefusal, PlanStatus,
+    ApprovalState, ApprovalStatus, B0Backup, GateRefusal, PlanStatus,
 };
 pub use client::{ApiClient, ApiError, SmdrEventStream};
 pub use error_code::{ApiErrorCode, Audience};
