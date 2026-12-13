@@ -16,6 +16,7 @@ use kxprov_api::{
 
 use crate::api::ApiState;
 use crate::apply_audit::{ApplyAudit, ApplyJobEnded, AuditBackwards};
+use crate::backup::BackupError;
 use crate::config::TransportKind;
 use crate::gates::{prod_write_gate, ProdWriteGate};
 use crate::mode::write_approval_required;
@@ -78,8 +79,11 @@ pub(crate) async fn apply_status(
             required: approval_required(profile),
             state: stands.approval,
         },
-        b0_expected: stands.b0.backup,
-        b0_unlisted: stands.b0.unlisted,
+        b0_unlisted: stands.b0 == B0Now::Unlisted,
+        b0_expected: match stands.b0 {
+            B0Now::Listed(backup) => backup,
+            B0Now::Unlisted => None,
+        },
         job: latest_job(state, &plan.id, plan.write_log_floor.clone()).await?,
         plan: PlanStatus {
             plan_id: plan.id,
@@ -190,36 +194,56 @@ fn refused_by(write_gate: Option<ProdWriteGate>) -> Option<GateRefusal> {
 }
 
 /// What `apply_status` says of B0: the backup an apply would record if it started now,
-/// or that the backups could not be listed.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct B0Now {
-    backup: Option<B0Backup>,
-    unlisted: bool,
+/// which is none where no backup counts, or that the backups could not be listed.
+#[derive(Debug, PartialEq, Eq)]
+enum B0Now {
+    Listed(Option<B0Backup>),
+    Unlisted,
 }
 
 /// The backup an apply would record as B0 now under `profile` on the daemon's line, as
-/// an apply asks for it. It takes and prunes nothing. A failure to list the backups is
-/// told as that and no more, because its cause names a path: the cause is logged here.
+/// an apply asks for it. It takes and prunes nothing.
 fn b0_now(
     backups: &crate::backup::BackupStore,
     transport: TransportKind,
     profile: Profile,
 ) -> B0Now {
     match backups.backup_named_for_write(profile, transport) {
-        Ok(accepted) => B0Now {
-            backup: accepted.backup().map(|backup| B0Backup {
-                backup_id: backup.id.clone(),
-                taken_at_ms: backup.created_at_ms,
-                label: accepted.label().map(str::to_owned),
-            }),
-            unlisted: false,
-        },
-        Err(unlisted) => {
-            tracing::warn!(error = %unlisted, "apply_status: the backups could not be listed");
-            B0Now {
-                backup: None,
-                unlisted: true,
-            }
+        Ok(accepted) => B0Now::Listed(accepted.backup().map(|backup| B0Backup {
+            backup_id: backup.id.clone(),
+            taken_at_ms: backup.created_at_ms,
+            label: accepted.label().map(str::to_owned),
+        })),
+        Err(refused) => b0_of_a_refusal(&refused),
+    }
+}
+
+/// What a refusal of the backup gate comes to. One that says no backup counts is no B0,
+/// as `backup_named_for_write` answers it. Any other means the backups could not be
+/// listed, which is told as that and no more, because its cause names a path: the cause
+/// is logged here. Every error a backup can fail with is named, so that one added later
+/// is given its place on purpose.
+fn b0_of_a_refusal(refused: &BackupError) -> B0Now {
+    match refused {
+        BackupError::NoBackupForWrite
+        | BackupError::NoSerialBackup
+        | BackupError::NoSimulatorBackup
+        | BackupError::NoProdProfileBackup => B0Now::Listed(None),
+        BackupError::Protocol(_)
+        | BackupError::Io(_)
+        | BackupError::Verify
+        | BackupError::Json(_)
+        | BackupError::Table(_)
+        | BackupError::WireImage(_)
+        | BackupError::DbhImage(_)
+        | BackupError::NoTablesListed
+        | BackupError::NotAVerifiedBackup { .. }
+        | BackupError::RetriesExhausted { .. }
+        | BackupError::IdInUse { .. }
+        | BackupError::SavedBackupUnread { .. }
+        | BackupError::SavedBackupUndecodable { .. } => {
+            tracing::warn!(error = %refused, "apply_status: the backups could not be listed");
+            B0Now::Unlisted
         }
     }
 }
@@ -777,6 +801,32 @@ mod tests {
                      the rule must not go by it"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_no_backup_counts_is_no_b0_and_any_other_is_unlisted() {
+        for none_counts in [
+            BackupError::NoBackupForWrite,
+            BackupError::NoSerialBackup,
+            BackupError::NoSimulatorBackup,
+            BackupError::NoProdProfileBackup,
+        ] {
+            assert_eq!(
+                b0_of_a_refusal(&none_counts),
+                B0Now::Listed(None),
+                "{none_counts}"
+            );
+        }
+        for unlisted in [
+            BackupError::Io(std::io::Error::other("/a/path/of/the/host")),
+            BackupError::Verify,
+            BackupError::NoTablesListed,
+            BackupError::NotAVerifiedBackup {
+                id: "0011223344556677".into(),
+            },
+        ] {
+            assert_eq!(b0_of_a_refusal(&unlisted), B0Now::Unlisted, "{unlisted}");
         }
     }
 
