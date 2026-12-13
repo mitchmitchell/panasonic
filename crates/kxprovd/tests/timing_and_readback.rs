@@ -138,14 +138,6 @@ async fn daemon_apply_on_prod_profile_readback_via_read_fields() {
     else {
         panic!("plan");
     };
-    let mut approver = ApiClient::connect(&sock).await.unwrap();
-    common::submit_test_approval(
-        &mut approver,
-        plan.plan_id.as_str(),
-        plan.diff_hash.clone(),
-        Profile::Prod,
-    )
-    .await;
     let ResponseResult::BackupNow(_) = gw
         .call_auth(
             RequestBody::BackupNow {

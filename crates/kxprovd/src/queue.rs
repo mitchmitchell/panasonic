@@ -113,9 +113,6 @@ pub struct ApplyRequest {
     /// The web session and grant the apply was let through on, where it came from the
     /// web. It is then by them, and not by the gateway's token it was asked under.
     pub web: Option<crate::principal::WebAdmin>,
-    /// The approval the request was let through on, where the profile asks for one. It
-    /// goes back if the job ends with nothing sent.
-    pub approval: Option<crate::approval::ConsumedApproval>,
 }
 
 impl ApplyRequest {
@@ -126,13 +123,6 @@ impl ApplyRequest {
             Some(web) => crate::principal::Principal::WebAdmin(web.clone()),
             None => crate::principal::Principal::Token(self.token_id.clone()),
         }
-    }
-
-    /// Who approved this apply, where it was let through on an approval.
-    pub fn approved_by(&self) -> Option<&crate::principal::Principal> {
-        self.approval
-            .as_ref()
-            .map(crate::approval::ConsumedApproval::approved_by)
     }
 }
 
@@ -482,7 +472,6 @@ mod tests {
             diff_hash: DiffHash("d".repeat(64)),
             token_id: TokenId("writer".into()),
             web: None,
-            approval: None,
         })
     }
 

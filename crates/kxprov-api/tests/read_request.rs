@@ -139,7 +139,6 @@ fn names_a_plan(body: &RequestBody) -> bool {
         RequestBody::Status
         | RequestBody::ReadFields { .. }
         | RequestBody::PlanChange { .. }
-        | RequestBody::SubmitApproval { .. }
         | RequestBody::SetMode { .. }
         | RequestBody::BackupNow { .. }
         | RequestBody::ListBackups
@@ -224,20 +223,31 @@ fn a_request_that_does_not_read_for_another_reason_is_refused_under_its_id() -> 
     Ok(())
 }
 
+/// `submit_approval` is gone since #224: its line is refused as a method no build
+/// reads, the same way, and under the id it came with.
 #[test]
-fn an_approval_names_its_plan_by_a_reference_which_is_not_read_as_a_plan_id() -> TestResult {
-    for reference in [&PLAN[..8], PLAN, "../outside"] {
-        let line = json!({
+fn submit_approval_is_read_as_a_method_that_is_not_one() {
+    let line = |method: &str| {
+        json!({
             "id": "request-7",
-            "method": "submit_approval",
-            "params": { "plan_id": reference, "diff_hash": "d".repeat(64), "profile": "prod" },
-        });
-        match read_request(&line.to_string())?.body {
-            RequestBody::SubmitApproval { params } => assert_eq!(params.plan_id, reference),
-            other => return Err(format!("{reference}: {other:?}").into()),
+            "method": method,
+            "params": { "plan_id": &PLAN[..8], "diff_hash": "d".repeat(64), "profile": "prod" },
+        })
+        .to_string()
+    };
+    let approval = read_request(&line("submit_approval"));
+    let unknown = read_request(&line("no_such_method"));
+    match (&approval, &unknown) {
+        (Err(approval), Err(unknown)) => {
+            assert_eq!(
+                std::mem::discriminant(approval),
+                std::mem::discriminant(unknown)
+            );
+            assert_eq!(approval.id(), unknown.id());
+            assert_eq!(approval.id(), Some("request-7"));
         }
+        other => panic!("not refused alike: {other:?}"),
     }
-    Ok(())
 }
 
 #[test]

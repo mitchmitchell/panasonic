@@ -5,10 +5,10 @@ mod common;
 
 use kxprov_api::{
     resolve_profile_data_dir, ApiClient, ApiError, ApplyEnd, ApplyGates, ApplyJobState,
-    ApplyJobStatus, ApplyPlanParams, ApplyStatusParams, ApplyStatusResult, ApprovalState,
-    ApprovalStatus, B0Backup, BackupInfo, BackupLine, BackupNowParams, FieldKindWire, GateRefusal,
-    OperationalMode, PlanChangeParams, PlanChangeResult, PlanId, Profile, ReadFieldsParams,
-    RequestBody, ResponseResult, SetModeParams, SubmitApprovalParams,
+    ApplyJobStatus, ApplyPlanParams, ApplyStatusParams, ApplyStatusResult, B0Backup, BackupInfo,
+    BackupLine, BackupNowParams, FieldKindWire, GateRefusal, OperationalMode, PlanChangeParams,
+    PlanChangeResult, PlanId, Profile, ReadFieldsParams, RequestBody, ResponseResult,
+    SetModeParams,
 };
 use kxprovd::apply_audit::ApplyAudit;
 use kxprovd::config::{Config, TransportKind};
@@ -112,27 +112,6 @@ async fn planned_as(
 
 async fn planned(api: &mut ApiClient) -> Result<PlanChangeResult, TestError> {
     planned_as(api, ENTRY, CHANGED).await
-}
-
-async fn approve(sock: &Path, plan: &PlanChangeResult) -> TestResult {
-    let mut approver = ApiClient::connect(sock).await?;
-    let submitted = approver
-        .call_auth(
-            RequestBody::SubmitApproval {
-                params: SubmitApprovalParams {
-                    plan_id: plan.plan_id.as_str().to_string(),
-                    diff_hash: plan.diff_hash.clone(),
-                    profile: Profile::Prod,
-                    grant: None,
-                },
-            },
-            Some(common::bearer_auth(common::APPROVER_SECRET)),
-        )
-        .await?;
-    match submitted {
-        ResponseResult::SubmitApproval(_) => Ok(()),
-        other => Err(format!("not an approval: {other:?}").into()),
-    }
 }
 
 /// Asks for the apply until it is queued, and gives the id of its job.
@@ -325,13 +304,6 @@ async fn off_prod_a_plan_needs_no_approval_and_its_apply_records_the_backup_ther
         "live writes are not approved, and on the simulator off prod that refuses nothing"
     );
     assert_eq!(
-        untouched.approval,
-        ApprovalStatus {
-            required: false,
-            state: ApprovalState::None,
-        }
-    );
-    assert_eq!(
         untouched.b0_expected, None,
         "there is no backup, and off prod none is asked for"
     );
@@ -358,7 +330,6 @@ async fn off_prod_a_plan_needs_no_approval_and_its_apply_records_the_backup_ther
         "the plan is recorded as applied: {:?}",
         applied.plan
     );
-    assert_eq!(applied.approval, untouched.approval);
     Ok(())
 }
 
@@ -369,15 +340,10 @@ async fn on_prod_the_status_follows_the_backup_through_an_apply_that_needs_no_ap
     let write_log = WriteLog::new(&on_prod.data_dir(Profile::Prod));
     let api = &mut on_prod.api;
     let plan = planned(api).await?;
-    let no_approval = ApprovalStatus {
-        required: false,
-        state: ApprovalState::None,
-    };
 
     let untouched = status_of(api, &plan).await?;
     assert_eq!(untouched.gates.profile, Profile::Prod);
     assert_eq!(untouched.gates.refused_by, None);
-    assert_eq!(untouched.approval, no_approval);
     assert_eq!(untouched.b0_expected, None, "no backup is asked for");
     assert_eq!(untouched.job, None);
 
@@ -398,7 +364,6 @@ async fn on_prod_the_status_follows_the_backup_through_an_apply_that_needs_no_ap
         })
     );
     assert!(applied.plan.applied_at_ms.is_some(), "{:?}", applied.plan);
-    assert_eq!(applied.approval, no_approval);
     Ok(())
 }
 
@@ -540,97 +505,6 @@ async fn a_record_of_applies_that_does_not_read_is_an_error_and_not_a_plan_with_
     Ok(())
 }
 
-/// Sets every `expires_at_ms` in `book` to `at`.
-fn run_out_at(book: &mut serde_json::Value, at: u64) {
-    match book {
-        serde_json::Value::Object(fields) => {
-            for (name, value) in fields {
-                if name == "expires_at_ms" {
-                    *value = at.into();
-                } else {
-                    run_out_at(value, at);
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                run_out_at(item, at);
-            }
-        }
-        _ => {}
-    }
-}
-
-#[tokio::test]
-async fn an_approval_that_has_run_out_is_told_as_none_and_an_apply_still_goes() -> TestResult {
-    let mut on_prod = daemon_on(Profile::Prod).await?;
-    let sock = on_prod.sock.clone();
-    taken_with_a_note(&mut on_prod.api).await?;
-    let plan = planned(&mut on_prod.api).await?;
-    approve(&sock, &plan).await?;
-    let given = status_of(&mut on_prod.api, &plan).await?.approval;
-    assert!(
-        matches!(given.state, ApprovalState::Active { .. }),
-        "{given:?}"
-    );
-
-    let file = on_prod.data_dir(Profile::Prod).join("approvals.json");
-    let mut book: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
-    let a_moment_ago = now_ms()?.saturating_sub(1);
-    run_out_at(&mut book, a_moment_ago);
-    std::fs::write(&file, serde_json::to_vec_pretty(&book)?)?;
-
-    assert_eq!(
-        status_of(&mut on_prod.api, &plan).await?.approval,
-        ApprovalStatus {
-            required: false,
-            state: ApprovalState::None,
-        },
-        "it ran out a moment ago, by the daemon's clock and not by a time of zero"
-    );
-    let apply = on_prod
-        .api
-        .call_auth(
-            RequestBody::ApplyPlan {
-                params: ApplyPlanParams {
-                    plan_id: plan.plan_id.clone(),
-                    diff_hash: plan.diff_hash.clone(),
-                    grant: None,
-                },
-            },
-            writer(),
-        )
-        .await;
-    assert!(
-        matches!(apply, Ok(ResponseResult::Job(_))),
-        "no apply needs an approval: {apply:?}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_approval_book_that_does_not_read_is_an_error_and_not_a_plan_with_no_approval(
-) -> TestResult {
-    let mut on_prod = daemon_on(Profile::Prod).await?;
-    let sock = on_prod.sock.clone();
-    let plan = planned(&mut on_prod.api).await?;
-    approve(&sock, &plan).await?;
-    let book = on_prod.data_dir(Profile::Prod).join("approvals.json");
-    assert!(book.is_file(), "the approval left {}", book.display());
-    std::fs::write(&book, b"not json")?;
-
-    let answer = asked_as(&mut on_prod.api, &plan.plan_id, writer()).await;
-    assert_eq!(
-        refused_with(&answer),
-        Some((
-            kxprov_api::ApiErrorCode::Internal.as_str(),
-            "the approval book could not be read"
-        )),
-        "{answer:?}"
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn the_gateway_peer_needs_a_bearer_and_any_token_with_read_is_enough() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -720,18 +594,15 @@ async fn name_on_the_unit(api: &mut ApiClient) -> Result<String, TestError> {
 #[tokio::test]
 async fn a_reply_holds_no_secret_no_token_no_path_and_no_byte_of_the_change() -> TestResult {
     let mut on_prod = daemon_on(Profile::Prod).await?;
-    let sock = on_prod.sock.clone();
     let root = on_prod.root.path().display().to_string();
     let api = &mut on_prod.api;
     taken_with_a_note(api).await?;
     let first = planned_as(api, ENTRY, EARLIER).await?;
-    approve(&sock, &first).await?;
     let job_id = applying(api, &first).await?;
     once_ended(api, &first, &job_id).await?;
     assert_eq!(name_on_the_unit(api).await?, EARLIER);
 
     let plan = planned(api).await?;
-    approve(&sock, &plan).await?;
     let mut replies = vec![serde_json::to_string(&status_of(api, &plan).await?)?];
     let job_id = applying(api, &plan).await?;
     replies.push(serde_json::to_string(
@@ -756,10 +627,8 @@ async fn a_reply_holds_no_secret_no_token_no_path_and_no_byte_of_the_change() ->
     for reply in &replies {
         for (what, never) in [
             ("the writer's bearer", common::WRITER_SECRET),
-            ("the approver's bearer", common::APPROVER_SECRET),
             ("the reader's bearer", common::READER_SECRET),
             ("the id of the token that planned", "writer"),
-            ("the id of the token that approved", "approver"),
             ("the id of the token that asked", "reader"),
             ("the value the plan writes", CHANGED),
             ("the value the unit held", EARLIER),
@@ -901,52 +770,12 @@ async fn switched_to(sock: &Path, profile: Profile) -> TestResult {
 }
 
 #[tokio::test]
-async fn an_approval_given_under_prod_is_not_told_while_the_daemon_runs_another_profile(
-) -> TestResult {
-    let mut on_prod = daemon_on(Profile::Prod).await?;
-    let sock = on_prod.sock.clone();
-    let api = &mut on_prod.api;
-    taken_with_a_note(api).await?;
-    let plan = planned(api).await?;
-    approve(&sock, &plan).await?;
-    let given = status_of(api, &plan).await?.approval;
-    assert!(
-        matches!(given.state, ApprovalState::Active { .. }),
-        "{given:?}"
-    );
-
-    switched_to(&sock, Profile::Test).await?;
-    let on_test = status_of(api, &plan).await?;
-    assert_eq!(on_test.plan.profile, Profile::Prod);
-    assert_eq!(on_test.gates.profile, Profile::Test);
-    assert_eq!(
-        on_test.approval,
-        ApprovalStatus {
-            required: false,
-            state: ApprovalState::None,
-        },
-        "the approval is asked as an apply under the test profile would ask it, and the \
-         one on record is of the prod profile"
-    );
-
-    switched_to(&sock, Profile::Prod).await?;
-    assert_eq!(
-        status_of(api, &plan).await?.approval,
-        given,
-        "it was neither spent nor lost"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_gates_and_the_approval_are_asked_under_the_profile_the_daemon_runs_now() -> TestResult
-{
+async fn the_gates_are_asked_under_the_profile_the_daemon_runs_now() -> TestResult {
     let mut started_on_test = daemon_on(Profile::Test).await?;
     let plan = planned(&mut started_on_test.api).await?;
     let taken_on_test = taken_with_a_note(&mut started_on_test.api).await?;
     let on_test = status_of(&mut started_on_test.api, &plan).await?;
     assert_eq!(on_test.gates.profile, Profile::Test);
-    assert!(!on_test.approval.required);
     assert_eq!(on_test.b0_expected, the_backup(&taken_on_test));
 
     switched_to(&started_on_test.sock, Profile::Prod).await?;
@@ -958,7 +787,6 @@ async fn the_gates_and_the_approval_are_asked_under_the_profile_the_daemon_runs_
         "the plan is of the profile it was made under"
     );
     assert_eq!(on_prod.gates.profile, Profile::Prod);
-    assert!(!on_prod.approval.required, "{:?}", on_prod.approval);
     assert_eq!(
         on_prod.gates.refused_by, None,
         "no live-writes switch binds"
@@ -999,7 +827,6 @@ fn an_apply_cut_off(
             plan_id: plan.plan_id.as_str().to_owned(),
             diff_hash: plan.diff_hash.0.clone(),
             by: None,
-            approved_by: None,
             b0: None,
         },
     })?;

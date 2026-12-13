@@ -6,7 +6,6 @@ pub mod api;
 pub mod apply;
 pub mod apply_audit;
 mod apply_status;
-pub mod approval;
 pub mod atomic_write;
 pub mod audit;
 pub mod backup;
@@ -62,7 +61,6 @@ pub mod write_back;
 pub mod write_log;
 
 use api::ApiState;
-use approval::ApprovalBook;
 use backup::BackupStore;
 use config::{Config, TransportKind};
 use goliath::GoliathQueue;
@@ -257,7 +255,6 @@ impl Daemon {
         let plans = PlanStore::new(config.data_dir.join("plans"))?;
         let backups = BackupStore::for_daemon(&config)?;
         let goliath = GoliathQueue::new(config.goliath_target.clone())?;
-        let approvals = ApprovalBook::new(&config.data_dir);
         let transition = transition::TransitionBlockStore::new(&config.data_dir);
         let mode = mode::ModeStore::new_with_epoch_root(
             &config.data_dir,
@@ -291,7 +288,6 @@ impl Daemon {
             goliath: goliath.clone(),
             locked: LockedStore::new(&config.data_dir),
             transition: transition::TransitionBlockStore::new(&config.data_dir),
-            approvals: approvals.clone(),
             read_backoff: backup::wait_between_attempts,
         });
 
@@ -310,7 +306,6 @@ impl Daemon {
             queue,
             backups,
             plans,
-            approvals,
             locked,
             goliath,
             mode,

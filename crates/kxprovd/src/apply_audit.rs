@@ -452,7 +452,6 @@ mod tests {
             plan_id: plan(0xa).as_str().to_owned(),
             diff_hash: "d".to_owned(),
             by: None,
-            approved_by: None,
             b0: None,
         })?;
         Ok(apply.apply_id().to_owned())

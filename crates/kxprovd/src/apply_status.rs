@@ -1,7 +1,6 @@
 //! `apply_status`: where a plan stands and how its latest apply went.
 //!
-//! The answer is put together from what the daemon holds: the plan store, the approval
-//! book, the queue, the backup directory, the write log and the apply audit. Nothing
+//! The answer is put together from what the daemon holds: the plan store, the queue, the backup directory, the write log and the apply audit. Nothing
 //! here opens the line, takes the port, queues a job, or writes, spends or prunes
 //! anything. Each gate is asked the way an apply asks it, by the same function, so the
 //! answer cannot come to differ from what an apply would meet.
@@ -11,7 +10,7 @@
 
 use kxprov_api::{
     ApiErrorBody, ApplyGates, ApplyJobState, ApplyJobStatus, ApplyStatusParams, ApplyStatusResult,
-    ApprovalStatus, B0Backup, GateRefusal, OperationalMode, PlanId, PlanStatus, Profile,
+    B0Backup, GateRefusal, PlanId, PlanStatus, Profile,
 };
 
 use crate::api::ApiState;
@@ -19,11 +18,9 @@ use crate::apply_audit::{ApplyAudit, ApplyJobEnded, AuditBackwards};
 use crate::backup::BackupError;
 use crate::config::TransportKind;
 use crate::gates::{prod_write_gate, ProdWriteGate};
-use crate::mode::write_approval_required;
 use crate::plan_store::PlanError;
 use crate::queue::{LiveApply, PlanInQueue};
 use crate::tail_read::Snapshot;
-use crate::time::now_ms;
 use crate::write_log::{AppliesRead, LoggedApply, WriteLog, WriteLogFloor};
 
 fn refusal(code: kxprov_api::ApiErrorCode, message: &str) -> ApiErrorBody {
@@ -38,9 +35,8 @@ fn refusal(code: kxprov_api::ApiErrorCode, message: &str) -> ApiErrorBody {
 /// `plan_not_found` where the daemon holds no such plan, and `internal` where it holds
 /// one that cannot be read. A name that is not a whole plan id never gets here: the request
 /// is refused as `invalid_plan_id` where it is read. `internal` where
-/// the approval book, the write log or the apply audit cannot be read: a status that left
-/// out an approval, or how the latest apply went, would pass for one of a plan that was
-/// never approved or never applied. The cause of a failed read is logged and not sent.
+/// the write log or the apply audit cannot be read: a status that left out how the
+/// latest apply went would pass for one of a plan that was never applied. The cause of a failed read is logged and not sent.
 /// `apply_status_busy` where apply jobs of the plan kept changing while its records
 /// were read ([`the_latest_job`]): nothing is wrong, and the same request may be sent
 /// again.
@@ -52,22 +48,11 @@ pub(crate) async fn apply_status(
     let profile = *state.profile.read().await;
     let stands = {
         let plans = state.plans.clone();
-        let approvals = state.approvals.clone();
         let backups = state.backups.clone();
         let transition = state.transition.clone();
         let transport = state.config.transport;
         let plan_id = params.plan_id.clone();
-        let read = move || {
-            what_stands(
-                &plans,
-                &approvals,
-                &backups,
-                &transition,
-                transport,
-                &plan_id,
-                profile,
-            )
-        };
+        let read = move || what_stands(&plans, &backups, &transition, transport, &plan_id, profile);
         #[cfg(all(test, feature = "test-util"))]
         let read = read_hook::wrap(&state.config.data_dir, "the plan", read);
         off_the_runtime("the plan", read).await??
@@ -75,10 +60,6 @@ pub(crate) async fn apply_status(
     let plan = stands.plan;
     Ok(ApplyStatusResult {
         gates: gates_now(&state.config, profile, locked, stands.transition_blocked),
-        approval: ApprovalStatus {
-            required: approval_required(profile),
-            state: stands.approval,
-        },
         b0_unlisted: stands.b0 == B0Now::Unlisted,
         b0_expected: match stands.b0 {
             B0Now::Listed(backup) => backup,
@@ -96,11 +77,10 @@ pub(crate) async fn apply_status(
 }
 
 /// What `apply_status` reads from files other than the two records of applies, once,
-/// off the runtime: the plan, its approval, the backup gate's answer and whether the
+/// off the runtime: the plan, the backup gate's answer and whether the
 /// move to production blocks writes.
 struct Stands {
     plan: crate::plan_store::PlanRecord,
-    approval: kxprov_api::ApprovalState,
     b0: B0Now,
     transition_blocked: bool,
 }
@@ -109,7 +89,6 @@ struct Stands {
 /// ([`off_the_runtime`]).
 fn what_stands(
     plans: &crate::plan_store::PlanStore,
-    approvals: &crate::approval::ApprovalBook,
     backups: &crate::backup::BackupStore,
     transition: &crate::transition::TransitionBlockStore,
     transport: TransportKind,
@@ -126,17 +105,7 @@ fn what_stands(
             )
         }
     })?;
-    let approval = approvals
-        .state_of(&plan.id, &plan.diff_hash, profile, now_ms())
-        .map_err(|e| {
-            tracing::warn!(error = %e, "apply_status: the approval book could not be read");
-            refusal(
-                kxprov_api::ApiErrorCode::Internal,
-                "the approval book could not be read",
-            )
-        })?;
     Ok(Stands {
-        approval,
         b0: b0_now(backups, transport, profile),
         transition_blocked: transition.writes_blocked(),
         plan,
@@ -157,15 +126,6 @@ async fn off_the_runtime<T: Send + 'static>(
             "the status could not be read",
         )
     })
-}
-
-/// Whether an apply under `profile` needs an approval of its own, by the rule an apply
-/// goes by. That rule is given the mode and takes nothing from it, and reading the mode
-/// can write to the audit log, so the mode is not read here: the apply job's own gate
-/// does the same. A test holds that the rule answers alike for every mode, so that a
-/// rule that comes to go by the mode fails here first.
-fn approval_required(profile: Profile) -> bool {
-    write_approval_required(profile, OperationalMode::Production)
 }
 
 /// The gates as they stand under `profile`, and the first that would refuse an apply.
@@ -785,23 +745,6 @@ mod tests {
             Some(GateRefusal::TransitionBlocked)
         );
         assert_eq!(refused_by(None), None);
-    }
-
-    #[test]
-    fn no_profile_asks_for_an_approval_whatever_the_mode() {
-        for profile in [Profile::Sim, Profile::Test, Profile::Prod] {
-            assert!(!approval_required(profile), "{profile:?}");
-        }
-        for profile in [Profile::Sim, Profile::Test, Profile::Prod] {
-            for mode in [OperationalMode::Production, OperationalMode::Testing] {
-                assert_eq!(
-                    write_approval_required(profile, mode),
-                    approval_required(profile),
-                    "{profile:?} in {mode:?}: the status asks the rule without the mode, so \
-                     the rule must not go by it"
-                );
-            }
-        }
     }
 
     #[test]
@@ -1645,7 +1588,6 @@ mod bounded_tests {
                         line: BackupLine::Simulator,
                     }),
                     by: None,
-                    approved_by: None,
                 },
             })?;
             self.newest_apply = Some(apply_id.clone());
@@ -2607,7 +2549,6 @@ mod off_runtime_tests {
     use super::apply_status;
     use super::read_hook::{self, Gate, Hook};
     use crate::api::ApiState;
-    use crate::approval::ApprovalBook;
     use crate::backup::BackupStore;
     use crate::config::Config;
     use crate::goliath::GoliathQueue;
@@ -2642,7 +2583,6 @@ mod off_runtime_tests {
             queue: Arc::new(JobQueue::new(tx)),
             backups: BackupStore::new(data.join("backups"), Profile::Test)?,
             plans: PlanStore::new(data.join("plans"))?,
-            approvals: ApprovalBook::new(&data),
             locked: LockedStore::new(&data),
             goliath: GoliathQueue::new(data.join("goliath"))?,
             mode: ModeStore::new(&data, Profile::Test),
@@ -2793,7 +2733,6 @@ mod job_code_records {
             plan_id: PlanId::from_bytes([0x0a; 16]).as_str().to_owned(),
             diff_hash: "d".to_owned(),
             by: None,
-            approved_by: None,
             b0: None,
         })?;
         Ok(apply)
@@ -2804,7 +2743,7 @@ mod job_code_records {
     /// 2ba3324:
     ///
     /// - the apply audit, an apply job's end (`run_apply_job` and `turn_away`): `gate`,
-    ///   `locked` and `transition_blocked` (its gate), `approval`, `apply` (also a
+    ///   `locked` and `transition_blocked` (its gate), `apply` (also a
     ///   backup that could not stand behind it), `write_log`, `journal`, and `token`
     ///   and `token_revoked` (turned away);
     /// - the write log, an apply's end (`logged_end` in `finish_apply`): `journal`,
@@ -2812,19 +2751,20 @@ mod job_code_records {
     /// - the write log, a restore's end (`logged_end` in `restore_job`): `restore`,
     ///   `locked`.
     ///
-    /// Ten in all. An apply or a restore left open, by a line that did not open after
-    /// it began for one, is closed by the next job with no code. `transport`,
+    /// Nine in all. Builds before #224 also recorded `approval`, which still reads
+    /// ([`an_audit_line_from_before_224_that_says_approval_still_reads`]). An apply or
+    /// a restore left open, by a line that did not open after it began for one, is
+    /// closed by the next job with no code. `transport`,
     /// `protocol` and `backup`, which the apply page has lines for, are never recorded
     /// with an apply's end; a code that only answers a request (`field`,
     /// `not_allowed`, `range`, `bad_value`, `io`, `internal`, the plan store's) is
     /// never recorded at all.
-    const RECORDED: [(&str, JobErrorCode); 10] = [
+    const RECORDED: [(&str, JobErrorCode); 9] = [
         ("gate", JobErrorCode::Gate),
         ("write_log", JobErrorCode::WriteLog),
         ("apply", JobErrorCode::Apply),
         ("journal", JobErrorCode::Journal),
         ("restore", JobErrorCode::Restore),
-        ("approval", JobErrorCode::Approval),
         ("locked", JobErrorCode::Locked),
         ("transition_blocked", JobErrorCode::TransitionBlocked),
         ("token", JobErrorCode::Token),
@@ -2860,6 +2800,22 @@ mod job_code_records {
             assert_eq!(ended.code.as_deref(), Some(spelled));
             assert_eq!(JobErrorCode::from_code(spelled), Some(code), "{spelled}");
         }
+        Ok(())
+    }
+
+    /// An apply turned away for want of an approval, by a build from before #224, is
+    /// recorded with `approval`. That audit still loads, and the code is passed on as
+    /// it came, as a code no build knows is.
+    #[test]
+    fn an_audit_line_from_before_224_that_says_approval_still_reads() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join(APPLY_AUDIT_FILE),
+            an_audit_line("j1", "approval") + "\n",
+        )?;
+        let read = ApplyAudit::new(dir.path()).load()?;
+        assert_eq!(read[0].code.as_deref(), Some("approval"));
+        assert_eq!(JobErrorCode::from_code("approval"), None);
         Ok(())
     }
 

@@ -6,13 +6,6 @@ pub const LINE_CAP_BYTES: usize = 256;
 /// Mismatched reply frames tolerated before treating a write as unacked.
 pub const STALE_FRAME_CAP: u32 = 4;
 
-/// Per-plan approval lifetime (single-use).
-pub const APPROVAL_TTL_SECS: u32 = 600;
-
-/// submit_approval rate limits (v2.6 F1).
-pub const APPROVAL_SUBMIT_LIMIT_HOUR: u32 = 5;
-pub const APPROVAL_SUBMIT_LIMIT_DAY: u32 = 20;
-
 /// Server-side plan retention.
 pub const PLAN_EXPIRY_SECS: u32 = 1800;
 

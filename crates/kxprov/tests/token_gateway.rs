@@ -29,10 +29,8 @@ fn a_tokens_file() -> TokensFile {
     let mut revoked = entry("retired", &[Scope::Read, Scope::Plan]);
     revoked.revoked = true;
     TokensFile {
-        approver_token_id: TokenId("approver".into()),
         gateway_token_id: None,
         tokens: vec![
-            entry("approver", &[Scope::Approve]),
             entry("gateway", &[Scope::Read, Scope::Plan, Scope::CallLog]),
             entry("writer", &[Scope::Read, Scope::Plan, Scope::Write]),
             revoked,
@@ -79,8 +77,7 @@ fn set_gateway_names_the_token_and_changes_nothing_else() -> TestResult {
 fn set_gateway_refuses_a_token_the_gateway_must_not_be_and_leaves_the_file_as_it_was() -> TestResult
 {
     for (id, why) in [
-        ("writer", "must not hold write or approve"),
-        ("approver", "must not be the approver"),
+        ("writer", "must not hold write"),
         ("retired", "is revoked"),
         ("nobody", "not found"),
         ("root", "not found"),
@@ -139,7 +136,6 @@ fn rotate_keeps_the_name_of_the_gateway_token() -> TestResult {
         the_gateway(&named),
         "the secret is new"
     );
-    assert_eq!(rotated.approver_token_id, named.approver_token_id);
     assert_eq!(rotated.tokens.len(), named.tokens.len());
     for (now, before) in rotated.tokens.iter().zip(&named.tokens) {
         if now.id.as_str() != "gateway" {
@@ -168,7 +164,7 @@ fn rotate_does_not_bring_back_a_token_the_gateway_must_not_be_and_leaves_the_fil
 
     assert_eq!(ran.status.code(), Some(2), "{ran:?}");
     let said = String::from_utf8_lossy(&ran.stderr);
-    assert!(said.contains("must not hold write or approve"), "{said}");
+    assert!(said.contains("must not hold write"), "{said}");
     assert!(
         !String::from_utf8_lossy(&ran.stdout).contains("new bearer"),
         "no bearer is printed for a rotation that was not written: {ran:?}"

@@ -1,10 +1,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use kxprov_api::{
-    ApplyApprovalRequiredResult, CallDirection, JobRef, Profile, QueryLimit, SmdrCursor,
-    SmdrQueryParams, TokenId,
-};
+use kxprov_api::{CallDirection, JobRef, QueryLimit, SmdrCursor, SmdrQueryParams, TokenId};
 use kxprov_mock::{diff_hash_from_hex, plan_id_from_hex};
 use kxprov_mock::{
     BackendError, BackupNowRequest, CallerIdentity, DaemonBackend, JobId, McpTokenIdentity,
@@ -64,7 +61,6 @@ impl KxMcpServer {
     pub fn tool_visible_for_scopes(tool_name: &str, scopes: &ScopeSet) -> bool {
         match tool_name {
             "apply_plan" | "rollback" => scopes.allows_write(),
-            "submit_approval" => scopes.allows_approve(),
             "backup_now" | "plan_change" => scopes.allows_plan(),
             "read_fields" | "list_backups" | "status" => scopes.allows_read(),
             "smdr_query" | "smdr_status" => scopes.allows_call_log(),
@@ -106,13 +102,6 @@ struct ReadFieldsParams {
 struct ApplyPlanParams {
     plan_id: String,
     diff_hash: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SubmitApprovalParams {
-    plan_id: String,
-    diff_hash: String,
-    profile: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -244,7 +233,7 @@ impl KxMcpServer {
         Ok(text_json(summary))
     }
 
-    #[tool(description = "Apply a plan (prod profile requires MCP approval)")]
+    #[tool(description = "Apply a plan (write scope)")]
     async fn apply_plan(
         &self,
         Parameters(params): Parameters<ApplyPlanParams>,
@@ -252,37 +241,14 @@ impl KxMcpServer {
         let caller = Self::caller()?;
         let plan_id = plan_id_from_hex(&params.plan_id).map_err(api_err)?;
         let diff_hash = diff_hash_from_hex(&params.diff_hash).map_err(api_err)?;
-        match self.backend.apply_plan(&caller, plan_id, diff_hash).await {
-            Ok(job) => Ok(text_json(JobRef {
-                job_id: job.job_id.0,
-            })),
-            Err(BackendError::ApprovalRequired(body)) => {
-                Ok(text_json(ApplyApprovalRequiredResult {
-                    plan_id: body.plan_id,
-                    diff_hash: body.diff_hash,
-                    status: body.status,
-                }))
-            }
-            Err(e) => Err(api_err(e)),
-        }
-    }
-
-    #[tool(
-        description = "Submit approval (approve scope; plan id or 8-hex prefix, diff_hash, profile)"
-    )]
-    async fn submit_approval(
-        &self,
-        Parameters(params): Parameters<SubmitApprovalParams>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let caller = Self::caller()?;
-        let diff_hash = diff_hash_from_hex(&params.diff_hash).map_err(api_err)?;
-        let profile = parse_profile(&params.profile).map_err(api_err)?;
-        let approval = self
+        let job = self
             .backend
-            .submit_approval(&caller, &params.plan_id, diff_hash, profile)
+            .apply_plan(&caller, plan_id, diff_hash)
             .await
             .map_err(api_err)?;
-        Ok(text_json(approval))
+        Ok(text_json(JobRef {
+            job_id: job.job_id.0,
+        }))
     }
 
     #[tool(description = "Rollback a job (write scope)")]
@@ -341,11 +307,6 @@ fn text_json<T: serde::Serialize>(value: T) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()),
     )])
-}
-
-fn parse_profile(raw: &str) -> Result<Profile, BackendError> {
-    serde_json::from_value(serde_json::Value::String(raw.trim().to_string()))
-        .map_err(|_| BackendError::BadRequest("profile"))
 }
 
 /// The error a tool answers with. A refusal the daemon gives only because what it read
@@ -423,27 +384,6 @@ mod smdr_tool_tests {
             self.0.step_up(web, req).await
         }
 
-        async fn submit_approval_on_grant(
-            &self,
-            web: &kxprov_mock::WebSessionIdentity,
-            plan_id: kxprov_api::PlanId,
-            diff_hash: kxprov_api::DiffHash,
-            profile: kxprov_api::Profile,
-            grant: kxprov_api::GrantToken,
-            typed_diff_prefix: String,
-        ) -> Result<kxprov_api::Approval, BackendError> {
-            self.0
-                .submit_approval_on_grant(
-                    web,
-                    plan_id,
-                    diff_hash,
-                    profile,
-                    grant,
-                    typed_diff_prefix,
-                )
-                .await
-        }
-
         async fn apply_plan_on_grant(
             &self,
             web: &kxprov_mock::WebSessionIdentity,
@@ -500,18 +440,6 @@ mod smdr_tool_tests {
             req: kxprov_mock::PlanChangeRequest,
         ) -> Result<kxprov_mock::PlanSummary, BackendError> {
             self.0.plan_change(caller, req).await
-        }
-
-        async fn submit_approval(
-            &self,
-            caller: &CallerIdentity,
-            plan_id_or_prefix: &str,
-            diff_hash: kxprov_api::DiffHash,
-            profile: kxprov_api::Profile,
-        ) -> Result<kxprov_api::Approval, BackendError> {
-            self.0
-                .submit_approval(caller, plan_id_or_prefix, diff_hash, profile)
-                .await
         }
 
         async fn apply_plan(
@@ -659,13 +587,7 @@ mod smdr_tool_tests {
             "smdr_query",
             &read_only
         ));
-        for write_tool in [
-            "apply_plan",
-            "plan_change",
-            "backup_now",
-            "submit_approval",
-            "rollback",
-        ] {
+        for write_tool in ["apply_plan", "plan_change", "backup_now", "rollback"] {
             assert!(
                 !KxMcpServer::tool_visible_for_scopes(write_tool, &bots),
                 "{write_tool}"
@@ -783,7 +705,7 @@ mod api_err_tests {
             BackendError::PlanNotFound,
             BackendError::UnexpectedReply,
             BackendError::ForbiddenScope,
-            BackendError::ApprovalRateLimited {
+            BackendError::StepUpRateLimited {
                 retry_after_secs: None,
             },
         ] {
@@ -818,8 +740,8 @@ mod api_err_tests {
     }
 
     #[test]
-    fn the_approval_books_limit_says_in_its_data_how_long_to_wait() {
-        let limited = api_err(BackendError::ApprovalRateLimited {
+    fn a_rate_limit_says_in_its_data_how_long_to_wait() {
+        let limited = api_err(BackendError::StepUpRateLimited {
             retry_after_secs: Some(1_234),
         });
         assert_eq!(

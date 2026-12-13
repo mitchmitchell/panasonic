@@ -36,9 +36,7 @@ use kxprov_api::{
 };
 
 use crate::admin_hash::{AdminHash, NoAdminHash};
-use crate::api::{
-    api_err, approval_refused, plan_refused, step_up_unavailable, token_error_to_api, ApiState,
-};
+use crate::api::{api_err, plan_refused, step_up_unavailable, token_error_to_api, ApiState};
 use crate::audit::{AuditEntry, AuditKind, AuditLog};
 use crate::grants::{
     Binding, GrantId, GrantRefused, GrantStore, NotGranted, Purpose, GRANT_LIFETIME,
@@ -439,14 +437,12 @@ fn head_of(params: &StepUpParams) -> String {
 
 fn act_word(act: Purpose) -> &'static str {
     match act {
-        Purpose::Approve => "approve",
         Purpose::Apply => "apply",
     }
 }
 
 fn purpose_word(purpose: StepUpPurpose) -> &'static str {
     match purpose {
-        StepUpPurpose::Approve => "approve",
         StepUpPurpose::Apply => "apply",
     }
 }
@@ -454,7 +450,6 @@ fn purpose_word(purpose: StepUpPurpose) -> &'static str {
 /// The purpose of a grant, as the wire names it.
 pub fn purpose_of(purpose: StepUpPurpose) -> Purpose {
     match purpose {
-        StepUpPurpose::Approve => Purpose::Approve,
         StepUpPurpose::Apply => Purpose::Apply,
     }
 }
@@ -789,152 +784,6 @@ pub async fn apply_on_a_grant(
     }
 }
 
-pub use kxprov_api::TYPED_PREFIX_HEX_DIGITS;
-
-/// Whether `typed` is the first [`TYPED_PREFIX_HEX_DIGITS`] hex digits of `diff_hash`,
-/// in either case. Anything shorter or longer, or not hex, is not: a hash is hex, and
-/// what is compared with its head is exactly as long as the head.
-pub fn is_the_typed_prefix_of(typed: &str, diff_hash: &kxprov_api::DiffHash) -> bool {
-    diff_hash
-        .0
-        .get(..TYPED_PREFIX_HEX_DIGITS)
-        .is_some_and(|head| head.eq_ignore_ascii_case(typed))
-}
-
-/// What is checked of a web approval once its grant is: the plan, its hash, its
-/// profile, and the digits the admin typed.
-fn the_approval_on_the_grant_may_go_on(
-    state: &ApiState,
-    plan_id: &kxprov_api::PlanId,
-    params: &kxprov_api::SubmitApprovalParams,
-    carried: &kxprov_api::CarriedApprovalGrant,
-    profile: kxprov_api::Profile,
-) -> Result<(), ApiErrorBody> {
-    let plan = state.plans.get(plan_id).map_err(|e| plan_refused(&e))?;
-    if plan.diff_hash != params.diff_hash {
-        return Err(api_err(
-            kxprov_api::ApiErrorCode::PlanHashMismatch,
-            "diff hash mismatch",
-        ));
-    }
-    if params.profile != profile || plan.profile != profile {
-        return Err(api_err(
-            kxprov_api::ApiErrorCode::PlanProfileMismatch,
-            "profile mismatch",
-        ));
-    }
-    if !is_the_typed_prefix_of(&carried.typed_diff_prefix, &plan.diff_hash) {
-        return Err(api_err(
-            kxprov_api::ApiErrorCode::TypedPrefix,
-            "the typed digits are not the first 8 of the plan's hash",
-        ));
-    }
-    Ok(())
-}
-
-/// Answers a `submit_approval` that carries a grant: the approval of a plan on the web,
-/// by the admin who stepped up for it.
-///
-/// In this order: the peer and the bearer ([`the_gateway_bearer`]); the plan's whole id;
-/// the grant, for an approval of that plan, hash and session under this daemon's
-/// profile, spent on nothing yet; the plan, its hash and its profile; the prefix of
-/// the hash the admin typed, which the daemon compares itself. Only then is the grant
-/// spent, and the approval recorded as by the web admin. If the approval book will not
-/// record it, the grant is given back with the time it had.
-///
-/// # Errors
-///
-/// As [`the_gateway_bearer`]; `invalid_plan_id` for a plan named by anything but its
-/// whole id; [`grant_invalid`]; the plan's refusals; `typed_prefix` where the prefix is
-/// not the hash's; the book's refusal as [`approval_refused`] answers it, which is
-/// audited, or its fault, which is not.
-pub async fn approve_on_a_grant(
-    state: &ApiState,
-    cred: crate::peer::PeerCred,
-    auth: &Option<RequestAuth>,
-    params: &kxprov_api::SubmitApprovalParams,
-    carried: &kxprov_api::CarriedApprovalGrant,
-) -> Result<ResponseResult, ApiErrorBody> {
-    let parsed = params.plan_id.parse::<kxprov_api::PlanId>();
-    let head = match parsed.as_ref() {
-        Ok(plan_id) => format!("act=approve plan={}", plan_id.as_str()),
-        Err(_) => "act=approve plan=?".to_owned(),
-    };
-    let gateway = the_gateway_bearer_audited(state, cred, auth, AuditKind::GrantRefused, &head)?;
-    let plan_id = parsed.map_err(|_| {
-        api_err(
-            kxprov_api::ApiErrorCode::InvalidPlanId,
-            "an approval on the web names the plan by its whole id",
-        )
-    })?;
-    let profile = *state.profile.read().await;
-    let binding = Binding {
-        gateway: gateway.clone(),
-        purpose: Purpose::Approve,
-        session: carried.session.clone(),
-        plan_id: plan_id.clone(),
-        diff_hash: params.diff_hash.clone(),
-        profile,
-    };
-    let refused_on_the_grant = |why| {
-        state
-            .step_up
-            .audited_grant_refused(Purpose::Approve, &plan_id, &carried.session, why);
-        grant_invalid()
-    };
-    state
-        .step_up
-        .grants
-        .check(carried.token.expose(), &binding, Instant::now())
-        .map_err(refused_on_the_grant)?;
-
-    the_approval_on_the_grant_may_go_on(state, &plan_id, params, carried, profile).inspect_err(
-        |refused| {
-            state.step_up.refused(
-                AuditKind::GrantRefused,
-                &head,
-                &Who::Session(carried.session.clone()),
-                &refused.code,
-            );
-        },
-    )?;
-
-    let lease = state
-        .step_up
-        .grants
-        .spend(carried.token.expose(), &binding, Instant::now())
-        .map_err(refused_on_the_grant)?;
-    let web = crate::principal::WebAdmin {
-        session: carried.session.clone(),
-        grant: lease.id().clone(),
-    };
-    match state.approvals.submit_on_the_web(
-        plan_id,
-        params.diff_hash.clone(),
-        profile,
-        gateway,
-        &web,
-        now_ms(),
-    ) {
-        Ok(approval) => Ok(ResponseResult::SubmitApproval(
-            kxprov_api::SubmitApprovalResult { approval },
-        )),
-        Err(why) => {
-            state.step_up.grants.give_back(lease, Instant::now());
-            let refused = approval_refused(&why);
-            if !why.is_a_fault() {
-                state.step_up.refused(
-                    AuditKind::GrantRefused,
-                    &head,
-                    &Who::Session(carried.session.clone()),
-                    &refused.code,
-                );
-            }
-            Err(refused)
-        }
-    }
-}
-
 /// Lifts the step-up latch and forgets every count of wrong passwords, for the root
 /// admin only, as `unlock` is. Grants that are held are left as they are. It is
 /// audited.
@@ -974,12 +823,9 @@ pub fn reset(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        is_the_typed_prefix_of, StepUp, Who, AUDITED_APART_MAX, REFUSALS_AUDITED_EVERY,
-        TYPED_PREFIX_HEX_DIGITS,
-    };
+    use super::{StepUp, Who, AUDITED_APART_MAX, REFUSALS_AUDITED_EVERY};
     use crate::audit::AuditKind;
-    use kxprov_api::{DiffHash, SessionHash};
+    use kxprov_api::SessionHash;
     use std::time::{Duration, Instant};
 
     /// What [`StepUp::to_be_audited`] says of a refusal, as a count, where it is to be
@@ -1178,31 +1024,6 @@ mod tests {
         assert!(audit.contains("peer_uid=1234 reason=forbidden"), "{audit}");
         assert!(!audit.contains("session="), "{audit}");
         Ok(())
-    }
-
-    #[test]
-    fn the_typed_prefix_is_the_first_eight_hex_digits_in_either_case_and_nothing_else() {
-        let hash = DiffHash(format!("0a1b2c3d{}", "e".repeat(56)));
-        assert_eq!(TYPED_PREFIX_HEX_DIGITS, 8);
-        for typed in ["0a1b2c3d", "0A1B2C3D", "0a1B2c3D"] {
-            assert!(is_the_typed_prefix_of(typed, &hash), "{typed}");
-        }
-        for typed in [
-            "0a1b2c3",
-            "0a1b2c3de",
-            "1a1b2c3d",
-            "0a1b2c3e",
-            "",
-            "0a1b2c3 ",
-            "ga1b2c3d",
-            "a1b2c3d0",
-        ] {
-            assert!(!is_the_typed_prefix_of(typed, &hash), "{typed:?}");
-        }
-        assert!(!is_the_typed_prefix_of(
-            "0a1b2c3d",
-            &DiffHash("0a1b".into())
-        ));
     }
 
     #[test]

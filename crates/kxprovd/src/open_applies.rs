@@ -147,7 +147,6 @@ mod tests {
             plan_id: plan_id.to_owned(),
             diff_hash: "the hash".to_owned(),
             by: Some(the_writer()),
-            approved_by: None,
             b0: None,
         })?;
         if wrote {
@@ -277,7 +276,6 @@ mod tests {
             plan_id: the_plan().as_str().to_owned(),
             diff_hash: "the hash".to_owned(),
             by: Some(the_writer()),
-            approved_by: None,
             b0: Some(crate::write_log::RestorePoint {
                 backup_id: "b-of-the-intent".to_owned(),
                 sha256: "5".repeat(64),
@@ -315,7 +313,6 @@ mod tests {
             plan_id: the_plan().as_str().to_owned(),
             diff_hash: "the hash".to_owned(),
             by: None,
-            approved_by: None,
             b0: None,
         })?;
         ended.ended(ApplyEnd::Applied, None)?;

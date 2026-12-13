@@ -1,10 +1,9 @@
-use crate::approval::ApprovalBook;
 use crate::backup::BackupStore;
 use crate::config::Config;
 use crate::gates::prod_write_gate;
 use crate::job_principal::JobPrincipal;
 use crate::locked::LockedStore;
-use crate::mode::{write_approval_required, ModeStore};
+use crate::mode::ModeStore;
 #[cfg(feature = "sim-fault-triggers")]
 use crate::peer::PeerCred;
 use crate::peer::{PeerPolicy, PeerRole};
@@ -18,7 +17,7 @@ use crate::worker::backup_info;
 use kxprov_api::{
     ApiErrorBody, ApplyPlanParams, OperationalMode, PlanChangeParams, Profile, RequestAuth,
     RequestBody, RequestEnvelope, Response, ResponseResult, Scope, SetModeParams, SetModeResult,
-    SubmitApprovalParams, SubmitApprovalResult, TokenId, UnlockParams, UnlockResult, WhoamiResult,
+    TokenId, UnlockParams, UnlockResult, WhoamiResult,
 };
 use kxtd1232::dbh_header::{Label, LabelError};
 use std::sync::Arc;
@@ -37,7 +36,6 @@ pub struct ApiState {
     pub queue: Arc<JobQueue>,
     pub backups: BackupStore,
     pub plans: PlanStore,
-    pub approvals: ApprovalBook,
     pub locked: LockedStore,
     pub goliath: crate::goliath::GoliathQueue,
     pub mode: ModeStore,
@@ -210,50 +208,6 @@ where
 /// into one in [`map_outcome`].
 pub(crate) fn api_err(code: kxprov_api::ApiErrorCode, message: &str) -> ApiErrorBody {
     ApiErrorBody::new(code, message)
-}
-
-/// The fixed message of a fault of the approval book. What the fault was is logged at
-/// the daemon only, and never answered.
-pub(crate) const APPROVAL_BOOK_FAULT: &str = "the approval book could not be read or written";
-
-/// The answer to an error of the approval book. The book's limit of approvals an hour
-/// or a day has its own code and tells how long to wait. A fault of the book, which
-/// could not be read or written, is `internal` with a fixed message, and its detail is
-/// logged here. Every other refusal has a code of its own. Every variant is named, so
-/// that a new one has to be given its answer.
-pub(crate) fn approval_refused(refused: &crate::approval::ApprovalError) -> ApiErrorBody {
-    use crate::approval::ApprovalError;
-    match refused {
-        ApprovalError::RateLimit { retry_after_secs } => ApiErrorBody::with_retry_after(
-            kxprov_api::ApiErrorCode::ApprovalRateLimited,
-            refused.to_string(),
-            Some(*retry_after_secs),
-        ),
-        ApprovalError::Io(_) | ApprovalError::Json(_) => {
-            tracing::error!(fault = %refused, "approval book fault");
-            api_err(kxprov_api::ApiErrorCode::Internal, APPROVAL_BOOK_FAULT)
-        }
-        ApprovalError::NotFound => api_err(
-            kxprov_api::ApiErrorCode::ApprovalNotFound,
-            &refused.to_string(),
-        ),
-        ApprovalError::Consumed => api_err(
-            kxprov_api::ApiErrorCode::ApprovalConsumed,
-            &refused.to_string(),
-        ),
-        ApprovalError::Expired => api_err(
-            kxprov_api::ApiErrorCode::ApprovalExpired,
-            &refused.to_string(),
-        ),
-        ApprovalError::ProfileMismatch => api_err(
-            kxprov_api::ApiErrorCode::ApprovalProfileMismatch,
-            &refused.to_string(),
-        ),
-        ApprovalError::SameApprover => api_err(
-            kxprov_api::ApiErrorCode::ApproverMustDiffer,
-            &refused.to_string(),
-        ),
-    }
 }
 
 /// The refusal of a step-up, and of a request that carries a grant, where this daemon
@@ -494,31 +448,6 @@ async fn dispatch(
                 Err(e) => return err_response(id, e),
             };
             run_plan(state, params.clone(), token).await
-        }
-        RequestBody::SubmitApproval { params } => {
-            if let Some(carried) = &params.grant {
-                let answer =
-                    crate::step_up::approve_on_a_grant(state, cred, &env.auth, params, carried)
-                        .await;
-                return match answer {
-                    Ok(result) => Response {
-                        id,
-                        ok: true,
-                        result: Some(result),
-                        error: None,
-                    },
-                    Err(e) => err_response(id, e),
-                };
-            }
-            let approver = match require_access(state, cred, role, &env.auth, Scope::Approve) {
-                Ok(t) => t,
-                Err(e) => return err_response(id, e),
-            };
-            let approver = match require_bearer_token(approver) {
-                Ok(t) => t,
-                Err(e) => return err_response(id, e),
-            };
-            submit_approval(state, params, approver).await
         }
         RequestBody::SetMode { params } => set_mode(state, cred, params.clone()).await,
         RequestBody::BackupNow { params } => {
@@ -1078,62 +1007,6 @@ async fn run_plan(
     )
 }
 
-async fn submit_approval(
-    state: &ApiState,
-    params: &SubmitApprovalParams,
-    approver: TokenId,
-) -> Result<ResponseResult, ApiErrorBody> {
-    let plan_id = state
-        .plans
-        .resolve_plan_ref(&params.plan_id)
-        .map_err(|e| match e {
-            crate::plan_store::PlanError::AmbiguousPrefix => api_err(
-                kxprov_api::ApiErrorCode::AmbiguousPlanPrefix,
-                "plan prefix matches more than one plan",
-            ),
-            crate::plan_store::PlanError::InvalidRef => api_err(
-                kxprov_api::ApiErrorCode::InvalidPlanId,
-                "plan_id must be 32-hex id or 8-hex prefix",
-            ),
-            other => plan_refused(&other),
-        })?;
-    let rec = state.plans.get(&plan_id).map_err(|e| plan_refused(&e))?;
-    if rec.diff_hash != params.diff_hash {
-        return Err(api_err(
-            kxprov_api::ApiErrorCode::PlanHashMismatch,
-            "diff hash mismatch",
-        ));
-    }
-    let runtime_profile = *state.profile.read().await;
-    if params.profile != runtime_profile {
-        return Err(api_err(
-            kxprov_api::ApiErrorCode::PlanProfileMismatch,
-            "profile mismatch",
-        ));
-    }
-    if rec.profile != params.profile {
-        return Err(api_err(
-            kxprov_api::ApiErrorCode::PlanProfileMismatch,
-            "plan profile mismatch",
-        ));
-    }
-    let now = now_ms();
-    let approval = state
-        .approvals
-        .submit(
-            plan_id,
-            params.diff_hash.clone(),
-            params.profile,
-            &rec.creator_token,
-            approver,
-            now,
-        )
-        .map_err(|e| approval_refused(&e))?;
-    Ok(ResponseResult::SubmitApproval(SubmitApprovalResult {
-        approval,
-    }))
-}
-
 /// Prefix of the port-lease holder id for the apply preflight live diff check.
 pub(crate) const APPLY_PREFLIGHT_HOLDER: &str = "apply-preflight-diff-verify";
 
@@ -1196,8 +1069,8 @@ async fn set_mode(
 
 /// Queues the apply of a plan, asked under `token`. Where it came from the web,
 /// `on_a_grant` is the grant it was checked on, which is spent last, after every check
-/// and the approval and just before the job is queued; it is given back, with the time
-/// it had, if the job is not queued after all.
+/// and just before the job is queued; it is given back, with the time it had, if the
+/// job is not queued after all.
 async fn apply_plan(
     state: &ApiState,
     params: &ApplyPlanParams,
@@ -1227,33 +1100,6 @@ async fn apply_plan(
     )
     .map_err(|e| live_base_refused(&e))?;
 
-    let operational = state.mode.effective(profile).operational;
-    let needs_approval = write_approval_required(profile, operational);
-    if needs_approval
-        && !state
-            .approvals
-            .has_active(&params.plan_id, &params.diff_hash, profile, now)
-            .map_err(|e| approval_refused(&e))?
-    {
-        return Ok(ResponseResult::ApplyApprovalRequired(
-            kxprov_api::ApplyApprovalRequiredResult {
-                plan_id: params.plan_id.clone(),
-                diff_hash: params.diff_hash.clone(),
-                status: kxprov_api::ApplyPlanAwaitingStatus::ApprovalRequired,
-            },
-        ));
-    }
-
-    let mut approval_lease = None;
-    if needs_approval {
-        approval_lease = Some(
-            state
-                .approvals
-                .consume(&params.plan_id, &params.diff_hash, profile, now)
-                .map_err(|e| approval_refused(&e))?,
-        );
-    }
-
     let mut grant_lease = None;
     let mut web = None;
     if let Some(on_a_grant) = on_a_grant {
@@ -1276,11 +1122,6 @@ async fn apply_plan(
                     &on_a_grant.binding.session,
                     why,
                 );
-                if let Some(lease) = approval_lease {
-                    if let Err(e) = state.approvals.release_consumed(lease) {
-                        tracing::error!(error = %e, "approval rollback failed after a grant was refused");
-                    }
-                }
                 return Err(crate::step_up::grant_invalid());
             }
         }
@@ -1294,7 +1135,6 @@ async fn apply_plan(
                 diff_hash: params.diff_hash.clone(),
                 token_id: token.clone(),
                 web,
-                approval: approval_lease,
             }),
             Some(JobPrincipal::Token(token)),
             now,
@@ -1308,20 +1148,6 @@ async fn apply_plan(
     }
     let (job_id, _rx) = match queued {
         Ok(queued) => queued,
-        Err(NotQueued {
-            error,
-            kind:
-                JobKind::ApplyPlan(ApplyRequest {
-                    approval: Some(lease),
-                    ..
-                }),
-        }) => {
-            return Err(rollback_apply_approval_after_enqueue_fail(
-                &state.approvals,
-                lease,
-                error,
-            ))
-        }
         Err(NotQueued { error, .. }) => return Err(queue_err(error)),
     };
 
@@ -1366,21 +1192,6 @@ fn queue_err(e: QueueError) -> ApiErrorBody {
         },
         queue_err_message(e),
     )
-}
-
-fn rollback_apply_approval_after_enqueue_fail(
-    approvals: &ApprovalBook,
-    lease: crate::approval::ConsumedApproval,
-    queue: QueueError,
-) -> ApiErrorBody {
-    if let Err(e) = approvals.release_consumed(lease) {
-        tracing::error!(error = %e, "approval rollback failed after enqueue failure");
-        return api_err(
-            kxprov_api::ApiErrorCode::Internal,
-            "the apply was not queued, and its approval could not be given back",
-        );
-    }
-    queue_err(queue)
 }
 
 /// What a caller is told when the note it sent with a backup is not a label. No backup
@@ -1428,7 +1239,6 @@ mod apply_plan_tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::approval::ApprovalBook;
     use crate::backup::BackupStore;
     use crate::config::Config;
     use crate::goliath::GoliathQueue;
@@ -1461,7 +1271,6 @@ mod apply_plan_tests {
             queue,
             backups: BackupStore::new(data.join("backups"), cfg.profile).unwrap(),
             plans: PlanStore::new(data.join("plans")).unwrap(),
-            approvals: ApprovalBook::new(&data),
             locked: LockedStore::new(&data),
             goliath: GoliathQueue::new(data.join("goliath")).unwrap(),
             mode: ModeStore::new(&data, Profile::Prod),
@@ -1473,33 +1282,8 @@ mod apply_plan_tests {
         }
     }
 
-    #[test]
-    fn rollback_enqueue_fail_surfaces_release_failure() {
-        let tmp = tempfile::tempdir().unwrap();
-        let book = ApprovalBook::new(tmp.path());
-        let plan_id = kxprov_api::PlanId::from_bytes([1; 16]);
-        let diff = kxprov_api::DiffHash("d".into());
-        book.submit(
-            plan_id.clone(),
-            diff.clone(),
-            Profile::Prod,
-            &TokenId("writer".into()),
-            TokenId("approver".into()),
-            0,
-        )
-        .unwrap();
-        let lease = book.consume(&plan_id, &diff, Profile::Prod, 0).unwrap();
-        std::fs::write(tmp.path().join("approvals.json"), b"{\"items\":[]}").unwrap();
-        let err = rollback_apply_approval_after_enqueue_fail(&book, lease, QueueError::Shutdown);
-        assert_eq!(err.code, kxprov_api::ApiErrorCode::Internal.as_str());
-        assert_eq!(
-            err.message,
-            "the apply was not queued, and its approval could not be given back"
-        );
-    }
-
     #[tokio::test]
-    async fn apply_plan_keeps_approval_when_enqueue_shuts_down() {
+    async fn apply_plan_answers_queue_when_enqueue_shuts_down() {
         let tmp = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel(8);
         drop(rx);
@@ -1522,18 +1306,6 @@ mod apply_plan_tests {
                 .put(Profile::Prod, &token, &snap, now)
                 .expect("plan")
         };
-        let now = now_ms();
-        state
-            .approvals
-            .submit(
-                rec.id.clone(),
-                rec.diff_hash.clone(),
-                Profile::Prod,
-                &token,
-                TokenId("approver".into()),
-                now,
-            )
-            .expect("approval");
         let err = apply_plan(
             &state,
             &ApplyPlanParams {
@@ -1548,13 +1320,6 @@ mod apply_plan_tests {
         .await
         .expect_err("enqueue must fail");
         assert_eq!(err.code, "queue");
-        assert!(
-            state
-                .approvals
-                .has_active(&rec.id, &rec.diff_hash, Profile::Prod, now)
-                .is_ok_and(|active| active),
-            "approval must not be consumed when enqueue fails"
-        );
     }
 
     #[tokio::test]
@@ -1564,7 +1329,7 @@ mod apply_plan_tests {
         let (tx, rx) = mpsc::channel(8);
         drop(rx);
         let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
-        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
+        let (plan_id, diff_hash, token) = prod_plan(&state).await;
         let binding = crate::grants::Binding {
             gateway: token.clone(),
             purpose: crate::grants::Purpose::Apply,
@@ -1648,7 +1413,7 @@ mod apply_plan_tests {
         let tmp = tempfile::tempdir()?;
         let (tx, _rx) = mpsc::channel(8);
         let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
-        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
+        let (plan_id, diff_hash, token) = prod_plan(&state).await;
         let (binding, on_a_grant) = a_grant_for(&state, &plan_id, &diff_hash, &token)?;
         let grant = on_a_grant.grant.clone();
         let refused = apply_plan(
@@ -1672,49 +1437,7 @@ mod apply_plan_tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn the_approval_is_kept_where_the_grant_is_gone_by_the_time_it_is_spent(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?;
-        let (tx, _rx) = mpsc::channel(8);
-        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
-        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
-        let (binding, on_a_grant) = a_grant_for(&state, &plan_id, &diff_hash, &token)?;
-        state
-            .step_up
-            .grants()
-            .spend(
-                on_a_grant.grant.expose(),
-                &binding,
-                std::time::Instant::now(),
-            )
-            .map_err(|e| format!("{e:?}"))?;
-        let refused = apply_plan(
-            &state,
-            &ApplyPlanParams {
-                plan_id: plan_id.clone(),
-                diff_hash: diff_hash.clone(),
-                grant: None,
-            },
-            token,
-            false,
-            Some(on_a_grant),
-        )
-        .await;
-        assert_eq!(
-            refused.err().map(|e| e.code),
-            Some(kxprov_api::ApiErrorCode::GrantInvalid.as_str().to_owned())
-        );
-        assert!(state
-            .approvals
-            .has_active(&plan_id, &diff_hash, Profile::Prod, now_ms())
-            .is_ok_and(|active| active));
-        Ok(())
-    }
-
-    async fn prod_plan_with_approval(
-        state: &ApiState,
-    ) -> (kxprov_api::PlanId, kxprov_api::DiffHash, TokenId) {
+    async fn prod_plan(state: &ApiState) -> (kxprov_api::PlanId, kxprov_api::DiffHash, TokenId) {
         let token = TokenId("writer".into());
         let kind = FieldKind::CidName;
         let pwd = state.config.password.clone();
@@ -1733,18 +1456,6 @@ mod apply_plan_tests {
                 .put(Profile::Prod, &token, &snap, now)
                 .expect("plan")
         };
-        let now = now_ms();
-        state
-            .approvals
-            .submit(
-                rec.id.clone(),
-                rec.diff_hash.clone(),
-                Profile::Prod,
-                &token,
-                TokenId("approver".into()),
-                now,
-            )
-            .expect("approval");
         (rec.id, rec.diff_hash, token)
     }
 
@@ -1829,11 +1540,11 @@ mod apply_plan_tests {
     }
 
     #[tokio::test]
-    async fn apply_plan_second_submit_on_prod_needs_no_fresh_approval() {
+    async fn an_apply_on_prod_needs_no_approval_and_may_be_asked_twice() {
         let tmp = tempfile::tempdir().unwrap();
         let (tx, _rx) = mpsc::channel(8);
         let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
-        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
+        let (plan_id, diff_hash, token) = prod_plan(&state).await;
         let first = apply_plan(
             &state,
             &ApplyPlanParams {
@@ -1862,66 +1573,6 @@ mod apply_plan_tests {
         .await
         .expect("second apply response");
         assert!(matches!(resp, ResponseResult::Job(_)), "{resp:?}");
-    }
-
-    fn approval_of(
-        plan_id: &kxprov_api::PlanId,
-        diff_hash: kxprov_api::DiffHash,
-        profile: Profile,
-    ) -> kxprov_api::SubmitApprovalParams {
-        kxprov_api::SubmitApprovalParams {
-            plan_id: plan_id.as_str().to_owned(),
-            diff_hash,
-            profile,
-            grant: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn an_approval_is_told_why_its_plan_is_refused_by_a_code_of_its_own() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (tx, _rx) = mpsc::channel(8);
-        let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
-        let (plan_id, diff_hash, _) = prod_plan_with_approval(&state).await;
-        let approver = || TokenId("approver".into());
-
-        let another_hash = approval_of(
-            &plan_id,
-            kxprov_api::DiffHash("0".repeat(64)),
-            Profile::Prod,
-        );
-        let told = submit_approval(&state, &another_hash, approver()).await;
-        assert_eq!(
-            told.err().map(|e| e.code),
-            Some(
-                kxprov_api::ApiErrorCode::PlanHashMismatch
-                    .as_str()
-                    .to_owned()
-            )
-        );
-
-        let not_the_daemon_s = approval_of(&plan_id, diff_hash.clone(), Profile::Test);
-        let told = submit_approval(&state, &not_the_daemon_s, approver()).await;
-        assert_eq!(
-            told.err().map(|e| e.code),
-            Some(
-                kxprov_api::ApiErrorCode::PlanProfileMismatch
-                    .as_str()
-                    .to_owned()
-            )
-        );
-
-        *state.profile.write().await = Profile::Test;
-        let not_the_plan_s = approval_of(&plan_id, diff_hash, Profile::Test);
-        let told = submit_approval(&state, &not_the_plan_s, approver()).await;
-        assert_eq!(
-            told.err().map(|e| e.code),
-            Some(
-                kxprov_api::ApiErrorCode::PlanProfileMismatch
-                    .as_str()
-                    .to_owned()
-            )
-        );
     }
 
     #[tokio::test]
@@ -2157,7 +1808,6 @@ mod unbuilt_sim_trigger_tests {
     )]
 
     use super::*;
-    use crate::approval::ApprovalBook;
     use crate::backup::BackupStore;
     use crate::config::Config;
     use crate::goliath::GoliathQueue;
@@ -2176,12 +1826,11 @@ mod unbuilt_sim_trigger_tests {
         std::fs::create_dir_all(data.join("backups")).unwrap();
         let cfg = Config::sim_test(data.clone(), data.join("kxprovd.sock"), 1000);
         let tokens = TokensFile {
-            approver_token_id: TokenId("approver".into()),
             gateway_token_id: None,
             tokens: vec![TokenEntry {
                 id: TokenId("approver".into()),
                 secret_hash: hash_bearer_secret("approver-secret"),
-                scopes: vec![Scope::Read, Scope::Approve],
+                scopes: vec![Scope::Read],
                 expires_at_ms: u64::MAX / 2,
                 revoked: false,
             }],
@@ -2199,7 +1848,6 @@ mod unbuilt_sim_trigger_tests {
             queue: Arc::new(JobQueue::new(tx)),
             backups: BackupStore::new(data.join("backups"), cfg.profile).unwrap(),
             plans: PlanStore::new(data.join("plans")).unwrap(),
-            approvals: ApprovalBook::new(&data),
             locked: LockedStore::new(&data),
             goliath: GoliathQueue::new(data.join("goliath")).unwrap(),
             mode: ModeStore::new(&data, Profile::Sim),
@@ -2263,7 +1911,6 @@ mod smdr_dispatch_tests {
     )]
 
     use super::*;
-    use crate::approval::ApprovalBook;
     use crate::backup::BackupStore;
     use crate::config::Config;
     use crate::goliath::GoliathQueue;
@@ -2308,10 +1955,9 @@ mod smdr_dispatch_tests {
         std::fs::create_dir_all(data.join("backups")).unwrap();
         let cfg = Config::sim_test(data.clone(), data.join("kxprovd.sock"), 1000);
         let tokens = TokensFile {
-            approver_token_id: TokenId("approver".into()),
             gateway_token_id: None,
             tokens: vec![
-                entry("approver", vec![Scope::Read, Scope::Approve]),
+                entry("approver", vec![Scope::Read]),
                 entry("bots", vec![Scope::Read, Scope::CallLog]),
                 entry("planner", vec![Scope::Read, Scope::Plan]),
             ],
@@ -2333,7 +1979,6 @@ mod smdr_dispatch_tests {
             queue: Arc::new(JobQueue::new(tx)),
             backups: BackupStore::new(data.join("backups"), cfg.profile).unwrap(),
             plans: PlanStore::new(data.join("plans")).unwrap(),
-            approvals: ApprovalBook::new(&data),
             locked: LockedStore::new(&data),
             goliath: GoliathQueue::new(data.join("goliath")).unwrap(),
             mode: ModeStore::new(&data, Profile::Sim),
@@ -3015,77 +2660,6 @@ mod a_line_not_taken_tests {
         );
         assert!(!no_such_request.contains("no_such_request"));
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod approval_refused_tests {
-    use super::approval_refused;
-    use crate::approval::ApprovalError;
-
-    #[test]
-    fn every_refusal_of_the_approval_book_has_a_code_of_its_own() {
-        let limit = approval_refused(&ApprovalError::RateLimit {
-            retry_after_secs: 1_234,
-        });
-        assert_eq!(
-            limit.code,
-            kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str()
-        );
-        assert_eq!(limit.retry_after_secs, Some(1_234));
-        for (other, code) in [
-            (
-                ApprovalError::NotFound,
-                kxprov_api::ApiErrorCode::ApprovalNotFound.as_str(),
-            ),
-            (
-                ApprovalError::Consumed,
-                kxprov_api::ApiErrorCode::ApprovalConsumed.as_str(),
-            ),
-            (
-                ApprovalError::Expired,
-                kxprov_api::ApiErrorCode::ApprovalExpired.as_str(),
-            ),
-            (
-                ApprovalError::ProfileMismatch,
-                kxprov_api::ApiErrorCode::ApprovalProfileMismatch.as_str(),
-            ),
-            (
-                ApprovalError::SameApprover,
-                kxprov_api::ApiErrorCode::ApproverMustDiffer.as_str(),
-            ),
-        ] {
-            let answer = approval_refused(&other);
-            assert_eq!(answer.code, code, "{other:?}");
-            assert_eq!(answer.retry_after_secs, None, "{other:?}");
-            assert!(!other.is_a_fault(), "{other:?}");
-        }
-    }
-
-    #[test]
-    fn a_fault_of_the_book_is_internal_and_its_answer_holds_none_of_the_fault_s_text() {
-        let unreadable = std::io::Error::other("the disk named sdq1 is on fire");
-        let json = serde_json::from_slice::<serde_json::Value>(b"{ not json")
-            .err()
-            .map(ApprovalError::Json);
-        let mut faults = vec![ApprovalError::Io(unreadable)];
-        faults.extend(json);
-        assert_eq!(faults.len(), 2);
-        for fault in faults {
-            let told = fault.to_string();
-            let answer = approval_refused(&fault);
-            assert!(fault.is_a_fault(), "{fault:?}");
-            assert_eq!(answer.code, "internal", "{fault:?}");
-            assert_eq!(answer.message, super::APPROVAL_BOOK_FAULT, "{fault:?}");
-            assert_eq!(answer.retry_after_secs, None, "{fault:?}");
-            for word in told.split_whitespace().filter(|word| word.len() > 3) {
-                assert!(
-                    !answer.message.contains(word) || super::APPROVAL_BOOK_FAULT.contains(word),
-                    "{word:?} of {told:?} is in the answer"
-                );
-            }
-            assert!(!answer.message.contains("sdq1") && !answer.message.contains("column"));
-        }
     }
 }
 

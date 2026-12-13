@@ -391,13 +391,6 @@ impl ModeStore {
     }
 }
 
-/// Whether a write needs an approval of its own before it is applied. None does: Mitch
-/// asked for the slowdowns to go (#197). An approval may still be given, and an apply
-/// takes it when there is one.
-pub fn write_approval_required(_profile: Profile, _operational: OperationalMode) -> bool {
-    false
-}
-
 #[cfg(all(test, feature = "test-util"))]
 mod tests {
     #![allow(clippy::unwrap_used)]

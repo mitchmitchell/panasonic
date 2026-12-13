@@ -193,15 +193,6 @@ async fn token_b_cannot_apply_token_a_plan() {
         panic!("plan");
     };
 
-    let mut approver = ApiClient::connect(&sock).await.unwrap();
-    common::submit_test_approval(
-        &mut approver,
-        plan.plan_id.as_str(),
-        plan.diff_hash.clone(),
-        Profile::Sim,
-    )
-    .await;
-
     let err = ApiClient::connect(&sock)
         .await
         .unwrap()

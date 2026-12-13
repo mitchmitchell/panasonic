@@ -9,7 +9,7 @@ mod common;
 use kxprov_api::{
     ApiClient, ApplyEnd, ApplyJobState, ApplyJobStatus, ApplyPlanParams, ApplyStatusParams,
     ApplyStatusResult, FieldKindWire, PlanChangeParams, PlanChangeResult, PlanId, Profile,
-    RequestBody, ResponseResult, SubmitApprovalParams,
+    RequestBody, ResponseResult,
 };
 use kxprovd::test_util::{sim_open_holders, PlanChangeHoldGuard, PlansNeverStillGuard};
 use std::collections::BTreeMap;
@@ -298,29 +298,6 @@ async fn asking_opens_no_line_and_changes_no_file_before_an_apply_or_after_one()
         "the plan was made by opening the line, so an opening is counted"
     );
     asking_left_it_as_it_was(&mut api, &sock, root.path(), &plan).await?;
-
-    let mut approver = ApiClient::connect(&sock).await?;
-    approver
-        .call_auth(
-            RequestBody::SubmitApproval {
-                params: SubmitApprovalParams {
-                    plan_id: plan.plan_id.as_str().to_string(),
-                    diff_hash: plan.diff_hash.clone(),
-                    profile: Profile::Prod,
-                    grant: None,
-                },
-            },
-            Some(common::bearer_auth(common::APPROVER_SECRET)),
-        )
-        .await?;
-    asking_left_it_as_it_was(&mut api, &sock, root.path(), &plan).await?;
-    assert!(
-        matches!(
-            status_of(&mut api, &plan).await?.approval.state,
-            kxprov_api::ApprovalState::Active { .. }
-        ),
-        "the approval was not spent by the asking"
-    );
 
     let job_id = applying(&mut api, &plan).await?;
     let applied = once_ended(&mut api, &plan, &job_id).await?;

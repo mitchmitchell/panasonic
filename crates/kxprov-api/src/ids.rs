@@ -230,39 +230,3 @@ impl From<SessionHash> for String {
         hash.0
     }
 }
-
-/// Single-use approval for one exact plan under one profile (daemon-minted only).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Approval {
-    pub plan_id: PlanId,
-    pub diff_hash: DiffHash,
-    pub profile: Profile,
-    pub approver_token: TokenId,
-    pub expires_at_ms: u64,
-    #[serde(default)]
-    pub consumed: bool,
-    /// Where the approval was given on the web: the session it came from and the id of
-    /// the step-up grant it was given on. `approver_token` is then the gateway's token,
-    /// which it was asked under. Absent for an approval given under an approver's
-    /// token, and in every approval written before there were web approvals.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web_approver: Option<WebApprover>,
-}
-
-/// The web session an approval came from, and the id of the grant it was given on. The
-/// id names the grant and is no part of it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebApprover {
-    pub session: SessionHash,
-    pub grant_id: String,
-}
-
-impl Approval {
-    pub fn active(&self, now_ms: u64, profile: Profile) -> bool {
-        !self.consumed && now_ms < self.expires_at_ms && self.profile == profile
-    }
-
-    pub fn matches(&self, plan_id: &PlanId, diff_hash: &DiffHash, profile: Profile) -> bool {
-        self.plan_id == *plan_id && self.diff_hash == *diff_hash && self.profile == profile
-    }
-}

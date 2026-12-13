@@ -19,7 +19,6 @@ pub struct ApplyStatusParams {
 pub struct ApplyStatusResult {
     pub plan: PlanStatus,
     pub gates: ApplyGates,
-    pub approval: ApprovalStatus,
     /// The backup an apply would record as B0 if it started now, under the profile the
     /// daemon runs and on its line. Absent where no backup counts (no apply needs one),
     /// and absent when the backups could not be listed, which
@@ -57,16 +56,15 @@ pub struct ApplyGates {
     pub transition_blocked: bool,
     /// The line the daemon is on.
     pub line: BackupLine,
-    /// The profile the daemon runs. The gates, the approval and the expected backup of
+    /// The profile the daemon runs. The gates and the expected backup of
     /// this answer are asked under it. An apply of a plan made under another profile
     /// ([`PlanStatus::profile`]) is refused.
     pub profile: Profile,
     /// The first of these gates that would refuse an apply now, under the profile the
     /// daemon runs and on its line. The daemon works it out with the rule its apply
     /// uses, so that a caller need not know which gate binds on which profile. Absent
-    /// where none of them would refuse. The approval and the backup are not among
-    /// these gates: [`ApplyStatusResult::approval`] and
-    /// [`ApplyStatusResult::b0_expected`] say where they stand.
+    /// where none of them would refuse. The backup is not among these gates:
+    /// [`ApplyStatusResult::b0_expected`] says where it stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused_by: Option<GateRefusal>,
 }
@@ -79,27 +77,6 @@ pub enum GateRefusal {
     Locked,
     /// Writes are blocked after a switch to Production that did not match.
     TransitionBlocked,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalStatus {
-    /// Whether an apply needs an approval of its own under the profile the daemon runs.
-    pub required: bool,
-    pub state: ApprovalState,
-}
-
-/// Where the plan's approval stands. It never says who gave one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalState {
-    /// No approval of the plan can be used now: none was given, or what was given has
-    /// run out.
-    None,
-    /// An approval of the plan is waiting to be used by an apply.
-    Active { expires_at_ms: u64 },
-    /// An apply has taken the plan's approval. An apply that ends before its first
-    /// write frame gives it back.
-    Consumed,
 }
 
 /// A backup that stands behind a write.

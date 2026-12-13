@@ -113,7 +113,7 @@ pub enum TokenCommand {
         tokens_path: PathBuf,
     },
     /// Name the token the web gateway presents (gateway_token_id). The token must be in
-    /// the file, not revoked, not the approver, and hold neither write nor approve.
+    /// the file, not revoked, and not hold write.
     SetGateway {
         id: String,
         #[arg(long, default_value = TOKENS_JSON)]

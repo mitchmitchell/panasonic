@@ -173,17 +173,15 @@ pub enum WriteEvent {
     /// An apply has passed its gates and is about to start. `b0` is the backup the
     /// gate accepted for it, `None` only off the prod profile when there was none.
     ///
-    /// `by` is who the apply is by, and `approved_by` who approved it where the profile
-    /// asked for an approval. Both are absent in an intent logged before they were
-    /// recorded, and such an intent reads as before.
+    /// `by` is who the apply is by. It is absent in an intent logged before it was
+    /// recorded, and such an intent reads as before. An intent logged before #224 may
+    /// also hold `approved_by`, which is read and ignored.
     ApplyIntent {
         plan_id: String,
         diff_hash: String,
         b0: Option<RestorePoint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<RecordedPrincipal>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        approved_by: Option<RecordedPrincipal>,
     },
     /// The write is about to be sent.
     WriteIntent { target: WriteTarget },
@@ -1184,7 +1182,6 @@ mod tests {
             plan_id: "plan".into(),
             diff_hash: "hash".into(),
             by: None,
-            approved_by: None,
             b0: None,
         }
     }
@@ -1260,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn an_intent_says_who_the_apply_is_by_and_who_approved_it() -> TestResult {
+    fn an_intent_says_who_the_apply_is_by() -> TestResult {
         let dir = tempfile::tempdir()?;
         let log = WriteLog::new(dir.path());
         let named = WriteEvent::ApplyIntent {
@@ -1268,7 +1265,6 @@ mod tests {
             diff_hash: "hash".into(),
             b0: None,
             by: Some(recorded("writer")),
-            approved_by: Some(recorded("approver")),
         };
         log.start_apply("j1", Profile::Prod, BackupLine::Simulator)?
             .record(named.clone())?;
@@ -1276,9 +1272,39 @@ mod tests {
         let line = the_one_line(&log)?;
         assert_eq!(line["kind"], "apply_intent");
         assert_eq!(line["by"], "token:writer");
-        assert_eq!(line["approved_by"], "token:approver");
         let read: Vec<WriteEvent> = log.load()?.into_iter().map(|entry| entry.event).collect();
         assert_eq!(read, [named]);
+        Ok(())
+    }
+
+    /// An intent logged before #224 may name who approved the apply. It still reads,
+    /// and the name is dropped.
+    #[test]
+    fn an_intent_that_still_says_who_approved_it_reads() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log = WriteLog::new(dir.path());
+        log.start_apply("j1", Profile::Prod, BackupLine::Simulator)?
+            .record(WriteEvent::ApplyIntent {
+                plan_id: "plan".into(),
+                diff_hash: "hash".into(),
+                b0: None,
+                by: Some(recorded("writer")),
+            })?;
+        let as_logged = std::fs::read_to_string(log.path())?;
+        let of_an_older_daemon = as_logged.replace(
+            r#""by":"token:writer""#,
+            r#""by":"token:writer","approved_by":"token:approver""#,
+        );
+        assert_ne!(of_an_older_daemon, as_logged);
+        std::fs::write(log.path(), &of_an_older_daemon)?;
+        assert_eq!(log.logged_applies()?.len(), 1);
+        match log.load()?.into_iter().map(|entry| entry.event).next() {
+            Some(WriteEvent::ApplyIntent { by, .. }) => assert_eq!(
+                by.as_ref().map(RecordedPrincipal::as_str),
+                Some("token:writer")
+            ),
+            other => return Err(format!("not an intent: {other:?}").into()),
+        }
         Ok(())
     }
 
@@ -1293,7 +1319,6 @@ mod tests {
         let line = the_one_line(&log)?;
         let fields = line.as_object().ok_or("the line is no object")?;
         assert!(!fields.contains_key("by"), "{line}");
-        assert!(!fields.contains_key("approved_by"), "{line}");
         let read: Vec<WriteEvent> = log.load()?.into_iter().map(|entry| entry.event).collect();
         assert_eq!(read, [intent()]);
         Ok(())
@@ -1310,15 +1335,10 @@ mod tests {
             diff_hash: "hash".into(),
             b0: Some(point("b0")),
             by: Some(recorded("writer")),
-            approved_by: Some(recorded("approver")),
         })?;
         let as_logged = std::fs::read_to_string(log.path())?;
-        let of_a_later_daemon = as_logged
-            .replace("token:writer", "some_later_kind:0123456789abcdef#89abcdef")
-            .replace(
-                "token:approver",
-                "some_later_kind:fedcba9876543210#01234567",
-            );
+        let of_a_later_daemon =
+            as_logged.replace("token:writer", "some_later_kind:0123456789abcdef#89abcdef");
         assert_ne!(of_a_later_daemon, as_logged);
         std::fs::write(log.path(), &of_a_later_daemon)?;
 
@@ -1329,16 +1349,10 @@ mod tests {
             Some("b0")
         );
         match log.load()?.into_iter().map(|entry| entry.event).next() {
-            Some(WriteEvent::ApplyIntent {
-                by, approved_by, ..
-            }) => {
+            Some(WriteEvent::ApplyIntent { by, .. }) => {
                 assert_eq!(
                     by.as_ref().map(RecordedPrincipal::as_str),
                     Some("some_later_kind:0123456789abcdef#89abcdef")
-                );
-                assert_eq!(
-                    approved_by.as_ref().map(RecordedPrincipal::as_str),
-                    Some("some_later_kind:fedcba9876543210#01234567")
                 );
             }
             other => return Err(format!("not an intent: {other:?}").into()),
@@ -1535,7 +1549,6 @@ mod tests {
             plan_id: plan.into(),
             diff_hash: "hash".into(),
             by: None,
-            approved_by: None,
             b0: Some(point("b0")),
         };
         let rolled_back = log.start_apply("j1", Profile::Prod, BackupLine::Simulator)?;
@@ -2019,7 +2032,6 @@ mod tests {
             plan_id: "p".into(),
             diff_hash: "d".into(),
             by: None,
-            approved_by: None,
             b0: Some(point(b0)),
         })?;
         apply.record(WriteEvent::WriteIntent { target: target() })?;
@@ -2093,7 +2105,6 @@ mod tests {
             plan_id: "the plan".into(),
             diff_hash: "its hash".into(),
             by: Some(by.clone()),
-            approved_by: None,
             b0: None,
         })?;
         let restore = log.start_apply("j2", Profile::Prod, BackupLine::Serial)?;
@@ -2222,7 +2233,6 @@ mod tests {
             plan_id: "p".into(),
             diff_hash: "d".into(),
             by: None,
-            approved_by: None,
             b0: None,
         })?;
         apply.record(WriteEvent::RollbackIntent {

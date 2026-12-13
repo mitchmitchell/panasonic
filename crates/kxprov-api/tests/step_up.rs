@@ -1,10 +1,10 @@
 //! The step-up on the wire: what is sent, what comes back, and what is never printed.
 
 use kxprov_api::{
-    read_request, ApiErrorBody, ApplyPlanParams, CarriedApprovalGrant, CarriedGrant, DiffHash,
-    GrantToken, JobRef, PlanId, Profile, RequestBody, RequestEnvelope, RequestRefused, Response,
-    ResponseResult, SessionHash, StatusResponse, StepUpParams, StepUpPassword, StepUpPurpose,
-    StepUpResetResult, StepUpResult, SubmitApprovalParams, UnlockResult, WebApply, WebApplyOff,
+    read_request, ApiErrorBody, ApplyPlanParams, CarriedGrant, DiffHash, GrantToken, JobRef,
+    PlanId, Profile, RequestBody, RequestEnvelope, RequestRefused, Response, ResponseResult,
+    SessionHash, StatusResponse, StepUpParams, StepUpPassword, StepUpPurpose, StepUpResetResult,
+    StepUpResult, UnlockResult, WebApply, WebApplyOff,
 };
 use serde_json::{json, Value};
 
@@ -42,14 +42,6 @@ fn the_grant_carried() -> CarriedGrant {
     }
 }
 
-fn the_grant_carried_to_approve() -> CarriedApprovalGrant {
-    CarriedApprovalGrant {
-        token: GrantToken::new(GRANT),
-        session: the_session(),
-        typed_diff_prefix: "DDDDdddd".into(),
-    }
-}
-
 fn enveloped(body: RequestBody) -> RequestEnvelope {
     RequestEnvelope {
         id: "request-7".into(),
@@ -82,29 +74,24 @@ fn the_codes_are_the_ones_a_caller_goes_by() {
 
 #[test]
 fn a_step_up_is_sent_as_its_act_its_plan_its_password_and_its_whole_session() -> TestResult {
-    for (purpose, word) in [
-        (StepUpPurpose::Approve, "approve"),
-        (StepUpPurpose::Apply, "apply"),
-    ] {
-        let body = a_step_up(purpose)?;
-        assert_eq!(
-            serde_json::to_value(&body)?,
-            json!({
-                "method": "step_up",
-                "params": {
-                    "plan_id": PLAN,
-                    "diff_hash": "d".repeat(64),
-                    "profile": "prod",
-                    "purpose": word,
-                    "password": PASSWORD,
-                    "session": the_session().as_str(),
-                }
-            })
-        );
-        let sent = enveloped(body);
-        assert_eq!(read_request(&serde_json::to_string(&sent)?)?, sent);
-        assert!(sent.body.is_mutating(), "it is not sent a second time");
-    }
+    let body = a_step_up(StepUpPurpose::Apply)?;
+    assert_eq!(
+        serde_json::to_value(&body)?,
+        json!({
+            "method": "step_up",
+            "params": {
+                "plan_id": PLAN,
+                "diff_hash": "d".repeat(64),
+                "profile": "prod",
+                "purpose": "apply",
+                "password": PASSWORD,
+                "session": the_session().as_str(),
+            }
+        })
+    );
+    let sent = enveloped(body);
+    assert_eq!(read_request(&serde_json::to_string(&sent)?)?, sent);
+    assert!(sent.body.is_mutating(), "it is not sent a second time");
     assert_eq!(the_session().as_str().len(), 64, "the whole hash");
 
     assert_eq!(
@@ -135,6 +122,7 @@ fn a_step_up_for_another_act_or_from_no_session_does_not_read() -> TestResult {
     let shown = the_session().shown().to_owned();
     for line in [
         changed("/params/purpose", json!("approve_and_apply"))?,
+        changed("/params/purpose", json!("approve"))?,
         changed("/params/purpose", json!("APPLY"))?,
         changed("/params/session", json!(shown))?,
         changed("/params/session", json!(""))?,
@@ -171,14 +159,6 @@ fn a_password_and_a_grant_print_as_nothing() -> TestResult {
             grant: Some(the_grant_carried()),
         },
     });
-    let approval = enveloped(RequestBody::SubmitApproval {
-        params: SubmitApprovalParams {
-            plan_id: PLAN.into(),
-            diff_hash: a_diff_hash(),
-            profile: Profile::Prod,
-            grant: Some(the_grant_carried_to_approve()),
-        },
-    });
     let answer = Response {
         id: "request-7".into(),
         ok: true,
@@ -192,12 +172,10 @@ fn a_password_and_a_grant_print_as_nothing() -> TestResult {
         format!("{step_up:?}"),
         format!("{step_up:#?}"),
         format!("{apply:?}"),
-        format!("{approval:?}"),
         format!("{answer:?}"),
         format!("{:?}", StepUpPassword::new(PASSWORD)),
         format!("{:?}", GrantToken::new(GRANT)),
         format!("{:?}", the_grant_carried()),
-        format!("{:?}", the_grant_carried_to_approve()),
     ] {
         assert!(!printed.contains(PASSWORD), "{printed}");
         assert!(!printed.contains(GRANT), "{printed}");
@@ -224,24 +202,10 @@ fn a_request_with_no_grant_is_on_the_wire_what_it_was_and_one_with_a_grant_names
         serde_json::to_value(&apply)?,
         json!({ "plan_id": PLAN, "diff_hash": "d".repeat(64) })
     );
-    let approval = SubmitApprovalParams {
-        plan_id: PLAN[..8].into(),
-        diff_hash: a_diff_hash(),
-        profile: Profile::Prod,
-        grant: None,
-    };
-    assert_eq!(
-        serde_json::to_value(&approval)?,
-        json!({ "plan_id": &PLAN[..8], "diff_hash": "d".repeat(64), "profile": "prod" })
-    );
     assert_eq!(
         serde_json::from_value::<ApplyPlanParams>(serde_json::to_value(&apply)?)?,
         apply,
         "a request from before there were grants reads as one with none"
-    );
-    assert_eq!(
-        serde_json::from_value::<SubmitApprovalParams>(serde_json::to_value(&approval)?)?,
-        approval
     );
 
     let with_a_grant = ApplyPlanParams {
@@ -257,40 +221,6 @@ fn a_request_with_no_grant_is_on_the_wire_what_it_was_and_one_with_a_grant_names
     assert_eq!(
         serde_json::from_value::<ApplyPlanParams>(on_the_wire.clone())?,
         with_a_grant
-    );
-
-    let approved_from_the_web = SubmitApprovalParams {
-        grant: Some(the_grant_carried_to_approve()),
-        ..approval
-    };
-    let approval_on_the_wire = json!({
-        "plan_id": &PLAN[..8],
-        "diff_hash": "d".repeat(64),
-        "profile": "prod",
-        "grant": {
-            "token": GRANT,
-            "session": the_session().as_str(),
-            "typed_diff_prefix": "DDDDdddd",
-        },
-    });
-    assert_eq!(
-        serde_json::to_value(&approved_from_the_web)?,
-        approval_on_the_wire
-    );
-    assert_eq!(
-        serde_json::from_value::<SubmitApprovalParams>(approval_on_the_wire.clone())?,
-        approved_from_the_web
-    );
-    let mut nothing_typed = approval_on_the_wire;
-    nothing_typed
-        .pointer_mut("/grant")
-        .and_then(Value::as_object_mut)
-        .ok_or("no grant")?
-        .remove("typed_diff_prefix")
-        .ok_or("nothing typed to take out")?;
-    assert!(
-        serde_json::from_value::<SubmitApprovalParams>(nothing_typed).is_err(),
-        "an approval by a grant always says what was typed"
     );
 
     let mut a_string_for_a_grant = on_the_wire.clone();

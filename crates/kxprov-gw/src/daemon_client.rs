@@ -3,9 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kxprov_api::{
-    ApiClient, ApiError, ApplyStatusParams, ApplyStatusResult, Approval, BackupNowParams, DiffHash,
-    FieldKindWire, JobRef, PlanId, Profile, RequestAuth, RequestBody, ResponseResult,
-    StatusResponse,
+    ApiClient, ApiError, ApplyStatusParams, ApplyStatusResult, BackupNowParams, DiffHash,
+    FieldKindWire, JobRef, PlanId, RequestAuth, RequestBody, ResponseResult, StatusResponse,
 };
 use kxprov_mock::{
     ApplyJob, BackendError, BackupInfo, BackupList, BackupNowRequest, CallerIdentity,
@@ -156,9 +155,6 @@ fn map_api_error(err: ApiError) -> BackendError {
             BackendError::StepUpRateLimited { .. } => {
                 BackendError::StepUpRateLimited { retry_after_secs }
             }
-            BackendError::ApprovalRateLimited { .. } => {
-                BackendError::ApprovalRateLimited { retry_after_secs }
-            }
             mapped => mapped,
         },
         ApiError::IdMismatch => unexpected_daemon_reply(UnexpectedSource::IdMismatch),
@@ -227,14 +223,6 @@ fn map_code(code: kxprov_api::ApiErrorCode) -> BackendError {
         C::LiveBaseChanged => BackendError::LiveBaseChanged,
         C::Locked => BackendError::Locked,
         C::TransitionBlocked => BackendError::TransitionBlocked,
-        C::ApprovalNotFound => BackendError::ApprovalNotFound,
-        C::ApprovalConsumed => BackendError::ApprovalConsumed,
-        C::ApprovalExpired => BackendError::ApprovalExpired,
-        C::ApprovalProfileMismatch => BackendError::ApprovalProfileMismatch,
-        C::ApproverMustDiffer => BackendError::ApproverMustDiffer,
-        C::ApprovalRateLimited => BackendError::ApprovalRateLimited {
-            retry_after_secs: None,
-        },
         C::ApplyStatusBusy => BackendError::ApplyStatusBusy,
         C::RateLimited => BackendError::StepUpRateLimited {
             retry_after_secs: None,
@@ -243,7 +231,6 @@ fn map_code(code: kxprov_api::ApiErrorCode) -> BackendError {
         C::GrantInvalid => BackendError::GrantInvalid,
         C::StepUpUnavailable => BackendError::StepUpUnavailable,
         C::Busy => BackendError::StepUpBusy,
-        C::TypedPrefix => BackendError::TypedPrefixWrong,
         C::Mode | C::Transition | C::TransitionMismatch | C::TransitionNoBackup | C::Unknown => {
             unexpected_daemon_reply(UnexpectedSource::AdminOnlyCode)
         }
@@ -433,32 +420,6 @@ impl DaemonBackend for DaemonClient {
         })
     }
 
-    async fn submit_approval(
-        &self,
-        caller: &CallerIdentity,
-        plan_id_or_prefix: &str,
-        diff_hash: DiffHash,
-        profile: Profile,
-    ) -> Result<Approval, BackendError> {
-        match self
-            .call(
-                caller,
-                RequestBody::SubmitApproval {
-                    params: kxprov_api::SubmitApprovalParams {
-                        plan_id: plan_id_or_prefix.into(),
-                        diff_hash,
-                        profile,
-                        grant: None,
-                    },
-                },
-            )
-            .await?
-        {
-            ResponseResult::SubmitApproval(r) => Ok(r.approval),
-            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
-        }
-    }
-
     async fn apply_plan(
         &self,
         caller: &CallerIdentity,
@@ -483,7 +444,6 @@ impl DaemonBackend for DaemonClient {
                 state: JobState::Queued,
                 message: String::new(),
             }),
-            ResponseResult::ApplyApprovalRequired(r) => Err(BackendError::ApprovalRequired(r)),
             _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
@@ -511,39 +471,6 @@ impl DaemonBackend for DaemonClient {
             .await?
         {
             ResponseResult::StepUp(granted) => Ok(granted),
-            _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
-        }
-    }
-
-    async fn submit_approval_on_grant(
-        &self,
-        web: &kxprov_mock::WebSessionIdentity,
-        plan_id: PlanId,
-        diff_hash: DiffHash,
-        profile: Profile,
-        grant: kxprov_api::GrantToken,
-        typed_diff_prefix: String,
-    ) -> Result<Approval, BackendError> {
-        let caller = CallerIdentity::Web(web.clone());
-        match self
-            .call(
-                &caller,
-                RequestBody::SubmitApproval {
-                    params: kxprov_api::SubmitApprovalParams {
-                        plan_id: plan_id.as_str().into(),
-                        diff_hash,
-                        profile,
-                        grant: Some(kxprov_api::CarriedApprovalGrant {
-                            token: grant,
-                            session: web.session_hash().clone(),
-                            typed_diff_prefix,
-                        }),
-                    },
-                },
-            )
-            .await?
-        {
-            ResponseResult::SubmitApproval(r) => Ok(r.approval),
             _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
@@ -577,7 +504,6 @@ impl DaemonBackend for DaemonClient {
                 state: JobState::Queued,
                 message: String::new(),
             }),
-            ResponseResult::ApplyApprovalRequired(r) => Err(BackendError::ApprovalRequired(r)),
             _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         }
     }
@@ -765,45 +691,6 @@ mod tests {
     }
 
     #[test]
-    fn the_approval_books_limit_is_known_by_its_code_and_not_by_the_message() {
-        for message in ["rate limit", "worded in some other way", ""] {
-            assert!(
-                matches!(
-                    map_remote_error(kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str()),
-                    BackendError::ApprovalRateLimited { .. }
-                ),
-                "{message:?}"
-            );
-        }
-        for told in [Some(1_234), None] {
-            assert_eq!(
-                map_api_error(ApiError::Remote {
-                    code: kxprov_api::ApiErrorCode::ApprovalRateLimited
-                        .as_str()
-                        .into(),
-                    message: "rate limit".into(),
-                    retry_after_secs: told,
-                }),
-                BackendError::ApprovalRateLimited {
-                    retry_after_secs: told
-                },
-                "the wait the daemon told comes through: {told:?}"
-            );
-        }
-        for another_code in [
-            "approval",
-            kxprov_api::ApiErrorCode::RateLimited.as_str(),
-            "rate_limit",
-        ] {
-            let mapped = map_remote_error(another_code);
-            assert!(
-                !matches!(mapped, BackendError::ApprovalRateLimited { .. }),
-                "{another_code}: {mapped:?}"
-            );
-        }
-    }
-
-    #[test]
     fn a_plan_that_would_not_hold_still_is_known_by_its_code_and_is_no_bad_request() {
         for message in [
             "the plan's apply changed while its status was read; ask again",
@@ -840,7 +727,7 @@ mod tests {
             BackendError::StepUpRateLimited {
                 retry_after_secs: Some(900)
             },
-            "a step-up's rate limit is no approval's"
+            "a step-up's rate limit, with its wait"
         );
         assert_eq!(
             map_api_error(ApiError::Remote {
@@ -869,10 +756,6 @@ mod tests {
                 kxprov_api::ApiErrorCode::Busy.as_str(),
                 BackendError::StepUpBusy,
             ),
-            (
-                kxprov_api::ApiErrorCode::TypedPrefix.as_str(),
-                BackendError::TypedPrefixWrong,
-            ),
         ] {
             for message in ["as the daemon says it", "worded in some other way", ""] {
                 assert_eq!(map_remote_error(code), mapped, "{code} {message:?}");
@@ -892,7 +775,6 @@ mod tests {
                         | BackendError::GrantInvalid
                         | BackendError::StepUpUnavailable
                         | BackendError::StepUpBusy
-                        | BackendError::TypedPrefixWrong
                 ),
                 "{another_code}: {mapped:?}"
             );
@@ -982,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn each_refusal_of_a_plan_an_approval_or_a_gate_is_known_by_its_own_code() {
+    fn each_refusal_of_a_plan_or_a_gate_is_known_by_its_own_code() {
         for (code, mapped) in [
             (
                 kxprov_api::ApiErrorCode::PlanExpired.as_str(),
@@ -1019,26 +901,6 @@ mod tests {
             (
                 kxprov_api::ApiErrorCode::TransitionBlocked.as_str(),
                 BackendError::TransitionBlocked,
-            ),
-            (
-                kxprov_api::ApiErrorCode::ApprovalNotFound.as_str(),
-                BackendError::ApprovalNotFound,
-            ),
-            (
-                kxprov_api::ApiErrorCode::ApprovalConsumed.as_str(),
-                BackendError::ApprovalConsumed,
-            ),
-            (
-                kxprov_api::ApiErrorCode::ApprovalExpired.as_str(),
-                BackendError::ApprovalExpired,
-            ),
-            (
-                kxprov_api::ApiErrorCode::ApprovalProfileMismatch.as_str(),
-                BackendError::ApprovalProfileMismatch,
-            ),
-            (
-                kxprov_api::ApiErrorCode::ApproverMustDiffer.as_str(),
-                BackendError::ApproverMustDiffer,
             ),
             (
                 kxprov_api::ApiErrorCode::Internal.as_str(),
@@ -1108,15 +970,6 @@ mod tests {
             params: ApplyPlanParams {
                 plan_id: PlanId::from_bytes([1; 16]),
                 diff_hash: DiffHash("h".into()),
-                grant: None,
-            },
-        }
-        .is_mutating());
-        assert!(RequestBody::SubmitApproval {
-            params: kxprov_api::SubmitApprovalParams {
-                plan_id: "p".into(),
-                diff_hash: DiffHash("h".into()),
-                profile: Profile::Sim,
                 grant: None,
             },
         }

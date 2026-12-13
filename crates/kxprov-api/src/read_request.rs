@@ -65,7 +65,7 @@ struct Head {
 
 /// The requests that name a plan by its whole id, read so that whatever they give as
 /// `plan_id` reads. These are the variants of [`crate::RequestBody`] whose params hold
-/// a [`PlanId`]. `submit_approval` is not one of them: its `plan_id` may be a prefix.
+/// a [`PlanId`].
 #[derive(Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 enum NamesAPlan {

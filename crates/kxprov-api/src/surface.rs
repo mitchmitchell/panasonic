@@ -97,7 +97,6 @@ pub const MCP_TOOLS: &[&str] = &[
     "status",
     "read_fields",
     "plan_change",
-    "submit_approval",
     "apply_plan",
     "list_backups",
     "backup_now",

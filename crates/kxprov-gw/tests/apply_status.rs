@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use kxprov_api::{ApplyEnd, ApplyJobState, ApprovalState, PlanId, Profile, Scope, TokenId};
+use kxprov_api::{ApplyEnd, ApplyJobState, PlanId, Profile, Scope, TokenId};
 use kxprov_gw::daemon_client::DaemonClient;
 use kxprov_mock::{
     BackendError, CallerIdentity, DaemonBackend, McpTokenIdentity, PlanChangeRequest, PlanSummary,
@@ -110,7 +110,6 @@ async fn the_status_of_a_plan_comes_through_the_gateway_before_its_apply_and_aft
     assert_eq!(untouched.plan.diff_hash, plan.diff_hash);
     assert_eq!(untouched.gates.profile, Profile::Test);
     assert_eq!(untouched.gates.refused_by, None);
-    assert_eq!(untouched.approval.state, ApprovalState::None);
     assert_eq!(untouched.job, None);
 
     let job = running

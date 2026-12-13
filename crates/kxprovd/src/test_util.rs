@@ -83,7 +83,6 @@ pub(crate) fn changes_of_a_plan_that_never_holds_still() -> u64 {
 
 pub fn default_tokens_file() -> TokensFile {
     TokensFile {
-        approver_token_id: TokenId("approver".into()),
         gateway_token_id: None,
         tokens: vec![
             TokenEntry {
@@ -117,7 +116,7 @@ pub fn default_tokens_file() -> TokensFile {
             TokenEntry {
                 id: TokenId("approver".into()),
                 secret_hash: hash_bearer_secret(APPROVER_SECRET),
-                scopes: vec![Scope::Read, Scope::Approve],
+                scopes: vec![Scope::Read],
                 expires_at_ms: u64::MAX / 2,
                 revoked: false,
             },

@@ -1,23 +1,24 @@
 //! Canonical on-disk token schema (`tokens.json`). **PR #4 owns this crate**; PR #5 must match.
 
 use crate::{Scope, TokenId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Per-token queue depth cap (queued + running jobs).
 pub const TOKEN_QUEUE_DEPTH_MAX: u32 = 4;
 /// Per-token job starts per rolling minute.
 pub const TOKEN_JOBS_PER_MINUTE: u32 = 60;
 
+/// A file written before #224 also names `approver_token_id`, and its tokens may hold
+/// `approve`. Nothing approves a plan any more: the key is read and ignored, and is not
+/// written back ([`scopes_read`] drops the scope), so such a file keeps loading.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokensFile {
-    /// Exactly one token with [`Scope::Approve`] must use this id (Chief of Staff channel).
-    pub approver_token_id: TokenId,
     /// The token the web gateway presents, where the operator has named it. It is the
     /// one bearer a step-up may be asked under. Absent in a file written before the key
     /// existed, and left out when absent, so an older daemon reads either file.
     ///
-    /// The token it names must hold neither [`Scope::Write`] nor [`Scope::Approve`] and
-    /// must not be the approver ([`validate_tokens_file`]). It may be revoked or not in
+    /// The token it names must not hold [`Scope::Write`] ([`validate_tokens_file`]).
+    /// It may be revoked or not in
     /// the file at all: revoking a token must always be a valid thing to do, and such a
     /// name is then taken as no name ([`TokensFile::gateway_token`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,21 +75,31 @@ pub struct TokenEntry {
     pub id: TokenId,
     /// SHA-256 hex of the bearer secret (see [`hash_bearer_secret`]).
     pub secret_hash: String,
+    #[serde(deserialize_with = "scopes_read")]
     pub scopes: Vec<Scope>,
     pub expires_at_ms: u64,
     #[serde(default)]
     pub revoked: bool,
 }
 
+/// A token's scopes as a file holds them. `approve` let a token approve a plan, which
+/// nothing needs since #224: it is read and dropped, so a file that still gives it
+/// loads. Any other word that is not a scope is refused, as before.
+fn scopes_read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Scope>, D::Error> {
+    use serde::de::IntoDeserializer;
+    let words = Vec::<String>::deserialize(deserializer)?;
+    words
+        .iter()
+        .filter(|word| word.as_str() != "approve")
+        .map(|word| Scope::deserialize(word.as_str().into_deserializer()))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenValidationError {
-    ApproverMustNotHoldPlanOrWrite,
     ReservedTokenId,
-    /// `gateway_token_id` names the approver.
-    GatewayIsTheApprover,
-    /// `gateway_token_id` names a token that holds `write` or `approve` and is not
-    /// revoked.
-    GatewayMustNotHoldWriteOrApprove,
+    /// `gateway_token_id` names a token that holds `write` and is not revoked.
+    GatewayMustNotHoldWrite,
 }
 
 /// Ids reserved for Unix-socket synthetic principals (must not appear in `tokens.json`).
@@ -98,45 +109,25 @@ pub fn token_id_is_reserved(id: &str) -> bool {
 
 /// Validate token layout rules shared by the daemon (load) and CLI (mint/rotate).
 ///
-/// Of `gateway_token_id`: it is not a reserved id, it is not the approver, and the token
-/// it names holds neither `write` nor `approve`. A name whose token is revoked, or is not
+/// Of `gateway_token_id`: it is not a reserved id, and the token it names does not hold
+/// `write`. A name whose token is revoked, or is not
 /// in the file, is valid whatever that token holds, so that revoking a token never makes
 /// the file one the daemon refuses to reload.
 pub fn validate_tokens_file(file: &TokensFile) -> Result<(), TokenValidationError> {
-    if token_id_is_reserved(file.approver_token_id.as_str()) {
-        return Err(TokenValidationError::ReservedTokenId);
-    }
     for entry in &file.tokens {
         if token_id_is_reserved(entry.id.as_str()) {
             return Err(TokenValidationError::ReservedTokenId);
-        }
-    }
-    if let Some(entry) = file.tokens.iter().find(|t| t.id == file.approver_token_id) {
-        if entry
-            .scopes
-            .iter()
-            .any(|s| *s == Scope::Plan || *s == Scope::Write)
-        {
-            return Err(TokenValidationError::ApproverMustNotHoldPlanOrWrite);
         }
     }
     if let Some(gateway) = &file.gateway_token_id {
         if token_id_is_reserved(gateway.as_str()) {
             return Err(TokenValidationError::ReservedTokenId);
         }
-        if *gateway == file.approver_token_id {
-            return Err(TokenValidationError::GatewayIsTheApprover);
-        }
         let holds_more = file.tokens.iter().any(|entry| {
-            entry.id == *gateway
-                && !entry.revoked
-                && entry
-                    .scopes
-                    .iter()
-                    .any(|s| *s == Scope::Write || *s == Scope::Approve)
+            entry.id == *gateway && !entry.revoked && entry.scopes.contains(&Scope::Write)
         });
         if holds_more {
-            return Err(TokenValidationError::GatewayMustNotHoldWriteOrApprove);
+            return Err(TokenValidationError::GatewayMustNotHoldWrite);
         }
     }
     Ok(())
@@ -153,44 +144,6 @@ mod tests {
     use super::*;
     use crate::{Scope, TokenId};
 
-    #[test]
-    fn reserved_token_id_rejected() {
-        let file = TokensFile {
-            approver_token_id: TokenId("approver".into()),
-            gateway_token_id: None,
-            tokens: vec![TokenEntry {
-                id: TokenId("root".into()),
-                secret_hash: "00".repeat(32),
-                scopes: vec![Scope::Read],
-                expires_at_ms: 1,
-                revoked: false,
-            }],
-        };
-        assert_eq!(
-            validate_tokens_file(&file),
-            Err(TokenValidationError::ReservedTokenId)
-        );
-    }
-
-    #[test]
-    fn approver_must_not_hold_plan_or_write() {
-        let file = TokensFile {
-            approver_token_id: TokenId("a".into()),
-            gateway_token_id: None,
-            tokens: vec![TokenEntry {
-                id: TokenId("a".into()),
-                secret_hash: "00".repeat(32),
-                scopes: vec![Scope::Approve, Scope::Write],
-                expires_at_ms: 1,
-                revoked: false,
-            }],
-        };
-        assert_eq!(
-            validate_tokens_file(&file),
-            Err(TokenValidationError::ApproverMustNotHoldPlanOrWrite)
-        );
-    }
-
     fn entry(id: &str, scopes: Vec<Scope>) -> TokenEntry {
         TokenEntry {
             id: TokenId(id.into()),
@@ -201,40 +154,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn call_log_alone_and_approver_with_call_log_are_valid() {
-        let file = TokensFile {
-            approver_token_id: TokenId("approver".into()),
-            gateway_token_id: None,
-            tokens: vec![
-                entry("calls", vec![Scope::CallLog]),
-                entry("approver", vec![Scope::Approve, Scope::CallLog]),
-                entry("bots", vec![Scope::Read, Scope::CallLog]),
-                entry("gateway", vec![Scope::Read, Scope::Plan, Scope::CallLog]),
-            ],
-        };
-        assert_eq!(validate_tokens_file(&file), Ok(()));
-    }
-
-    #[test]
-    fn call_log_does_not_let_the_approver_plan() {
-        let file = TokensFile {
-            approver_token_id: TokenId("approver".into()),
-            gateway_token_id: None,
-            tokens: vec![entry(
-                "approver",
-                vec![Scope::Approve, Scope::CallLog, Scope::Plan],
-            )],
-        };
-        assert_eq!(
-            validate_tokens_file(&file),
-            Err(TokenValidationError::ApproverMustNotHoldPlanOrWrite)
-        );
-    }
-
     fn naming(gateway: Option<&str>, tokens: Vec<TokenEntry>) -> TokensFile {
         TokensFile {
-            approver_token_id: TokenId("approver".into()),
             gateway_token_id: gateway.map(|id| TokenId(id.into())),
             tokens,
         }
@@ -249,19 +170,51 @@ mod tests {
         entry("gateway", vec![Scope::Read, Scope::Plan, Scope::CallLog])
     }
 
-    fn an_approver() -> TokenEntry {
-        entry("approver", vec![Scope::Approve])
+    #[test]
+    fn reserved_token_id_rejected() {
+        let file = naming(None, vec![entry("root", vec![Scope::Read])]);
+        assert_eq!(
+            validate_tokens_file(&file),
+            Err(TokenValidationError::ReservedTokenId)
+        );
+    }
+
+    /// A file from before #224 names an approver and gives `approve`: it loads, the
+    /// scope is dropped, and neither is written back.
+    #[test]
+    fn a_file_that_still_names_an_approver_and_gives_approve_loads_without_them(
+    ) -> Result<(), serde_json::Error> {
+        let older = r#"{"approver_token_id":"approver","tokens":[
+            {"id":"approver","secret_hash":"00","scopes":["approve","call_log"],"expires_at_ms":1},
+            {"id":"bots","secret_hash":"11","scopes":["read","approve","write"],"expires_at_ms":2}
+        ]}"#;
+        let read: TokensFile = serde_json::from_str(older)?;
+        assert_eq!(read.tokens[0].scopes, vec![Scope::CallLog]);
+        assert_eq!(read.tokens[1].scopes, vec![Scope::Read, Scope::Write]);
+        assert_eq!(validate_tokens_file(&read), Ok(()));
+        let written = serde_json::to_string(&read)?;
+        assert!(!written.contains(r#""approve""#), "{written}");
+        assert!(!written.contains("approver_token_id"), "{written}");
+        assert_eq!(serde_json::from_str::<TokensFile>(&written)?, read);
+        Ok(())
+    }
+
+    #[test]
+    fn a_scope_that_was_never_one_is_still_refused() {
+        let unknown =
+            r#"{"tokens":[{"id":"a","secret_hash":"00","scopes":["admin"],"expires_at_ms":1}]}"#;
+        assert!(serde_json::from_str::<TokensFile>(unknown).is_err());
     }
 
     #[test]
     fn a_file_without_the_gateway_key_reads_and_a_file_that_names_none_writes_no_key(
     ) -> Result<(), serde_json::Error> {
-        let as_before = r#"{"approver_token_id":"approver","tokens":[]}"#;
+        let as_before = r#"{"tokens":[]}"#;
         let read: TokensFile = serde_json::from_str(as_before)?;
         assert_eq!(read.gateway_token_id, None);
         assert_eq!(serde_json::to_string(&read)?, as_before);
 
-        let named = r#"{"approver_token_id":"approver","gateway_token_id":"gateway","tokens":[]}"#;
+        let named = r#"{"gateway_token_id":"gateway","tokens":[]}"#;
         let read: TokensFile = serde_json::from_str(named)?;
         assert_eq!(read.gateway_token_id, Some(TokenId("gateway".into())));
         assert_eq!(serde_json::to_string(&read)?, named);
@@ -270,7 +223,7 @@ mod tests {
 
     #[test]
     fn the_gateway_token_may_read_plan_and_see_the_call_log() {
-        let file = naming(Some("gateway"), vec![an_approver(), a_gateway()]);
+        let file = naming(Some("gateway"), vec![a_gateway()]);
         assert_eq!(validate_tokens_file(&file), Ok(()));
         assert_eq!(
             file.gateway_token(),
@@ -283,14 +236,9 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_token_is_not_the_approver_and_not_a_reserved_id() {
-        let approver = naming(Some("approver"), vec![an_approver(), a_gateway()]);
-        assert_eq!(
-            validate_tokens_file(&approver),
-            Err(TokenValidationError::GatewayIsTheApprover)
-        );
+    fn the_gateway_token_is_not_a_reserved_id() {
         for reserved in ["root", "local", "local:1000"] {
-            let file = naming(Some(reserved), vec![an_approver(), a_gateway()]);
+            let file = naming(Some(reserved), vec![a_gateway()]);
             assert_eq!(
                 validate_tokens_file(&file),
                 Err(TokenValidationError::ReservedTokenId),
@@ -300,21 +248,17 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_token_holds_neither_write_nor_approve() {
-        for more in [Scope::Write, Scope::Approve] {
-            let holding = entry("gateway", vec![Scope::Read, Scope::Plan, more]);
-            let file = naming(Some("gateway"), vec![an_approver(), holding.clone()]);
-            assert_eq!(
-                validate_tokens_file(&file),
-                Err(TokenValidationError::GatewayMustNotHoldWriteOrApprove),
-                "{more:?}"
-            );
-
-            let not_named = naming(None, vec![an_approver(), holding.clone()]);
-            assert_eq!(validate_tokens_file(&not_named), Ok(()), "{more:?}");
-            let another = naming(Some("bots"), vec![an_approver(), holding]);
-            assert_eq!(validate_tokens_file(&another), Ok(()), "{more:?}");
-        }
+    fn the_gateway_token_does_not_hold_write() {
+        let holding = entry("gateway", vec![Scope::Read, Scope::Plan, Scope::Write]);
+        let file = naming(Some("gateway"), vec![holding.clone()]);
+        assert_eq!(
+            validate_tokens_file(&file),
+            Err(TokenValidationError::GatewayMustNotHoldWrite)
+        );
+        let not_named = naming(None, vec![holding.clone()]);
+        assert_eq!(validate_tokens_file(&not_named), Ok(()));
+        let another = naming(Some("bots"), vec![holding]);
+        assert_eq!(validate_tokens_file(&another), Ok(()));
     }
 
     #[test]
@@ -322,24 +266,21 @@ mod tests {
         let holding_write = entry("gateway", vec![Scope::Read, Scope::Write]);
         for (tokens, stands) in [
             (
-                vec![an_approver(), revoked(a_gateway())],
+                vec![revoked(a_gateway())],
                 GatewayToken::Revoked(TokenId("gateway".into())),
             ),
             (
-                vec![an_approver(), revoked(holding_write)],
+                vec![revoked(holding_write)],
                 GatewayToken::Revoked(TokenId("gateway".into())),
             ),
-            (
-                vec![an_approver()],
-                GatewayToken::Gone(TokenId("gateway".into())),
-            ),
+            (vec![], GatewayToken::Gone(TokenId("gateway".into()))),
         ] {
             let file = naming(Some("gateway"), tokens);
             assert_eq!(validate_tokens_file(&file), Ok(()), "{stands:?}");
             assert_eq!(file.gateway_token(), stands);
             assert_eq!(file.gateway_token().usable(), None, "{stands:?}");
         }
-        let not_named = naming(None, vec![an_approver(), a_gateway()]);
+        let not_named = naming(None, vec![a_gateway()]);
         assert_eq!(not_named.gateway_token(), GatewayToken::NotNamed);
         assert_eq!(not_named.gateway_token().usable(), None);
     }
