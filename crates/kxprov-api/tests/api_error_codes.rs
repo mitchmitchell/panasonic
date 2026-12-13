@@ -155,6 +155,7 @@ fn a_reply_with_no_body_or_no_result_is_given_the_client_s_own_code() {
 fn an_apply_s_code_reads_back_and_an_unknown_one_is_kept_as_it_came() {
     use kxprov_api::{ApplyJobState, ApplyJobStatus, JobErrorCode};
     let status = |code: Option<&str>| ApplyJobStatus {
+        apply_id: None,
         job_id: "j1".into(),
         state: ApplyJobState::Ended,
         end: None,

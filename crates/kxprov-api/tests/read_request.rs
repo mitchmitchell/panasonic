@@ -144,6 +144,7 @@ fn names_a_plan(body: &RequestBody) -> bool {
         | RequestBody::BackupNow { .. }
         | RequestBody::ListBackups
         | RequestBody::Unlock { .. }
+        | RequestBody::Restore { .. }
         | RequestBody::StepUpReset
         | RequestBody::Whoami
         | RequestBody::SmdrQuery { .. }

@@ -150,6 +150,12 @@ pub struct ApplyJobStatus {
     /// ended before it logged its intent, and for one that had no backup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b0_recorded: Option<String>,
+    /// The id the write log keeps this apply under, which a `restore` names to put back
+    /// what it wrote. Unlike a job id it is never used twice. Absent for an apply that
+    /// ended before it logged its intent, and in a reply from a daemon from before it
+    /// was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_id: Option<String>,
 }
 
 impl ApplyJobStatus {

@@ -3771,6 +3771,7 @@ mod apply_outcome_tests {
             assert_eq!(
                 told_as_ended_last(&ctx, &plan)?,
                 Some(kxprov_api::ApplyJobStatus {
+                    apply_id: None,
                     job_id: APPLY_JOB.to_owned(),
                     state: kxprov_api::ApplyJobState::Ended,
                     end: Some(ApplyEnd::NothingSent),
