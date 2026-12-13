@@ -362,6 +362,7 @@ async fn a_bad_csrf_token_is_refused_before_any_daemon_call() -> TestResult {
 #[tokio::test]
 async fn with_web_apply_off_the_panel_says_why_and_links_nowhere() -> TestResult {
     let mock = mock_on(Profile::Test);
+    mock.test_set_gateway_named(false).await;
     let app = app_over(mock.clone());
     let (cookie, csrf) = signed_in(&app).await?;
     let (plan_id, _, panel) = planned(&app, &cookie, &csrf).await?;
