@@ -1,5 +1,15 @@
 # Upgrading kxprovd on a host
 
+## Writes no longer wait on a switch, a backup or an approval (#197)
+
+- An apply and a restore run on the serial line.
+- No write is refused because `gates.live_writes_approved` is false. The key still loads and `status` still shows it.
+- No write is refused for want of a backup. An apply names the latest backup that counts as its B0 when there is one. With none, the rollback from the plan's base bytes is the only net, and the apply cannot be restored from the write log afterwards.
+- No apply waits for an approval on any profile. `submit_approval` still answers, but nothing needs it.
+- What still stops a write: LOCKED, on prod a switch to Production that did not match, the plan's own checks, and the live diff check. Each write is still logged, read back and, after a failure past the first frame, rolled back. A failed rollback still locks the daemon.
+- Deploy the daemon, the gateway and the web together. The status answer no longer carries `gates.sim_only`.
+- Some lines further down still describe the old gates and approvals. They will be brought in line when the dead fields are removed.
+
 ## Check the config before the restart
 
 `kxprovd --check-config` loads the config exactly as a start would and says whether it

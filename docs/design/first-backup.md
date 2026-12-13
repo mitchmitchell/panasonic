@@ -399,7 +399,7 @@ file into the prod data directory or edits a `profile` field. Backups are files 
 root can write, and no check the daemon makes on its own disk holds against root.
 
 An apply does not take a backup of its own in the same session; that stays open as #159.
-Writes over the serial line need `live_writes_approved` on every profile, and a backup taken on the serial line (#197).
+No write needs a backup or `live_writes_approved` on any profile (#197). The rollback from the plan's base bytes is the net, and an apply names a B0 only when one counts.
 
 ## An apply that sent nothing keeps its approval
 

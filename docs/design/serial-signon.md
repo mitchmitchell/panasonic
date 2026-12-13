@@ -94,7 +94,15 @@ When the job ends, the device sends BYE (and end-binary first if needed), drops 
 
 ## Apply on the serial line
 
-Since #197 an apply and a restore run on the serial line through the same path as on the simulator. On the serial line every profile needs `gates.live_writes_approved`. An apply also needs a backup taken on the serial line, and a restore one taken on this line and profile. All of these refuse before the port is opened. `crates/kxprovd/tests/signon_config.rs` checks that a serial apply reaches the plan's own checks before any I/O.
+Since #197 an apply and a restore run on the serial line through the same path as on the simulator.
+
+No switch and no backup gates a write on any profile. Mitch asked for these slowdowns to go: the unit is a test bed, and he keeps his own full backup of it. `gates.live_writes_approved` is still read from the config, but it gates nothing. What stops a write is LOCKED, on prod a switch to Production that did not match, the plan's own checks and the live diff check. All of these refuse before the port is opened.
+
+The net under every write is the rollback from the plan's base bytes. An apply names the latest backup that counts as its B0 when there is one. An apply with no B0 can be rolled back, but it cannot be restored from the write log afterwards, because a restore needs B0.
+
+A restore still needs a backup taken on this line and under this profile.
+
+`crates/kxprovd/tests/signon_config.rs` checks that a serial apply reaches the plan's own checks before any I/O.
 
 ## Errors
 
