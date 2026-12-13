@@ -979,7 +979,6 @@ async fn status_snapshot(
     lock_in_force: crate::locked::LockedState,
 ) -> kxprov_api::StatusResponse {
     let locked = lock_in_force.locked;
-    let gates = state.gates.read().await;
     state.transition.maybe_fire_alert();
     let profile = *state.profile.read().await;
     let effective = state.mode.effective(profile);
@@ -1009,10 +1008,7 @@ async fn status_snapshot(
         mode: kxprov_api::DaemonMode::Simulator,
         operational_mode: effective.operational,
         transport: state.transport_label.clone(),
-        gates: kxprov_api::GateFlags {
-            live_writes_approved: gates.config.live_writes_approved,
-            locked,
-        },
+        gates: kxprov_api::GateFlags { locked },
         locked_alert,
         queue_depth: state.queue.depth().await,
         active_job: state.queue.active().await,
@@ -2377,55 +2373,6 @@ mod smdr_dispatch_tests {
             },
         };
         dispatch(state, cred, &env).await
-    }
-
-    #[tokio::test]
-    async fn issue_61_serial_apply_is_not_gated_by_live_writes_even_for_admin_call_log() {
-        for profile in [Profile::Test, Profile::Prod] {
-            let tmp = tempfile::tempdir().unwrap();
-            let mut st = state(&tmp);
-            let tokens = TokensFile {
-                approver_token_id: TokenId("approver".into()),
-                gateway_token_id: None,
-                tokens: vec![
-                    entry("approver", vec![Scope::Read, Scope::Approve]),
-                    entry(
-                        "admin",
-                        vec![Scope::Read, Scope::Plan, Scope::Write, Scope::CallLog],
-                    ),
-                ],
-            };
-            std::fs::write(&st.config.tokens_path, serde_json::to_vec(&tokens).unwrap()).unwrap();
-            st.tokens = TokenStore::load_insecure(st.config.tokens_path.clone()).unwrap();
-            st.config.transport = crate::config::TransportKind::Serial;
-            st.config.gates.live_writes_approved = false;
-            st.gates = Arc::new(RwLock::new(GateState {
-                config: st.config.gates,
-            }));
-            *st.profile.write().await = profile;
-            let env = RequestEnvelope {
-                id: "1".into(),
-                auth: Some(RequestAuth {
-                    bearer: "admin-secret".into(),
-                }),
-                audit: None,
-                body: RequestBody::ApplyPlan {
-                    params: kxprov_api::ApplyPlanParams {
-                        plan_id: kxprov_api::PlanId::from_bytes([1; 16]),
-                        diff_hash: kxprov_api::DiffHash("d".into()),
-                        grant: None,
-                    },
-                },
-            };
-            let resp = dispatch(&st, ADMIN, &env).await;
-            assert!(!resp.ok, "{profile:?}");
-            let code = resp.error.unwrap().code;
-            assert_ne!(
-                code,
-                kxprov_api::ApiErrorCode::LiveWritesOff.as_str(),
-                "{profile:?}"
-            );
-        }
     }
 
     fn env(bearer: &str, body: RequestBody) -> RequestEnvelope {

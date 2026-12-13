@@ -163,9 +163,6 @@ api_error_codes! {
     /// A write refused because the move from testing to production did not verify, and
     /// writes are blocked until it does. Nothing was written.
     TransitionBlocked = "transition_blocked", Gateway;
-    /// A write refused because live writes are not approved for this daemon. Nothing
-    /// was written.
-    LiveWritesOff = "live_writes_off", Gateway;
     /// An apply that needs an approval, where the book holds none for the plan, its
     /// hash and its profile.
     ApprovalNotFound = "approval_not_found", Gateway;
@@ -343,7 +340,6 @@ mod tests {
                 "live_base_changed",
                 "locked",
                 "transition_blocked",
-                "live_writes_off",
                 "approval_not_found",
                 "approval_consumed",
                 "approval_expired",

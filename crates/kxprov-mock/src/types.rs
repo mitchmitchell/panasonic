@@ -6,7 +6,6 @@ pub struct DaemonStatus {
     pub profile: Profile,
     pub operational_mode: OperationalMode,
     pub locked: bool,
-    pub live_writes_approved: bool,
     pub queue_depth: u32,
     /// Whether a web session can have a plan approved or applied, and if not, why.
     pub web_apply: kxprov_api::WebApply,

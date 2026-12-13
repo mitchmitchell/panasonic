@@ -51,7 +51,6 @@ pub(crate) async fn apply_status(
     locked: bool,
 ) -> Result<ApplyStatusResult, ApiErrorBody> {
     let profile = *state.profile.read().await;
-    let live_writes_approved = state.gates.read().await.config.live_writes_approved;
     let stands = {
         let plans = state.plans.clone();
         let approvals = state.approvals.clone();
@@ -76,13 +75,7 @@ pub(crate) async fn apply_status(
     };
     let plan = stands.plan;
     Ok(ApplyStatusResult {
-        gates: gates_now(
-            &state.config,
-            profile,
-            locked,
-            live_writes_approved,
-            stands.transition_blocked,
-        ),
+        gates: gates_now(&state.config, profile, locked, stands.transition_blocked),
         approval: ApprovalStatus {
             required: approval_required(profile),
             state: stands.approval,
@@ -177,13 +170,11 @@ fn gates_now(
     config: &crate::config::Config,
     profile: Profile,
     locked: bool,
-    live_writes_approved: bool,
     transition_blocked: bool,
 ) -> ApplyGates {
     ApplyGates {
         profile,
         locked,
-        live_writes_approved,
         transition_blocked,
         line: config.transport.into(),
         refused_by: refused_by(prod_write_gate(profile, locked, transition_blocked)),

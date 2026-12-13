@@ -443,7 +443,7 @@ fn status_says_whether_web_apply_is_on_and_why_not() -> TestResult {
         "mode": "simulator",
         "operational_mode": "testing",
         "transport": "sim",
-        "gates": { "live_writes_approved": false, "locked": false },
+        "gates": { "locked": false },
         "queue_depth": 0,
         "active_job": null,
     });
@@ -468,5 +468,23 @@ fn status_says_whether_web_apply_is_on_and_why_not() -> TestResult {
         serde_json::to_value(&says)?.pointer("/web_apply"),
         Some(&json!({ "state": "off", "reason": "no_gateway_token" }))
     );
+    Ok(())
+}
+
+/// A status from a daemon from before #224 still says `live_writes_approved` in its
+/// gates. It still reads: the field is ignored.
+#[test]
+fn a_status_that_still_says_live_writes_approved_reads() -> TestResult {
+    let from_before = json!({
+        "profile": "sim",
+        "mode": "simulator",
+        "operational_mode": "testing",
+        "transport": "sim",
+        "gates": { "live_writes_approved": true, "locked": false },
+        "queue_depth": 0,
+        "active_job": null,
+    });
+    let status: StatusResponse = serde_json::from_value(from_before)?;
+    assert!(!status.gates.locked);
     Ok(())
 }

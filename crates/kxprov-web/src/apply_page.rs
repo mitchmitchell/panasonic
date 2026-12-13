@@ -159,11 +159,6 @@ pub(crate) fn refusal(err: &BackendError) -> (StatusCode, Option<u64>, &'static 
             None,
             "Writes are blocked until the move to production is verified, so nothing was written.",
         ),
-        E::LiveWritesBlocked => (
-            StatusCode::CONFLICT,
-            None,
-            "Live writes are not turned on for this system, so nothing was written.",
-        ),
         E::ApprovalRequired(_) | E::ApprovalNotFound => (
             StatusCode::CONFLICT,
             None,
@@ -343,7 +338,6 @@ pub(crate) fn job_code_shown(job: &ApplyJobStatus) -> Option<&'static str> {
 fn gate_refused_as(refused: GateRefusal) -> &'static str {
     match refused {
         GateRefusal::Locked => "The system is locked. An admin unlocks it.",
-        GateRefusal::LiveWritesNotApproved => "Live writes are not turned on for this system.",
         GateRefusal::TransitionBlocked => {
             "Writes are blocked until the move to production is verified."
         }
@@ -464,7 +458,6 @@ pub(crate) fn plans_again(err: &BackendError) -> bool {
         | E::LiveBaseChanged => true,
         E::Locked
         | E::TransitionBlocked
-        | E::LiveWritesBlocked
         | E::ApprovalRequired(_)
         | E::ApprovalNotFound
         | E::ApprovalConsumed
@@ -846,7 +839,6 @@ mod tests {
             (E::LiveBaseChanged, StatusCode::CONFLICT),
             (E::Locked, StatusCode::CONFLICT),
             (E::TransitionBlocked, StatusCode::CONFLICT),
-            (E::LiveWritesBlocked, StatusCode::CONFLICT),
             (E::ApprovalNotFound, StatusCode::CONFLICT),
             (E::ApprovalConsumed, StatusCode::CONFLICT),
             (E::ApprovalExpired, StatusCode::CONFLICT),
@@ -964,7 +956,6 @@ mod tests {
             E::LiveBaseChanged,
             E::Locked,
             E::TransitionBlocked,
-            E::LiveWritesBlocked,
             E::PbxTransport,
             E::PbxProtocol,
             E::WrongPassword,
@@ -1003,14 +994,7 @@ mod tests {
             ]
             .map(web_apply_off_as),
         );
-        shown.extend(
-            [
-                GateRefusal::Locked,
-                GateRefusal::LiveWritesNotApproved,
-                GateRefusal::TransitionBlocked,
-            ]
-            .map(gate_refused_as),
-        );
+        shown.extend([GateRefusal::Locked, GateRefusal::TransitionBlocked].map(gate_refused_as));
         for message in shown {
             assert!(!message.contains("daemon"), "{message}");
         }

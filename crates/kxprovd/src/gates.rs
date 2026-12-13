@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct GateConfig {
-    /// Gates nothing since Mitch asked for the slowdowns to go (#197). It is still read,
-    /// so that a config file that sets it keeps loading, and still told in `status`.
+    /// Gates nothing since Mitch asked for the slowdowns to go (#197), and is told
+    /// nowhere since #224. It is still read, so that a config file that sets it keeps
+    /// loading.
     pub live_writes_approved: bool,
 }
 

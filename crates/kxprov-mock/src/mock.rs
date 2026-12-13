@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use kxprov_api::{
     ApplyApprovalRequiredResult, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus,
     ApplyPlanAwaitingStatus, ApplyStatusResult, Approval, ApprovalState, ApprovalStatus, B0Backup,
-    B0Expected, BackupLine, DiffHash, GateRefusal, OperationalMode, PlanId, PlanStatus,
-    PortModeView, Profile, Scope, SmdrCallView, SmdrCounters, SmdrCursor, SmdrPage,
-    SmdrQueryParams, SmdrStatus, TYPED_PREFIX_HEX_DIGITS,
+    B0Expected, BackupLine, DiffHash, OperationalMode, PlanId, PlanStatus, PortModeView, Profile,
+    Scope, SmdrCallView, SmdrCounters, SmdrCursor, SmdrPage, SmdrQueryParams, SmdrStatus,
+    TYPED_PREFIX_HEX_DIGITS,
 };
 use kxtd1232::dbh_header::Label;
 use kxtd1232::FieldKind;
@@ -95,7 +95,6 @@ struct Inner {
     /// The apply of each plan that has been applied, by plan id.
     applies: HashMap<String, MockApply>,
     next_job: u64,
-    live_writes_approved: bool,
     /// What `apply_status` gives in place of what the mock holds, for tests.
     status_as: StatusShownAs,
     /// Where set, the refusal every `apply_status` answers with.
@@ -206,10 +205,6 @@ impl MockDaemon {
         self.inner.write().await.apply_status_refusal = refusal;
     }
 
-    pub async fn test_set_live_writes_approved(&self, approved: bool) {
-        self.inner.write().await.live_writes_approved = approved;
-    }
-
     pub fn with_mode_profile(operational_mode: OperationalMode, profile: Profile) -> Self {
         Self {
             inner: Arc::new(RwLock::new(Inner {
@@ -225,7 +220,6 @@ impl MockDaemon {
                 }],
                 applies: HashMap::new(),
                 next_job: 0,
-                live_writes_approved: false,
                 status_as: StatusShownAs::default(),
                 apply_status_refusal: None,
                 apply_refusal: None,
@@ -384,9 +378,6 @@ impl MockDaemon {
         diff_hash: DiffHash,
     ) -> Result<ApplyJob, BackendError> {
         let active_profile = inner.profile;
-        if prod_profile_write_gates_active(active_profile) && !inner.live_writes_approved {
-            return Err(BackendError::LiveWritesBlocked);
-        }
         {
             let plan = inner
                 .plans
@@ -543,7 +534,6 @@ impl DaemonBackend for MockDaemon {
             profile: inner.profile,
             operational_mode: inner.operational_mode,
             locked: false,
-            live_writes_approved: inner.live_writes_approved,
             queue_depth: 0,
             web_apply: match inner.web_password {
                 Some(_) => kxprov_api::WebApply::On,
@@ -876,11 +866,9 @@ impl DaemonBackend for MockDaemon {
             gates: ApplyGates {
                 profile,
                 locked: false,
-                live_writes_approved: inner.live_writes_approved,
                 transition_blocked: false,
                 line: BackupLine::Simulator,
-                refused_by: (gated && !inner.live_writes_approved)
-                    .then_some(GateRefusal::LiveWritesNotApproved),
+                refused_by: None,
             },
             approval: ApprovalStatus {
                 required: gated,

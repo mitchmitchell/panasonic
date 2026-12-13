@@ -227,7 +227,6 @@ fn map_code(code: kxprov_api::ApiErrorCode) -> BackendError {
         C::LiveBaseChanged => BackendError::LiveBaseChanged,
         C::Locked => BackendError::Locked,
         C::TransitionBlocked => BackendError::TransitionBlocked,
-        C::LiveWritesOff => BackendError::LiveWritesBlocked,
         C::ApprovalNotFound => BackendError::ApprovalNotFound,
         C::ApprovalConsumed => BackendError::ApprovalConsumed,
         C::ApprovalExpired => BackendError::ApprovalExpired,
@@ -264,7 +263,6 @@ fn status_from_response(status: StatusResponse) -> DaemonStatus {
         profile: status.profile,
         operational_mode: status.operational_mode,
         locked: status.gates.locked,
-        live_writes_approved: status.gates.live_writes_approved,
         queue_depth: status.queue_depth,
         web_apply: status.web_apply.unwrap_or(kxprov_api::WebApply::Off {
             reason: kxprov_api::WebApplyOff::Unknown,
@@ -686,10 +684,7 @@ mod tests {
                 mode: kxprov_api::DaemonMode::ReadOnly,
                 operational_mode: kxprov_api::OperationalMode::Testing,
                 transport: "test".into(),
-                gates: kxprov_api::GateFlags {
-                    locked: false,
-                    live_writes_approved: false,
-                },
+                gates: kxprov_api::GateFlags { locked: false },
                 locked_alert: None,
                 queue_depth: 0,
                 active_job: None,
@@ -1026,10 +1021,6 @@ mod tests {
                 BackendError::TransitionBlocked,
             ),
             (
-                kxprov_api::ApiErrorCode::LiveWritesOff.as_str(),
-                BackendError::LiveWritesBlocked,
-            ),
-            (
                 kxprov_api::ApiErrorCode::ApprovalNotFound.as_str(),
                 BackendError::ApprovalNotFound,
             ),
@@ -1197,10 +1188,7 @@ mod tests {
             mode: kxprov_api::DaemonMode::ReadOnly,
             operational_mode: kxprov_api::OperationalMode::Testing,
             transport: "test".into(),
-            gates: kxprov_api::GateFlags {
-                locked: false,
-                live_writes_approved: false,
-            },
+            gates: kxprov_api::GateFlags { locked: false },
             locked_alert: None,
             queue_depth: 0,
             active_job: None,

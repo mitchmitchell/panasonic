@@ -49,7 +49,6 @@ fn untouched() -> ApplyStatusResult {
         },
         gates: ApplyGates {
             locked: false,
-            live_writes_approved: true,
             transition_blocked: false,
             line: BackupLine::Simulator,
             profile: Profile::Test,
@@ -195,7 +194,6 @@ fn the_least_reply_is_sent_with_no_backup_and_no_job_and_comes_back_as_itself() 
                 },
                 "gates": {
                     "locked": false,
-                    "live_writes_approved": true,
                     "transition_blocked": false,
                     "line": "simulator",
                     "profile": "test",
@@ -230,7 +228,6 @@ fn the_fullest_reply_is_sent_under_these_names_and_comes_back_as_itself() -> Tes
                 },
                 "gates": {
                     "locked": true,
-                    "live_writes_approved": true,
                     "transition_blocked": false,
                     "line": "simulator",
                     "profile": "prod",
@@ -289,7 +286,6 @@ fn a_reply_carries_these_fields_and_no_others() -> TestResult {
         "b0_expected.taken_at_ms",
         "gates",
         "gates.line",
-        "gates.live_writes_approved",
         "gates.locked",
         "gates.profile",
         "gates.refused_by",
@@ -366,10 +362,6 @@ fn the_backup_gate_answers_with_a_backup_or_with_why_there_is_none() -> TestResu
 fn a_gate_a_job_state_and_an_end_are_each_sent_by_name() -> TestResult {
     for (gate, name) in [
         (GateRefusal::Locked, "locked"),
-        (
-            GateRefusal::LiveWritesNotApproved,
-            "live_writes_not_approved",
-        ),
         (GateRefusal::TransitionBlocked, "transition_blocked"),
     ] {
         assert_eq!(serde_json::to_value(gate)?, json!(name));
