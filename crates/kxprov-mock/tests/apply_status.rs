@@ -98,6 +98,7 @@ async fn off_prod_a_plan_is_told_before_its_apply_and_after_it() -> TestResult {
     assert_eq!(
         applied.job,
         Some(ApplyJobStatus {
+            apply_id: None,
             job_id: job.job_id.0,
             state: ApplyJobState::Ended,
             end: Some(ApplyEnd::Applied),

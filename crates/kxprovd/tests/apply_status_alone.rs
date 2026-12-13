@@ -166,6 +166,7 @@ async fn an_apply_that_waits_behind_another_job_is_told_as_queued_and_asking_lea
     let job_id = applying(&mut api, &plan).await?;
     held_with(&mut api, 1).await?;
     let waiting = Some(ApplyJobStatus {
+        apply_id: None,
         job_id: job_id.clone(),
         state: ApplyJobState::Queued,
         end: None,
@@ -188,6 +189,11 @@ async fn an_apply_that_waits_behind_another_job_is_told_as_queued_and_asking_lea
     assert_eq!(
         applied.job,
         Some(ApplyJobStatus {
+            apply_id: kxprovd::write_log::WriteLog::new(&kxprov_api::resolve_profile_data_dir(
+                root.path(),
+                Profile::Test,
+            ))
+            .last_apply_id()?,
             job_id,
             state: ApplyJobState::Ended,
             end: Some(ApplyEnd::Applied),

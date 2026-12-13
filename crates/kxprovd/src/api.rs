@@ -609,6 +609,21 @@ async fn dispatch(
                 .map(ResponseResult::ApplyStatus)
         }
         RequestBody::Unlock { params } => unlock(state, cred, params.clone()).await,
+        RequestBody::Restore { params } => {
+            let token = match require_access(state, cred, role, &env.auth, Scope::Write) {
+                Ok(t) => t,
+                Err(e) => return err_response(id, e),
+            };
+            run_job(
+                state,
+                JobKind::Restore(crate::restore::RestoreRequest {
+                    backup_id: params.backup_id.clone(),
+                    scope: crate::restore::RestoreScope::Applies(params.apply_ids.clone()),
+                }),
+                Some(token),
+            )
+            .await
+        }
         RequestBody::StepUp { params } => {
             crate::step_up::step_up(state, cred, &env.auth, params).await
         }
@@ -1399,10 +1414,11 @@ fn map_outcome(outcome: JobOutcome) -> Result<ResponseResult, ApiErrorBody> {
             kxprov_api::ApiErrorCode::Internal,
             "apply uses job_id response",
         )),
-        JobOutcome::Restore(_) => Err(api_err(
-            kxprov_api::ApiErrorCode::Internal,
-            "restore uses job_id response",
-        )),
+        JobOutcome::Restore(done) => Ok(ResponseResult::Restore(kxprov_api::RestoreResult {
+            restored_from: done.backup_id,
+            restore_id: done.apply_id,
+            frames: done.frames,
+        })),
         JobOutcome::Err { code, message } => Err(api_err(code.to_api(), &message)),
     }
 }

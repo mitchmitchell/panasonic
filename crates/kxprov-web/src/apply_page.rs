@@ -1100,6 +1100,7 @@ mod tests {
 
     fn a_job(state: ApplyJobState, end: Option<ApplyEnd>, code: Option<&str>) -> ApplyJobStatus {
         ApplyJobStatus {
+            apply_id: None,
             job_id: "1".into(),
             state,
             end,

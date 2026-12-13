@@ -526,6 +526,7 @@ fn not_ended(live: LiveApply, logged: &[LoggedApply]) -> ApplyJobStatus {
         .find(|apply| apply.owner.job_id == live.job_id && apply.end.is_none());
     ApplyJobStatus {
         b0_recorded: begun.and_then(b0_of),
+        apply_id: begun.map(|apply| apply.owner.apply_id.clone()),
         job_id: live.job_id,
         state: if live.running {
             ApplyJobState::Running
@@ -626,6 +627,7 @@ pub(crate) fn ended_last(
                     .b0_recorded
                     .clone()
                     .or_else(|| its_intent.and_then(b0_of)),
+                apply_id: ended.apply_id.clone(),
             }
         }
     })
@@ -640,6 +642,7 @@ fn as_the_write_log_holds_it(apply: &LoggedApply) -> ApplyJobStatus {
         end: apply.end,
         code: apply.code.clone(),
         b0_recorded: b0_of(apply),
+        apply_id: Some(apply.owner.apply_id.clone()),
     }
 }
 
@@ -833,6 +836,7 @@ mod tests {
         assert_eq!(
             not_ended(live("j7", false), &[earlier]),
             ApplyJobStatus {
+                apply_id: None,
                 job_id: "j7".to_owned(),
                 state: ApplyJobState::Queued,
                 end: None,
@@ -851,6 +855,7 @@ mod tests {
         assert_eq!(
             not_ended(live("j7", true), &[of_another_job, begun]),
             ApplyJobStatus {
+                apply_id: Some("a2".to_owned()),
                 job_id: "j7".to_owned(),
                 state: ApplyJobState::Running,
                 end: None,
@@ -885,6 +890,7 @@ mod tests {
         assert_eq!(
             ended_last(&the_plan(), &[refused], &[]),
             Some(ApplyJobStatus {
+                apply_id: None,
                 job_id: "j3".to_owned(),
                 state: ApplyJobState::Ended,
                 end: Some(ApplyEnd::NothingSent),
@@ -909,6 +915,7 @@ mod tests {
         assert_eq!(
             ended_last(&the_plan(), &ends, &both),
             Some(ApplyJobStatus {
+                apply_id: Some("a2".to_owned()),
                 job_id: "j4".to_owned(),
                 state: ApplyJobState::Ended,
                 end: Some(ApplyEnd::Applied),
@@ -923,6 +930,7 @@ mod tests {
         assert_eq!(
             ended_last(&the_plan(), &then_one_refused, &[an_earlier_run]),
             Some(ApplyJobStatus {
+                apply_id: None,
                 job_id: "j5".to_owned(),
                 state: ApplyJobState::Ended,
                 end: Some(ApplyEnd::NothingSent),
@@ -940,6 +948,7 @@ mod tests {
         assert_eq!(
             ended_last(&the_plan(), &[], std::slice::from_ref(&cut_off)),
             Some(ApplyJobStatus {
+                apply_id: Some("a9".to_owned()),
                 job_id: "j2".to_owned(),
                 state: ApplyJobState::Ended,
                 end: None,
@@ -956,6 +965,7 @@ mod tests {
         assert_eq!(
             ended_last(&the_plan(), &[], &[closed_since]),
             Some(ApplyJobStatus {
+                apply_id: Some("a9".to_owned()),
                 job_id: "j2".to_owned(),
                 state: ApplyJobState::Ended,
                 end: Some(ApplyEnd::CutShort),
@@ -1453,6 +1463,7 @@ mod tests {
         assert_eq!(
             ended_last(&the_plan(), &its_job_and_then_the_daemon, &[z]),
             Some(ApplyJobStatus {
+                apply_id: Some("az".to_owned()),
                 job_id: "z".to_owned(),
                 state: ApplyJobState::Ended,
                 end: Some(ApplyEnd::CutShort),
@@ -1472,6 +1483,7 @@ mod tests {
         assert_eq!(
             ended_last(&the_plan(), &[its_end], &[not_closed_there]),
             Some(ApplyJobStatus {
+                apply_id: Some("ax".to_owned()),
                 job_id: "x".to_owned(),
                 state: ApplyJobState::Ended,
                 end: Some(ApplyEnd::Applied),

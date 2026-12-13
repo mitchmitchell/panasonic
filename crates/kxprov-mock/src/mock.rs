@@ -904,6 +904,7 @@ impl DaemonBackend for MockDaemon {
                 .filter(|_| !inner.status_as.no_job)
                 .map(|apply| ApplyJobStatus {
                     job_id: apply.job_id.clone(),
+                    apply_id: None,
                     state: inner
                         .status_as
                         .job

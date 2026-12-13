@@ -268,6 +268,7 @@ fn the_backup(taken: &BackupInfo) -> Option<B0Expected> {
 async fn off_prod_a_plan_needs_no_approval_and_its_apply_records_the_backup_there_is() -> TestResult
 {
     let mut on_test = daemon_on(Profile::Test).await?;
+    let write_log = WriteLog::new(&on_test.data_dir(Profile::Test));
     let api = &mut on_test.api;
     let plan = planned(api).await?;
 
@@ -309,6 +310,7 @@ async fn off_prod_a_plan_needs_no_approval_and_its_apply_records_the_backup_ther
     assert_eq!(
         applied.job,
         Some(ApplyJobStatus {
+            apply_id: write_log.last_apply_id()?,
             job_id,
             state: ApplyJobState::Ended,
             end: Some(ApplyEnd::Applied),
@@ -329,6 +331,7 @@ async fn off_prod_a_plan_needs_no_approval_and_its_apply_records_the_backup_ther
 async fn on_prod_the_status_follows_the_backup_through_an_apply_that_needs_no_approval(
 ) -> TestResult {
     let mut on_prod = daemon_on(Profile::Prod).await?;
+    let write_log = WriteLog::new(&on_prod.data_dir(Profile::Prod));
     let api = &mut on_prod.api;
     let plan = planned(api).await?;
     let no_approval = ApprovalStatus {
@@ -351,6 +354,7 @@ async fn on_prod_the_status_follows_the_backup_through_an_apply_that_needs_no_ap
     assert_eq!(
         applied.job,
         Some(ApplyJobStatus {
+            apply_id: write_log.last_apply_id()?,
             job_id,
             state: ApplyJobState::Ended,
             end: Some(ApplyEnd::Applied),
@@ -1014,6 +1018,7 @@ fn backups_unlistable(data_dir: &Path) -> Result<impl FnOnce() -> TestResult, Te
 /// listed.
 fn refused_before_any_write(job_id: &str) -> Option<ApplyJobStatus> {
     Some(ApplyJobStatus {
+        apply_id: None,
         job_id: job_id.to_owned(),
         state: ApplyJobState::Ended,
         end: Some(ApplyEnd::NothingSent),
@@ -1037,6 +1042,7 @@ async fn an_apply_cut_off_in_an_earlier_run_is_told_with_the_end_the_start_gave_
         assert_eq!(
             status.job,
             Some(ApplyJobStatus {
+                apply_id: Some(cut_off.clone()),
                 job_id: CUT_OFF_JOB.to_owned(),
                 state: ApplyJobState::Ended,
                 end: Some(end),
@@ -1172,6 +1178,7 @@ async fn an_apply_the_audit_did_not_take_is_the_latest_after_a_refusal_that_came
     assert_eq!(
         applied.job,
         Some(ApplyJobStatus {
+            apply_id: WriteLog::new(&data_dir).last_apply_id()?,
             job_id,
             state: ApplyJobState::Ended,
             end: Some(ApplyEnd::Applied),
@@ -1257,6 +1264,7 @@ async fn an_apply_refused_for_the_lock_of_one_cut_off_before_it_is_the_latest() 
     assert_eq!(
         refused.job,
         Some(ApplyJobStatus {
+            apply_id: None,
             job_id: refused_job.clone(),
             state: ApplyJobState::Ended,
             end: Some(ApplyEnd::NothingSent),

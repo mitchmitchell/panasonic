@@ -276,6 +276,29 @@ pub struct UnlockResult {
     pub unlocked: bool,
 }
 
+/// A scoped restore: the frames that the named applies wrote are written back from the
+/// backup they recorded as B0, and read back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreParams {
+    /// The backup to restore from, by the id `list_backups` gives it. It must be the
+    /// B0 that each named apply recorded.
+    pub backup_id: String,
+    /// The applies whose writes are put back, each by the `apply_id` that `apply_status`
+    /// tells for it (the id the write log keeps it under), not by its job id.
+    pub apply_ids: Vec<String>,
+}
+
+/// What a restore did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreResult {
+    /// The backup the frames were written back from.
+    pub restored_from: String,
+    /// The id that the restore's own entries in the write log carry.
+    pub restore_id: String,
+    /// How many frames were written back and read back.
+    pub frames: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum RequestBody {
@@ -309,6 +332,12 @@ pub enum RequestBody {
     },
     Unlock {
         params: UnlockParams,
+    },
+    /// Writes back, from their B0, the frames that the named applies wrote, and reads
+    /// them back. It is allowed while the daemon is LOCKED, and it does not clear LOCKED:
+    /// only `unlock` does. It needs the `write` scope and is answered when it has ended.
+    Restore {
+        params: RestoreParams,
     },
     /// Has the web login password checked again for one act on one plan, and gives a
     /// grant for that act. Only the gateway asks, with its own token.
@@ -359,6 +388,7 @@ impl RequestBody {
             | RequestBody::BackupNow { .. }
             | RequestBody::ApplyPlan { .. }
             | RequestBody::Unlock { .. }
+            | RequestBody::Restore { .. }
             | RequestBody::StepUp { .. }
             | RequestBody::StepUpReset => true,
             #[cfg(feature = "sim-fault-triggers")]
@@ -411,6 +441,7 @@ pub enum ResponseResult {
     ApplyApprovalRequired(ApplyApprovalRequiredResult),
     ApplyStatus(crate::ApplyStatusResult),
     Unlock(UnlockResult),
+    Restore(RestoreResult),
     Whoami(WhoamiResult),
     SmdrPage(crate::SmdrPage),
     SmdrStatus(crate::SmdrStatus),

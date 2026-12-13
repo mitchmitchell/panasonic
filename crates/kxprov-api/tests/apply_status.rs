@@ -90,6 +90,7 @@ fn applied() -> ApplyStatusResult {
             label: Some("BEFORE THE MOVE".into()),
         })),
         job: Some(ApplyJobStatus {
+            apply_id: None,
             job_id: "j4".into(),
             state: ApplyJobState::Ended,
             end: Some(ApplyEnd::RolledBack),
@@ -423,6 +424,7 @@ fn a_gate_a_job_state_and_an_end_are_each_sent_by_name() -> TestResult {
 #[test]
 fn a_job_that_waits_is_sent_with_no_end_no_code_and_no_backup() -> TestResult {
     let waiting = ApplyJobStatus {
+        apply_id: None,
         job_id: "j9".into(),
         state: ApplyJobState::Queued,
         end: None,
