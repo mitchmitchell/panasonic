@@ -481,6 +481,8 @@ fn commit_backup(
     saved.map_err(|e| (kxprov_api::JobErrorCode::Backup, e.to_string()))
 }
 
+/// Dead while [`write_approval_required`] is false everywhere (#197); deleted with the
+/// approval book (#197 PR C).
 fn apply_job_approval_gate(
     ctx: &WorkerCtx,
     profile: Profile,

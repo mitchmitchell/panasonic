@@ -2407,10 +2407,10 @@ mod smdr_dispatch_tests {
             let resp = dispatch(&st, ADMIN, &env).await;
             assert!(!resp.ok, "{profile:?}");
             let code = resp.error.unwrap().code;
-            assert_ne!(
+            assert_eq!(
                 code,
-                kxprov_api::ApiErrorCode::LiveWritesOff.as_str(),
-                "{profile:?}"
+                kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
+                "{profile:?}: the request goes on to the plan"
             );
         }
     }

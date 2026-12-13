@@ -399,7 +399,7 @@ file into the prod data directory or edits a `profile` field. Backups are files 
 root can write, and no check the daemon makes on its own disk holds against root.
 
 An apply does not take a backup of its own in the same session; that stays open as #159.
-Writes over the serial line need `live_writes_approved` on every profile, and a backup taken on the serial line (#197).
+Since the #197 decision (`docs/plan.md`, "Decision: live writes on the test bed"), no write needs `live_writes_approved` or a backup: an apply names the latest backup that counts on its profile and line, if any, and goes ahead without one. `require_backup_for_write` keeps the rule above for callers that still ask for a backup.
 
 ## An apply that sent nothing keeps its approval
 

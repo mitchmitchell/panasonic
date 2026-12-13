@@ -94,7 +94,7 @@ When the job ends, the device sends BYE (and end-binary first if needed), drops 
 
 ## Apply on the serial line
 
-Since #197 an apply and a restore run on the serial line through the same path as on the simulator. On the serial line every profile needs `gates.live_writes_approved`. An apply also needs a backup taken on the serial line, and a restore one taken on this line and profile. All of these refuse before the port is opened. `crates/kxprovd/tests/signon_config.rs` checks that a serial apply reaches the plan's own checks before any I/O.
+Since #197 an apply and a restore run on the serial line through the same path as on the simulator. A restore needs a backup taken on this line and profile, and refuses before the port is opened without one. Since the #197 decision (`docs/plan.md`, "Decision: live writes on the test bed"), `gates.live_writes_approved` gates nothing and an apply needs no backup: it names the latest one that counts, if any. `crates/kxprovd/tests/signon_config.rs` checks that a serial apply reaches the plan's own checks before any I/O.
 
 ## Errors
 

@@ -391,9 +391,10 @@ impl ModeStore {
     }
 }
 
-/// Whether a write needs an approval of its own before it is applied. None does: Mitch
-/// asked for the slowdowns to go (#197). An approval may still be given, and an apply
-/// takes it when there is one.
+/// Whether a write needs an approval of its own before it is applied. None does: the
+/// owner asked for the slowdowns to go (#197). An approval may still be submitted, but
+/// an apply neither waits for nor spends one. Every branch that asks this is dead until
+/// it is deleted with the approval book (#197 PR C).
 pub fn write_approval_required(_profile: Profile, _operational: OperationalMode) -> bool {
     false
 }

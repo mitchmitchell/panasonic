@@ -284,9 +284,9 @@ impl Save {
 }
 
 /// What the write gate found for one write: the backup that stands behind it, if there
-/// is one. On the prod profile there always is. Only
-/// [`BackupStore::require_backup_for_write`] makes one, so to hold one is to have passed
-/// the gate.
+/// is one. Only [`BackupStore::require_backup_for_write`] and
+/// [`BackupStore::backup_named_for_write`] make one. One made by the first holds a backup
+/// on the prod profile; one made by the second may hold none on any profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupForWrite {
     profile: Profile,
@@ -295,7 +295,41 @@ pub struct BackupForWrite {
     label: Option<String>,
 }
 
+/// Why no backup stands behind a write: what
+/// [`BackupStore::search_backup_for_write`] says when it finds none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissingBackup {
+    /// None counts at all.
+    AtAll,
+    /// Some count, and none was ever saved on the write's line.
+    OnTheLine,
+    /// Some were saved on the line, and none of them under the write's profile.
+    UnderTheProfile,
+}
+
+impl MissingBackup {
+    /// How a gate that asks for a backup on `line` refuses the write.
+    fn refusal(self, line: BackupLine) -> BackupError {
+        match (self, line) {
+            (MissingBackup::AtAll, _) => BackupError::NoBackupForWrite,
+            (MissingBackup::OnTheLine, BackupLine::Serial) => BackupError::NoSerialBackup,
+            (MissingBackup::OnTheLine, BackupLine::Simulator) => BackupError::NoSimulatorBackup,
+            (MissingBackup::UnderTheProfile, _) => BackupError::NoProdProfileBackup,
+        }
+    }
+}
+
 impl BackupForWrite {
+    /// A write that no backup stands behind.
+    fn none(profile: Profile, line: BackupLine) -> Self {
+        BackupForWrite {
+            profile,
+            line,
+            backup: None,
+            label: None,
+        }
+    }
+
     /// The backup the gate accepted: of those that count and were saved under the
     /// write's profile on its line, the one most lately saved on that line. `None` where
     /// none of that description is there.
@@ -1312,6 +1346,42 @@ impl BackupStore {
         line: TransportKind,
     ) -> Result<BackupForWrite, BackupError> {
         let wanted = BackupLine::from(line);
+        match self.search_backup_for_write(profile, wanted)? {
+            Ok(found) => Ok(found),
+            Err(_) if profile != Profile::Prod => Ok(BackupForWrite::none(profile, wanted)),
+            Err(why) => Err(why.refusal(wanted)),
+        }
+    }
+
+    /// The backup a write on `profile` and `line` names: the one
+    /// [`Self::require_backup_for_write`] accepts, or none where none counts. No write
+    /// needs a backup (#197: the owner keeps full backups of the unit and asked for the
+    /// slowdowns to go), so the lack of one refuses nothing.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`BackupStore::list`] returns when the directory cannot be listed.
+    pub fn backup_named_for_write(
+        &self,
+        profile: Profile,
+        line: TransportKind,
+    ) -> Result<BackupForWrite, BackupError> {
+        let wanted = BackupLine::from(line);
+        Ok(self
+            .search_backup_for_write(profile, wanted)?
+            .unwrap_or_else(|_| BackupForWrite::none(profile, wanted)))
+    }
+
+    /// The search both [`Self::require_backup_for_write`] and
+    /// [`Self::backup_named_for_write`] make: of the backups that count and have a save
+    /// under `profile` on `wanted`, the one most lately saved on that line, or why there
+    /// is none. Whether the lack of one refuses the write is for the caller to say. The
+    /// outer error is a failure to list the backups.
+    fn search_backup_for_write(
+        &self,
+        profile: Profile,
+        wanted: BackupLine,
+    ) -> Result<Result<BackupForWrite, MissingBackup>, BackupError> {
         let counted = self.list_with_labels()?;
         let none_at_all = counted.is_empty();
         let mut on_the_line: Vec<(u64, BackupMeta, Option<String>)> = counted
@@ -1324,50 +1394,17 @@ impl BackupStore {
             .into_iter()
             .map(|(_saved_at, meta, label)| (meta, label))
             .find(|(meta, _label)| self.was_taken_under_on(meta, profile, wanted));
-        if accepted.is_some() || profile != Profile::Prod {
-            let (backup, label) = accepted.unzip();
-            return Ok(BackupForWrite {
+        Ok(match accepted {
+            Some((backup, label)) => Ok(BackupForWrite {
                 profile,
                 line: wanted,
-                backup,
-                label: label.flatten(),
-            });
-        }
-        Err(match (none_at_all, none_on_the_line, wanted) {
-            (true, _, _) => BackupError::NoBackupForWrite,
-            (false, true, BackupLine::Serial) => BackupError::NoSerialBackup,
-            (false, true, BackupLine::Simulator) => BackupError::NoSimulatorBackup,
-            (false, false, _) => BackupError::NoProdProfileBackup,
-        })
-    }
-
-    /// The backup a write on `profile` and `line` names: the one
-    /// [`Self::require_backup_for_write`] accepts, or none where it accepts none. No write
-    /// needs a backup (#197: Mitch keeps his own full backup and asked for the slowdowns
-    /// to go), so the lack of one refuses nothing.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`BackupStore::list`] returns when the directory cannot be listed.
-    pub fn backup_named_for_write(
-        &self,
-        profile: Profile,
-        line: TransportKind,
-    ) -> Result<BackupForWrite, BackupError> {
-        match self.require_backup_for_write(profile, line) {
-            Err(
-                BackupError::NoBackupForWrite
-                | BackupError::NoSerialBackup
-                | BackupError::NoSimulatorBackup
-                | BackupError::NoProdProfileBackup,
-            ) => Ok(BackupForWrite {
-                profile,
-                line: BackupLine::from(line),
-                backup: None,
-                label: None,
+                backup: Some(backup),
+                label,
             }),
-            other => other,
-        }
+            None if none_at_all => Err(MissingBackup::AtAll),
+            None if none_on_the_line => Err(MissingBackup::OnTheLine),
+            None => Err(MissingBackup::UnderTheProfile),
+        })
     }
 
     /// The caller-ID digest of the latest Production backup taken on `line`, worked out

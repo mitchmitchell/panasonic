@@ -128,6 +128,20 @@ its profile is `sim`, `test` or `prod`. `kxprov unlock`, as root, clears it.
 - **A file `backups/locked.json` can be deleted.** Earlier versions wrote the lock for
   a cut-short apply there by mistake. Nothing reads it.
 
+## Writes, from the version with #197's PR A on
+
+- **`live_writes_approved` gates nothing.** A write goes ahead whether it is true or
+  false, on every profile and on the serial line as on the simulator. The key still
+  loads and `status` still reports it, so a deployed config needs no change. It is to be
+  deleted later; leave it or remove it.
+- **No write needs a backup or an approval.** An apply on prod no longer waits for an
+  approval or a backup taken on prod. It names the latest backup that counts, if there
+  is one. The rules for backups below still hold for a restore and for what is named.
+- **What still stops a write:** LOCKED, on prod a switch to Production that did not
+  match, the plan's own checks and the live diff check. Every write frame is still read
+  back and logged, and a failure past the first frame still rolls back.
+- See `docs/plan.md`, "Decision: live writes on the test bed".
+
 ## Backups and profiles, from the version with the profile rule on
 
 - **A write on prod needs a backup taken on prod.** Each new backup records the profile

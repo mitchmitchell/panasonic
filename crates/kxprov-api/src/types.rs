@@ -35,6 +35,9 @@ pub enum Scope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateFlags {
+    /// The daemon's `live_writes_approved` setting, as configured. It gates no write
+    /// (#197): writes go ahead whether it is true or false. It is reported only so that
+    /// older clients keep parsing the status, and goes when the setting does.
     pub live_writes_approved: bool,
     pub locked: bool,
 }

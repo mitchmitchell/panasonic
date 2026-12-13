@@ -18,7 +18,8 @@ or serial contact. Every PR goes through the usual gates.
   terminal-in-use, refusal; paced timing mode; RE's scrubbed fixtures.
 - **A3:** `kxprovd`: single worker queue, lock file + flock/TIOCEXCL, backups (0600,
   round-trip parse), write-ahead journal, modes and gate flags (`live_writes_approved`
-  default false), audit log, Unix-socket API, Goliath copy to a local target.
+  default false; it gates nothing since the #197 decision below), audit log, Unix-socket
+  API, Goliath copy to a local target.
 - **A4:** web UI (server-rendered, session login, CSRF, re-auth) and MCP (streamable HTTP,
   hashed scoped tokens: Tester read+plan, Communications read+plan+write), one process,
   shared API contract and scope tests.
@@ -26,3 +27,31 @@ or serial contact. Every PR goes through the usual gates.
   crash recovery and journal replay, full fault suite, mutation check on guards; deploy
   files (systemd, udev, nftables, tailscale serve example), arm64 install check, memory/CPU
   budget test.
+
+## Decision: live writes on the test bed (#197, 2026-12-12)
+
+The owner's direction, given in chat on 2026-12-12 and confirmed on 2026-12-13: the live
+KX-TD1232 is a test bed until it goes back into service, the owner keeps full backups of
+it and can restore it at any time, and reading and writing on the live system is required
+for the work to move forward. "Remove the slowdowns."
+
+So, from #197's PR A (#222) on, the daemon no longer refuses a write for:
+
+- `live_writes_approved` being false, on any profile or line (G1, including the #61 rule
+  for a Test or Sim profile on the serial line). The setting still loads and `status`
+  still reports it; it is deleted in PR C.
+- the lack of a backup on prod. An apply names the latest backup that counts, if any,
+  and goes ahead without one.
+- the lack of a per-write approval on prod (G5). `submit_approval` still works, but no
+  apply waits for or spends one. The approval book is deleted in PR C.
+
+What stays: the frame allow-list (0x0A/0x10 never), the editable-table and half-table
+guards, LOCKED, the testing-to-production transition check on prod, `verify_for_apply`,
+the live diff check, the write log, read-back of every write frame (BUSY waits bounded,
+never a resend), rollback from the plan's base bytes after a failure past the first
+frame, and LOCKED after a failed rollback.
+
+This supersedes the "Gates that stay, unchanged" list in #197 for the three gates above,
+and the matching lines in `docs/design/v27-F1.md` (R3, v2.9, G5), `serial-signon.md` and
+`first-backup.md`. It holds while the unit is out of service; putting it back into
+service is the point to revisit it.
