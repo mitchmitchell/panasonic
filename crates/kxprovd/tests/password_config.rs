@@ -20,14 +20,14 @@ fn etc(dir: &Path, password_file: &[u8]) -> std::io::Result<PathBuf> {
     let admin_uid = nix::unistd::getuid().as_raw();
     let gateway_uid = admin_uid.wrapping_add(1);
     let cfg = dir.join("kxprovd.json");
-    std::fs::write(
-        &cfg,
-        format!(
-            r#"{{"password_path":"{}","provision_root":"{}","gateway_uid":{gateway_uid},"admin_uid":{admin_uid},"transport":"sim"}}"#,
-            pass.display(),
-            dir.join("root").display()
-        ),
-    )?;
+    let file = serde_json::json!({
+        "password_path": pass,
+        "provision_root": dir.join("root"),
+        "gateway_uid": gateway_uid,
+        "admin_uid": admin_uid,
+        "transport": "sim",
+    });
+    std::fs::write(&cfg, file.to_string())?;
     Ok(cfg)
 }
 

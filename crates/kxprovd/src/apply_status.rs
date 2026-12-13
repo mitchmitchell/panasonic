@@ -2595,7 +2595,6 @@ mod off_runtime_tests {
     use crate::approval::ApprovalBook;
     use crate::backup::BackupStore;
     use crate::config::Config;
-    use crate::gates::GateState;
     use crate::goliath::GoliathQueue;
     use crate::locked::LockedStore;
     use crate::mode::ModeStore;
@@ -2623,7 +2622,6 @@ mod off_runtime_tests {
             config: cfg.clone(),
             profile: Arc::new(RwLock::new(Profile::Test)),
             transport_label: "sim".into(),
-            gates: Arc::new(RwLock::new(GateState { config: cfg.gates })),
             peer_policy: PeerPolicy::new(1001, 1000),
             tokens: TokenStore::load_insecure(cfg.tokens_path.clone())?,
             queue: Arc::new(JobQueue::new(tx)),

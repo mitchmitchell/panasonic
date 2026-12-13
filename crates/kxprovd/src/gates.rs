@@ -10,11 +10,6 @@ pub struct GateConfig {
     pub live_writes_approved: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct GateState {
-    pub config: GateConfig,
-}
-
 /// Write gates: LOCKED applies on every profile, because LOCKED means read-only whichever
 /// profile the daemon runs; the transition check applies on the Prod profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

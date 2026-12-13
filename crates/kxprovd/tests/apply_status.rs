@@ -791,10 +791,9 @@ async fn off_prod_a_blocked_transition_is_told_and_refuses_nothing_and_the_lock_
 }
 
 #[tokio::test]
-async fn on_prod_live_writes_that_are_not_approved_refuse_nothing() -> TestResult {
+async fn on_prod_no_gate_refuses_a_plan_of_a_daemon_that_is_not_locked() -> TestResult {
     let root = tempfile::tempdir()?;
     let config = config_in(root.path(), Profile::Prod);
-    assert!(!config.gates.live_writes_approved);
     let mut on_prod = daemon_with(root, config).await?;
     let plan = planned(&mut on_prod.api).await?;
 
@@ -820,32 +819,28 @@ async fn a_plan_put_in(root: &Path, profile: Profile) -> Result<PlanChangeResult
 }
 
 #[tokio::test]
-async fn on_a_serial_line_no_gate_refuses_an_apply_whether_live_writes_are_on_or_off() -> TestResult
-{
-    for live_writes_approved in [false, true] {
-        let root = tempfile::tempdir()?;
-        let plan = a_plan_put_in(root.path(), Profile::Test).await?;
-        let mut config = config_in(root.path(), Profile::Test);
-        config.transport = TransportKind::Serial;
-        config.sim_pbx = None;
-        config.gates.live_writes_approved = live_writes_approved;
-        let mut on_serial = daemon_with(root, config).await?;
+async fn on_a_serial_line_no_gate_refuses_an_apply() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let plan = a_plan_put_in(root.path(), Profile::Test).await?;
+    let mut config = config_in(root.path(), Profile::Test);
+    config.transport = TransportKind::Serial;
+    config.sim_pbx = None;
+    let mut on_serial = daemon_with(root, config).await?;
 
-        let status = status_of(&mut on_serial.api, &plan).await?;
-        assert_eq!(
-            status.gates,
-            ApplyGates {
-                locked: false,
-                transition_blocked: false,
-                line: BackupLine::Serial,
-                profile: Profile::Test,
-                refused_by: None,
-            }
-        );
-        assert_eq!(status.plan.plan_id, plan.plan_id);
-        assert_eq!(status.b0_expected, None, "off prod none is asked for");
-        assert_eq!(status.job, None);
-    }
+    let status = status_of(&mut on_serial.api, &plan).await?;
+    assert_eq!(
+        status.gates,
+        ApplyGates {
+            locked: false,
+            transition_blocked: false,
+            line: BackupLine::Serial,
+            profile: Profile::Test,
+            refused_by: None,
+        }
+    );
+    assert_eq!(status.plan.plan_id, plan.plan_id);
+    assert_eq!(status.b0_expected, None, "off prod none is asked for");
+    assert_eq!(status.job, None);
     Ok(())
 }
 
@@ -1096,8 +1091,7 @@ async fn a_job_refused_after_an_apply_that_was_cut_off_is_the_latest_with_or_wit
     for audit_in_reach in [false, true] {
         let root = tempfile::tempdir()?;
         let plan = a_plan_put_in(root.path(), Profile::Prod).await?;
-        let mut config = config_in(root.path(), Profile::Prod);
-        config.gates.live_writes_approved = true;
+        let config = config_in(root.path(), Profile::Prod);
         let data_dir = config.data_dir.clone();
         let audit = ApplyAudit::new(&data_dir);
         let a_year_from_now = now_ms()? + A_YEAR_MS;

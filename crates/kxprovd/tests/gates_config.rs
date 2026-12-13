@@ -7,24 +7,24 @@ use std::path::{Path, PathBuf};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// A config file in `dir` whose `gates` object is `gates`, or that has none.
-fn etc_with_gates(dir: &Path, gates: Option<&str>) -> std::io::Result<PathBuf> {
+fn etc_with_gates(dir: &Path, gates: Option<serde_json::Value>) -> std::io::Result<PathBuf> {
     let pass = dir.join("password");
     std::fs::write(&pass, b"0000")?;
     std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600))?;
     let admin_uid = nix::unistd::getuid().as_raw();
     let gateway_uid = admin_uid.wrapping_add(1);
-    let gates = gates
-        .map(|g| format!(r#","gates":{g}"#))
-        .unwrap_or_default();
+    let mut file = serde_json::json!({
+        "password_path": pass,
+        "provision_root": dir.join("root"),
+        "gateway_uid": gateway_uid,
+        "admin_uid": admin_uid,
+        "transport": "sim",
+    });
+    if let Some(gates) = gates {
+        file["gates"] = gates;
+    }
     let cfg = dir.join("kxprovd.json");
-    std::fs::write(
-        &cfg,
-        format!(
-            r#"{{"password_path":"{}","provision_root":"{}","gateway_uid":{gateway_uid},"admin_uid":{admin_uid},"transport":"sim"{gates}}}"#,
-            pass.display(),
-            dir.join("root").display()
-        ),
-    )?;
+    std::fs::write(&cfg, file.to_string())?;
     Ok(cfg)
 }
 
@@ -34,13 +34,13 @@ fn etc_with_gates(dir: &Path, gates: Option<&str>) -> std::io::Result<PathBuf> {
 #[test]
 fn a_config_file_that_still_sets_live_writes_approved_loads() -> TestResult {
     for gates in [
-        Some(r#"{"live_writes_approved":true}"#),
-        Some(r#"{"live_writes_approved":false}"#),
-        Some("{}"),
+        Some(serde_json::json!({ "live_writes_approved": true })),
+        Some(serde_json::json!({ "live_writes_approved": false })),
+        Some(serde_json::json!({})),
         None,
     ] {
         let dir = tempfile::tempdir()?;
-        let loaded = Config::load_from_etc(etc_with_gates(dir.path(), gates)?);
+        let loaded = Config::load_from_etc(etc_with_gates(dir.path(), gates.clone())?);
         assert!(loaded.is_ok(), "{gates:?}: {:?}", loaded.err());
     }
     Ok(())
