@@ -1417,7 +1417,7 @@ fn map_outcome(outcome: JobOutcome) -> Result<ResponseResult, ApiErrorBody> {
         JobOutcome::Restore(done) => Ok(ResponseResult::Restore(kxprov_api::RestoreResult {
             restored_from: done.backup_id,
             restore_id: done.apply_id,
-            frames: u64::try_from(done.frames).unwrap_or(u64::MAX),
+            frames: done.frames,
         })),
         JobOutcome::Err { code, message } => Err(api_err(code.to_api(), &message)),
     }

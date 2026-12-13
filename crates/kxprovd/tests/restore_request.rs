@@ -287,7 +287,11 @@ async fn a_restore_needs_the_write_scope_and_names_an_apply_the_write_log_holds(
     let (b0, _plan, apply_id) = b0_and_an_apply(api).await?;
 
     let as_reader = restore(api, &b0.id, &[&apply_id], reader()).await;
-    assert!(refused(&as_reader).is_some(), "{as_reader:?}");
+    assert_eq!(
+        refused(&as_reader).map(|(code, _)| code),
+        Some(kxprov_api::ApiErrorCode::Forbidden.as_str()),
+        "{as_reader:?}"
+    );
     let unnamed = restore(api, &b0.id, &[&apply_id], None).await;
     assert_eq!(
         refused(&unnamed).map(|(code, _)| code),
@@ -296,7 +300,9 @@ async fn a_restore_needs_the_write_scope_and_names_an_apply_the_write_log_holds(
     );
     let unknown = restore(api, &b0.id, &["no-such-apply"], writer()).await;
     assert!(
-        refused(&unknown).is_some_and(|(_, message)| message.contains("no-such-apply")),
+        refused(&unknown).is_some_and(|(code, message)| code
+            == kxprov_api::ApiErrorCode::Internal.as_str()
+            && message.contains("no-such-apply")),
         "{unknown:?}"
     );
     let none = restore(api, &b0.id, &[], writer()).await;
@@ -305,7 +311,13 @@ async fn a_restore_needs_the_write_scope_and_names_an_apply_the_write_log_holds(
         "{none:?}"
     );
     let unknown_backup = restore(api, "0000000000000000", &[&apply_id], writer()).await;
-    assert!(refused(&unknown_backup).is_some(), "{unknown_backup:?}");
+    assert!(
+        refused(&unknown_backup).is_some_and(|(code, message)| code
+            == kxprov_api::ApiErrorCode::Internal.as_str()
+            && message.contains("the backup is refused")
+            && message.contains("0000000000000000")),
+        "{unknown_backup:?}"
+    );
 
     assert_eq!(
         name_on_the_unit(api).await?,

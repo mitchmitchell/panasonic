@@ -9,7 +9,9 @@
 //!
 //! A spelling is declared once. The six codes only a job has carry theirs here; every
 //! other code is spelled, and answered to a caller, as the [`ApiErrorCode`] of the same
-//! name, so the two tables cannot drift. Neither enum is `#[non_exhaustive]`: a new code
+//! name, so the two tables cannot drift. A caller that is answered by a job (a read, a
+//! plan, a backup, a restore) gets a code only a job has as `internal`, with the reason
+//! in the message; an apply's status carries the job's own spelling. Neither enum is `#[non_exhaustive]`: a new code
 //! is meant to stop every match on it from compiling until it is placed.
 
 use crate::ApiErrorCode;
@@ -102,9 +104,9 @@ macro_rules! job_error_codes {
             }
 
             /// The code the job's caller is answered with, where a job answers one: a
-            /// read, a plan, a backup. A code only a job has is a fault of the daemon's
-            /// own, answered [`ApiErrorCode::Internal`]; it reaches a person only through
-            /// an apply's status, by its spelling.
+            /// read, a plan, a backup, a restore. A code only a job has is answered
+            /// [`ApiErrorCode::Internal`], with the job's reason in the message; an
+            /// apply's status carries it by its own spelling.
             pub fn to_api(self) -> ApiErrorCode {
                 match self {
                     $( JobErrorCode::$own => ApiErrorCode::Internal, )*
@@ -232,8 +234,9 @@ mod tests {
         }
     }
 
-    /// Both ways: a code only a job has is answered `internal` and is not spelled so;
-    /// every other code is answered by the API's code of its own spelling.
+    /// Both ways: a code only a job has is answered `internal` (with its reason in the
+    /// message) and is not spelled so; every other code is answered by the API's code
+    /// of its own spelling.
     #[test]
     fn a_code_is_answered_internal_exactly_where_only_a_job_has_it() {
         for code in JobErrorCode::every() {

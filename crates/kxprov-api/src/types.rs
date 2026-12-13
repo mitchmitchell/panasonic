@@ -283,7 +283,8 @@ pub struct RestoreParams {
     /// The backup to restore from, by the id `list_backups` gives it. It must be the
     /// B0 that each named apply recorded.
     pub backup_id: String,
-    /// The applies whose writes are put back, each by the job id it ran as.
+    /// The applies whose writes are put back, each by the `apply_id` that `apply_status`
+    /// tells for it (the id the write log keeps it under), not by its job id.
     pub apply_ids: Vec<String>,
 }
 
@@ -295,7 +296,7 @@ pub struct RestoreResult {
     /// The id that the restore's own entries in the write log carry.
     pub restore_id: String,
     /// How many frames were written back and read back.
-    pub frames: u64,
+    pub frames: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
