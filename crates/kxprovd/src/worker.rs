@@ -3,7 +3,7 @@ use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
 use crate::approval::{ApprovalBook, ConsumedApproval};
 use crate::backup::{image_from_wire, BackupForWrite, BackupStore, Saved, Taken};
 use crate::config::Config;
-use crate::gates::{prod_write_gate, restore_write_gate, GateState};
+use crate::gates::{prod_write_gate, restore_write_gate};
 use crate::journal::{Journal, JournalEntry};
 use crate::locked::LockedStore;
 use crate::mode::write_approval_required;
@@ -36,7 +36,6 @@ pub struct WorkerCtx {
     pub write_log: WriteLog,
     pub goliath: crate::goliath::GoliathQueue,
     pub locked: LockedStore,
-    pub gates: Arc<RwLock<GateState>>,
     pub transition: TransitionBlockStore,
     pub approvals: ApprovalBook,
     /// Waits between the attempts of a backup read, in milliseconds.
@@ -1061,7 +1060,6 @@ mod prod_gate_tests {
     use super::*;
     use crate::backup::BackupStore;
     use crate::config::Config;
-    use crate::gates::GateConfig;
     use crate::goliath::GoliathQueue;
     use crate::journal::Journal;
     use crate::plan_store::PlanStore;
@@ -1088,11 +1086,6 @@ mod prod_gate_tests {
             write_log: WriteLog::new(&data),
             goliath: GoliathQueue::new(data.join("goliath")).expect("goliath"),
             locked: locked_store,
-            gates: Arc::new(RwLock::new(GateState {
-                config: GateConfig {
-                    live_writes_approved: true,
-                },
-            })),
             transition: TransitionBlockStore::new(&data),
             approvals: ApprovalBook::new(&data),
             read_backoff: |_ms| {},
@@ -1257,12 +1250,11 @@ mod prod_gate_tests {
     }
 
     #[tokio::test]
-    async fn an_apply_job_on_the_serial_line_is_not_gated_by_live_writes_on_any_profile() {
+    async fn an_apply_job_on_the_serial_line_is_not_gated_on_any_profile() {
         for profile in [Profile::Prod, Profile::Test, Profile::Sim] {
             let tmp = tempfile::tempdir().unwrap();
             let mut ctx = test_worker_ctx(&tmp, false);
             ctx.config.transport = crate::config::TransportKind::Serial;
-            ctx.gates.write().await.config.live_writes_approved = false;
             assert_eq!(apply_job_prod_gate(&ctx, profile), None, "{profile:?}");
         }
     }
@@ -1271,7 +1263,6 @@ mod prod_gate_tests {
     async fn a_restore_the_transition_blocks_keeps_its_own_gate_code() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let ctx = test_worker_ctx(&tmp, false);
-        ctx.gates.write().await.config.live_writes_approved = true;
         ctx.transition
             .set_blocked("a test blocks the move to production")?;
         let request = crate::restore::RestoreRequest {

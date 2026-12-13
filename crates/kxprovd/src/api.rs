@@ -1,7 +1,7 @@
 use crate::approval::ApprovalBook;
 use crate::backup::BackupStore;
 use crate::config::Config;
-use crate::gates::{prod_write_gate, GateState};
+use crate::gates::prod_write_gate;
 use crate::job_principal::JobPrincipal;
 use crate::locked::LockedStore;
 use crate::mode::{write_approval_required, ModeStore};
@@ -24,7 +24,6 @@ use kxtd1232::dbh_header::{Label, LabelError};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::RwLock;
 
 pub struct ApiState {
     pub config: Config,
@@ -33,7 +32,6 @@ pub struct ApiState {
     pub smdr: Arc<crate::smdr_bus::SmdrLive>,
     pub profile: Arc<tokio::sync::RwLock<Profile>>,
     pub transport_label: String,
-    pub gates: Arc<RwLock<GateState>>,
     pub peer_policy: PeerPolicy,
     pub tokens: TokenStore,
     pub queue: Arc<JobQueue>,
@@ -1433,7 +1431,6 @@ mod apply_plan_tests {
     use crate::approval::ApprovalBook;
     use crate::backup::BackupStore;
     use crate::config::Config;
-    use crate::gates::GateState;
     use crate::goliath::GoliathQueue;
     use crate::mode::ModeStore;
     use crate::peer::PeerPolicy;
@@ -1453,14 +1450,12 @@ mod apply_plan_tests {
         test_util::write_integration_tokens(&data.join("tokens.json"));
         let mut cfg = Config::sim_test(data.clone(), data.join("kxprovd.sock"), 1000);
         cfg.profile = Profile::Prod;
-        cfg.gates.live_writes_approved = true;
         ApiState {
             port: crate::transport::device_arbiter(&cfg),
             smdr: Arc::new(crate::smdr_bus::SmdrLive::new()),
             config: cfg.clone(),
             profile: Arc::new(RwLock::new(Profile::Prod)),
             transport_label: "sim".into(),
-            gates: Arc::new(RwLock::new(GateState { config: cfg.gates })),
             peer_policy: PeerPolicy::new(1001, 1000),
             tokens: TokenStore::load_insecure(cfg.tokens_path.clone()).unwrap(),
             queue,
@@ -1756,14 +1751,12 @@ mod apply_plan_tests {
     async fn apply_plan_error_on(
         transport: crate::config::TransportKind,
         profile: Profile,
-        live_writes_approved: bool,
     ) -> ApiErrorBody {
         let tmp = tempfile::tempdir().unwrap();
         let (tx, _rx) = mpsc::channel(8);
         let mut state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
         state.config.transport = transport;
         *state.profile.write().await = profile;
-        state.gates.write().await.config.live_writes_approved = live_writes_approved;
         apply_plan(
             &state,
             &ApplyPlanParams {
@@ -1819,10 +1812,9 @@ mod apply_plan_tests {
     }
 
     #[tokio::test]
-    async fn apply_plan_on_the_serial_line_is_not_gated_by_live_writes() {
+    async fn apply_plan_on_the_serial_line_goes_on_to_the_plan() {
         for profile in [Profile::Test, Profile::Sim] {
-            let err =
-                apply_plan_error_on(crate::config::TransportKind::Serial, profile, false).await;
+            let err = apply_plan_error_on(crate::config::TransportKind::Serial, profile).await;
             assert_eq!(
                 err.code,
                 kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
@@ -1832,22 +1824,9 @@ mod apply_plan_tests {
     }
 
     #[tokio::test]
-    async fn apply_plan_live_writes_gate_skips_non_prod_profiles_on_sim_transport() {
+    async fn apply_plan_on_the_simulator_goes_on_to_the_plan() {
         for profile in [Profile::Test, Profile::Sim] {
-            let err = apply_plan_error_on(crate::config::TransportKind::Sim, profile, false).await;
-            assert_eq!(
-                err.code,
-                kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
-                "{profile:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn apply_plan_serial_transport_passes_the_gate_when_live_writes_approved() {
-        for profile in [Profile::Test, Profile::Sim] {
-            let err =
-                apply_plan_error_on(crate::config::TransportKind::Serial, profile, true).await;
+            let err = apply_plan_error_on(crate::config::TransportKind::Sim, profile).await;
             assert_eq!(
                 err.code,
                 kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
@@ -2188,7 +2167,6 @@ mod unbuilt_sim_trigger_tests {
     use crate::approval::ApprovalBook;
     use crate::backup::BackupStore;
     use crate::config::Config;
-    use crate::gates::GateState;
     use crate::goliath::GoliathQueue;
     use crate::mode::ModeStore;
     use crate::peer::PeerCred;
@@ -2223,7 +2201,6 @@ mod unbuilt_sim_trigger_tests {
             config: cfg.clone(),
             profile: Arc::new(RwLock::new(Profile::Sim)),
             transport_label: "sim".into(),
-            gates: Arc::new(RwLock::new(GateState { config: cfg.gates })),
             peer_policy: cfg.peer_policy.clone(),
             tokens: TokenStore::load_insecure(cfg.tokens_path.clone()).unwrap(),
             queue: Arc::new(JobQueue::new(tx)),
@@ -2296,7 +2273,6 @@ mod smdr_dispatch_tests {
     use crate::approval::ApprovalBook;
     use crate::backup::BackupStore;
     use crate::config::Config;
-    use crate::gates::GateState;
     use crate::goliath::GoliathQueue;
     use crate::mode::ModeStore;
     use crate::peer::PeerCred;
@@ -2359,7 +2335,6 @@ mod smdr_dispatch_tests {
             config: cfg.clone(),
             profile: Arc::new(RwLock::new(Profile::Sim)),
             transport_label: "sim".into(),
-            gates: Arc::new(RwLock::new(GateState { config: cfg.gates })),
             peer_policy: cfg.peer_policy.clone(),
             tokens: TokenStore::load_insecure(cfg.tokens_path.clone()).unwrap(),
             queue: Arc::new(JobQueue::new(tx)),
