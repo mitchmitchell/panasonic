@@ -65,7 +65,6 @@ use api::ApiState;
 use approval::ApprovalBook;
 use backup::BackupStore;
 use config::{Config, TransportKind};
-use gates::GateState;
 use goliath::GoliathQueue;
 use journal::Journal;
 #[cfg(feature = "test-util")]
@@ -275,10 +274,6 @@ impl Daemon {
 
         let tokens = load_tokens(&config)?;
         tokens.attach_job_queue(Arc::downgrade(&queue));
-        let gates = Arc::new(RwLock::new(GateState {
-            config: config.gates,
-        }));
-
         let transport_label = match config.transport {
             TransportKind::Sim => "sim".into(),
             TransportKind::Serial => "serial".into(),
@@ -295,7 +290,6 @@ impl Daemon {
             write_log: write_log::WriteLog::new(&config.data_dir),
             goliath: goliath.clone(),
             locked: LockedStore::new(&config.data_dir),
-            gates: Arc::clone(&gates),
             transition: transition::TransitionBlockStore::new(&config.data_dir),
             approvals: approvals.clone(),
             read_backoff: backup::wait_between_attempts,
@@ -311,7 +305,6 @@ impl Daemon {
             smdr: Arc::clone(&smdr),
             profile: Arc::clone(&profile),
             transport_label,
-            gates,
             peer_policy: config.peer_policy.clone(),
             tokens,
             queue,
@@ -387,9 +380,6 @@ impl Daemon {
         cfg.profile = profile;
         cfg.data_dir = config::profile_data_dir(&cfg.provision_root, profile);
         cfg.goliath_target = cfg.data_dir.join("goliath");
-        if profile == Profile::Prod {
-            cfg.gates.live_writes_approved = true;
-        }
         let daemon = Self::start_test(cfg).expect("daemon starts");
         (daemon, socket)
     }
@@ -503,9 +493,6 @@ impl Daemon {
         cfg.gateway_uid = gateway_uid;
         cfg.admin_uid = admin_uid;
         cfg.peer_policy = peer::PeerPolicy::new(gateway_uid, admin_uid);
-        if profile == Profile::Prod {
-            cfg.gates.live_writes_approved = true;
-        }
         (cfg, socket)
     }
 

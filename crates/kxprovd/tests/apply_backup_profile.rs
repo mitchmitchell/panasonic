@@ -263,7 +263,6 @@ async fn after_a_switch_to_prod_an_apply_writes_with_no_backup_taken_on_prod() -
     started_on_test.profile = Profile::Test;
     started_on_test.data_dir = resolve_profile_data_dir(&root, Profile::Test);
     started_on_test.goliath_target = started_on_test.data_dir.join("goliath");
-    started_on_test.gates.live_writes_approved = true;
     let sock = started_on_test.socket_path.clone();
     an_older_backup_in(&backups_of(&tmp, Profile::Test))?;
     let _daemon = kxprovd::Daemon::try_for_tests_on(started_on_test)?;

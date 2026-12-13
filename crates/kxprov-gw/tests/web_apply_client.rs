@@ -55,7 +55,6 @@ async fn the_gateway_client_applies_on_a_grant_on_prod_with_no_approval() -> Tes
     config.profile = Profile::Prod;
     config.data_dir = kxprov_api::resolve_profile_data_dir(root.path(), Profile::Prod);
     config.goliath_target = config.data_dir.join("goliath");
-    config.gates.live_writes_approved = true;
     let mut tokens = default_tokens_file();
     tokens.gateway_token_id = Some(TokenId("gateway".into()));
     write_the_hash(&config.admin_password_hash_file)?;

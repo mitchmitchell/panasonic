@@ -83,7 +83,6 @@ async fn daemon(setup: Setup) -> Result<Running, TestError> {
         config.profile = Profile::Prod;
         config.data_dir = kxprov_api::resolve_profile_data_dir(root.path(), Profile::Prod);
         config.goliath_target = config.data_dir.join("goliath");
-        config.gates.live_writes_approved = true;
     }
     let mut tokens = default_tokens_file();
     if setup.gateway_named {
