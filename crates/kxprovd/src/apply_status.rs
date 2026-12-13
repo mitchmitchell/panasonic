@@ -186,13 +186,7 @@ fn gates_now(
         live_writes_approved,
         transition_blocked,
         line: config.transport.into(),
-        refused_by: refused_by(prod_write_gate(
-            profile,
-            config.transport == TransportKind::Serial,
-            locked,
-            live_writes_approved,
-            transition_blocked,
-        )),
+        refused_by: refused_by(prod_write_gate(profile, locked, transition_blocked)),
     }
 }
 
@@ -200,7 +194,6 @@ fn gates_now(
 fn refused_by(write_gate: Option<ProdWriteGate>) -> Option<GateRefusal> {
     match write_gate {
         Some(ProdWriteGate::Locked) => Some(GateRefusal::Locked),
-        Some(ProdWriteGate::LiveWrites) => Some(GateRefusal::LiveWritesNotApproved),
         Some(ProdWriteGate::TransitionMismatch) => Some(GateRefusal::TransitionBlocked),
         None => None,
     }
@@ -213,7 +206,7 @@ fn b0_expected(
     transport: TransportKind,
     profile: Profile,
 ) -> Option<B0Expected> {
-    match backups.require_backup_for_write(profile, transport) {
+    match backups.backup_named_for_write(profile, transport) {
         Ok(accepted) => accepted.backup().map(|backup| {
             B0Expected::Backup(B0Backup {
                 backup_id: backup.id.clone(),
@@ -787,10 +780,6 @@ mod tests {
             Some(GateRefusal::Locked)
         );
         assert_eq!(
-            refused_by(Some(ProdWriteGate::LiveWrites)),
-            Some(GateRefusal::LiveWritesNotApproved)
-        );
-        assert_eq!(
             refused_by(Some(ProdWriteGate::TransitionMismatch)),
             Some(GateRefusal::TransitionBlocked)
         );
@@ -798,10 +787,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_prod_profile_asks_for_an_approval_whatever_the_mode() {
-        assert!(approval_required(Profile::Prod));
-        assert!(!approval_required(Profile::Test));
-        assert!(!approval_required(Profile::Sim));
+    fn no_profile_asks_for_an_approval_whatever_the_mode() {
+        for profile in [Profile::Sim, Profile::Test, Profile::Prod] {
+            assert!(!approval_required(profile), "{profile:?}");
+        }
         for profile in [Profile::Sim, Profile::Test, Profile::Prod] {
             for mode in [OperationalMode::Production, OperationalMode::Testing] {
                 assert_eq!(

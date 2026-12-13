@@ -6,9 +6,9 @@ mod common;
 use kxprov_api::{
     resolve_profile_data_dir, ApiClient, ApiError, ApplyEnd, ApplyGates, ApplyJobState,
     ApplyJobStatus, ApplyPlanParams, ApplyStatusParams, ApplyStatusResult, ApprovalState,
-    ApprovalStatus, B0Backup, B0Expected, B0Refusal, BackupInfo, BackupLine, BackupNowParams,
-    FieldKindWire, GateRefusal, OperationalMode, PlanChangeParams, PlanChangeResult, PlanId,
-    Profile, ReadFieldsParams, RequestBody, ResponseResult, SetModeParams, SubmitApprovalParams,
+    ApprovalStatus, B0Backup, B0Expected, BackupInfo, BackupLine, BackupNowParams, FieldKindWire,
+    GateRefusal, OperationalMode, PlanChangeParams, PlanChangeResult, PlanId, Profile,
+    ReadFieldsParams, RequestBody, ResponseResult, SetModeParams, SubmitApprovalParams,
 };
 use kxprovd::apply_audit::ApplyAudit;
 use kxprovd::config::{Config, TransportKind};
@@ -327,74 +327,27 @@ async fn off_prod_a_plan_needs_no_approval_and_its_apply_records_the_backup_ther
 }
 
 #[tokio::test]
-async fn on_prod_the_status_follows_the_approval_and_the_backup_through_two_applies() -> TestResult
-{
+async fn on_prod_the_status_follows_the_backup_through_an_apply_that_needs_no_approval(
+) -> TestResult {
     let mut on_prod = daemon_on(Profile::Prod).await?;
-    let sock = on_prod.sock.clone();
     let api = &mut on_prod.api;
     let plan = planned(api).await?;
+    let no_approval = ApprovalStatus {
+        required: false,
+        state: ApprovalState::None,
+    };
 
     let untouched = status_of(api, &plan).await?;
     assert_eq!(untouched.gates.profile, Profile::Prod);
     assert_eq!(untouched.gates.refused_by, None);
-    assert_eq!(
-        untouched.approval,
-        ApprovalStatus {
-            required: true,
-            state: ApprovalState::None,
-        }
-    );
-    assert_eq!(
-        untouched.b0_expected,
-        Some(B0Expected::Refused {
-            refused: B0Refusal::NoBackup
-        })
-    );
+    assert_eq!(untouched.approval, no_approval);
+    assert_eq!(untouched.b0_expected, None, "no backup is asked for");
     assert_eq!(untouched.job, None);
-
-    let before_it_was_given = now_ms()?;
-    approve(&sock, &plan).await?;
-    let approved = status_of(api, &plan).await?.approval;
-    assert!(
-        matches!(
-            approved,
-            ApprovalStatus {
-                required: true,
-                state: ApprovalState::Active { expires_at_ms },
-            } if expires_at_ms > before_it_was_given
-        ),
-        "an approval that can be used, with when it runs out: {approved:?}"
-    );
-
-    let refused_job = applying(api, &plan).await?;
-    let refused = once_ended(api, &plan, &refused_job).await?;
-    assert_eq!(
-        refused.job,
-        Some(ApplyJobStatus {
-            job_id: refused_job.clone(),
-            state: ApplyJobState::Ended,
-            end: Some(ApplyEnd::NothingSent),
-            code: Some("apply".into()),
-            b0_recorded: None,
-        }),
-        "the job was turned away at the backup gate, before it logged an intent, with the \
-         code such a job reports"
-    );
-    assert_eq!(
-        refused.b0_expected, untouched.b0_expected,
-        "and the status goes on saying which gate that was"
-    );
-    assert_eq!(refused.plan.applied_at_ms, None);
-    assert_eq!(
-        refused.approval, approved,
-        "nothing was sent, so the approval went back as it was"
-    );
 
     let taken = taken_with_a_note(api).await?;
     assert_eq!(status_of(api, &plan).await?.b0_expected, the_backup(&taken));
 
     let job_id = applying(api, &plan).await?;
-    assert_ne!(job_id, refused_job);
     let applied = once_ended(api, &plan, &job_id).await?;
     assert_eq!(
         applied.job,
@@ -407,13 +360,7 @@ async fn on_prod_the_status_follows_the_approval_and_the_backup_through_two_appl
         })
     );
     assert!(applied.plan.applied_at_ms.is_some(), "{:?}", applied.plan);
-    assert_eq!(
-        applied.approval,
-        ApprovalStatus {
-            required: true,
-            state: ApprovalState::Consumed,
-        }
-    );
+    assert_eq!(applied.approval, no_approval);
     Ok(())
 }
 
@@ -577,7 +524,7 @@ fn run_out_at(book: &mut serde_json::Value, at: u64) {
 }
 
 #[tokio::test]
-async fn an_approval_that_has_run_out_is_told_as_none_and_lets_no_apply_through() -> TestResult {
+async fn an_approval_that_has_run_out_is_told_as_none_and_an_apply_still_goes() -> TestResult {
     let mut on_prod = daemon_on(Profile::Prod).await?;
     let sock = on_prod.sock.clone();
     taken_with_a_note(&mut on_prod.api).await?;
@@ -598,7 +545,7 @@ async fn an_approval_that_has_run_out_is_told_as_none_and_lets_no_apply_through(
     assert_eq!(
         status_of(&mut on_prod.api, &plan).await?.approval,
         ApprovalStatus {
-            required: true,
+            required: false,
             state: ApprovalState::None,
         },
         "it ran out a moment ago, by the daemon's clock and not by a time of zero"
@@ -617,10 +564,9 @@ async fn an_approval_that_has_run_out_is_told_as_none_and_lets_no_apply_through(
         )
         .await;
     assert!(
-        matches!(apply, Ok(ResponseResult::ApplyApprovalRequired(_))),
-        "an apply is sent back for an approval by the same book: {apply:?}"
+        matches!(apply, Ok(ResponseResult::Job(_))),
+        "no apply needs an approval: {apply:?}"
     );
-    assert_eq!(status_of(&mut on_prod.api, &plan).await?.job, None);
     Ok(())
 }
 
@@ -757,14 +703,7 @@ async fn a_reply_holds_no_secret_no_token_no_path_and_no_byte_of_the_change() ->
 
     let records = resolve_profile_data_dir(on_prod.root.path(), Profile::Prod);
     for (record, names) in [
-        (
-            "write-log.jsonl",
-            [
-                r#""by":"token:writer""#,
-                r#""approved_by":"token:approver""#,
-            ]
-            .as_slice(),
-        ),
+        ("write-log.jsonl", [r#""by":"token:writer""#].as_slice()),
         ("apply-audit.jsonl", [r#""by":"token:writer""#].as_slice()),
     ] {
         let held = std::fs::read_to_string(records.join(record))?;
@@ -853,7 +792,7 @@ async fn off_prod_a_blocked_transition_is_told_and_refuses_nothing_and_the_lock_
 }
 
 #[tokio::test]
-async fn on_prod_live_writes_that_are_not_approved_are_the_gate() -> TestResult {
+async fn on_prod_live_writes_that_are_not_approved_refuse_nothing() -> TestResult {
     let root = tempfile::tempdir()?;
     let config = config_in(root.path(), Profile::Prod);
     assert!(!config.gates.live_writes_approved);
@@ -862,11 +801,7 @@ async fn on_prod_live_writes_that_are_not_approved_are_the_gate() -> TestResult 
 
     let gates = status_of(&mut on_prod.api, &plan).await?.gates;
     assert!(!gates.live_writes_approved, "{gates:?}");
-    assert_eq!(
-        gates.refused_by,
-        Some(GateRefusal::LiveWritesNotApproved),
-        "{gates:?}"
-    );
+    assert_eq!(gates.refused_by, None, "{gates:?}");
     Ok(())
 }
 
@@ -887,12 +822,9 @@ async fn a_plan_put_in(root: &Path, profile: Profile) -> Result<PlanChangeResult
 }
 
 #[tokio::test]
-async fn on_a_serial_line_live_writes_are_the_one_gate_and_an_apply_runs_there_once_on(
-) -> TestResult {
-    for (live_writes_approved, the_gate) in [
-        (false, Some(GateRefusal::LiveWritesNotApproved)),
-        (true, None),
-    ] {
+async fn on_a_serial_line_no_gate_refuses_an_apply_whether_live_writes_are_on_or_off() -> TestResult
+{
+    for live_writes_approved in [false, true] {
         let root = tempfile::tempdir()?;
         let plan = a_plan_put_in(root.path(), Profile::Test).await?;
         let mut config = config_in(root.path(), Profile::Test);
@@ -910,7 +842,7 @@ async fn on_a_serial_line_live_writes_are_the_one_gate_and_an_apply_runs_there_o
                 transition_blocked: false,
                 line: BackupLine::Serial,
                 profile: Profile::Test,
-                refused_by: the_gate,
+                refused_by: None,
             }
         );
         assert_eq!(status.plan.plan_id, plan.plan_id);
@@ -995,18 +927,14 @@ async fn the_gates_and_the_approval_are_asked_under_the_profile_the_daemon_runs_
         "the plan is of the profile it was made under"
     );
     assert_eq!(on_prod.gates.profile, Profile::Prod);
-    assert!(on_prod.approval.required, "{:?}", on_prod.approval);
+    assert!(!on_prod.approval.required, "{:?}", on_prod.approval);
     assert_eq!(
-        on_prod.gates.refused_by,
-        Some(GateRefusal::LiveWritesNotApproved),
-        "on prod live writes bind, and this daemon was started without them"
+        on_prod.gates.refused_by, None,
+        "no live-writes switch binds"
     );
     assert_eq!(
-        on_prod.b0_expected,
-        Some(B0Expected::Refused {
-            refused: B0Refusal::NoProdProfileBackup
-        }),
-        "on prod a backup is asked for, and one taken under the test profile is not it"
+        on_prod.b0_expected, None,
+        "no backup is asked for, and one taken under the test profile is not named for prod"
     );
     Ok(())
 }
@@ -1075,7 +1003,24 @@ fn audited_for(audit: &ApplyAudit, plan: &PlanChangeResult) -> Result<Vec<Placed
         .collect())
 }
 
-fn refused_at_the_backup_gate(job_id: &str) -> Option<ApplyJobStatus> {
+/// Makes the backups of `data_dir` unlistable, so that an apply job is refused at the
+/// backup it names, before any write. Run as root the job is not refused, and the test
+/// fails, as it should rather than pass. Gives what puts them back.
+fn backups_unlistable(data_dir: &Path) -> Result<impl FnOnce() -> TestResult, TestError> {
+    use std::os::unix::fs::PermissionsExt;
+    let backups = data_dir.join("backups");
+    std::fs::create_dir_all(&backups)?;
+    let was = std::fs::metadata(&backups)?.permissions();
+    std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o000))?;
+    Ok(move || {
+        std::fs::set_permissions(&backups, was)?;
+        Ok(())
+    })
+}
+
+/// A job refused before any write, at the backup it names: the backups could not be
+/// listed.
+fn refused_before_any_write(job_id: &str) -> Option<ApplyJobStatus> {
     Some(ApplyJobStatus {
         job_id: job_id.to_owned(),
         state: ApplyJobState::Ended,
@@ -1165,7 +1110,6 @@ async fn a_job_refused_after_an_apply_that_was_cut_off_is_the_latest_with_or_wit
         }
 
         let mut started = daemon_with(root, config).await?;
-        let sock = started.sock.clone();
         let api = &mut started.api;
         if !audit_in_reach {
             assert!(audit.path().is_dir(), "the start went on without the audit");
@@ -1186,13 +1130,14 @@ async fn a_job_refused_after_an_apply_that_was_cut_off_is_the_latest_with_or_wit
             "audit in reach: {audit_in_reach}: closed in the write log either way"
         );
 
-        approve(&sock, &plan).await?;
+        let put_back = backups_unlistable(&data_dir)?;
         let refused_job = applying(api, &plan).await?;
         let refused = once_ended(api, &plan, &refused_job).await?;
+        put_back()?;
 
         assert_eq!(
             refused.job,
-            refused_at_the_backup_gate(&refused_job),
+            refused_before_any_write(&refused_job),
             "audit in reach: {audit_in_reach}: the job that was refused is the latest, \
              though the intent of the apply before it says a time a year after it"
         );
@@ -1212,14 +1157,15 @@ async fn an_apply_the_audit_did_not_take_is_the_latest_after_a_refusal_that_came
 ) -> TestResult {
     use std::os::unix::fs::PermissionsExt;
     let mut on_prod = daemon_on(Profile::Prod).await?;
-    let sock = on_prod.sock.clone();
-    let audit = ApplyAudit::new(&on_prod.data_dir(Profile::Prod));
+    let data_dir = on_prod.data_dir(Profile::Prod);
+    let audit = ApplyAudit::new(&data_dir);
     let api = &mut on_prod.api;
     let plan = planned(api).await?;
-    approve(&sock, &plan).await?;
+    let put_back = backups_unlistable(&data_dir)?;
     let refused_job = applying(api, &plan).await?;
     let refused = once_ended(api, &plan, &refused_job).await?;
-    assert_eq!(refused.job, refused_at_the_backup_gate(&refused_job));
+    put_back()?;
+    assert_eq!(refused.job, refused_before_any_write(&refused_job));
     assert_eq!(
         audited_for(&audit, &plan)?,
         [(refused_job, None, None)],
@@ -1255,7 +1201,6 @@ async fn an_apply_the_audit_did_not_take_is_the_latest_after_a_refusal_that_came
 async fn a_job_refused_while_an_apply_was_open_stays_the_latest_when_that_apply_is_closed_after_it(
 ) -> TestResult {
     let mut on_prod = daemon_on(Profile::Prod).await?;
-    let sock = on_prod.sock.clone();
     let data_dir = on_prod.data_dir(Profile::Prod);
     let audit = ApplyAudit::new(&data_dir);
     let api = &mut on_prod.api;
@@ -1270,18 +1215,18 @@ async fn a_job_refused_while_an_apply_was_open_stays_the_latest_when_that_apply_
         "open, and told from the write log"
     );
 
-    approve(&sock, &plan).await?;
+    let put_back = backups_unlistable(&data_dir)?;
     let refused_job = applying(api, &plan).await?;
     let refused = once_ended(api, &plan, &refused_job).await?;
-    assert_eq!(refused.job, refused_at_the_backup_gate(&refused_job));
+    put_back()?;
+    assert_eq!(refused.job, refused_before_any_write(&refused_job));
     assert_eq!(
         WriteLog::new(&data_dir).open_applies()?.len(),
         1,
-        "a job refused at the backup gate closes nothing"
+        "a job refused before any write closes nothing"
     );
 
     let another = planned_as(api, ENTRY + 1, EARLIER).await?;
-    approve(&sock, &another).await?;
     taken_with_a_note(api).await?;
     let closing_job = applying(api, &another).await?;
     let closed_by = once_ended(api, &another, &closing_job).await?;

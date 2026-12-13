@@ -1,5 +1,5 @@
-//! A prod apply through the daemon: the backup that stands behind it, and the approval
-//! it keeps when it sent nothing.
+//! A prod apply through the daemon and the backup named behind it. No apply needs a
+//! backup or an approval (#197).
 
 mod common;
 
@@ -215,38 +215,18 @@ async fn prod_daemon(
 }
 
 #[tokio::test]
-async fn a_prod_apply_with_no_backup_keeps_its_approval_and_writes_once_there_is_one() -> TestResult
-{
+async fn a_prod_apply_with_no_backup_writes_with_no_approval_and_takes_no_backup() -> TestResult {
     let tmp = tempfile::tempdir()?;
-    let (_daemon, sock, mut api) = prod_daemon(&tmp).await?;
+    let (_daemon, _sock, mut api) = prod_daemon(&tmp).await?;
     assert!(listed(&mut api).await?.is_empty());
     let plan = planned(&mut api).await?;
-    approve(&sock, &plan).await?;
-
-    let first = queued_on_the_one_approval(&mut api, &plan).await?;
-    let second = queued_on_the_one_approval(&mut api, &plan).await?;
-
-    assert_ne!(
-        first, second,
-        "the first job was refused at the backup gate, so its approval went back and let a \
-         second job in"
-    );
-    assert_ne!(name_on_the_unit(&mut api).await?, CHANGED);
-    assert!(
-        listed(&mut api).await?.is_empty(),
-        "an apply takes no backup to get itself through"
-    );
-
-    let taken = taken_now(&mut api).await?;
-    assert_eq!(taken.line, Some(BackupLine::Simulator));
-    assert_eq!(ids_listed(&mut api).await?, [taken.id]);
 
     queued_on_the_one_approval(&mut api, &plan).await?;
     written(&mut api).await?;
-    let once_it_has_written = apply(&mut api, &plan).await;
+
     assert!(
-        !matches!(once_it_has_written, Ok(ResponseResult::Job(_))),
-        "an apply that wrote spent its approval: {once_it_has_written:?}"
+        listed(&mut api).await?.is_empty(),
+        "an apply takes no backup to get itself through"
     );
     Ok(())
 }
@@ -275,8 +255,7 @@ async fn a_backup_from_before_the_profile_was_recorded_stands_for_prod_in_the_pr
 }
 
 #[tokio::test]
-async fn after_a_switch_to_prod_no_backup_in_the_test_directory_stands_until_one_is_taken_on_prod(
-) -> TestResult {
+async fn after_a_switch_to_prod_an_apply_writes_with_no_backup_taken_on_prod() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().to_path_buf();
     let uid = nix::unistd::getuid().as_raw();
@@ -307,32 +286,13 @@ async fn after_a_switch_to_prod_no_backup_in_the_test_directory_stands_until_one
         "{switched:?}"
     );
     let plan = planned(&mut api).await?;
-    approve(&sock, &plan).await?;
-
-    let first = queued_on_the_one_approval(&mut api, &plan).await?;
-    let second = queued_on_the_one_approval(&mut api, &plan).await?;
-
-    assert_ne!(
-        first, second,
-        "the older backup in the test directory does not stand for a prod write, so the \
-         first job was refused and its approval went back"
-    );
-    assert_ne!(name_on_the_unit(&mut api).await?, CHANGED);
-
-    let taken_on_prod = taken_now(&mut api).await?;
-    assert_ne!(
-        taken_on_prod.id, older,
-        "the unit has not changed, and still this is a backup of its own: the older one is \
-         named by the hash of its file, as a daemon named a backup before ids were cut from \
-         the tables, and this one by the digest of its tables"
-    );
-    let mut listed = ids_listed(&mut api).await?;
-    listed.sort();
-    let mut both = [taken_on_prod.id.clone(), older];
-    both.sort();
-    assert_eq!(listed, both, "the older one is kept and still counts");
     queued_on_the_one_approval(&mut api, &plan).await?;
     written(&mut api).await?;
+    assert_eq!(
+        ids_listed(&mut api).await?,
+        [older],
+        "no backup on prod was needed, and the apply took none"
+    );
     Ok(())
 }
 

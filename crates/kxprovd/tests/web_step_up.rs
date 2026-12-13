@@ -1129,162 +1129,6 @@ async fn the_book_refusal_of_a_web_approval_is_a_grant_refused_entry_that_ends_a
 }
 
 #[tokio::test]
-async fn a_fault_of_the_approval_book_is_internal_with_none_of_its_text_and_is_no_refusal_in_the_audit(
-) -> TestResult {
-    let mut running = daemon(ON_PROD).await?;
-    let applied = planned_by(&mut running.api, the_gateway()).await?;
-    let to_approve = step_up(
-        &mut running.api,
-        asked_on(
-            Profile::Prod,
-            &applied,
-            StepUpPurpose::Approve,
-            PASSWORD,
-            "s1",
-        ),
-        the_gateway(),
-    )
-    .await?;
-    approve_on(
-        &mut running.api,
-        &applied,
-        &to_approve,
-        &applied.diff_hash.0[..8],
-    )
-    .await?;
-    let to_apply = step_up(
-        &mut running.api,
-        asked_on(
-            Profile::Prod,
-            &applied,
-            StepUpPurpose::Apply,
-            PASSWORD,
-            "s1",
-        ),
-        the_gateway(),
-    )
-    .await?;
-    let approved = planned_by(&mut running.api, the_gateway()).await?;
-    let to_approve = step_up(
-        &mut running.api,
-        asked_on(
-            Profile::Prod,
-            &approved,
-            StepUpPurpose::Approve,
-            PASSWORD,
-            "s1",
-        ),
-        the_gateway(),
-    )
-    .await?;
-
-    let book = running.data_dir.join("approvals.json");
-    if !book.exists() {
-        return Err(format!("no approval book at {}", book.display()).into());
-    }
-    std::fs::write(&book, b"{ the book is not json")?;
-
-    let answers = [
-        apply_on(&mut running.api, &applied, Some(carried(&to_apply, "s1"))).await,
-        approve_on(
-            &mut running.api,
-            &approved,
-            &to_approve,
-            &approved.diff_hash.0[..8],
-        )
-        .await,
-    ];
-    for answer in answers {
-        match answer {
-            Err(ApiError::Remote { code, message, .. }) => {
-                assert_eq!(code, kxprov_api::ApiErrorCode::Internal.as_str());
-                assert_eq!(message, "the approval book could not be read or written");
-            }
-            other => {
-                return Err(format!(
-                    "a book that cannot be read is a fault, and not a book with no approval: \
-                     {other:?}"
-                )
-                .into())
-            }
-        }
-    }
-
-    let audit = the_audit(&running.data_dir)?;
-    assert!(
-        !audit.contains(&format!("act=approve plan={}", approved.plan_id.as_str())),
-        "a fault of the book is not audited as a refusal of the approval: {audit}"
-    );
-    for text in ["expected", "column", "line 1"] {
-        assert!(!audit.contains(text), "{text:?} in the audit: {audit}");
-    }
-    Ok(())
-}
-
-/// The data directory is made read-only for the apply, which stops an unprivileged
-/// user and not root: run as root, the apply goes through and the test fails, as it
-/// should rather than pass.
-#[tokio::test]
-async fn an_apply_that_cannot_write_the_approval_book_is_internal_with_none_of_the_fault_s_text(
-) -> TestResult {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut running = daemon(ON_PROD).await?;
-    let plan = planned_by(&mut running.api, the_gateway()).await?;
-    let to_approve = step_up(
-        &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-        the_gateway(),
-    )
-    .await?;
-    approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await?;
-    let to_apply = step_up(
-        &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Apply, PASSWORD, "s1"),
-        the_gateway(),
-    )
-    .await?;
-
-    let book = running.data_dir.join("approvals.json");
-    let was = std::fs::metadata(&running.data_dir)?.permissions();
-    std::fs::set_permissions(&running.data_dir, std::fs::Permissions::from_mode(0o555))?;
-    let answer = apply_on(&mut running.api, &plan, Some(carried(&to_apply, "s1"))).await;
-    std::fs::set_permissions(&running.data_dir, was)?;
-    assert!(book.exists());
-    match answer {
-        Err(ApiError::Remote { code, message, .. }) => {
-            assert_eq!(code, "internal", "{message}");
-            assert_eq!(message, "the approval book could not be read or written");
-        }
-        other => return Err(format!("not an internal fault: {other:?}").into()),
-    }
-    let after = running
-        .api
-        .call_auth(
-            RequestBody::ApplyStatus {
-                params: kxprov_api::ApplyStatusParams {
-                    plan_id: plan.plan_id.clone(),
-                },
-            },
-            the_gateway(),
-        )
-        .await?;
-    let ResponseResult::ApplyStatus(after) = after else {
-        return Err(format!("not an apply status: {after:?}").into());
-    };
-    assert_eq!(after.job, None, "nothing was queued");
-    assert!(
-        matches!(
-            after.approval.state,
-            kxprov_api::ApprovalState::Active { .. }
-        ),
-        "the approval was not spent: {:?}",
-        after.approval.state
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn the_grants_given_under_one_gateway_token_are_dropped_when_another_is_named() -> TestResult
 {
     let mut running = daemon(ON_PROD).await?;
@@ -1451,7 +1295,7 @@ async fn wrong_passwords_that_wait_their_turn_together_are_counted_no_further_th
 }
 
 #[tokio::test]
-async fn a_grant_to_apply_is_not_spent_where_the_apply_waits_for_an_approval() -> TestResult {
+async fn a_web_apply_on_prod_is_queued_with_no_approval() -> TestResult {
     let mut running = daemon(ON_PROD).await?;
     let plan = planned_by(&mut running.api, the_gateway()).await?;
     let to_apply = step_up(
@@ -1460,19 +1304,6 @@ async fn a_grant_to_apply_is_not_spent_where_the_apply_waits_for_an_approval() -
         the_gateway(),
     )
     .await?;
-    let waiting = apply_on(&mut running.api, &plan, Some(carried(&to_apply, "s1"))).await?;
-    assert!(
-        matches!(waiting, ResponseResult::ApplyApprovalRequired(_)),
-        "{waiting:?}"
-    );
-
-    let to_approve = step_up(
-        &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-        the_gateway(),
-    )
-    .await?;
-    approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await?;
     let queued = apply_on(&mut running.api, &plan, Some(carried(&to_apply, "s1"))).await?;
     assert!(matches!(queued, ResponseResult::Job(_)), "{queued:?}");
     Ok(())
