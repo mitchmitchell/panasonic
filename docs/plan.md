@@ -18,7 +18,7 @@ or serial contact. Every PR goes through the usual gates.
   terminal-in-use, refusal; paced timing mode; RE's scrubbed fixtures.
 - **A3:** `kxprovd`: single worker queue, lock file + flock/TIOCEXCL, backups (0600,
   round-trip parse), write-ahead journal, modes and gate flags (`live_writes_approved`
-  default false), audit log, Unix-socket API, Goliath copy to a local target.
+  default false; withdrawn Dec 2026, #197), audit log, Unix-socket API, Goliath copy to a local target.
 - **A4:** web UI (server-rendered, session login, CSRF, re-auth) and MCP (streamable HTTP,
   hashed scoped tokens: Tester read+plan, Communications read+plan+write), one process,
   shared API contract and scope tests.
