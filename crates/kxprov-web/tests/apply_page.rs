@@ -371,6 +371,10 @@ async fn with_web_apply_off_the_panel_says_why_and_links_nowhere() -> TestResult
         "{panel}"
     );
     assert!(panel.contains("Applying from this page is off"), "{panel}");
+    assert!(
+        panel.contains("names no token for this web page"),
+        "the reason is the gateway's token: {panel}"
+    );
     Ok(())
 }
 
