@@ -955,9 +955,6 @@ mod caller_tests {
             axum::extract::Path("0123456789abcdef0123456789abcdef".to_owned()),
             Ok(Form(super::apply_page::ApplyForm {
                 csrf: token.clone(),
-                password: "x".into(),
-                typed_prefix: String::new(),
-                approve: None,
             })),
         )
         .await;

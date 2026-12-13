@@ -559,18 +559,6 @@ async fn a_web_apply_on_its_grant_is_queued_once_and_is_recorded_as_by_the_web_a
 }
 
 #[tokio::test]
-async fn the_gateway_bearer_without_a_grant_cannot_apply() -> TestResult {
-    let mut running = daemon(AS_IT_SHOULD_BE).await?;
-    let plan = planned_by(&mut running.api, the_gateway()).await?;
-    let refused = apply_on(&mut running.api, &plan, None).await;
-    assert!(
-        matches!(refused, Err(ApiError::Remote { .. })),
-        "{refused:?}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_grant_carried_from_another_session_or_for_another_act_is_refused_and_taken_away(
 ) -> TestResult {
     let mut running = daemon(AS_IT_SHOULD_BE).await?;
@@ -1290,6 +1278,33 @@ async fn wrong_passwords_that_wait_their_turn_together_are_counted_no_further_th
             .count(),
         2,
         "{codes:?}"
+    );
+    Ok(())
+}
+
+/// The gateway applies a plan it made with no grant: signing in to the web is all an
+/// apply asks (#197). On every profile.
+#[tokio::test]
+async fn the_gateway_applies_a_plan_it_made_with_no_grant_on_any_profile() -> TestResult {
+    for setup in [AS_IT_SHOULD_BE, ON_PROD] {
+        let mut running = daemon(setup).await?;
+        let plan = planned_by(&mut running.api, the_gateway()).await?;
+        let queued = apply_on(&mut running.api, &plan, None).await?;
+        assert!(matches!(queued, ResponseResult::Job(_)), "{queued:?}");
+    }
+    Ok(())
+}
+
+/// The gateway's own token applies only a plan the gateway made: a plan another token
+/// made is refused, and the request is not queued.
+#[tokio::test]
+async fn the_gateway_cannot_apply_a_plan_another_token_made() -> TestResult {
+    let mut running = daemon(AS_IT_SHOULD_BE).await?;
+    let plan = planned_by(&mut running.api, the_writer()).await?;
+    let refused = apply_on(&mut running.api, &plan, None).await;
+    assert!(
+        matches!(&refused, Err(ApiError::Remote { .. })),
+        "{refused:?}"
     );
     Ok(())
 }

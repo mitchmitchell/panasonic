@@ -100,7 +100,7 @@ async fn an_apply_that_could_not_be_queued_spends_its_grant_too() -> TestResult 
     let grant = a_grant_to_apply(&daemon, &web, &plan, Profile::Prod).await?;
 
     daemon
-        .test_refuse_apply(Some((BackendError::Internal, true)))
+        .test_refuse_apply(Some((BackendError::Internal, false)))
         .await;
     let refused = daemon
         .apply_plan_on_grant(
@@ -110,14 +110,9 @@ async fn an_apply_that_could_not_be_queued_spends_its_grant_too() -> TestResult 
             grant.clone(),
         )
         .await;
-    assert_eq!(
-        refused.err(),
-        Some(BackendError::LiveWritesBlocked),
-        "live writes are off, so the apply is not queued"
-    );
+    assert_eq!(refused.err(), Some(BackendError::Internal));
 
     daemon.test_refuse_apply(None).await;
-    daemon.test_set_live_writes_approved(true).await;
     let again = daemon
         .apply_plan_on_grant(&web, plan.plan_id.clone(), plan.diff_hash.clone(), grant)
         .await;

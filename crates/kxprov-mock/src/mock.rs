@@ -74,6 +74,8 @@ pub enum WebCall {
     ApproveOnGrant,
     /// An apply on a grant.
     ApplyOnGrant,
+    /// An apply by a signed-in web session, with no grant (#197).
+    Apply,
 }
 
 struct SubmitRateState {
@@ -801,8 +803,22 @@ impl DaemonBackend for MockDaemon {
         plan_id: PlanId,
         diff_hash: DiffHash,
     ) -> Result<ApplyJob, BackendError> {
-        Self::require_scope(caller, Scope::Write)?;
+        if !matches!(caller, CallerIdentity::Web(_)) {
+            Self::require_scope(caller, Scope::Write)?;
+            let mut inner = self.inner.write().await;
+            return Self::apply_in(&mut inner, plan_id, diff_hash);
+        }
         let mut inner = self.inner.write().await;
+        inner.web_calls.push(WebCall::Apply);
+        if let Some((refusal, queued)) = inner.apply_refusal.clone() {
+            if queued {
+                Self::apply_in(&mut inner, plan_id, diff_hash)?;
+            }
+            if let Some(status_refusal) = inner.status_refusal_after_refused_apply.take() {
+                inner.apply_status_refusal = Some(status_refusal);
+            }
+            return Err(refusal);
+        }
         Self::apply_in(&mut inner, plan_id, diff_hash)
     }
 

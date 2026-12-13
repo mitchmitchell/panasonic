@@ -579,6 +579,19 @@ async fn dispatch(
                     Err(e) => err_response(id, e),
                 };
             }
+            if role == PeerRole::Gateway {
+                if let Ok(gateway) = crate::step_up::the_gateway_bearer(state, role, &env.auth) {
+                    return match apply_plan(state, params, gateway, locked, None).await {
+                        Ok(result) => Response {
+                            id,
+                            ok: true,
+                            result: Some(result),
+                            error: None,
+                        },
+                        Err(e) => err_response(id, e),
+                    };
+                }
+            }
             let token = match require_access(state, cred, role, &env.auth, Scope::Write) {
                 Ok(t) => t,
                 Err(e) => return err_response(id, e),

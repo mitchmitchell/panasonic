@@ -1,7 +1,4 @@
-use kxprov_api::{
-    ApplyApprovalRequiredResult, ApplyPlanAwaitingStatus, DiffHash, OperationalMode, Profile,
-    Scope, TokenId,
-};
+use kxprov_api::{DiffHash, OperationalMode, Profile, Scope, TokenId};
 use kxprov_mock::{
     BackendError, CallerIdentity, DaemonBackend, McpTokenIdentity, MockDaemon, PlanChangeRequest,
     ScopeSet, WebSessionIdentity,
@@ -58,18 +55,6 @@ async fn enable_prod_live_writes(daemon: &MockDaemon) {
     daemon.test_set_live_writes_approved(true).await;
 }
 
-async fn submit_for_plan(daemon: &MockDaemon, plan: &kxprov_mock::PlanSummary, profile: Profile) {
-    daemon
-        .submit_approval(
-            &approver(),
-            plan.plan_id.as_str(),
-            plan.diff_hash.clone(),
-            profile,
-        )
-        .await
-        .expect("submit");
-}
-
 #[tokio::test]
 async fn tester_cannot_apply_or_rollback() {
     let daemon = MockDaemon::new();
@@ -93,52 +78,13 @@ async fn test_profile_apply_skips_prod_approval_gates() {
 }
 
 #[tokio::test]
-async fn prod_profile_apply_without_approval_returns_status_only() {
-    let daemon = MockDaemon::with_profile(Profile::Prod);
-    enable_prod_live_writes(&daemon).await;
-    let plan = sample_plan(&daemon).await;
-    let err = daemon
-        .apply_plan(&comms(), plan.plan_id, plan.diff_hash.clone())
-        .await
-        .expect_err("needs approval");
-    assert!(matches!(
-        err,
-        BackendError::ApprovalRequired(ApplyApprovalRequiredResult {
-            status: ApplyPlanAwaitingStatus::ApprovalRequired,
-            ..
-        })
-    ));
-}
-
-#[tokio::test]
-async fn prod_profile_blocks_writes_until_live_writes_gate() {
+async fn prod_profile_apply_needs_no_approval_and_no_live_writes_switch() {
     let daemon = MockDaemon::with_profile(Profile::Prod);
     let plan = sample_plan(&daemon).await;
-    assert!(matches!(
-        daemon
-            .apply_plan(&comms(), plan.plan_id, plan.diff_hash)
-            .await,
-        Err(BackendError::LiveWritesBlocked)
-    ));
-}
-
-#[tokio::test]
-async fn submit_approval_then_apply_succeeds_on_prod_profile() {
-    let daemon = MockDaemon::with_profile(Profile::Prod);
-    enable_prod_live_writes(&daemon).await;
-    let plan = sample_plan(&daemon).await;
-    assert!(matches!(
-        daemon
-            .apply_plan(&comms(), plan.plan_id.clone(), plan.diff_hash.clone())
-            .await,
-        Err(BackendError::ApprovalRequired(_))
-    ));
-    submit_for_plan(&daemon, &plan, Profile::Prod).await;
-    let job = daemon
+    assert!(daemon
         .apply_plan(&comms(), plan.plan_id, plan.diff_hash)
         .await
-        .expect("apply");
-    assert_eq!(job.state, kxprov_mock::JobState::Succeeded);
+        .is_ok());
 }
 
 #[tokio::test]
@@ -253,27 +199,6 @@ async fn write_scope_cannot_submit_approval() {
             )
             .await,
         Err(BackendError::ForbiddenScope)
-    ));
-}
-
-#[tokio::test]
-async fn approval_is_single_use_on_prod_profile() {
-    let daemon = MockDaemon::with_profile(Profile::Prod);
-    enable_prod_live_writes(&daemon).await;
-    let plan = sample_plan(&daemon).await;
-    let _ = daemon
-        .apply_plan(&comms(), plan.plan_id.clone(), plan.diff_hash.clone())
-        .await;
-    submit_for_plan(&daemon, &plan, Profile::Prod).await;
-    daemon
-        .apply_plan(&comms(), plan.plan_id.clone(), plan.diff_hash.clone())
-        .await
-        .expect("first apply");
-    assert!(matches!(
-        daemon
-            .apply_plan(&comms(), plan.plan_id, plan.diff_hash)
-            .await,
-        Err(BackendError::ApprovalRequired(_))
     ));
 }
 
