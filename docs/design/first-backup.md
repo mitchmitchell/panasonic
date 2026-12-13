@@ -412,9 +412,10 @@ On the prod profile an apply ran on an approval, which was spent when the reques
 accepted. If the job then ended before its first write frame, the approval was given
 back. From the first write frame on, it stayed spent.
 
-If a refusal before the first write frame cannot itself be closed in the journal, the
-approval still goes back, because nothing was sent. The apply stays open in the
-journal, so the next start locks, and the job's message is the journal's.
+If a refusal before the first write frame could not itself be closed in the journal, the
+approval still went back, because nothing was sent. The apply stays open in the
+journal, so the next start locks, and the job's message is the journal's: that part
+still holds.
 
 Since pruning keeps the newest backups whatever they are, simulator backups taken in a
 directory of real ones can in time push the real ones out (#137), so the simulator is

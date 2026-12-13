@@ -6,6 +6,7 @@
 - No write is refused because `gates.live_writes_approved` is false. The key still loads and `status` still shows it.
 - No write is refused for want of a backup. An apply names the latest backup that counts as its B0 when there is one. With none, the rollback from the plan's base bytes is the only net, and the apply cannot be restored from the write log afterwards.
 - No apply waits for an approval on any profile. `submit_approval` still answers, but nothing needs it.
+- The web apply page asks for nothing but the signed-in session: no second password, no typed hash and no approval box. The gateway's own token applies a plan the gateway made without a step-up grant. It still cannot apply a plan another token made.
 - What still stops a write: LOCKED, on prod a switch to Production that did not match, the plan's own checks, and the live diff check. Each write is still logged, read back and, after a failure past the first frame, rolled back. A failed rollback still locks the daemon.
 - Deploy the daemon, the gateway and the web together. The status answer no longer carries `gates.sim_only`.
 - Some lines further down still describe the old step-up and approval steps. #224 brings them in line when it removes the dead code.
@@ -464,14 +465,12 @@ With this version a plan made on the dashboard can be applied from the web.
   device, over the tailnet (`tailscale serve`) or the site LAN listener. The gateway
   reaches `kxprovd` only over its Unix socket, as the gateway role with the gateway
   bearer, and the daemon is the only writer. Bots still apply with their own MCP token
-  and cannot use this page. The page asks for the web login password again for each
-  act; signing in is not enough. Where the plan needs an approval (on prod) it also
-  asks for the first 8 hex digits of the plan's hash and a tick that says the change
-  was read.
-- **What turns it on.** All of these: `tokens.json` names the gateway's token
-  (`kxprov token set-gateway <id>`); the web login password's file is in place, as the
-  section above says; and no step-up latch is set. `live_writes_approved` plays no part
-  since #197. Merging or upgrading turns none of them on.
+  and cannot use this page. Since #197 the page asks for nothing but the signed-in
+  session: one Apply button, with no second password, no typed hash and no tick.
+- **What turns it on.** `tokens.json` names the gateway's token
+  (`kxprov token set-gateway <id>`). Since #197 nothing else does: the web login
+  password's file, the step-up latch and `live_writes_approved` play no part. Merging or
+  upgrading does not name the token.
 - **Where the link shows.** The dashboard's plan panel links to the apply page when
   `status` says `web_apply` is `on`. Otherwise the panel says why applying from the
   page is off, and nothing links to it.

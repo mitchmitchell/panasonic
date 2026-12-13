@@ -4,7 +4,7 @@
 
 use kxprov_api::{
     ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApprovalState, ApprovalStatus, B0Expected,
-    BackupLine, GateRefusal, PlanId, Profile, Scope, TokenId,
+    BackupLine, PlanId, Profile, Scope, TokenId,
 };
 use kxprov_mock::{
     BackendError, CallerIdentity, DaemonBackend, McpTokenIdentity, MockDaemon, PlanChangeRequest,
@@ -34,13 +34,6 @@ fn a_writer() -> CallerIdentity {
 
 fn a_reader() -> CallerIdentity {
     caller("reader-token-id", ScopeSet::empty().with(Scope::Read))
-}
-
-fn an_approver() -> CallerIdentity {
-    caller(
-        "approver-token-id",
-        ScopeSet::empty().with(Scope::Read).with(Scope::Approve),
-    )
 }
 
 async fn planned(daemon: &MockDaemon, record: u16) -> Result<PlanSummary, BackendError> {
@@ -118,43 +111,20 @@ async fn off_prod_a_plan_is_told_before_its_apply_and_after_it() -> TestResult {
 }
 
 #[tokio::test]
-async fn on_prod_the_gate_and_the_approval_are_told_as_the_mock_applies_them() -> TestResult {
+async fn on_prod_no_gate_and_no_approval_are_told_and_an_apply_goes() -> TestResult {
     let daemon = MockDaemon::with_profile(Profile::Prod);
     let plan = planned(&daemon, 1).await?;
     let reader = a_reader();
     let asked = || daemon.apply_status(&reader, plan.plan_id.clone());
 
-    let gated = asked().await?;
-    assert_eq!(gated.gates.profile, Profile::Prod);
+    let before = asked().await?;
+    assert_eq!(before.gates.profile, Profile::Prod);
+    assert_eq!(before.gates.refused_by, None);
     assert_eq!(
-        gated.gates.refused_by,
-        Some(GateRefusal::LiveWritesNotApproved)
-    );
-    assert_eq!(
-        gated.approval,
+        before.approval,
         ApprovalStatus {
-            required: true,
+            required: false,
             state: ApprovalState::None,
-        }
-    );
-
-    daemon.test_set_live_writes_approved(true).await;
-    let open = asked().await?.gates;
-    assert!(open.live_writes_approved);
-    assert_eq!(open.refused_by, None);
-
-    let given = daemon
-        .submit_approval(
-            &an_approver(),
-            plan.plan_id.as_str(),
-            plan.diff_hash.clone(),
-            Profile::Prod,
-        )
-        .await?;
-    assert_eq!(
-        asked().await?.approval.state,
-        ApprovalState::Active {
-            expires_at_ms: given.expires_at_ms
         }
     );
 
@@ -162,7 +132,6 @@ async fn on_prod_the_gate_and_the_approval_are_told_as_the_mock_applies_them() -
         .apply_plan(&a_writer(), plan.plan_id.clone(), plan.diff_hash.clone())
         .await?;
     let applied = asked().await?;
-    assert_eq!(applied.approval.state, ApprovalState::Consumed);
     assert_eq!(applied.job.and_then(|job| job.end), Some(ApplyEnd::Applied));
     Ok(())
 }

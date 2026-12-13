@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::middleware::from_fn;
 use http_body_util::BodyExt;
-use kxprov_api::{OperationalMode, Profile, StepUpPurpose};
+use kxprov_api::{OperationalMode, Profile};
 use kxprov_mock::{MockDaemon, WebCall};
 use kxprov_web::require_web_session;
 use support::{
@@ -166,7 +166,7 @@ fn mock_on(profile: Profile) -> Arc<MockDaemon> {
 }
 
 #[tokio::test]
-async fn an_apply_on_test_steps_up_for_the_apply_and_applies_on_its_grant() -> TestResult {
+async fn an_apply_on_test_applies_on_the_signed_in_session_alone() -> TestResult {
     let mock = mock_on(Profile::Test);
     mock.test_set_web_password(Some(WEB_PASSWORD)).await;
     let app = app_over(mock.clone());
@@ -184,8 +184,8 @@ async fn an_apply_on_test_steps_up_for_the_apply_and_applies_on_its_grant() -> T
         "{html}"
     );
     assert!(
-        !html.contains("typed_prefix"),
-        "no approval on test: {html}"
+        !html.contains("typed_prefix") && !html.contains("name=\"password\""),
+        "no approval and no password: {html}"
     );
     let csrf = csrf_of(&html).ok_or("no csrf on the apply page")?;
 
@@ -201,10 +201,7 @@ async fn an_apply_on_test_steps_up_for_the_apply_and_applies_on_its_grant() -> T
         done.headers()[header::LOCATION],
         format!("/plan/{plan_id}/apply/status").as_str()
     );
-    assert_eq!(
-        mock.web_calls().await,
-        vec![WebCall::StepUp(StepUpPurpose::Apply), WebCall::ApplyOnGrant]
-    );
+    assert_eq!(mock.web_calls().await, vec![WebCall::Apply]);
 
     let status = get(&app, &format!("/plan/{plan_id}/apply/status"), &cookie).await?;
     assert_eq!(status.status(), StatusCode::OK);
@@ -220,111 +217,58 @@ async fn an_apply_on_test_steps_up_for_the_apply_and_applies_on_its_grant() -> T
 }
 
 #[tokio::test]
-async fn an_apply_on_prod_approves_first_and_a_refused_approval_stops_before_the_apply(
-) -> TestResult {
+async fn an_apply_on_prod_needs_no_password_and_no_approval() -> TestResult {
     let mock = mock_on(Profile::Prod);
     mock.test_set_web_password(Some(WEB_PASSWORD)).await;
-    mock.test_set_live_writes_approved(true).await;
     let app = app_over(mock.clone());
     let (cookie, csrf) = signed_in(&app).await?;
-    let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
+    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
     let page = get(&app, &format!("/plan/{plan_id}/apply"), &cookie).await?;
+    assert_eq!(page.status(), StatusCode::OK);
     let cookie = merge_cookie_headers(&cookie, page.headers());
     let html = body_string(page).await;
     assert!(
-        html.contains("name=\"typed_prefix\"") && html.contains("name=\"approve\""),
+        !html.contains("typed_prefix") && !html.contains("name=\"password\""),
         "{html}"
     );
-    let csrf = csrf_of(&html).ok_or("no csrf")?;
-    let uri = format!("/plan/{plan_id}/apply");
-    let prefix = &diff_hash[..8];
-
-    let unticked = post(
-        &app,
-        &uri,
-        &cookie,
-        format!(
-            "password={WEB_PASSWORD}&typed_prefix={prefix}&_csrf={}",
-            form_urlencoded(&csrf)
-        ),
-    )
-    .await?;
-    assert_eq!(unticked.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(mock.web_calls().await, vec![]);
-
-    let wrong_digits = post(
-        &app,
-        &uri,
-        &cookie,
-        format!(
-            "password={WEB_PASSWORD}&typed_prefix=ffffffff&approve=yes&_csrf={}",
-            form_urlencoded(&csrf)
-        ),
-    )
-    .await?;
-    assert_eq!(wrong_digits.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let html = body_string(wrong_digits).await;
-    assert!(html.contains("first 8"), "{html}");
-    assert!(!html.contains("approval is recorded"), "{html}");
-    assert_eq!(
-        mock.web_calls().await,
-        vec![
-            WebCall::StepUp(StepUpPurpose::Approve),
-            WebCall::ApproveOnGrant
-        ],
-        "a refused approval stops before the apply's step-up"
-    );
-
+    let csrf = csrf_of(&html).ok_or("no csrf on the apply page")?;
     let done = post(
         &app,
-        &uri,
+        &format!("/plan/{plan_id}/apply"),
         &cookie,
-        format!(
-            "password={WEB_PASSWORD}&typed_prefix={}&approve=yes&_csrf={}",
-            prefix.to_uppercase(),
-            form_urlencoded(&csrf)
-        ),
+        format!("_csrf={}", form_urlencoded(&csrf)),
     )
     .await?;
     assert_eq!(done.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        mock.web_calls().await[2..],
-        [
-            WebCall::StepUp(StepUpPurpose::Approve),
-            WebCall::ApproveOnGrant,
-            WebCall::StepUp(StepUpPurpose::Apply),
-            WebCall::ApplyOnGrant,
-        ]
-    );
+    assert_eq!(mock.web_calls().await, vec![WebCall::Apply]);
     Ok(())
 }
 
+/// The signed-in session is all an apply asks, so an apply posted by no session is
+/// sent to sign in and asks the daemon nothing.
 #[tokio::test]
-async fn a_wrong_password_is_403_and_nothing_is_approved_or_applied() -> TestResult {
+async fn an_apply_posted_with_no_session_is_sent_to_sign_in_and_asks_nothing() -> TestResult {
     let mock = mock_on(Profile::Test);
     mock.test_set_web_password(Some(WEB_PASSWORD)).await;
     let app = app_over(mock.clone());
     let (cookie, csrf) = signed_in(&app).await?;
     let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
-    let wrong = post(
+    let answered = post(
         &app,
         &format!("/plan/{plan_id}/apply"),
-        &cookie,
-        format!("password=not-it&_csrf={}", form_urlencoded(&csrf)),
+        "",
+        format!("_csrf={}", form_urlencoded(&csrf)),
     )
     .await?;
-    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
-    assert_eq!(wrong.headers()[header::CACHE_CONTROL], "no-store");
-    let html = body_string(wrong).await;
-    assert!(html.contains("not the web login password"), "{html}");
+    assert!(answered.status().is_redirection(), "{}", answered.status());
     assert!(
-        !html.contains("not-it"),
-        "the password typed is not shown again"
+        answered.headers()[header::LOCATION]
+            .to_str()?
+            .starts_with("/login"),
+        "{:?}",
+        answered.headers()[header::LOCATION]
     );
-    assert_eq!(
-        mock.web_calls().await,
-        vec![WebCall::StepUp(StepUpPurpose::Apply)]
-    );
+    assert_eq!(mock.web_calls().await, vec![]);
     Ok(())
 }
 
@@ -387,10 +331,7 @@ async fn what_is_approved_and_applied_is_the_session_s_plan_whatever_the_form_sa
         StatusCode::SEE_OTHER,
         "the extra fields are ignored"
     );
-    assert_eq!(
-        mock.web_calls().await,
-        vec![WebCall::StepUp(StepUpPurpose::Apply), WebCall::ApplyOnGrant]
-    );
+    assert_eq!(mock.web_calls().await, vec![WebCall::Apply]);
     Ok(())
 }
 
@@ -627,7 +568,6 @@ async fn a_plan_the_daemon_holds_with_another_hash_or_profile_is_the_fixed_404()
 
 #[tokio::test]
 async fn a_plan_a_gate_or_its_backup_refuses_gets_no_form_and_no_step_up() -> TestResult {
-    let gated = mock_on(Profile::Prod);
     let no_backup = mock_on(Profile::Test);
     no_backup
         .test_status_as(kxprov_mock::StatusShownAs {
@@ -635,14 +575,11 @@ async fn a_plan_a_gate_or_its_backup_refuses_gets_no_form_and_no_step_up() -> Te
             ..Default::default()
         })
         .await;
-    for (mock, says) in [
-        (gated, "Live writes are not turned on"),
-        (no_backup, "Take a backup first"),
-    ] {
+    for (mock, says) in [(no_backup, "Take a backup first")] {
         mock.test_set_web_password(Some(WEB_PASSWORD)).await;
         let app = app_over(mock.clone());
         let (cookie, csrf) = signed_in(&app).await?;
-        let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
+        let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
         let uri = format!("/plan/{plan_id}/apply");
         let page = get(&app, &uri, &cookie).await?;
         assert_eq!(page.status(), StatusCode::OK);
@@ -654,71 +591,13 @@ async fn a_plan_a_gate_or_its_backup_refuses_gets_no_form_and_no_step_up() -> Te
             &app,
             &uri,
             &cookie,
-            format!(
-                "password={WEB_PASSWORD}&typed_prefix={}&approve=yes&_csrf={}",
-                &diff_hash[..8],
-                form_urlencoded(&csrf)
-            ),
+            format!("_csrf={}", form_urlencoded(&csrf)),
         )
         .await?;
         assert_eq!(refused.status(), StatusCode::CONFLICT);
         assert!(!body_string(refused).await.contains("name=\"password\""));
         assert_eq!(mock.web_calls().await, vec![]);
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_approval_held_is_said_once_recorded_and_then_skips_the_approve_step() -> TestResult {
-    let mock = mock_on(Profile::Prod);
-    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
-    mock.test_set_live_writes_approved(true).await;
-    mock.test_refuse_apply(Some((kxprov_mock::BackendError::PbxTransport, false)))
-        .await;
-    let app = app_over(mock.clone());
-    let (cookie, csrf) = signed_in(&app).await?;
-    let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
-    let uri = format!("/plan/{plan_id}/apply");
-    let refused = post(
-        &app,
-        &uri,
-        &cookie,
-        format!(
-            "password={WEB_PASSWORD}&typed_prefix={}&approve=yes&_csrf={}",
-            &diff_hash[..8],
-            form_urlencoded(&csrf)
-        ),
-    )
-    .await?;
-    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let html = body_string(refused).await;
-    assert!(html.contains("The approval is recorded."), "{html}");
-    assert!(
-        html.contains("name=\"password\""),
-        "a line fault may pass: {html}"
-    );
-    assert!(!html.contains("name=\"typed_prefix\""), "{html}");
-    let calls = mock.web_calls().await.len();
-    assert_eq!(calls, 4);
-
-    let page = get(&app, &uri, &cookie).await?;
-    let html = body_string(page).await;
-    assert!(!html.contains("name=\"typed_prefix\""), "{html}");
-    assert!(html.contains("held, ready to use"), "{html}");
-
-    mock.test_refuse_apply(None).await;
-    let done = post(
-        &app,
-        &uri,
-        &cookie,
-        format!("password={WEB_PASSWORD}&_csrf={}", form_urlencoded(&csrf)),
-    )
-    .await?;
-    assert_eq!(done.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        mock.web_calls().await[calls..],
-        [WebCall::StepUp(StepUpPurpose::Apply), WebCall::ApplyOnGrant]
-    );
     Ok(())
 }
 
@@ -827,31 +706,6 @@ async fn a_refused_status_read_on_the_confirm_page_is_not_cached() -> TestResult
 }
 
 #[tokio::test]
-async fn an_empty_password_or_digits_that_are_no_prefix_cost_no_step_up() -> TestResult {
-    let mock = mock_on(Profile::Prod);
-    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
-    mock.test_set_live_writes_approved(true).await;
-    let app = app_over(mock.clone());
-    let (cookie, csrf) = signed_in(&app).await?;
-    let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
-    let uri = format!("/plan/{plan_id}/apply");
-    let csrf = form_urlencoded(&csrf);
-    for body in [
-        format!(
-            "password=&typed_prefix={}&approve=yes&_csrf={csrf}",
-            &diff_hash[..8]
-        ),
-        format!("password={WEB_PASSWORD}&typed_prefix=xyz&approve=yes&_csrf={csrf}"),
-        format!("password={WEB_PASSWORD}&approve=yes&_csrf={csrf}"),
-    ] {
-        let resp = post(&app, &uri, &cookie, body.clone()).await?;
-        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    }
-    assert_eq!(mock.web_calls().await, vec![]);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_form_that_cannot_be_read_is_a_400_and_asks_the_daemon_nothing() -> TestResult {
     let mock = mock_on(Profile::Test);
     mock.test_set_web_password(Some(WEB_PASSWORD)).await;
@@ -862,7 +716,11 @@ async fn a_form_that_cannot_be_read_is_a_400_and_asks_the_daemon_nothing() -> Te
         &app,
         &format!("/plan/{plan_id}/apply"),
         &cookie,
-        format!("password=a&password=b&_csrf={}", form_urlencoded(&csrf)),
+        format!(
+            "_csrf={}&_csrf={}",
+            form_urlencoded(&csrf),
+            form_urlencoded(&csrf)
+        ),
     )
     .await?;
     assert_eq!(unreadable.status(), StatusCode::BAD_REQUEST);
@@ -928,68 +786,5 @@ async fn the_apply_page_names_the_profile_the_plan_was_made_for() -> TestResult 
         let html = body_string(page).await;
         assert!(html.contains(&format!("({named}, held until")), "{html}");
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_recorded_approval_is_still_said_when_the_status_cannot_be_read_again() -> TestResult {
-    let mock = mock_on(Profile::Prod);
-    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
-    mock.test_set_live_writes_approved(true).await;
-    mock.test_refuse_apply(Some((kxprov_mock::BackendError::PbxTransport, false)))
-        .await;
-    mock.test_refuse_apply_status_after_refused_apply(Some(kxprov_mock::BackendError::Internal))
-        .await;
-    let app = app_over(mock.clone());
-    let (cookie, csrf) = signed_in(&app).await?;
-    let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;
-    let refused = post(
-        &app,
-        &format!("/plan/{plan_id}/apply"),
-        &cookie,
-        format!(
-            "password={WEB_PASSWORD}&typed_prefix={}&approve=yes&_csrf={}",
-            &diff_hash[..kxprov_api::TYPED_PREFIX_HEX_DIGITS],
-            form_urlencoded(&csrf)
-        ),
-    )
-    .await?;
-    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(refused.headers()[header::CACHE_CONTROL], "no-store");
-    let html = body_string(refused).await;
-    assert!(html.contains("The approval is recorded."), "{html}");
-    assert!(html.contains("line could not be opened"), "{html}");
-    assert!(
-        html.contains("<h1>Not applied</h1>"),
-        "the error page, not the confirm page: {html}"
-    );
-    assert!(!html.contains("name=\"password\""), "{html}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_apply_form_names_and_limits_the_typed_digits_by_the_length_checked() -> TestResult {
-    let mock = mock_on(Profile::Prod);
-    mock.test_set_web_password(Some(WEB_PASSWORD)).await;
-    mock.test_set_live_writes_approved(true).await;
-    let app = app_over(mock.clone());
-    let (cookie, csrf) = signed_in(&app).await?;
-    let (plan_id, _, _) = planned(&app, &cookie, &csrf).await?;
-    let page = get(&app, &format!("/plan/{plan_id}/apply"), &cookie).await?;
-    let html = body_string(page).await;
-    let digits = kxprov_api::TYPED_PREFIX_HEX_DIGITS;
-    assert!(
-        html.contains(&format!(
-            "type the first {digits} characters of the plan hash shown above"
-        )),
-        "{html}"
-    );
-    assert!(
-        html.contains(&format!(
-            "First {digits} characters of the plan hash</label>"
-        )),
-        "{html}"
-    );
-    assert!(html.contains(&format!("maxlength=\"{digits}\"")), "{html}");
     Ok(())
 }

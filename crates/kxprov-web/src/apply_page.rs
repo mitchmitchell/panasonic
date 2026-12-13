@@ -1,13 +1,12 @@
-//! The web apply page (#39 (c)): a signed-in web session applies the plan it made, and
-//! on the prod profile approves it first, each act on a grant its step-up for that act
-//! gave.
+//! The web apply page (#39 (c)): a signed-in web session applies the plan it made. The
+//! signed-in session is all an apply asks: there is no second password and no approval
+//! step (#197).
 //!
 //! The page shows the plan this session made at `POST /plan` and holds in the session
 //! ([`HeldPlan`]), and nothing else: the diff comes from that plan, and whether it can be
-//! applied comes from [`DaemonBackend::apply_status`]. What an approval and an apply are
-//! of (the plan id, its hash and its profile) is taken from the session and checked
-//! against the daemon, never from the form. The form carries the password, and on prod
-//! the typed digits and the tick box, and its CSRF token.
+//! applied comes from [`DaemonBackend::apply_status`]. What an apply is of (the plan id,
+//! its hash and its profile) is taken from the session and checked against the daemon,
+//! never from the form. The form carries its CSRF token and nothing else.
 
 use askama::Template;
 use axum::extract::rejection::FormRejection;
@@ -15,10 +14,10 @@ use axum::extract::{Form, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use kxprov_api::{
-    ApplyEnd, ApplyJobState, ApplyJobStatus, ApplyStatusResult, ApprovalState, B0Expected,
-    B0Refusal, GateRefusal, PlanId, Profile, StepUpPassword, StepUpPurpose, WebApply, WebApplyOff,
+    ApplyEnd, ApplyJobState, ApplyJobStatus, ApplyStatusResult, B0Expected, B0Refusal, GateRefusal,
+    PlanId, Profile, WebApply, WebApplyOff,
 };
-use kxprov_mock::{BackendError, CallerIdentity, PlanSummary, StepUpRequest, WebSessionIdentity};
+use kxprov_mock::{BackendError, CallerIdentity, PlanSummary, WebSessionIdentity};
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 
@@ -70,18 +69,13 @@ async fn held_plan(session: &Session) -> Option<HeldPlan> {
     }
 }
 
-/// The form of the apply page. It has no `Debug`, so that the password is never
-/// printed with it.
+/// The form of the apply page: its CSRF token and nothing else. Signing in is all an
+/// apply asks of the web (#197: Mitch asked for the second password and the approval
+/// step to go).
 #[derive(Deserialize)]
 pub(crate) struct ApplyForm {
     #[serde(default, rename = "_csrf")]
     pub(crate) csrf: String,
-    #[serde(default)]
-    pub(crate) password: String,
-    #[serde(default)]
-    pub(crate) typed_prefix: String,
-    #[serde(default)]
-    pub(crate) approve: Option<String>,
 }
 
 /// The page answered for every plan this session cannot be shown: one it did not make,
@@ -412,12 +406,8 @@ pub(crate) struct ApplyTemplate {
     pub new_value: String,
     pub diff_hash: String,
     pub b0: String,
-    pub approval: String,
     pub refused: String,
     pub show_form: bool,
-    pub needs_approval: bool,
-    /// How many characters of the plan hash the approver types.
-    pub prefix_digits: usize,
     pub error: String,
     pub csrf_token: String,
 }
@@ -562,10 +552,6 @@ fn status_path(plan_id: &PlanId) -> String {
     format!("/plan/{}/apply/status", plan_id.as_str())
 }
 
-fn needs_approval(status: &ApplyStatusResult) -> bool {
-    status.approval.required && matches!(status.approval.state, ApprovalState::None)
-}
-
 fn refused_now(status: &ApplyStatusResult) -> Option<&'static str> {
     if let Some(gate) = status.gates.refused_by {
         return Some(gate_refused_as(gate));
@@ -581,15 +567,6 @@ fn b0_shown(status: &ApplyStatusResult) -> String {
         Some(B0Expected::Backup(b)) => format!("backup {}", b.backup_id),
         Some(B0Expected::Refused { refused }) => b0_refused_as(*refused).into(),
         None => "none needed".into(),
-    }
-}
-
-fn approval_shown(status: &ApplyStatusResult) -> String {
-    match (status.approval.required, status.approval.state) {
-        (false, _) => "not needed".into(),
-        (true, ApprovalState::None) => "needed, none held".into(),
-        (true, ApprovalState::Active { .. }) => "held, ready to use".into(),
-        (true, ApprovalState::Consumed) => "used by an apply".into(),
     }
 }
 
@@ -611,11 +588,8 @@ fn confirm_page(
         new_value: shown_value(&held.summary.new_value),
         diff_hash: held.summary.diff_hash.0.clone(),
         b0: b0_shown(status),
-        approval: approval_shown(status),
         refused: refused.unwrap_or_default().into(),
         show_form: refused.is_none(),
-        needs_approval: needs_approval(status),
-        prefix_digits: kxprov_api::TYPED_PREFIX_HEX_DIGITS,
         error: error.into(),
         csrf_token: csrf_token.into(),
     }
@@ -677,26 +651,8 @@ fn refused_page_saying(err: &BackendError, told: &str) -> Response {
     })
 }
 
-/// Why the form is not sent on to the daemon, where it cannot pass: an empty password,
-/// or, where an approval is needed, typed digits that are not 8 hex digits. Each would
-/// cost a step-up, and a wrong password counts towards the step-up limits.
-fn not_sent_on(form: &ApplyForm, needs_approval: bool) -> Option<&'static str> {
-    if form.password.is_empty() {
-        return Some("Enter the web login password. Nothing was approved or applied.");
-    }
-    let typed = form.typed_prefix.trim();
-    let is_prefix = typed.len() == kxprov_api::TYPED_PREFIX_HEX_DIGITS
-        && typed.bytes().all(|b| b.is_ascii_hexdigit());
-    if needs_approval && !is_prefix {
-        return Some(
-            "Type the first 8 characters of the plan hash shown on this page. Nothing was approved or applied.",
-        );
-    }
-    None
-}
-
-/// `POST /plan/{plan_id}/apply`: on prod with no approval held, approves the plan on a
-/// grant; then applies it on a grant. Each act has its own step-up.
+/// `POST /plan/{plan_id}/apply`: applies the plan this session made. The signed-in
+/// session and the form's CSRF token are all it asks.
 pub(crate) async fn submit(
     State(state): State<WebState>,
     session: Session,
@@ -715,7 +671,7 @@ pub(crate) async fn submit(
     if let Some(refused) = csrf::verify_form_csrf(&session, &headers, &form.csrf).await {
         return no_store(refused);
     }
-    let Some((caller, web)) = caller_and_web(&session) else {
+    let Some((caller, _web)) = caller_and_web(&session) else {
         return plan_not_here();
     };
     let Some(mut held) = the_held_plan(&session, &plan_id).await else {
@@ -743,96 +699,10 @@ pub(crate) async fn submit(
         );
     }
 
-    if let Some(said) = not_sent_on(&form, needs_approval(&status)) {
-        return no_store(
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                render_page(&confirm_page(&held, &status, &token, said)),
-            )
-                .into_response(),
-        );
-    }
-
-    let mut approved = false;
-    if needs_approval(&status) {
-        if form.approve.as_deref() != Some("yes") {
-            return no_store(
-                (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    render_page(&confirm_page(
-                        &held,
-                        &status,
-                        &token,
-                        "Tick the box to approve this change before applying it.",
-                    )),
-                )
-                    .into_response(),
-            );
-        }
-        let granted = state
-            .backend
-            .step_up(
-                &web,
-                StepUpRequest {
-                    plan_id: plan.clone(),
-                    diff_hash: held.summary.diff_hash.clone(),
-                    profile: held.profile,
-                    purpose: StepUpPurpose::Approve,
-                    password: StepUpPassword::new(form.password.clone()),
-                },
-            )
-            .await;
-        let approval = match granted {
-            Ok(granted) => {
-                state
-                    .backend
-                    .submit_approval_on_grant(
-                        &web,
-                        plan.clone(),
-                        held.summary.diff_hash.clone(),
-                        held.profile,
-                        granted.grant,
-                        form.typed_prefix.trim().to_owned(),
-                    )
-                    .await
-            }
-            Err(err) => Err(err),
-        };
-        match approval {
-            Ok(_) => approved = true,
-            Err(err) => {
-                return refused_after(&state, &session, &caller, &held, &err, false).await;
-            }
-        }
-    }
-
-    let granted = state
+    let applied = state
         .backend
-        .step_up(
-            &web,
-            StepUpRequest {
-                plan_id: plan.clone(),
-                diff_hash: held.summary.diff_hash.clone(),
-                profile: held.profile,
-                purpose: StepUpPurpose::Apply,
-                password: StepUpPassword::new(form.password),
-            },
-        )
+        .apply_plan(&caller, plan.clone(), held.summary.diff_hash.clone())
         .await;
-    let applied = match granted {
-        Ok(granted) => {
-            state
-                .backend
-                .apply_plan_on_grant(
-                    &web,
-                    plan.clone(),
-                    held.summary.diff_hash.clone(),
-                    granted.grant,
-                )
-                .await
-        }
-        Err(err) => Err(err),
-    };
     match applied {
         Ok(_) => {
             held.queued_at_ms = Some(crate::session::now_unix_ms());
@@ -841,7 +711,7 @@ pub(crate) async fn submit(
             }
             no_store(Redirect::to(&status_path(&plan)).into_response())
         }
-        Err(err) => refused_after(&state, &session, &caller, &held, &err, approved).await,
+        Err(err) => refused_after(&state, &session, &caller, &held, &err).await,
     }
 }
 
@@ -849,29 +719,22 @@ pub(crate) async fn submit(
 /// read again: where an apply of it exists, the status page is shown, and asks again
 /// while the apply runs; otherwise the confirm page, built from the status as it is
 /// now, with the refusal. A refusal that means the plan cannot be applied as it is
-/// offers no form. It says the approval was recorded only where this request recorded
-/// one.
+/// offers no form.
 async fn refused_after(
     state: &WebState,
     session: &Session,
     caller: &CallerIdentity,
     held: &HeldPlan,
     err: &BackendError,
-    approved: bool,
 ) -> Response {
-    let (code, wait, said) = refusal(err);
-    let told = if approved {
-        format!("The approval is recorded. The apply was not done: {said}")
-    } else {
-        said.to_owned()
-    };
+    let (code, wait, told) = refusal(err);
     let status = match state
         .backend
         .apply_status(caller, held.summary.plan_id.clone())
         .await
     {
         Ok(status) => status,
-        Err(_) => return refused_page_saying(err, &told),
+        Err(_) => return refused_page_saying(err, told),
     };
     if has_an_apply(&status) {
         let running = status
@@ -888,7 +751,7 @@ async fn refused_after(
         return no_store(Redirect::to(&status_path(&held.summary.plan_id)).into_response());
     }
     let token = csrf::token_for_session(session).await;
-    let mut shown = confirm_page(held, &status, &token, &told);
+    let mut shown = confirm_page(held, &status, &token, told);
     if plans_again(err) {
         shown.show_form = false;
         shown.refused = "Plan the change again from the home page.".into();
@@ -1331,41 +1194,6 @@ mod tests {
         }
     }
 
-    fn a_form(password: &str, typed_prefix: &str) -> ApplyForm {
-        ApplyForm {
-            csrf: String::new(),
-            password: password.into(),
-            typed_prefix: typed_prefix.into(),
-            approve: Some("yes".into()),
-        }
-    }
-
-    /// The fixed messages that name how many digits to type say the number the page,
-    /// the daemon and the mock check, so they cannot drift from it.
-    #[test]
-    fn the_messages_about_the_typed_digits_name_the_length_checked() {
-        let digits = format!("first {}", kxprov_api::TYPED_PREFIX_HEX_DIGITS);
-        let typed_wrong = refusal(&E::TypedPrefixWrong).2;
-        assert!(typed_wrong.contains(&digits), "{typed_wrong}");
-        let not_sent = not_sent_on(&a_form("pw", ""), true).unwrap_or_default();
-        assert!(not_sent.contains(&digits), "{not_sent}");
-    }
-
-    #[test]
-    fn a_form_that_cannot_pass_is_not_sent_on() {
-        assert!(not_sent_on(&a_form("", ""), false).is_some());
-        assert!(not_sent_on(&a_form("", "0123abcd"), true).is_some());
-        assert!(not_sent_on(&a_form("pw", ""), false).is_none());
-        for typed in ["", "0123abc", "0123abcde", "0123abcg", "0123 abc"] {
-            assert!(
-                not_sent_on(&a_form("pw", typed), true).is_some(),
-                "{typed:?}"
-            );
-        }
-        assert!(not_sent_on(&a_form("pw", "0123ABcd"), true).is_none());
-        assert!(not_sent_on(&a_form("pw", " 0123abcd "), true).is_none());
-    }
-
     async fn a_held_plan_with_its_status() -> (
         HeldPlan,
         ApplyStatusResult,
@@ -1425,7 +1253,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_whose_status_cannot_be_read_says_the_approval_only_where_one_was_recorded() {
+    async fn a_refusal_whose_status_cannot_be_read_is_not_cached_and_says_why() {
         use tower_sessions::MemoryStore;
         let (held, _, mock) = a_held_plan_with_its_status().await;
         mock.test_refuse_apply_status(Some(E::Internal)).await;
@@ -1448,15 +1276,12 @@ mod tests {
         let session = Session::new(None, std::sync::Arc::new(MemoryStore::default()), None);
         let caller = CallerIdentity::Web(WebSessionIdentity::of_session_id("held-session"));
 
-        for (approved, said) in [(true, true), (false, false)] {
-            let response =
-                refused_after(&state, &session, &caller, &held, &E::GrantInvalid, approved).await;
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("a body");
-            let html = String::from_utf8_lossy(&body);
-            assert_eq!(html.contains("The approval is recorded"), said, "{html}");
-        }
+        let response = refused_after(&state, &session, &caller, &held, &E::GrantInvalid).await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains(refusal(&E::GrantInvalid).2), "{html}");
     }
 }

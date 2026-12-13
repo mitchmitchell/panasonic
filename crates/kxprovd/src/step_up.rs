@@ -148,21 +148,18 @@ impl StepUp {
         &self.limiter
     }
 
-    /// Whether a web apply can be had now, and if not, the first reason it cannot:
-    /// no gateway token, then no web login hash, then the latch.
+    /// Whether a web apply can be had now: only when the tokens file names the
+    /// gateway's token. A web apply asks no password of its own (#197), so neither the
+    /// web login hash nor the step-up latch plays a part.
     pub fn web_apply(&self, gateway: &GatewayToken) -> WebApply {
         self.as_the_gateway_now_stands(gateway);
-        let off = |reason| WebApply::Off { reason };
-        if !matches!(gateway, GatewayToken::Named(_)) {
-            return off(WebApplyOff::NoGatewayToken);
+        if matches!(gateway, GatewayToken::Named(_)) {
+            WebApply::On
+        } else {
+            WebApply::Off {
+                reason: WebApplyOff::NoGatewayToken,
+            }
         }
-        if AdminHash::read(&self.hash_file).is_err() {
-            return off(WebApplyOff::NoAdminHash);
-        }
-        if self.limiter.latched() {
-            return off(WebApplyOff::StepUpLatched);
-        }
-        WebApply::On
     }
 
     /// Logs a warning when the tokens file goes from readable to not, and an info line

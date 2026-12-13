@@ -16,20 +16,11 @@
       <dt>New value</dt><dd>{{ new_value }}</dd>
       <dt>Plan hash</dt><dd><code>{{ diff_hash }}</code></dd>
       <dt>Backup behind the write (B0)</dt><dd>{{ b0 }}</dd>
-      <dt>Approval</dt><dd>{{ approval }}</dd>
     </dl>
     {% if show_form %}
     <form method="post" action="/plan/{{ plan_id }}/apply">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-      {% if needs_approval %}
-      <p>This change needs an approval. To approve it, type the first {{ prefix_digits }} characters of the plan hash shown above and tick the box.</p>
-      <label for="typed_prefix">First {{ prefix_digits }} characters of the plan hash</label>
-      <input id="typed_prefix" name="typed_prefix" type="text" maxlength="{{ prefix_digits }}" autocomplete="off" spellcheck="false" required>
-      <label><input type="checkbox" name="approve" value="yes" required> I approve this change</label>
-      {% endif %}
-      <label for="password">Web login password</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" required>
-      <button type="submit">{% if needs_approval %}Approve and apply{% else %}Apply{% endif %}</button>
+      <button type="submit">Apply</button>
     </form>
     {% else %}
     <p class="inline-error" role="alert">This change cannot be applied now: {{ refused }}</p>
