@@ -746,19 +746,19 @@ fn give_approval_back(
 /// An apply whose intent is in the write log.
 struct BegunApply<'a> {
     log: JobWriteLog<'a>,
-    /// The backup gate's answer for this write.
+    /// The backup named for this write, if one counts.
     backup: BackupForWrite,
     /// The backup the intent records as B0.
     b0: Option<RestorePoint>,
 }
 
-/// Begins an apply: the gates, the backup, and then its intent in the write log. Until
-/// that intent is logged the write log holds nothing of the job, and a job refused here
-/// has no apply id.
+/// Begins an apply: the gates, the backup it names as B0 when one counts, and then its
+/// intent in the write log. No backup is needed. Until that intent is logged the write
+/// log holds nothing of the job, and a job refused here has no apply id.
 ///
 /// # Errors
 ///
-/// [`NothingSent`] when a gate refused, no backup stands behind the write, an earlier
+/// [`NothingSent`] when a gate refused, the backups could not be listed, an earlier
 /// apply was found open and locked the daemon, or the intent could not be logged.
 fn begin_apply<'a>(
     ctx: &'a WorkerCtx,

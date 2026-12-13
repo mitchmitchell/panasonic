@@ -9,7 +9,7 @@
 - The web apply page asks for nothing but the signed-in session: no second password, no typed hash and no approval box. The gateway's own token applies a plan the gateway made without a step-up grant. It still cannot apply a plan another token made.
 - What still stops a write: LOCKED, on prod a switch to Production that did not match, the plan's own checks, and the live diff check. Each write is still logged, read back and, after a failure past the first frame, rolled back. A failed rollback still locks the daemon.
 - Deploy the daemon, the gateway and the web together. The status answer no longer carries `gates.sim_only`.
-- Some lines further down still describe the old gates and approvals. They will be brought in line when the dead fields are removed.
+- Some lines further down still describe the old step-up and approval steps. #224 brings them in line when it removes the dead code.
 
 ## Check the config before the restart
 
@@ -471,8 +471,8 @@ With this version a plan made on the dashboard can be applied from the web.
   was read.
 - **What turns it on.** All of these: `tokens.json` names the gateway's token
   (`kxprov token set-gateway <id>`); the web login password's file is in place, as the
-  section above says; no step-up latch is set; and, for prod or the serial line,
-  `live_writes_approved` is true. Merging or upgrading turns none of them on.
+  section above says; and no step-up latch is set. `live_writes_approved` plays no part
+  since #197. Merging or upgrading turns none of them on.
 - **Where the link shows.** The dashboard's plan panel links to the apply page when
   `status` says `web_apply` is `on`. Otherwise the panel says why applying from the
   page is off, and nothing links to it.

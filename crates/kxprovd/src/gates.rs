@@ -31,10 +31,7 @@ pub struct GateRefused {
     pub request_code: kxprov_api::ApiErrorCode,
     /// The code of a job that ends at the gate, as the apply journal, the apply audit
     /// and a job's status keep it. It is the code these have always kept, so that what
-    /// was written before reads as it did. For the live-writes gate it is not the
-    /// request's spelling: a request is told `live_writes_off`, a job's record keeps
-    /// `gate` ([`kxprov_api::JobErrorCode::Gate`]). Both stay, since `gate` is on disk;
-    /// they are not to be made one.
+    /// was written before reads as it did.
     pub job_code: kxprov_api::JobErrorCode,
     /// The message of the refusal, which names the gate and nothing else.
     pub message: &'static str,
