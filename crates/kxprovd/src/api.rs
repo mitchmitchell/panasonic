@@ -1812,26 +1812,19 @@ mod apply_plan_tests {
     }
 
     #[tokio::test]
-    async fn apply_plan_on_the_serial_line_goes_on_to_the_plan() {
-        for profile in [Profile::Test, Profile::Sim] {
-            let err = apply_plan_error_on(crate::config::TransportKind::Serial, profile).await;
-            assert_eq!(
-                err.code,
-                kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
-                "{profile:?}: the request goes on to the plan"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn apply_plan_on_the_simulator_goes_on_to_the_plan() {
-        for profile in [Profile::Test, Profile::Sim] {
-            let err = apply_plan_error_on(crate::config::TransportKind::Sim, profile).await;
-            assert_eq!(
-                err.code,
-                kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
-                "{profile:?}"
-            );
+    async fn apply_plan_goes_on_to_the_plan_on_either_transport() {
+        for transport in [
+            crate::config::TransportKind::Serial,
+            crate::config::TransportKind::Sim,
+        ] {
+            for profile in [Profile::Test, Profile::Sim] {
+                let err = apply_plan_error_on(transport, profile).await;
+                assert_eq!(
+                    err.code,
+                    kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
+                    "{transport:?} {profile:?}: the request goes on to the plan"
+                );
+            }
         }
     }
 

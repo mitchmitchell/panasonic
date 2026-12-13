@@ -1249,8 +1249,8 @@ mod prod_gate_tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn an_apply_job_on_the_serial_line_is_not_gated_on_any_profile() {
+    #[test]
+    fn an_apply_job_on_the_serial_line_is_not_gated_on_any_profile() {
         for profile in [Profile::Prod, Profile::Test, Profile::Sim] {
             let tmp = tempfile::tempdir().unwrap();
             let mut ctx = test_worker_ctx(&tmp, false);

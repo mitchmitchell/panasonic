@@ -1,4 +1,3 @@
-use crate::gates::GateConfig;
 use crate::peer::PeerPolicy;
 use kxprov_api::bounded_read::{read_regular_file, ReadRefused};
 use kxprov_api::Profile;
@@ -47,7 +46,6 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub socket_path: PathBuf,
     pub password: String,
-    pub gates: GateConfig,
     pub peer_policy: PeerPolicy,
     pub goliath_target: PathBuf,
     pub serial_device: PathBuf,
@@ -152,8 +150,10 @@ struct EtcConfigFile {
     profile: Profile,
     #[serde(default)]
     transport: TransportKindWire,
-    #[serde(default)]
-    gates: GateConfig,
+    /// `gates` held only `live_writes_approved`, which gates nothing since #197. It is
+    /// read and ignored, so that a host's file that still carries it keeps loading.
+    #[serde(default, rename = "gates")]
+    _gates: serde::de::IgnoredAny,
     #[serde(default)]
     totp_enabled: bool,
     totp_secret_path: Option<PathBuf>,
@@ -698,7 +698,6 @@ impl Config {
             data_dir,
             socket_path: file.socket_path,
             password,
-            gates: file.gates,
             peer_policy: PeerPolicy::new(gateway_uid, file.admin_uid),
             goliath_target,
             serial_device: file.serial_device,
@@ -735,7 +734,6 @@ impl Config {
             data_dir: profile_dir.clone(),
             socket_path,
             password: kxtd1232_sim::PLACEHOLDER_PASSWORD.to_string(),
-            gates: GateConfig::default(),
             peer_policy: PeerPolicy::new(peer_uid.wrapping_add(1), peer_uid),
             goliath_target: profile_dir.join("goliath"),
             serial_device: PathBuf::from("/dev/kxpbx"),
@@ -773,7 +771,6 @@ impl Config {
             data_dir: profile_dir.clone(),
             socket_path,
             password: kxtd1232_sim::PLACEHOLDER_PASSWORD.to_string(),
-            gates: GateConfig::default(),
             peer_policy: PeerPolicy::new(gateway_uid, admin_uid),
             goliath_target: profile_dir.join("goliath"),
             serial_device: PathBuf::from("/dev/kxpbx"),
