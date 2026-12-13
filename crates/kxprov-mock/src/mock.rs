@@ -106,8 +106,11 @@ struct Inner {
     /// Where set, the refusal `apply_status` answers with after the first refused apply
     /// on a grant.
     status_refusal_after_refused_apply: Option<BackendError>,
-    /// The web login password a step-up checks, where web apply is on.
+    /// The web login password a step-up checks.
     web_password: Option<String>,
+    /// Whether the gateway's token is named, the one thing that turns web apply on, as
+    /// on the daemon since #223. On unless a test turns it off.
+    gateway_named: bool,
     /// The grants step-ups gave that are not spent, by grant.
     grants: HashMap<String, MockGrant>,
     next_grant: u64,
@@ -161,9 +164,15 @@ impl MockDaemon {
         self.inner.write().await.heartbeat = every;
     }
 
-    /// Turns web apply on with `password` as the web login password, or off with `None`.
+    /// Sets the web login password a step-up checks. It plays no part in whether web
+    /// apply is on.
     pub async fn test_set_web_password(&self, password: Option<&str>) {
         self.inner.write().await.web_password = password.map(str::to_owned);
+    }
+
+    /// Names the gateway's token, which turns web apply on, or not, which turns it off.
+    pub async fn test_set_gateway_named(&self, named: bool) {
+        self.inner.write().await.gateway_named = named;
     }
 
     /// Every call a web session made on a grant or for one, in order.
@@ -231,6 +240,7 @@ impl MockDaemon {
                 apply_refusal: None,
                 status_refusal_after_refused_apply: None,
                 web_password: None,
+                gateway_named: true,
                 grants: HashMap::new(),
                 next_grant: 0,
                 web_calls: Vec::new(),
@@ -545,11 +555,12 @@ impl DaemonBackend for MockDaemon {
             locked: false,
             live_writes_approved: inner.live_writes_approved,
             queue_depth: 0,
-            web_apply: match inner.web_password {
-                Some(_) => kxprov_api::WebApply::On,
-                None => kxprov_api::WebApply::Off {
-                    reason: kxprov_api::WebApplyOff::NoAdminHash,
-                },
+            web_apply: if inner.gateway_named {
+                kxprov_api::WebApply::On
+            } else {
+                kxprov_api::WebApply::Off {
+                    reason: kxprov_api::WebApplyOff::NoGatewayToken,
+                }
             },
         })
     }

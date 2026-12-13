@@ -423,10 +423,11 @@ pub(crate) struct ApplyStatusTemplate {
     pub refresh_secs: u64,
 }
 
-fn caller_and_web(session: &Session) -> Option<(CallerIdentity, WebSessionIdentity)> {
+/// The daemon caller this web session is, named by its session id; `None` where the
+/// session has no id yet.
+fn caller_of(session: &Session) -> Option<CallerIdentity> {
     let id = session.id()?.to_string();
-    let web = WebSessionIdentity::of_session_id(&id);
-    Some((CallerIdentity::Web(web.clone()), web))
+    Some(CallerIdentity::Web(WebSessionIdentity::of_session_id(&id)))
 }
 
 /// The plan of the path, where it is the plan this session holds; `None` otherwise.
@@ -601,7 +602,7 @@ pub(crate) async fn confirm(
     session: Session,
     Path(plan_id): Path<String>,
 ) -> Response {
-    let Some((caller, _web)) = caller_and_web(&session) else {
+    let Some(caller) = caller_of(&session) else {
         return plan_not_here();
     };
     let Some(held) = the_held_plan(&session, &plan_id).await else {
@@ -671,7 +672,7 @@ pub(crate) async fn submit(
     if let Some(refused) = csrf::verify_form_csrf(&session, &headers, &form.csrf).await {
         return no_store(refused);
     }
-    let Some((caller, _web)) = caller_and_web(&session) else {
+    let Some(caller) = caller_of(&session) else {
         return plan_not_here();
     };
     let Some(mut held) = the_held_plan(&session, &plan_id).await else {
@@ -771,7 +772,7 @@ pub(crate) async fn status(
     session: Session,
     Path(plan_id): Path<String>,
 ) -> Response {
-    let Some((caller, _web)) = caller_and_web(&session) else {
+    let Some(caller) = caller_of(&session) else {
         return plan_not_here();
     };
     let Some(held) = the_held_plan(&session, &plan_id).await else {
@@ -1276,12 +1277,12 @@ mod tests {
         let session = Session::new(None, std::sync::Arc::new(MemoryStore::default()), None);
         let caller = CallerIdentity::Web(WebSessionIdentity::of_session_id("held-session"));
 
-        let response = refused_after(&state, &session, &caller, &held, &E::GrantInvalid).await;
+        let response = refused_after(&state, &session, &caller, &held, &E::PlanExpired).await;
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("a body");
         let html = String::from_utf8_lossy(&body);
-        assert!(html.contains(refusal(&E::GrantInvalid).2), "{html}");
+        assert!(html.contains(refusal(&E::PlanExpired).2), "{html}");
     }
 }
