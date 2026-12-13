@@ -1,6 +1,4 @@
-use crate::apply::{
-    lock_on_apply_failure, refuse_off_the_simulator, run_apply, ApplyError, ApplyFailure,
-};
+use crate::apply::{lock_on_apply_failure, run_apply, ApplyError, ApplyFailure};
 use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
 use crate::approval::{ApprovalBook, ConsumedApproval};
 use crate::backup::{image_from_wire, BackupForWrite, BackupStore, Saved, Taken};
@@ -506,18 +504,7 @@ fn apply_job_approval_gate(
 
 fn apply_job_prod_gate(ctx: &WorkerCtx, profile: Profile) -> Option<Refusal> {
     let locked = ctx.locked.in_force().locked;
-    let live_writes = ctx
-        .gates
-        .try_read()
-        .map(|g| g.config.live_writes_approved)
-        .unwrap_or(false);
-    let gate = prod_write_gate(
-        profile,
-        ctx.config.transport == crate::config::TransportKind::Serial,
-        locked,
-        live_writes,
-        ctx.transition.writes_blocked(),
-    )?;
+    let gate = prod_write_gate(profile, locked, ctx.transition.writes_blocked())?;
     let refused = gate.refused();
     Some(Refusal::because(refused.job_code, refused.message))
 }
@@ -665,19 +652,7 @@ fn restore_job(
     profile: Profile,
     request: &RestoreRequest,
 ) -> Result<RestoreDone, Refusal> {
-    refuse_off_the_simulator(&ctx.config)
-        .map_err(|e| Refusal::because(kxprov_api::JobErrorCode::Restore, e.to_string()))?;
-    let live_writes = ctx
-        .gates
-        .try_read()
-        .map(|g| g.config.live_writes_approved)
-        .unwrap_or(false);
-    if let Some(gate) = restore_write_gate(
-        profile,
-        ctx.config.transport == crate::config::TransportKind::Serial,
-        live_writes,
-        ctx.transition.writes_blocked(),
-    ) {
+    if let Some(gate) = restore_write_gate(profile, ctx.transition.writes_blocked()) {
         return Err(Refusal::because(
             kxprov_api::JobErrorCode::Gate,
             gate.refused().message,
@@ -771,19 +746,19 @@ fn give_approval_back(
 /// An apply whose intent is in the write log.
 struct BegunApply<'a> {
     log: JobWriteLog<'a>,
-    /// The backup gate's answer for this write.
+    /// The backup named for this write, if one counts.
     backup: BackupForWrite,
     /// The backup the intent records as B0.
     b0: Option<RestorePoint>,
 }
 
-/// Begins an apply: the gates, the backup, and then its intent in the write log. Until
-/// that intent is logged the write log holds nothing of the job, and a job refused here
-/// has no apply id.
+/// Begins an apply: the gates, the backup it names as B0 when one counts, and then its
+/// intent in the write log. No backup is needed. Until that intent is logged the write
+/// log holds nothing of the job, and a job refused here has no apply id.
 ///
 /// # Errors
 ///
-/// [`NothingSent`] when a gate refused, no backup stands behind the write, an earlier
+/// [`NothingSent`] when a gate refused, the backups could not be listed, an earlier
 /// apply was found open and locked the daemon, or the intent could not be logged.
 fn begin_apply<'a>(
     ctx: &'a WorkerCtx,
@@ -799,8 +774,6 @@ fn begin_apply<'a>(
     {
         return Err(NothingSent(refused));
     }
-    refuse_off_the_simulator(&ctx.config)
-        .map_err(|e| NothingSent::because(kxprov_api::JobErrorCode::Apply, e.to_string()))?;
     let backup = backup_gate(ctx, profile)?;
     let b0 = backup
         .backup()
@@ -994,7 +967,7 @@ fn logged_nothing_sent(log: &JobWriteLog<'_>, refusal: Refusal) -> NothingSent {
 /// of its own.
 fn backup_gate(ctx: &WorkerCtx, profile: Profile) -> Result<BackupForWrite, NothingSent> {
     ctx.backups
-        .require_backup_for_write(profile, ctx.config.transport)
+        .backup_named_for_write(profile, ctx.config.transport)
         .map_err(|e| {
             NothingSent::because(
                 kxprov_api::JobErrorCode::Apply,
@@ -1220,16 +1193,14 @@ mod prod_gate_tests {
     }
 
     #[tokio::test]
-    async fn apply_job_approval_gate_blocks_without_consumed() {
+    async fn an_apply_job_on_prod_needs_no_approval() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = test_worker_ctx(&tmp, false);
         let plan_id = kxprov_api::PlanId::from_bytes([1; 16]);
         let diff = kxprov_api::DiffHash("d".into());
-        let outcome =
-            apply_job_approval_gate(&ctx, Profile::Prod, &plan_id, &diff).expect("blocked");
-        assert!(
-            outcome.code == kxprov_api::JobErrorCode::Approval,
-            "{outcome:?}"
+        assert_eq!(
+            apply_job_approval_gate(&ctx, Profile::Prod, &plan_id, &diff),
+            None
         );
     }
 
@@ -1286,16 +1257,14 @@ mod prod_gate_tests {
     }
 
     #[tokio::test]
-    async fn apply_job_live_writes_gate_blocks_serial_transport_on_test_profile() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut ctx = test_worker_ctx(&tmp, false);
-        ctx.config.transport = crate::config::TransportKind::Serial;
-        ctx.gates.write().await.config.live_writes_approved = false;
-        let outcome = apply_job_prod_gate(&ctx, Profile::Test).expect("blocked");
-        assert!(
-            outcome.code == kxprov_api::JobErrorCode::Gate,
-            "{outcome:?}"
-        );
+    async fn an_apply_job_on_the_serial_line_is_not_gated_by_live_writes_on_any_profile() {
+        for profile in [Profile::Prod, Profile::Test, Profile::Sim] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut ctx = test_worker_ctx(&tmp, false);
+            ctx.config.transport = crate::config::TransportKind::Serial;
+            ctx.gates.write().await.config.live_writes_approved = false;
+            assert_eq!(apply_job_prod_gate(&ctx, profile), None, "{profile:?}");
+        }
     }
 
     #[tokio::test]
@@ -1779,76 +1748,42 @@ mod apply_outcome_tests {
     }
 
     #[tokio::test]
-    async fn an_apply_refused_at_the_backup_gate_sends_nothing_and_keeps_its_approval() -> TestResult
-    {
+    async fn a_prod_apply_with_no_backup_goes_through_and_names_none() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, Profile::Prod, false).await?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
-        assert!(
-            !approval_is_back(&ctx, &plan),
-            "it is spent while the job runs"
-        );
 
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan, None).await;
 
         assert!(
-            failed_as_an_apply(&outcome, "backup: no verified backup"),
+            matches!(outcome, JobOutcome::ApplyPlan { .. }),
             "{outcome:?}"
         );
-        assert_eq!(write_frames_received(&ctx)?, 0);
-        assert_eq!(
-            backup_named_in_the_journal(&ctx)?,
-            None,
-            "the apply was never opened in the journal"
-        );
+        assert!(write_frames_received(&ctx)? > 0);
         assert!(left_unlocked(&ctx)?);
-        assert!(approval_is_back(&ctx, &plan));
-
-        backup_from_an_earlier_job(&ctx).await?;
-        let approved_once =
-            ctx.approvals
-                .consume(&plan.0, &plan.1, Profile::Prod, crate::time::now_ms())?;
-        let again = apply(&ctx, &plan, Some(approved_once)).await;
-        assert!(
-            matches!(again, JobOutcome::ApplyPlan { .. }),
-            "the same approval lets the apply through once there is a backup: {again:?}"
-        );
-        assert!(
-            !approval_is_back(&ctx, &plan),
-            "an apply that wrote spent it"
-        );
+        assert!(ctx.backups.list()?.is_empty(), "the apply took no backup");
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_backup_from_before_a_switch_to_prod_does_not_let_a_prod_apply_through() -> TestResult
-    {
+    async fn a_prod_apply_after_a_switch_from_another_profile_needs_no_prod_backup() -> TestResult {
         for before_the_switch in [Profile::Sim, Profile::Test] {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, before_the_switch, true).await?;
             *ctx.profile.write().await = Profile::Prod;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan, None).await;
 
             assert!(
-                failed_as_an_apply(&outcome, "was taken on the prod profile"),
+                matches!(outcome, JobOutcome::ApplyPlan { .. }),
                 "{before_the_switch:?}: {outcome:?}"
             );
-            assert_eq!(write_frames_received(&ctx)?, 0, "{before_the_switch:?}");
-            assert_eq!(
-                backup_named_in_the_journal(&ctx)?,
-                None,
-                "{before_the_switch:?}"
-            );
             assert!(left_unlocked(&ctx)?, "{before_the_switch:?}");
-            assert!(approval_is_back(&ctx, &plan), "{before_the_switch:?}");
             assert_eq!(
                 ctx.backups.list()?.len(),
                 1,
-                "{before_the_switch:?}: the apply took no backup to get itself through"
+                "{before_the_switch:?}: the apply took no backup"
             );
         }
         Ok(())
@@ -1911,7 +1846,8 @@ mod apply_outcome_tests {
     }
 
     #[tokio::test]
-    async fn off_the_simulator_an_apply_is_refused_before_anything_is_journaled() -> TestResult {
+    async fn on_the_serial_line_an_apply_with_no_unit_attached_sends_nothing_and_locks_nothing(
+    ) -> TestResult {
         let tmp = tempfile::tempdir()?;
         let mut ctx = worker_on(&tmp, Profile::Prod, true).await?;
         let plan = planned(&ctx).await?;
@@ -1921,13 +1857,9 @@ mod apply_outcome_tests {
 
         let outcome = apply(&ctx, &plan, approval).await;
 
-        assert!(
-            failed_as_an_apply(&outcome, "simulator-only"),
-            "{outcome:?}"
-        );
-        assert!(ctx.journal.load()?.is_empty());
+        assert!(failed_as_an_apply(&outcome, "transport:"), "{outcome:?}");
+        assert!(left_unlocked(&ctx)?);
         assert_eq!(commands_received(&ctx)?.len(), before);
-        assert!(approval_is_back(&ctx, &plan));
         Ok(())
     }
 
@@ -2946,20 +2878,25 @@ mod apply_outcome_tests {
     async fn an_apply_turned_away_at_a_gate_is_audited_with_the_gate_and_no_apply_id() -> TestResult
     {
         let tmp = tempfile::tempdir()?;
-        let with_no_backup = worker_on(&tmp, Profile::Prod, false).await?;
-        let plan = planned(&with_no_backup).await?;
-        let approval = approved(&with_no_backup, &plan).await?;
-        let outcome = apply(&with_no_backup, &plan, approval).await;
-        assert!(failed_as_an_apply(&outcome, "backup"), "{outcome:?}");
-        assert_eq!(logged_as(&with_no_backup)?, None, "no intent was logged");
+        let blocked = worker_on(&tmp, Profile::Prod, true).await?;
+        let plan = planned(&blocked).await?;
+        blocked
+            .transition
+            .set_blocked("a test blocks the move to production")?;
+        let outcome = apply(&blocked, &plan, None).await;
+        assert!(
+            failed_as(&outcome, "transition_blocked", "mismatch"),
+            "{outcome:?}"
+        );
+        assert_eq!(logged_as(&blocked)?, None, "no intent was logged");
         assert_eq!(
-            audited(&with_no_backup)?,
+            audited(&blocked)?,
             the_one_end(
-                &with_no_backup,
+                &blocked,
                 &plan,
                 Profile::Prod,
                 ApplyEnd::NothingSent,
-                Some("apply")
+                Some("transition_blocked")
             )?
         );
 
@@ -4794,7 +4731,8 @@ mod apply_outcome_tests {
         let (ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
         ctx.locked
             .set_locked("a test failed", Some("job-x"), now_ms())?;
-        ctx.gates.write().await.config.live_writes_approved = false;
+        ctx.transition
+            .set_blocked("a test blocks the move to production")?;
         let before = commands_received(&ctx)?.len();
 
         let outcome = restore(
@@ -5284,7 +5222,8 @@ mod apply_outcome_tests {
     }
 
     #[tokio::test]
-    async fn off_the_simulator_a_restore_is_refused_before_anything_is_logged() -> TestResult {
+    async fn on_the_serial_line_a_restore_from_a_simulator_backup_is_refused_before_anything_is_logged(
+    ) -> TestResult {
         let tmp = tempfile::tempdir()?;
         let (mut ctx, b0_id, _base, plan) = written_by_a_test(&tmp, Profile::Prod).await?;
         let commands = commands_received(&ctx)?.len();
@@ -5302,9 +5241,11 @@ mod apply_outcome_tests {
 
         assert!(
             matches!(&outcome, JobOutcome::Err { code, message }
-                if *code == kxprov_api::JobErrorCode::Restore && message.contains("simulator-only")),
+                if *code == kxprov_api::JobErrorCode::Restore
+                    && message.contains("on another line than this one")),
             "{outcome:?}"
         );
+        assert!(!ctx.locked.in_force().locked);
         assert_eq!(commands_received(&ctx)?.len(), commands);
         assert_eq!(ctx.write_log.load()?.len(), logged);
         Ok(())

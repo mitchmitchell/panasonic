@@ -2,11 +2,8 @@
 
 mod common;
 
-use common::{bearer_auth, init_test_daemon, APPROVER_SECRET, COMM_SECRET, WRITER_SECRET};
-use kxprov_api::{
-    ApiClient, ApplyPlanAwaitingStatus, FieldKindWire, OperationalMode, Profile, RequestBody,
-    ResponseResult,
-};
+use common::{bearer_auth, init_test_daemon, COMM_SECRET, WRITER_SECRET};
+use kxprov_api::{ApiClient, FieldKindWire, OperationalMode, Profile, RequestBody, ResponseResult};
 use kxprovd::locked::LockedStore;
 use kxprovd::mode::{ModeFileBody, ProfileFileBody};
 use std::time::Duration;
@@ -56,7 +53,7 @@ async fn plan_immutable_and_token_bound() {
 }
 
 #[tokio::test]
-async fn apply_requires_approval_on_prod() {
+async fn apply_on_prod_needs_no_approval() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(
         tmp.path().join("mode.json"),
@@ -97,7 +94,7 @@ async fn apply_requires_approval_on_prod() {
         panic!("plan");
     };
 
-    let ResponseResult::ApplyApprovalRequired(r) = c
+    let ResponseResult::Job(_) = c
         .call_auth(
             RequestBody::ApplyPlan {
                 params: kxprov_api::ApplyPlanParams {
@@ -111,10 +108,8 @@ async fn apply_requires_approval_on_prod() {
         .await
         .unwrap()
     else {
-        panic!("approval_required result");
+        panic!("the apply was not queued");
     };
-    assert_eq!(r.plan_id, plan.plan_id);
-    assert_eq!(r.status, ApplyPlanAwaitingStatus::ApprovalRequired);
 }
 
 #[tokio::test]
@@ -172,134 +167,6 @@ async fn sim_apply_without_approval() {
     };
     assert!(job.job_id.starts_with('j'));
     tokio::time::sleep(Duration::from_millis(150)).await;
-}
-
-/// Prod profile: approval consumed once; second apply returns approval_required again.
-#[tokio::test]
-async fn prod_apply_single_use_approval() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join("mode.json"),
-        serde_json::to_vec_pretty(&ModeFileBody {
-            mode: OperationalMode::Production,
-            counter: 0,
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        tmp.path().join("profile.json"),
-        serde_json::to_vec_pretty(&ProfileFileBody {
-            profile: Profile::Prod,
-            counter: 0,
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    let uid = nix::unistd::getuid().as_raw();
-    let (_d, sock) = init_test_daemon(&tmp, uid, Profile::Prod);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut gw = ApiClient::connect(&sock).await.unwrap();
-    let ResponseResult::PlanChange(plan) = gw
-        .call_auth(
-            RequestBody::PlanChange {
-                params: kxprov_api::PlanChangeParams {
-                    kind: FieldKindWire::CidName,
-                    index: 4,
-                    value: "P".into(),
-                },
-            },
-            Some(bearer_auth(WRITER_SECRET)),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("plan");
-    };
-
-    let mut approver = ApiClient::connect(&sock).await.unwrap();
-    let ResponseResult::SubmitApproval(_) = approver
-        .call_auth(
-            RequestBody::SubmitApproval {
-                params: kxprov_api::SubmitApprovalParams {
-                    plan_id: plan.plan_id.as_str().to_string(),
-                    diff_hash: plan.diff_hash.clone(),
-                    profile: Profile::Prod,
-                    grant: None,
-                },
-            },
-            Some(bearer_auth(APPROVER_SECRET)),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("submit");
-    };
-
-    let ResponseResult::BackupNow(_) = gw
-        .call_auth(
-            RequestBody::BackupNow {
-                params: Default::default(),
-            },
-            Some(bearer_auth(WRITER_SECRET)),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("backup");
-    };
-
-    let ResponseResult::Job(_) = gw
-        .call_auth(
-            RequestBody::ApplyPlan {
-                params: kxprov_api::ApplyPlanParams {
-                    plan_id: plan.plan_id.clone(),
-                    diff_hash: plan.diff_hash.clone(),
-                    grant: None,
-                },
-            },
-            Some(bearer_auth(WRITER_SECRET)),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("apply job");
-    };
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    let ResponseResult::PlanChange(plan2) = gw
-        .call_auth(
-            RequestBody::PlanChange {
-                params: kxprov_api::PlanChangeParams {
-                    kind: FieldKindWire::CidName,
-                    index: 4,
-                    value: "P2".into(),
-                },
-            },
-            Some(bearer_auth(WRITER_SECRET)),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("plan2");
-    };
-
-    let ResponseResult::ApplyApprovalRequired(_) = gw
-        .call_auth(
-            RequestBody::ApplyPlan {
-                params: kxprov_api::ApplyPlanParams {
-                    plan_id: plan2.plan_id,
-                    diff_hash: plan2.diff_hash,
-                    grant: None,
-                },
-            },
-            Some(bearer_auth(WRITER_SECRET)),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("second apply needs fresh approval");
-    };
 }
 
 #[tokio::test]

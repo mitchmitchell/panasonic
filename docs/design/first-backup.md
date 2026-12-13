@@ -283,8 +283,9 @@ generated `.dbh`, whole or damaged, is removed with the backup whose id it has.
 
 `BackupStore::require_backup_for_write` finds the backup that stands behind a write: the
 newest one that counts, was taken on the line the write goes to, and was taken under
-the profile the daemon is on. Only the prod profile needs one. The apply job asks the
-gate before it opens the apply in the journal. It takes no backup itself.
+the profile the daemon is on. Since #197 no profile needs one: the apply job names the
+one that counts as its B0, before it opens the apply in the journal, and goes ahead
+without one when none does. It takes no backup itself.
 
 - **Headers play no part.** No write sends a header: an apply sends table words and
   reads each one back. So a stored `.wire` backup stands for a write exactly as a
@@ -399,19 +400,17 @@ file into the prod data directory or edits a `profile` field. Backups are files 
 root can write, and no check the daemon makes on its own disk holds against root.
 
 An apply does not take a backup of its own in the same session; that stays open as #159.
-Writes over the serial line are refused with `NotSim` on every profile in any case.
+No write needs a backup or `live_writes_approved` on any profile (#197). The rollback from the plan's base bytes is the net, and an apply names a B0 only when one counts.
 
-## An apply that sent nothing keeps its approval
+## An apply that sent nothing keeps its approval (obsolete since #197)
 
-On the prod profile an apply runs on an approval, which is spent when the request is
-accepted. If the job then ends before its first write frame, the approval is given
-back and the same plan can be applied again without a second approval. That covers a
-refusal at the job's own gates (LOCKED, the backup gate, the simulator-only rule), a
-journal that cannot be written, and every step of the apply before the first write
-frame: the plan, the check of the unit against the plan, opening the line, signing on.
+Since #197 no apply needs an approval on any profile, and an apply consumes none, so
+there is nothing to keep or give back. What follows is how it was, kept until #224
+removes the approval paths.
 
-From the first write frame on, the approval stays spent, whether or not the frame
-reached the unit. If an approval cannot be given back, the job's message says so.
+On the prod profile an apply ran on an approval, which was spent when the request was
+accepted. If the job then ended before its first write frame, the approval was given
+back. From the first write frame on, it stayed spent.
 
 If a refusal before the first write frame cannot itself be closed in the journal, the
 approval still goes back, because nothing was sent. The apply stays open in the

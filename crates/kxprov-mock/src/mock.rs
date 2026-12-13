@@ -863,7 +863,6 @@ impl DaemonBackend for MockDaemon {
                 live_writes_approved: inner.live_writes_approved,
                 transition_blocked: false,
                 line: BackupLine::Simulator,
-                sim_only: false,
                 refused_by: (gated && !inner.live_writes_approved)
                     .then_some(GateRefusal::LiveWritesNotApproved),
             },

@@ -391,9 +391,11 @@ impl ModeStore {
     }
 }
 
-/// G5: approval gate applies to prod profile writes only (v2.11).
-pub fn write_approval_required(profile: Profile, _operational: OperationalMode) -> bool {
-    profile == Profile::Prod
+/// Whether a write needs an approval of its own before it is applied. None does: Mitch
+/// asked for the slowdowns to go (#197). An approval may still be given, and an apply
+/// takes it when there is one.
+pub fn write_approval_required(_profile: Profile, _operational: OperationalMode) -> bool {
+    false
 }
 
 #[cfg(all(test, feature = "test-util"))]

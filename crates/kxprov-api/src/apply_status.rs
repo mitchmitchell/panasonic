@@ -21,10 +21,10 @@ pub struct ApplyStatusResult {
     pub gates: ApplyGates,
     pub approval: ApprovalStatus,
     /// The backup an apply would record as B0 if it started now, under the profile the
-    /// daemon runs and on its line, or why the backup gate would refuse it. Absent where
-    /// the gate asks for no backup and there is none, which is only off the prod
-    /// profile. An apply asks the gate again when it runs and records its own answer:
-    /// that one is [`ApplyJobStatus::b0_recorded`].
+    /// daemon runs and on its line. Absent where none counts: no apply needs one.
+    /// [`B0Expected::Refused`] only says the backups could not be listed. An apply looks
+    /// again when it runs and records its own answer: that one is
+    /// [`ApplyJobStatus::b0_recorded`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b0_expected: Option<B0Expected>,
     /// The latest apply of the plan, if there has been one.
@@ -52,9 +52,6 @@ pub struct ApplyGates {
     pub transition_blocked: bool,
     /// The line the daemon is on.
     pub line: BackupLine,
-    /// Whether an apply is refused on this daemon's line because applies run on the
-    /// simulator only.
-    pub sim_only: bool,
     /// The profile the daemon runs. The gates, the approval and the expected backup of
     /// this answer are asked under it. An apply of a plan made under another profile
     /// ([`PlanStatus::profile`]) is refused.
@@ -75,12 +72,11 @@ pub struct ApplyGates {
 pub enum GateRefusal {
     /// The daemon is LOCKED.
     Locked,
-    /// `live_writes_approved` is false, and this profile and line ask for it.
+    /// Never sent since #197: `live_writes_approved` gates no write on any profile or
+    /// line. Kept on the wire until #224 decides its removal.
     LiveWritesNotApproved,
     /// Writes are blocked after a switch to Production that did not match.
     TransitionBlocked,
-    /// An apply runs on the simulator only, and the daemon is on another line.
-    SimOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

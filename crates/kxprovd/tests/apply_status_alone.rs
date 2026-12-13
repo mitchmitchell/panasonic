@@ -316,25 +316,7 @@ async fn asking_opens_no_line_and_changes_no_file_before_an_apply_or_after_one()
         "the approval was not spent by the asking"
     );
 
-    let refused_job = applying(&mut api, &plan).await?;
-    once_ended(&mut api, &plan, &refused_job).await?;
-    asking_left_it_as_it_was(&mut api, &sock, root.path(), &plan).await?;
-
-    api.call_auth(
-        RequestBody::BackupNow {
-            params: Default::default(),
-        },
-        writer(),
-    )
-    .await?;
-    let deadline = Instant::now() + DEADLINE;
-    let job_id = loop {
-        match applying(&mut api, &plan).await {
-            Ok(job_id) => break job_id,
-            Err(not_yet) if Instant::now() >= deadline => return Err(not_yet),
-            Err(_) => tokio::time::sleep(BETWEEN_ASKS).await,
-        }
-    };
+    let job_id = applying(&mut api, &plan).await?;
     let applied = once_ended(&mut api, &plan, &job_id).await?;
     assert_eq!(applied.job.and_then(|job| job.end), Some(ApplyEnd::Applied));
     asking_left_it_as_it_was(&mut api, &sock, root.path(), &plan).await?;

@@ -1185,14 +1185,7 @@ async fn apply_plan(
 ) -> Result<ResponseResult, ApiErrorBody> {
     let now = now_ms();
     let profile = *state.profile.read().await;
-    let live_writes = state.gates.read().await.config.live_writes_approved;
-    if let Some(gate) = prod_write_gate(
-        profile,
-        state.config.transport == crate::config::TransportKind::Serial,
-        locked,
-        live_writes,
-        state.transition.writes_blocked(),
-    ) {
+    if let Some(gate) = prod_write_gate(profile, locked, state.transition.writes_blocked()) {
         let refused = gate.refused();
         return Err(api_err(refused.request_code, refused.message));
     }
@@ -1801,16 +1794,15 @@ mod apply_plan_tests {
     }
 
     #[tokio::test]
-    async fn apply_plan_live_writes_gate_blocks_serial_transport_on_non_prod_profiles() {
+    async fn apply_plan_on_the_serial_line_is_not_gated_by_live_writes() {
         for profile in [Profile::Test, Profile::Sim] {
             let err =
                 apply_plan_error_on(crate::config::TransportKind::Serial, profile, false).await;
             assert_eq!(
                 err.code,
-                kxprov_api::ApiErrorCode::LiveWritesOff.as_str(),
-                "{profile:?}"
+                kxprov_api::ApiErrorCode::PlanNotFound.as_str(),
+                "{profile:?}: the request goes on to the plan"
             );
-            assert_eq!(err.message, "live_writes_approved is false", "{profile:?}");
         }
     }
 
@@ -1840,7 +1832,7 @@ mod apply_plan_tests {
     }
 
     #[tokio::test]
-    async fn apply_plan_second_submit_needs_fresh_approval() {
+    async fn apply_plan_second_submit_on_prod_needs_no_fresh_approval() {
         let tmp = tempfile::tempdir().unwrap();
         let (tx, _rx) = mpsc::channel(8);
         let state = test_api_state(&tmp, Arc::new(JobQueue::new(tx)));
@@ -1872,59 +1864,7 @@ mod apply_plan_tests {
         )
         .await
         .expect("second apply response");
-        assert!(matches!(resp, ResponseResult::ApplyApprovalRequired(_)));
-    }
-
-    #[tokio::test]
-    async fn apply_plan_concurrent_single_approval() {
-        use std::sync::Arc;
-        use tokio::sync::Barrier;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let (tx, _rx) = mpsc::channel(8);
-        let state = Arc::new(test_api_state(&tmp, Arc::new(JobQueue::new(tx))));
-        let (plan_id, diff_hash, token) = prod_plan_with_approval(&state).await;
-        let barrier = Arc::new(Barrier::new(2));
-        let mut handles = Vec::new();
-        for _ in 0..2 {
-            let state = Arc::clone(&state);
-            let barrier = Arc::clone(&barrier);
-            let plan_id = plan_id.clone();
-            let diff_hash = diff_hash.clone();
-            let token = token.clone();
-            handles.push(tokio::spawn(async move {
-                barrier.wait().await;
-                apply_plan(
-                    &state,
-                    &ApplyPlanParams {
-                        plan_id,
-                        diff_hash,
-                        grant: None,
-                    },
-                    token,
-                    false,
-                    None,
-                )
-                .await
-            }));
-        }
-        let mut jobs = 0u32;
-        let mut approval_blocks = 0u32;
-        for h in handles {
-            match h.await.unwrap() {
-                Ok(ResponseResult::Job(_)) => jobs += 1,
-                Ok(ResponseResult::ApplyApprovalRequired(_)) => approval_blocks += 1,
-                Err(e) if e.code == kxprov_api::ApiErrorCode::ApprovalNotFound.as_str() => {
-                    approval_blocks += 1
-                }
-                other => panic!("unexpected: {other:?}"),
-            }
-        }
-        assert_eq!(jobs, 1, "exactly one apply may consume the approval");
-        assert_eq!(
-            approval_blocks, 1,
-            "second concurrent apply must not enqueue"
-        );
+        assert!(matches!(resp, ResponseResult::Job(_)), "{resp:?}");
     }
 
     fn approval_of(
@@ -2427,7 +2367,7 @@ mod smdr_dispatch_tests {
     }
 
     #[tokio::test]
-    async fn issue_61_serial_apply_refused_without_live_writes_even_for_admin_call_log() {
+    async fn issue_61_serial_apply_is_not_gated_by_live_writes_even_for_admin_call_log() {
         for profile in [Profile::Test, Profile::Prod] {
             let tmp = tempfile::tempdir().unwrap();
             let mut st = state(&tmp);
@@ -2467,14 +2407,11 @@ mod smdr_dispatch_tests {
             let resp = dispatch(&st, ADMIN, &env).await;
             assert!(!resp.ok, "{profile:?}");
             let code = resp.error.unwrap().code;
-            let want: &[&str] = match profile {
-                Profile::Prod => &[
-                    kxprov_api::ApiErrorCode::LiveWritesOff.as_str(),
-                    kxprov_api::ApiErrorCode::Locked.as_str(),
-                ],
-                Profile::Sim | Profile::Test => &[kxprov_api::ApiErrorCode::LiveWritesOff.as_str()],
-            };
-            assert!(want.contains(&code.as_str()), "{profile:?} got {code}");
+            assert_ne!(
+                code,
+                kxprov_api::ApiErrorCode::LiveWritesOff.as_str(),
+                "{profile:?}"
+            );
         }
     }
 
@@ -3295,11 +3232,6 @@ mod gate_refused_tests {
     #[test]
     fn a_request_is_told_the_new_codes_and_a_job_keeps_the_codes_its_records_have_always_held() {
         for (gate, request, job) in [
-            (
-                ProdWriteGate::LiveWrites,
-                kxprov_api::ApiErrorCode::LiveWritesOff.as_str(),
-                "gate",
-            ),
             (
                 ProdWriteGate::Locked,
                 kxprov_api::ApiErrorCode::Locked.as_str(),

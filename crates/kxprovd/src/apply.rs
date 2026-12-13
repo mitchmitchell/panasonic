@@ -28,8 +28,6 @@ pub enum ApplyError {
     NoBackup,
     #[error("read-back mismatch at table {0:#x} record {1} word {2}")]
     ReadBackMismatch(u8, u16, u16),
-    #[error("simulator-only")]
-    NotSim,
     #[error("the backup gate was passed for another profile or line than this write's")]
     GateForAnotherWrite,
     #[error("transport: {0}")]
@@ -90,7 +88,6 @@ impl ApplyError {
             Self::NotAllowed(e) => format!("{self}: {e}"),
             Self::NoBackup
             | Self::ReadBackMismatch(..)
-            | Self::NotSim
             | Self::GateForAnotherWrite
             | Self::Transport(_)
             | Self::LiveBaseChanged
@@ -175,19 +172,6 @@ pub struct ApplyJob<'a> {
     pub backup: &'a BackupForWrite,
     /// Where each write is recorded before it is sent and again once it is read back.
     pub log: &'a JobWriteLog<'a>,
-}
-
-/// Refuses an apply on any transport but the simulator.
-///
-/// # Errors
-///
-/// [`ApplyError::NotSim`] on the serial transport.
-pub fn refuse_off_the_simulator(config: &Config) -> Result<(), ApplyError> {
-    if config.transport == crate::config::TransportKind::Sim {
-        Ok(())
-    } else {
-        Err(ApplyError::NotSim)
-    }
 }
 
 /// Applies a plan: every write is sent and read back.
@@ -323,7 +307,6 @@ fn ready_to_write(
         backup,
         log: _,
     } = job;
-    refuse_off_the_simulator(config)?;
     if !backup.is_for(profile, config.transport) {
         return Err(ApplyError::GateForAnotherWrite.into());
     }
@@ -415,8 +398,11 @@ mod tests {
     fn a_failure_reads_as_its_cause_on_either_side_of_the_first_write_frame() {
         let on_both_sides = [ApplyFailure::NothingSent, ApplyFailure::MayHaveSent];
         for failed in on_both_sides {
-            let plain = failed(ApplyError::NotSim);
-            assert_eq!(plain.to_string(), ApplyError::NotSim.to_string());
+            let plain = failed(ApplyError::GateForAnotherWrite);
+            assert_eq!(
+                plain.to_string(),
+                ApplyError::GateForAnotherWrite.to_string()
+            );
             assert!(plain.source().is_none(), "{plain:?}");
 
             let with_a_cause = failed(ApplyError::Backup(BackupError::NoBackupForWrite));

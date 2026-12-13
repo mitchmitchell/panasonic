@@ -297,9 +297,8 @@ pub struct BackupForWrite {
 
 impl BackupForWrite {
     /// The backup the gate accepted: of those that count and were saved under the
-    /// write's profile on its line, the one most lately saved on that line. `None` only
-    /// off the prod profile, where none is asked for and none of that description is
-    /// there.
+    /// write's profile on its line, the one most lately saved on that line. `None` where
+    /// none of that description is there.
     pub fn backup(&self) -> Option<&BackupMeta> {
         self.backup.as_ref()
     }
@@ -1340,6 +1339,35 @@ impl BackupStore {
             (false, true, BackupLine::Simulator) => BackupError::NoSimulatorBackup,
             (false, false, _) => BackupError::NoProdProfileBackup,
         })
+    }
+
+    /// The backup a write on `profile` and `line` names: the one
+    /// [`Self::require_backup_for_write`] accepts, or none where it accepts none. No write
+    /// needs a backup (#197: Mitch keeps his own full backup and asked for the slowdowns
+    /// to go), so the lack of one refuses nothing.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`BackupStore::list`] returns when the directory cannot be listed.
+    pub fn backup_named_for_write(
+        &self,
+        profile: Profile,
+        line: TransportKind,
+    ) -> Result<BackupForWrite, BackupError> {
+        match self.require_backup_for_write(profile, line) {
+            Err(
+                BackupError::NoBackupForWrite
+                | BackupError::NoSerialBackup
+                | BackupError::NoSimulatorBackup
+                | BackupError::NoProdProfileBackup,
+            ) => Ok(BackupForWrite {
+                profile,
+                line: BackupLine::from(line),
+                backup: None,
+                label: None,
+            }),
+            other => other,
+        }
     }
 
     /// The caller-ID digest of the latest Production backup taken on `line`, worked out

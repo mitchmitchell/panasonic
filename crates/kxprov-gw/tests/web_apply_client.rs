@@ -10,7 +10,7 @@ use kxprov_api::{
     RequestBody, ResponseResult, StepUpPassword, StepUpPurpose, TokenId,
 };
 use kxprov_gw::daemon_client::DaemonClient;
-use kxprov_mock::{BackendError, DaemonBackend, StepUpRequest, WebSessionIdentity};
+use kxprov_mock::{DaemonBackend, StepUpRequest, WebSessionIdentity};
 use kxprovd::config::Config;
 use kxprovd::test_util::{default_tokens_file, GATEWAY_SECRET};
 
@@ -44,8 +44,7 @@ fn step_up_for(plan: &PlanChangeResult, purpose: StepUpPurpose) -> StepUpRequest
 }
 
 #[tokio::test]
-async fn the_gateway_client_asks_for_an_approval_then_approves_then_applies_on_grants() -> TestResult
-{
+async fn the_gateway_client_applies_on_a_grant_on_prod_with_no_approval() -> TestResult {
     let root = tempfile::tempdir()?;
     let uid = nix::unistd::getuid().as_raw();
     let mut config = Config::sim_test_gateway_caller(
@@ -103,35 +102,8 @@ async fn the_gateway_client_asks_for_an_approval_then_approves_then_applies_on_g
         )
         .await;
     assert!(
-        matches!(asked, Err(BackendError::ApprovalRequired(_))),
-        "an apply on prod with no approval is told to get one: {asked:?}"
+        asked.is_ok(),
+        "an apply on prod needs no approval: {asked:?}"
     );
-
-    let to_approve = client
-        .step_up(&web, step_up_for(&plan, StepUpPurpose::Approve))
-        .await?;
-    let approval = client
-        .submit_approval_on_grant(
-            &web,
-            plan.plan_id.clone(),
-            plan.diff_hash.clone(),
-            Profile::Prod,
-            to_approve.grant,
-            plan.diff_hash.0[..kxprov_api::TYPED_PREFIX_HEX_DIGITS].to_owned(),
-        )
-        .await?;
-    assert_eq!(approval.approver_token, TokenId("gateway".into()));
-
-    let to_apply = client
-        .step_up(&web, step_up_for(&plan, StepUpPurpose::Apply))
-        .await?;
-    client
-        .apply_plan_on_grant(
-            &web,
-            plan.plan_id.clone(),
-            plan.diff_hash.clone(),
-            to_apply.grant,
-        )
-        .await?;
     Ok(())
 }
