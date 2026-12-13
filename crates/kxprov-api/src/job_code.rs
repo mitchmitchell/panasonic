@@ -128,9 +128,9 @@ macro_rules! job_error_codes {
 
 job_error_codes! {
     own {
-        /// A gate was shut when the job ran: live writes were not on. It is the job's
-        /// spelling of a refusal a request is told as [`ApiErrorCode::LiveWritesOff`],
-        /// and it is on disk, so the two stay apart.
+        /// A gate was shut when the job ran. Since #197 that is a restore refused because
+        /// writes are blocked until the move to production is verified. It is on disk,
+        /// so it keeps its spelling.
         Gate = "gate";
         /// The write log could not be written, so nothing was sent.
         WriteLog = "write_log";

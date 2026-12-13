@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 pub struct GateConfig {
     /// Gates nothing since Mitch asked for the slowdowns to go (#197), and is told
     /// nowhere since #224. It is still read, so that a config file that sets it keeps
-    /// loading.
+    /// loading, and may be left out.
+    #[serde(default)]
     pub live_writes_approved: bool,
 }
 

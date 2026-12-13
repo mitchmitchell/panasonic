@@ -210,6 +210,37 @@ fn the_least_reply_is_sent_with_no_backup_and_no_job_and_comes_back_as_itself() 
     Ok(())
 }
 
+/// The least reply of a daemon from before #224, which still says
+/// `gates.live_writes_approved`, reads as the same reply: the field is ignored.
+#[test]
+fn a_reply_that_still_says_live_writes_approved_reads_as_the_least_reply() -> TestResult {
+    let from_before = json!({
+        "id": "7",
+        "ok": true,
+        "result": {
+            "plan": {
+                "plan_id": PLAN,
+                "diff_hash": DIFF,
+                "profile": "test",
+                "expires_at_ms": 1_700_000_900_000_u64,
+            },
+            "gates": {
+                "locked": false,
+                "live_writes_approved": true,
+                "transition_blocked": false,
+                "line": "simulator",
+                "profile": "test",
+            },
+            "approval": { "required": false, "state": "none" },
+        },
+    });
+    assert_eq!(
+        serde_json::from_value::<Response>(from_before)?,
+        reply_with(untouched())
+    );
+    Ok(())
+}
+
 #[test]
 fn the_fullest_reply_is_sent_under_these_names_and_comes_back_as_itself() -> TestResult {
     let sent = serde_json::to_value(reply_with(applied()))?;

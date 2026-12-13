@@ -312,7 +312,7 @@ pub(crate) fn job_code_shown(job: &ApplyJobStatus) -> Option<&'static str> {
         return Some(JOB_CODE_GENERIC);
     };
     Some(match code {
-        C::Gate => "Live writes were not turned on.",
+        C::Gate => "Writes were blocked until the move to production is verified.",
         C::Locked => "The system was locked.",
         C::TransitionBlocked => "Writes were blocked until the move to production is verified.",
         C::Transport => "The phone system's line could not be opened.",
@@ -1043,7 +1043,10 @@ mod tests {
             ))
         };
         let known = [
-            ("gate", "Live writes were not turned on."),
+            (
+                "gate",
+                "Writes were blocked until the move to production is verified.",
+            ),
             ("locked", "The system was locked."),
             (
                 "transition_blocked",

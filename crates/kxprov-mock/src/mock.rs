@@ -813,8 +813,8 @@ impl DaemonBackend for MockDaemon {
     }
 
     /// The mock's every apply succeeds at once, so a plan's job is either absent or
-    /// ended as applied. Its only gate is `live_writes_approved` on the prod profile,
-    /// and its newest backup stands behind every write.
+    /// ended as applied. No gate refuses, as on the daemon since #197, and its newest
+    /// backup is named behind every write.
     async fn apply_status(
         &self,
         caller: &CallerIdentity,
