@@ -32,8 +32,6 @@ pub enum BackendError {
     /// request, and the same one may be sent again.
     #[error("the plan's apply changed while its status was read; ask again")]
     ApplyStatusBusy,
-    #[error("live writes not approved")]
-    LiveWritesBlocked,
     #[error("table {table} record {record} not returned by the phone system")]
     RecordNotFound { table: u8, record: u16 },
     #[error("job not found")]
@@ -159,7 +157,6 @@ impl BackendError {
             | BackendError::AmbiguousPlanPrefix
             | BackendError::PlanNotFound
             | BackendError::PlanExpired
-            | BackendError::LiveWritesBlocked
             | BackendError::RecordNotFound { .. }
             | BackendError::JobNotFound
             | BackendError::BadRequest(_)
@@ -213,7 +210,6 @@ impl BackendError {
             | BackendError::PlanNotFound
             | BackendError::PlanExpired
             | BackendError::ApplyStatusBusy
-            | BackendError::LiveWritesBlocked
             | BackendError::RecordNotFound { .. }
             | BackendError::JobNotFound
             | BackendError::BadRequest(_)

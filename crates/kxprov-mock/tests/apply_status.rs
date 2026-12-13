@@ -69,7 +69,6 @@ async fn off_prod_a_plan_is_told_before_its_apply_and_after_it() -> TestResult {
         untouched.gates,
         ApplyGates {
             locked: false,
-            live_writes_approved: false,
             transition_blocked: false,
             line: BackupLine::Simulator,
             profile: Profile::Test,

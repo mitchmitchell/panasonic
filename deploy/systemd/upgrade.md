@@ -3,7 +3,7 @@
 ## Writes no longer wait on a switch, a backup or an approval (#197)
 
 - An apply and a restore run on the serial line.
-- No write is refused because `gates.live_writes_approved` is false. The key still loads and `status` still shows it.
+- No write is refused because `gates.live_writes_approved` is false. The key still loads, so a config file that sets it needs no change, but since #224 nothing shows it: `status` and `apply_status` no longer carry it, and the refusal codes `live_writes_off` and `live_writes_not_approved` are gone. Deploy the daemon, the gateway and the web together.
 - No write is refused for want of a backup. An apply names the latest backup that counts as its B0 when there is one. With none, the rollback from the plan's base bytes is the only net, and the apply cannot be restored from the write log afterwards.
 - No apply waits for an approval on any profile. `submit_approval` still answers, but nothing needs it.
 - The web apply page asks for nothing but the signed-in session: no second password, no typed hash and no approval box. The gateway's own token applies a plan the gateway made without a step-up grant. It still cannot apply a plan another token made.

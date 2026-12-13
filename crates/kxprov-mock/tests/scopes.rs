@@ -51,10 +51,6 @@ async fn sample_plan(daemon: &MockDaemon) -> kxprov_mock::PlanSummary {
         .expect("plan")
 }
 
-async fn enable_prod_live_writes(daemon: &MockDaemon) {
-    daemon.test_set_live_writes_approved(true).await;
-}
-
 #[tokio::test]
 async fn tester_cannot_apply_or_rollback() {
     let daemon = MockDaemon::new();
@@ -90,7 +86,6 @@ async fn prod_profile_apply_needs_no_approval_and_no_live_writes_switch() {
 #[tokio::test]
 async fn submit_approval_accepts_eight_hex_prefix() {
     let daemon = MockDaemon::with_profile(Profile::Prod);
-    enable_prod_live_writes(&daemon).await;
     let plan = sample_plan(&daemon).await;
     let _ = daemon
         .apply_plan(&comms(), plan.plan_id.clone(), plan.diff_hash.clone())
@@ -139,7 +134,6 @@ async fn submit_rejects_profile_mismatch() {
 #[tokio::test]
 async fn approver_cannot_approve_own_plan() {
     let daemon = MockDaemon::with_profile(Profile::Prod);
-    enable_prod_live_writes(&daemon).await;
     let solo = CallerIdentity::Mcp(McpTokenIdentity {
         token_id: TokenId("solo-token".into()),
         agent_name: "Solo".into(),
@@ -226,7 +220,6 @@ async fn plan_change_rejects_non_writable_table() {
 #[tokio::test]
 async fn web_created_plan_can_receive_mcp_approval() {
     let daemon = MockDaemon::with_profile(Profile::Prod);
-    enable_prod_live_writes(&daemon).await;
     let web = CallerIdentity::Web(WebSessionIdentity::of_session_id("sess-abc"));
     let plan = daemon
         .plan_change(
@@ -256,7 +249,6 @@ async fn web_created_plan_can_receive_mcp_approval() {
 #[tokio::test]
 async fn submit_approval_rate_limit() {
     let daemon = MockDaemon::with_profile(Profile::Prod);
-    enable_prod_live_writes(&daemon).await;
     for i in 0..kxprov_mock::APPROVAL_SUBMIT_LIMIT_PER_HOUR {
         let plan = daemon
             .plan_change(

@@ -470,7 +470,6 @@ async fn a_second_submit_of_an_applied_plan_goes_to_its_status_and_asks_nothing(
 async fn nothing_on_the_pages_or_their_headers_holds_the_password_or_a_grant() -> TestResult {
     let mock = mock_on(Profile::Prod);
     mock.test_set_web_password(Some(WEB_PASSWORD)).await;
-    mock.test_set_live_writes_approved(true).await;
     let app = app_over(mock.clone());
     let (cookie, csrf) = signed_in(&app).await?;
     let (plan_id, diff_hash, _) = planned(&app, &cookie, &csrf).await?;

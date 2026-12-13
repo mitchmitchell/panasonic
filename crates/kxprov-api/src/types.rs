@@ -35,7 +35,6 @@ pub enum Scope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateFlags {
-    pub live_writes_approved: bool,
     pub locked: bool,
 }
 

@@ -281,7 +281,6 @@ async fn off_prod_a_plan_needs_no_approval_and_its_apply_records_the_backup_ther
         untouched.gates,
         ApplyGates {
             locked: false,
-            live_writes_approved: false,
             transition_blocked: false,
             line: BackupLine::Simulator,
             profile: Profile::Test,
@@ -800,7 +799,6 @@ async fn on_prod_live_writes_that_are_not_approved_refuse_nothing() -> TestResul
     let plan = planned(&mut on_prod.api).await?;
 
     let gates = status_of(&mut on_prod.api, &plan).await?.gates;
-    assert!(!gates.live_writes_approved, "{gates:?}");
     assert_eq!(gates.refused_by, None, "{gates:?}");
     Ok(())
 }
@@ -838,7 +836,6 @@ async fn on_a_serial_line_no_gate_refuses_an_apply_whether_live_writes_are_on_or
             status.gates,
             ApplyGates {
                 locked: false,
-                live_writes_approved,
                 transition_blocked: false,
                 line: BackupLine::Serial,
                 profile: Profile::Test,
