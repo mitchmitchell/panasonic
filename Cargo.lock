@@ -1462,6 +1462,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kxprov-secret"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "kxprov-web"
 version = "0.1.0"
 dependencies = [
