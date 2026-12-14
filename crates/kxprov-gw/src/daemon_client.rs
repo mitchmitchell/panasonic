@@ -651,6 +651,11 @@ mod tests {
             field_value(FieldKind::AccountCode, unsaid).is_err(),
             "set must be said"
         );
+        let shown_and_set = kxprov_api::FieldRow {
+            set: Some(true),
+            ..kxprov_api::FieldRow::shown(0, "TEST ONE".into())
+        };
+        assert!(field_value(FieldKind::CidName, shown_and_set).is_err());
         assert!(field_value(FieldKind::CidName, shown).is_ok());
     }
 
