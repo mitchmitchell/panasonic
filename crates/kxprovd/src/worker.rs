@@ -340,6 +340,18 @@ async fn run_plan(
             };
         }
     };
+    if rec.is_secret() {
+        // The audit of a change to a password or code: who, the table, the fields by
+        // name, and the salted hash. No value, and no byte.
+        tracing::info!(
+            target: "kxprovd::audit",
+            token = %token_id.0,
+            table = rec.table,
+            fields = %snap.diff.join("; "),
+            diff_hash = %rec.diff_hash.0,
+            "secret changed: plan made"
+        );
+    }
     JobOutcome::PlanChange(PlanChangeResult {
         plan_id: rec.id,
         diff_hash: rec.diff_hash,
@@ -543,6 +555,7 @@ async fn run_apply_job(
 ) -> (JobOutcome, crate::end_recorded::EndRecorded) {
     let profile = *ctx.profile.read().await;
     let begun = begin_apply(ctx, job_id, profile, &request);
+    let was_begun = begun.is_ok();
     let logged_as = begun
         .as_ref()
         .ok()
@@ -553,6 +566,27 @@ async fn run_apply_job(
         .and_then(|begun| begun.b0.as_ref())
         .map(|b0| b0.backup_id.clone());
     let ended = begun.and_then(|begun| finish_apply(ctx, job_id, profile, &request, begun));
+    if was_begun {
+        if let Ok(rec) = ctx.plans.get(&request.plan_id) {
+            if rec.is_secret() {
+                tracing::info!(
+                    target: "kxprovd::audit",
+                    job = job_id,
+                    by = ?request.by(),
+                    table = rec.table,
+                    fields = %rec.diff.join("; "),
+                    diff_hash = %rec.diff_hash.0,
+                    applied = ended.is_ok(),
+                    "secret changed: apply ended"
+                );
+            }
+        }
+        // A plan of a secret table is used once: whatever the end of its apply, the
+        // bytes it held are zeroed now. Its stored copy stays, for its status.
+        if let Err(e) = ctx.plans.scrub_secret(&request.plan_id) {
+            tracing::warn!(error = %e, "a plan of a secret table could not be scrubbed after its apply");
+        }
+    }
     let mut audited = ApplyJobEnded {
         at_ms: now_ms(),
         job_id: job_id.to_owned(),

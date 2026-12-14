@@ -32,7 +32,8 @@ pub enum PlanError {
     ProfileMismatch,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One write of a stored plan. Its `Debug` prints the length, never the bytes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredWrite {
     pub table: u8,
     pub record: u16,
@@ -68,7 +69,8 @@ impl From<&ChunkWrite> for StoredWrite {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A stored plan. Its `Debug` prints neither its writes' bytes nor its salt.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanRecord {
     pub id: PlanId,
     pub diff_hash: DiffHash,
@@ -88,7 +90,57 @@ pub struct PlanRecord {
     /// the status of such a plan reads both whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_log_floor: Option<crate::write_log::WriteLogFloor>,
+    /// The random salt of a plan of a secret table, hashed into its diff hash. Absent
+    /// for every other plan, and in a plan made before salts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salt: Option<String>,
+    /// Whether the bytes of the plan's writes were zeroed. A plan of a secret table is
+    /// scrubbed once its apply ends, and once it expires; it can then never be applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrubbed: bool,
 }
+
+impl std::fmt::Debug for StoredWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredWrite")
+            .field("table", &self.table)
+            .field("record", &self.record)
+            .field("word", &self.word)
+            .field("len", &self.new.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PlanRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanRecord")
+            .field("id", &self.id)
+            .field("diff_hash", &self.diff_hash)
+            .field("profile", &self.profile)
+            .field("creator_token", &self.creator_token)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("table", &self.table)
+            .field("record_size", &self.record_size)
+            .field("writes", &self.writes)
+            .field("diff", &self.diff)
+            .field("applied_at_ms", &self.applied_at_ms)
+            .field("write_log_floor", &self.write_log_floor)
+            .field("salted", &self.salt.is_some())
+            .field("scrubbed", &self.scrubbed)
+            .finish()
+    }
+}
+
+impl PlanRecord {
+    /// Whether the plan writes a table of passwords or codes.
+    pub fn is_secret(&self) -> bool {
+        kxtd1232::tables::is_secret_table(self.table)
+    }
+}
+
+/// The mode of the plans directory: its files hold the bytes a plan will write.
+pub const PLANS_DIR_MODE: u32 = 0o700;
 
 #[derive(Clone)]
 pub struct PlanStore {
@@ -96,8 +148,12 @@ pub struct PlanStore {
 }
 
 impl PlanStore {
+    /// The store in `dir`, made if it is not there. The directory is set to
+    /// [`PLANS_DIR_MODE`] whatever the umask, and whatever it was before.
     pub fn new(dir: PathBuf) -> std::io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(PLANS_DIR_MODE))?;
         Ok(Self { dir })
     }
 
@@ -130,7 +186,18 @@ impl PlanStore {
         write_log_floor: Option<crate::write_log::WriteLogFloor>,
     ) -> Result<PlanRecord, PlanError> {
         let id = PlanId::new_random().map_err(|_| PlanError::Random)?;
-        let dh = compute_diff_hash(profile, snap);
+        let salt = if kxtd1232::tables::is_secret_table(snap.table) {
+            // 128 random bits, as hex: the same draw a plan id is made of.
+            Some(
+                PlanId::new_random()
+                    .map_err(|_| PlanError::Random)?
+                    .as_str()
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let dh = compute_diff_hash(profile, snap, salt.as_deref());
         let rec = PlanRecord {
             id: id.clone(),
             diff_hash: dh,
@@ -144,6 +211,8 @@ impl PlanStore {
             diff: snap.diff.clone(),
             applied_at_ms: None,
             write_log_floor,
+            salt,
+            scrubbed: false,
         };
         let data = serde_json::to_vec_pretty(&rec)?;
         crate::atomic_write::write(&self.path(&id), &data)?;
@@ -195,7 +264,15 @@ impl PlanStore {
         if rec.applied_at_ms.is_some() {
             return Err(PlanError::AlreadyApplied);
         }
-        let recomputed = compute_diff_hash(profile, &PlanSnapshot::from_record(&rec));
+        if rec.scrubbed {
+            // Its apply ended, or it expired, and its bytes are gone.
+            return Err(PlanError::Expired);
+        }
+        let recomputed = compute_diff_hash(
+            profile,
+            &PlanSnapshot::from_record(&rec),
+            rec.salt.as_deref(),
+        );
         if recomputed != rec.diff_hash {
             return Err(PlanError::DiffMismatch);
         }
@@ -208,8 +285,74 @@ impl PlanStore {
             return Err(PlanError::AlreadyApplied);
         }
         rec.applied_at_ms = Some(now_ms);
+        if rec.is_secret() {
+            scrub(&mut rec);
+        }
         crate::atomic_write::write(&self.path(id), &serde_json::to_vec_pretty(&rec)?)?;
         Ok(())
+    }
+
+    /// Zeroes the bytes of plan `id` if it writes a secret table and is not scrubbed
+    /// yet. Says whether it did. Its apply ended, or it is to be: it is never applied
+    /// after this.
+    ///
+    /// # Errors
+    ///
+    /// As [`PlanStore::get`], and the file's own failures.
+    pub fn scrub_secret(&self, id: &PlanId) -> Result<bool, PlanError> {
+        let mut rec = self.get(id)?;
+        if !rec.is_secret() || rec.scrubbed {
+            return Ok(false);
+        }
+        scrub(&mut rec);
+        crate::atomic_write::write(&self.path(id), &serde_json::to_vec_pretty(&rec)?)?;
+        Ok(true)
+    }
+
+    /// Scrubs every plan of a secret table that is applied or expired at `now_ms` and
+    /// not scrubbed yet. Run when the daemon starts and then at intervals. A file that
+    /// cannot be read or written is logged, by name, and the sweep goes on. Gives how
+    /// many it scrubbed.
+    pub fn sweep_secret(&self, now_ms: u64) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            tracing::warn!("plan sweep: the plans directory could not be read");
+            return 0;
+        };
+        let mut scrubbed = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<PlanId>().ok())
+            else {
+                continue;
+            };
+            let due = match self.get(&id) {
+                Ok(rec) => {
+                    rec.is_secret()
+                        && !rec.scrubbed
+                        && (rec.applied_at_ms.is_some() || now_ms >= rec.expires_at_ms)
+                }
+                Err(e) => {
+                    tracing::warn!(plan = %id.as_str(), error = %e, "plan sweep: a plan could not be read");
+                    false
+                }
+            };
+            if due {
+                match self.scrub_secret(&id) {
+                    Ok(true) => scrubbed += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(plan = %id.as_str(), error = %e, "plan sweep: a plan could not be scrubbed");
+                    }
+                }
+            }
+        }
+        scrubbed
     }
 
     pub fn dir(&self) -> &Path {
@@ -217,6 +360,16 @@ impl PlanStore {
     }
 }
 
+/// Zeroes the bytes a plan would write and the bytes it was made against.
+fn scrub(rec: &mut PlanRecord) {
+    for w in &mut rec.writes {
+        w.base.iter_mut().for_each(|b| *b = 0);
+        w.new.iter_mut().for_each(|b| *b = 0);
+    }
+    rec.scrubbed = true;
+}
+
+/// A plan as built. Its `Debug` prints no bytes: [`StoredWrite`]'s prints lengths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanSnapshot {
     pub table: u8,
@@ -276,10 +429,12 @@ pub fn diff_hash_with_live_table(
         table: rec.table,
         record_size: rec.record_size,
         writes,
+        salt: rec.salt.as_deref(),
     }))
 }
 
-pub fn compute_diff_hash(profile: Profile, snap: &PlanSnapshot) -> DiffHash {
+/// The diff hash of `snap` under `profile`, with `salt` for a plan of a secret table.
+pub fn compute_diff_hash(profile: Profile, snap: &PlanSnapshot, salt: Option<&str>) -> DiffHash {
     let writes: Vec<CanonicalWrite<'_>> = snap
         .writes
         .iter()
@@ -296,5 +451,6 @@ pub fn compute_diff_hash(profile: Profile, snap: &PlanSnapshot) -> DiffHash {
         table: snap.table,
         record_size: snap.record_size,
         writes,
+        salt,
     })
 }

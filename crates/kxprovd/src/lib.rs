@@ -144,6 +144,9 @@ fn tokio_listener_from_prepared(
 const DAEMON_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(unix)]
+/// How often plans of secret tables that expired are looked for and scrubbed.
+pub const PLAN_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn spawn_daemon_thread(
     prepared_socket: std::os::unix::net::UnixListener,
     job_rx: mpsc::Receiver<queue::JobRequest>,
@@ -173,6 +176,19 @@ fn spawn_daemon_thread(
                 return;
             }
             let tokens_worker = api_state.tokens.clone();
+            let sweeping = api_state.plans.clone();
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(PLAN_SWEEP_EVERY);
+                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    every.tick().await;
+                    let plans = sweeping.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        plans.sweep_secret(crate::time::now_ms())
+                    })
+                    .await;
+                }
+            });
             let ((), serve_res) = tokio::join!(
                 worker::run_worker(job_rx, worker_ctx, q, tokens_worker),
                 api::serve(listener, api_state),
@@ -253,6 +269,10 @@ impl Daemon {
         )?;
 
         let plans = PlanStore::new(config.data_dir.join("plans"))?;
+        let swept = plans.sweep_secret(time::now_ms());
+        if swept > 0 {
+            tracing::info!(swept, "plans of secret tables scrubbed at start");
+        }
         let backups = BackupStore::for_daemon(&config)?;
         let goliath = GoliathQueue::new(config.goliath_target.clone())?;
         let transition = transition::TransitionBlockStore::new(&config.data_dir);

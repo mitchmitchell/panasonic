@@ -28,6 +28,7 @@ fn diff_hash_is_stable_for_canonical_bytes() {
             base: &[0u8; 4],
             new: &[1u8; 4],
         }],
+        salt: None,
     };
     assert_eq!(diff_hash(&plan), diff_hash(&plan));
 }

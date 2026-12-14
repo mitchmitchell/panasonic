@@ -124,6 +124,8 @@ mod tests {
             diff: Vec::new(),
             applied_at_ms: None,
             write_log_floor: None,
+            salt: None,
+            scrubbed: false,
         };
         assert_eq!(bytes_written_up_to(&rec), 2 * 32 + 2 * 3 + 2);
 
