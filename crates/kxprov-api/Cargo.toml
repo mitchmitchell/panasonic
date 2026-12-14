@@ -16,6 +16,7 @@ workspace = true
 sim-fault-triggers = []
 
 [dependencies]
+kxprov-secret = { path = "../kxprov-secret", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing.workspace = true

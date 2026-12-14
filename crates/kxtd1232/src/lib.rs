@@ -39,6 +39,7 @@ pub use echo::{EchoFilter, Scanned};
 pub use error::Error;
 pub use fields::FieldKind;
 pub use frame::{Cmd, Encoder, Reply, ReplyKind};
+pub use kxprov_secret::Secret;
 pub use plan::{build_plan, field_patch, ChunkWrite, Granularity, Patch, WritePlan};
 pub use signon::SignOn;
 

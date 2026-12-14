@@ -81,12 +81,31 @@
           <option value="cid_number" {% if field_value == "cid_number" %}selected{% endif %}>Caller ID number (cid_number)</option>
           <option value="cid_name" {% if field_value == "cid_name" %}selected{% endif %}>Caller ID name (cid_name)</option>
           <option value="ext_name" {% if field_value == "ext_name" %}selected{% endif %}>Extension label (ext_name)</option>
+          <option value="account_code" {% if field_value == "account_code" %}selected{% endif %}>Account code (account_code)</option>
+          <option value="disa_code" {% if field_value == "disa_code" %}selected{% endif %}>DISA code (disa_code)</option>
+          <option value="password_user" {% if field_value == "password_user" %}selected{% endif %}>User password (password_user)</option>
+          <option value="password_cos" {% if field_value == "password_cos" %}selected{% endif %}>Class-of-service password (password_cos)</option>
         </select>
       </label>
       <label>
         New value
-        <span class="field-help">What the field should contain after the change.</span>
+        <span class="field-help">What the field should contain after the change. For a password or code, leave this empty and use the two masked boxes below.</span>
         <input name="new_value" value="{{ new_value_value }}">
+      </label>
+      <label>
+        New password or code
+        <span class="field-help">Only for a password or code. Digits only. It is never shown again.</span>
+        <input name="secret_value" type="password" autocomplete="new-password" inputmode="numeric">
+      </label>
+      <label>
+        New password or code, again
+        <span class="field-help">Type the same digits a second time.</span>
+        <input name="secret_value_again" type="password" autocomplete="new-password" inputmode="numeric">
+      </label>
+      <label>
+        <input name="secret_clear" type="checkbox" value="1">
+        Clear it
+        <span class="field-help">Only for an account code: empties it. Leave both masked boxes empty.</span>
       </label>
       {% if show_plan_form_error %}
       <p class="inline-error" role="alert">{{ plan_form_error }}</p>

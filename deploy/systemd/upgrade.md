@@ -500,3 +500,15 @@ With this version a plan made on the dashboard can be applied from the web.
 - **The password is never shown or logged.** A wrong one gives a page of its own,
   not the page a stale form (CSRF) gives. An empty password, or typed digits that are
   not 8 hex digits, are refused by the page and cost no step-up.
+
+## Passwords and codes (#235)
+
+- **The plans directory becomes private.** At start the daemon sets `plans/` to mode
+  0700, whatever it was. It also scrubs every plan of a password or code table that is
+  applied or expired, and does so again every minute.
+- **Read rows of passwords and codes** come as `{"index", "value": null, "redacted":
+  true, "set"}`. Only the new kinds (`account_code`, `disa_code`, `password_system`,
+  `password_user`, `password_cos`) answer this way, and an older gateway never asks for
+  them. A newer gateway against an older daemon gets `bad_request` for them.
+- **No password or code table is writable yet.** The system password stays unwritable
+  even when 0x14 becomes editable: it signs the daemon on.

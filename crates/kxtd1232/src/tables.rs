@@ -170,6 +170,18 @@ pub const EDITABLE_TABLES: [u8; 2] = [CID_NUMBERS, CID_NAMES];
 pub const EXT_NAMES: u8 = 0x05;
 pub const CID_NUMBERS: u8 = 0x24;
 pub const CID_NAMES: u8 = 0x25;
+pub const ACCOUNT_CODES: u8 = 0x0C;
+pub const PASSWORDS: u8 = 0x14;
+pub const DISA_CODES: u8 = 0x1F;
+
+/// Tables that hold passwords or codes. A plan for one is shown by field name only,
+/// never as bytes, and its stored copy is scrubbed once it is done with.
+pub const SECRET_TABLES: [u8; 3] = [ACCOUNT_CODES, PASSWORDS, DISA_CODES];
+
+/// Whether `table` holds passwords or codes.
+pub const fn is_secret_table(table: u8) -> bool {
+    matches!(table, ACCOUNT_CODES | PASSWORDS | DISA_CODES)
+}
 
 /// Look up a table by id.
 pub fn spec(table: u8) -> Option<&'static TableSpec> {

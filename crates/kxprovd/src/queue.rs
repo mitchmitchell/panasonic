@@ -426,6 +426,11 @@ pub fn field_kind_wire(w: FieldKindWire) -> kxtd1232::FieldKind {
         FieldKindWire::CidName => kxtd1232::FieldKind::CidName,
         FieldKindWire::CidNumber => kxtd1232::FieldKind::CidNumber,
         FieldKindWire::ExtName => kxtd1232::FieldKind::ExtName,
+        FieldKindWire::AccountCode => kxtd1232::FieldKind::AccountCode,
+        FieldKindWire::DisaCode => kxtd1232::FieldKind::DisaCode,
+        FieldKindWire::PasswordSystem => kxtd1232::FieldKind::PasswordSystem,
+        FieldKindWire::PasswordUser => kxtd1232::FieldKind::PasswordUser,
+        FieldKindWire::PasswordCos => kxtd1232::FieldKind::PasswordCos,
     }
 }
 

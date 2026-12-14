@@ -183,5 +183,5 @@ async fn daemon_apply_on_prod_profile_readback_via_read_fields() {
     else {
         panic!("read");
     };
-    assert_eq!(rows.rows[0].value, "LIVE");
+    assert_eq!(rows.rows[0].value.as_deref(), Some("LIVE"));
 }

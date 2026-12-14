@@ -195,6 +195,11 @@ async fn fill_dashboard_from_status(
 
 pub const EMPTY_VALUE_LABEL: &str = "(empty)";
 
+/// How a read shows a password or code that is set. Its value is never shown.
+pub const SECRET_SET_LABEL: &str = "set (hidden)";
+/// How a read shows a password or code that is empty.
+pub const SECRET_UNSET_LABEL: &str = "not set";
+
 fn display_value(value: &str) -> String {
     if value.trim().is_empty() {
         EMPTY_VALUE_LABEL.into()
@@ -523,9 +528,35 @@ pub struct PlanForm {
     field: String,
     #[serde(default)]
     new_value: String,
+    /// The new value of a password or code, typed into a masked box. Never echoed back
+    /// into the page, and printed by nothing: it is a [`kxprov_api::Secret`].
+    #[serde(default)]
+    secret_value: kxprov_api::Secret,
+    /// The same value typed a second time, to catch a slip no one can see.
+    #[serde(default)]
+    secret_value_again: kxprov_api::Secret,
+    /// Ticked to clear a code: the only way empty masked boxes plan an empty value.
+    #[serde(default)]
+    secret_clear: Option<String>,
     #[serde(default, rename = "_csrf")]
     pub _csrf: String,
 }
+
+/// What the page says when a password or code is typed into the plain box. The page
+/// keeps nothing of it.
+pub const SECRET_IN_PLAIN_BOX: &str = "A password or code goes only in the two masked boxes, never in New value. Type it again there.";
+
+/// What the page says when the masked boxes are empty and clearing was not chosen.
+pub const SECRET_EMPTY: &str =
+    "Type the new password or code in both masked boxes, or tick Clear it to empty it.";
+
+/// What the page says when clearing is ticked but the masked boxes hold a value.
+pub const SECRET_CLEAR_AND_VALUE: &str =
+    "Either tick Clear it or type a new value in the masked boxes, not both.";
+
+/// What the page says when the two masked entries differ. It names neither.
+pub const SECRET_ENTRIES_DIFFER: &str =
+    "The two entries of the new password or code do not match. Type it again in both boxes.";
 
 fn parse_table_record(form: &TableRecordForm) -> Result<(u8, u16), String> {
     let table = fields::parse_table_input(&form.table)?;
@@ -574,8 +605,12 @@ async fn read_record(
                 .fields
                 .into_iter()
                 .map(|f| ReadFieldRow {
+                    value: match (&f.value, f.redacted) {
+                        (Some(value), false) => display_value(value),
+                        _ if f.set == Some(true) => SECRET_SET_LABEL.into(),
+                        _ => SECRET_UNSET_LABEL.into(),
+                    },
                     name: f.name,
-                    value: display_value(&f.value),
                 })
                 .collect();
         }
@@ -606,12 +641,27 @@ fn parse_plan_form(form: &PlanForm) -> Result<PlanChangeRequest, String> {
         record: form.record.clone(),
         _csrf: String::new(),
     })?;
-    let _field_kind = fields::field_for_table(table, &form.field)?;
+    let kind = fields::field_for_table(table, &form.field)?;
+    let new_value = if kind.is_secret() {
+        if !form.new_value.is_empty() {
+            return Err(SECRET_IN_PLAIN_BOX.into());
+        }
+        if form.secret_value != form.secret_value_again {
+            return Err(SECRET_ENTRIES_DIFFER.into());
+        }
+        match (form.secret_clear.is_some(), form.secret_value.is_empty()) {
+            (false, true) => return Err(SECRET_EMPTY.into()),
+            (true, false) => return Err(SECRET_CLEAR_AND_VALUE.into()),
+            (true, true) | (false, false) => form.secret_value.clone(),
+        }
+    } else {
+        kxprov_api::Secret::new(form.new_value.clone())
+    };
     Ok(PlanChangeRequest {
         table,
         record,
         field: form.field.clone(),
-        new_value: form.new_value.clone(),
+        new_value,
         base_bytes: Vec::new(),
         new_bytes: Vec::new(),
     })
@@ -635,7 +685,9 @@ async fn plan_change(
     tpl.table_value = form.table.clone();
     tpl.record_value = form.record.clone();
     tpl.field_value = form.field.clone();
-    tpl.new_value_value = form.new_value.clone();
+    if !kxprov_mock::is_secret_field(&form.field) {
+        tpl.new_value_value = form.new_value.clone();
+    }
     fill_dashboard_from_status(&mut tpl, &state, &caller).await;
 
     let (profile, mode, web_apply) = match state.backend.status(&caller).await {
@@ -738,6 +790,9 @@ mod plan_error_message_tests {
             record: "12".into(),
             field: "cid_name".into(),
             new_value: "X".into(),
+            secret_value: Default::default(),
+            secret_value_again: Default::default(),
+            secret_clear: None,
             _csrf: String::new(),
         };
         let msg = plan_error_message(
@@ -768,6 +823,9 @@ mod pbx_error_message_tests {
             record: "12".into(),
             field: "cid_name".into(),
             new_value: "X".into(),
+            secret_value: Default::default(),
+            secret_value_again: Default::default(),
+            secret_clear: None,
             _csrf: String::new(),
         };
         assert_eq!(
@@ -788,6 +846,9 @@ mod pbx_error_message_tests {
             record: "12".into(),
             field: "cid_name".into(),
             new_value: "X".into(),
+            secret_value: Default::default(),
+            secret_value_again: Default::default(),
+            secret_clear: None,
             _csrf: String::new(),
         };
         for err in [
@@ -968,6 +1029,9 @@ mod caller_tests {
                 record: "0".into(),
                 field: "name".into(),
                 new_value: "x".into(),
+                secret_value: Default::default(),
+                secret_value_again: Default::default(),
+                secret_clear: None,
                 _csrf: token,
             }),
         )

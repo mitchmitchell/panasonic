@@ -9,7 +9,7 @@ use kxprov_api::{
 use kxprov_mock::{
     ApplyJob, BackendError, BackupInfo, BackupList, BackupNowRequest, CallerIdentity,
     DaemonBackend, DaemonStatus, JobId, JobState, PlanChangeRequest, PlanSummary,
-    ReadFieldsRequest, ReadFieldsResponse,
+    ReadFieldsRequest, ReadFieldsResponse, HIDDEN_CHANGE,
 };
 use kxtd1232::FieldKind;
 use time::OffsetDateTime;
@@ -236,11 +236,30 @@ fn map_code(code: kxprov_api::ApiErrorCode) -> BackendError {
     }
 }
 
+/// A row as the web and MCP are given it. A row of a secret kind must come redacted, and
+/// a row of any other kind with its value: anything else is a daemon that does not
+/// answer as this gateway expects, and is refused rather than shown.
+fn field_value(
+    kind: FieldKind,
+    row: kxprov_api::FieldRow,
+) -> Result<kxprov_mock::FieldValue, BackendError> {
+    match (kind.is_secret(), row.value, row.redacted, row.set) {
+        (true, None, true, Some(set)) => Ok(kxprov_mock::FieldValue::redacted(kind.name(), set)),
+        (false, Some(value), false, None) => Ok(kxprov_mock::FieldValue::shown(kind.name(), value)),
+        _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
+    }
+}
+
 fn field_kind_wire(kind: FieldKind) -> FieldKindWire {
     match kind {
         FieldKind::CidName => FieldKindWire::CidName,
         FieldKind::CidNumber => FieldKindWire::CidNumber,
         FieldKind::ExtName => FieldKindWire::ExtName,
+        FieldKind::AccountCode => FieldKindWire::AccountCode,
+        FieldKind::DisaCode => FieldKindWire::DisaCode,
+        FieldKind::PasswordSystem => FieldKindWire::PasswordSystem,
+        FieldKind::PasswordUser => FieldKindWire::PasswordUser,
+        FieldKind::PasswordCos => FieldKindWire::PasswordCos,
     }
 }
 
@@ -339,10 +358,7 @@ impl DaemonBackend for DaemonClient {
                 return Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind));
             };
             for row in r.rows {
-                fields.push(kxprov_mock::FieldValue {
-                    name: kind.name().into(),
-                    value: row.value,
-                });
+                fields.push(field_value(kind, row)?);
             }
         }
         Ok(ReadFieldsResponse { fields })
@@ -363,7 +379,7 @@ impl DaemonBackend for DaemonClient {
         let table = req.table;
         let record = req.record;
         let field = req.field.clone();
-        let new_value = req.new_value.clone();
+        let new_value = req.new_value;
         let old_value = match self
             .call(
                 caller,
@@ -381,8 +397,8 @@ impl DaemonBackend for DaemonClient {
                 .rows
                 .into_iter()
                 .find(|row| row.index == u32::from(record))
-                .map(|row| row.value)
-                .ok_or(BackendError::RecordNotFound { table, record })?,
+                .ok_or(BackendError::RecordNotFound { table, record })
+                .and_then(|row| field_value(kind, row))?,
             _ => return Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         };
         let result = self
@@ -397,6 +413,14 @@ impl DaemonBackend for DaemonClient {
                 },
             )
             .await?;
+        let (old_value, new_value) = if kind.is_secret() {
+            (HIDDEN_CHANGE.to_owned(), HIDDEN_CHANGE.to_owned())
+        } else {
+            (
+                old_value.value.unwrap_or_default(),
+                new_value.expose_secret().to_owned(),
+            )
+        };
         let ResponseResult::PlanChange(r) = result else {
             return Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind));
         };
@@ -600,6 +624,40 @@ mod tests {
     use kxprov_mock::BackendError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// A secret row must come redacted, and any other row with its value. A daemon that
+    /// sends a secret's value is refused, and the value goes no further.
+    #[test]
+    fn a_secret_row_is_passed_on_only_redacted() {
+        let shown = kxprov_api::FieldRow::shown(0, "7391528406".into());
+        let refused = field_value(FieldKind::AccountCode, shown.clone());
+        assert!(
+            matches!(refused, Err(BackendError::UnexpectedReply)),
+            "{refused:?}"
+        );
+
+        let redacted = kxprov_api::FieldRow::redacted(0, true);
+        let passed = field_value(FieldKind::AccountCode, redacted.clone());
+        assert!(
+            matches!(&passed, Ok(v) if v.value.is_none() && v.redacted && v.set == Some(true)),
+            "{passed:?}"
+        );
+        assert!(field_value(FieldKind::CidName, redacted).is_err());
+        let unsaid = kxprov_api::FieldRow {
+            set: None,
+            ..kxprov_api::FieldRow::redacted(0, true)
+        };
+        assert!(
+            field_value(FieldKind::AccountCode, unsaid).is_err(),
+            "set must be said"
+        );
+        let shown_and_set = kxprov_api::FieldRow {
+            set: Some(true),
+            ..kxprov_api::FieldRow::shown(0, "TEST ONE".into())
+        };
+        assert!(field_value(FieldKind::CidName, shown_and_set).is_err());
+        assert!(field_value(FieldKind::CidName, shown).is_ok());
+    }
 
     #[test]
     fn a_daemon_that_does_not_say_whether_a_web_session_may_apply_is_read_as_not_saying() {
@@ -1539,10 +1597,7 @@ mod tests {
     async fn a_result_of_another_kind_than_a_plan_asked_for_is_an_unexpected_reply() {
         let (_dir, client, served) = a_daemon_that_answers_in_turn(vec![
             ResponseResult::ReadFields(kxprov_api::ReadFieldsResult {
-                rows: vec![kxprov_api::FieldRow {
-                    index: 2,
-                    value: "BEFORE".into(),
-                }],
+                rows: vec![kxprov_api::FieldRow::shown(2, "BEFORE".into())],
             }),
             a_status_answer(),
         ])
@@ -1562,5 +1617,43 @@ mod tests {
             .await;
         assert_eq!(planned.err(), Some(BackendError::UnexpectedReply));
         assert_eq!(answered(&served), 1);
+    }
+
+    /// A plan of a password or code is summed up as `changed (hidden)`, old and new,
+    /// whatever the daemon's answer holds.
+    #[tokio::test]
+    async fn a_plan_of_a_secret_hides_its_old_and_new_values() {
+        let (_dir, client, served) = a_daemon_that_answers_in_turn(vec![
+            ResponseResult::ReadFields(kxprov_api::ReadFieldsResult {
+                rows: vec![kxprov_api::FieldRow::redacted(0, true)],
+            }),
+            ResponseResult::PlanChange(kxprov_api::PlanChangeResult {
+                plan_id: "00112233445566778899aabbccddeeff".parse().unwrap(),
+                diff_hash: kxprov_api::DiffHash("ab".repeat(32)),
+                table: FieldKind::PasswordUser.table(),
+                writes: 1,
+                diff: vec!["user password: changed".into()],
+                expires_at_ms: 1,
+            }),
+        ])
+        .await;
+        let planned = client
+            .plan_change(
+                &a_caller(),
+                PlanChangeRequest {
+                    table: FieldKind::PasswordUser.table(),
+                    record: 0,
+                    field: FieldKind::PasswordUser.to_string(),
+                    new_value: "3602859".into(),
+                    base_bytes: vec![],
+                    new_bytes: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(planned.old_value, kxprov_mock::HIDDEN_CHANGE);
+        assert_eq!(planned.new_value, kxprov_mock::HIDDEN_CHANGE);
+        assert!(!format!("{planned:?}").contains("3602859"));
+        assert_eq!(answered(&served), 2);
     }
 }

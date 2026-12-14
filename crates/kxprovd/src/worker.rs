@@ -212,31 +212,44 @@ async fn run_read(
     let pwd = ctx.config.password.clone();
     let first = params.first;
     let count = params.count;
-    let rows = match with_client(ctx, job_id, |c| {
+    let Some((rec_first, rec_count)) = kind.record_span(first, count) else {
+        return JobOutcome::Err {
+            code: kxprov_api::JobErrorCode::Range,
+            message: "record range out of bounds".into(),
+        };
+    };
+    let raw = match with_client(ctx, job_id, |c| {
         crate::transport::login(c, &pwd)?;
-        let raw = c.read_records(kind.table(), first, count)?;
+        let raw = c.read_records(kind.table(), rec_first, rec_count)?;
         crate::discard::end_kxtd_session_binary(c);
         Ok(raw)
     }) {
         Ok(r) => r,
         Err(e) => return e,
     };
-    let size = kind.record_size();
+    let Some(slots) = kind.slots_of(&raw, first, count) else {
+        tracing::error!(table = kind.table(), "a read came back shorter than asked");
+        return JobOutcome::Err {
+            code: kxprov_api::JobErrorCode::Internal,
+            message: "the read came back short".into(),
+        };
+    };
     let mut out = Vec::new();
-    for (i, rec) in rows.chunks(size).enumerate() {
-        let v = match kind.decode(rec) {
-            Ok(v) => v,
+    for (i, rec) in slots.into_iter().enumerate() {
+        let index = u32::from(first) + i as u32;
+        if let Some(set) = kind.is_set(rec) {
+            out.push(FieldRow::redacted(index, set));
+            continue;
+        }
+        match kind.decode(rec) {
+            Ok(v) => out.push(FieldRow::shown(index, v)),
             Err(e) => {
                 return JobOutcome::Err {
                     code: kxprov_api::JobErrorCode::Field,
                     message: e.to_string(),
                 };
             }
-        };
-        out.push(FieldRow {
-            index: u32::from(first) + i as u32,
-            value: v,
-        });
+        }
     }
     JobOutcome::ReadFields(kxprov_api::ReadFieldsResult { rows: out })
 }
@@ -274,7 +287,7 @@ async fn run_plan(
     #[cfg(feature = "test-util")]
     crate::test_util::plan_change_hold_if_armed().await;
     let kind = field_kind_wire(params.kind);
-    let patch = match field_patch(kind, params.index, &params.value) {
+    let patch = match field_patch(kind, params.index, params.value.expose_secret()) {
         Ok(p) => p,
         Err(e) => return plan_not_made(&e),
     };
@@ -325,6 +338,16 @@ async fn run_plan(
             };
         }
     };
+    if rec.is_secret() {
+        tracing::info!(
+            target: "kxprovd::audit",
+            token = %token_id.0,
+            table = rec.table,
+            fields = %snap.diff.join("; "),
+            diff_hash = %rec.diff_hash.0,
+            "secret changed: plan made"
+        );
+    }
     JobOutcome::PlanChange(PlanChangeResult {
         plan_id: rec.id,
         diff_hash: rec.diff_hash,
@@ -528,6 +551,7 @@ async fn run_apply_job(
 ) -> (JobOutcome, crate::end_recorded::EndRecorded) {
     let profile = *ctx.profile.read().await;
     let begun = begin_apply(ctx, job_id, profile, &request);
+    let was_begun = begun.is_ok();
     let logged_as = begun
         .as_ref()
         .ok()
@@ -538,6 +562,29 @@ async fn run_apply_job(
         .and_then(|begun| begun.b0.as_ref())
         .map(|b0| b0.backup_id.clone());
     let ended = begun.and_then(|begun| finish_apply(ctx, job_id, profile, &request, begun));
+    if was_begun {
+        let got = ctx.plans.get(&request.plan_id);
+        if let Err(e) = &got {
+            tracing::warn!(error = %e, "the plan of an ended apply could not be read for its audit");
+        }
+        if let Ok(rec) = got {
+            if rec.is_secret() {
+                tracing::info!(
+                    target: "kxprovd::audit",
+                    job = job_id,
+                    by = ?request.by(),
+                    table = rec.table,
+                    fields = %rec.diff.join("; "),
+                    diff_hash = %rec.diff_hash.0,
+                    applied = ended.is_ok(),
+                    "secret changed: apply ended"
+                );
+            }
+        }
+        if let Err(e) = ctx.plans.scrub_secret(&request.plan_id) {
+            tracing::warn!(error = %e, "a plan of a secret table could not be scrubbed after its apply");
+        }
+    }
     let mut audited = ApplyJobEnded {
         at_ms: now_ms(),
         job_id: job_id.to_owned(),

@@ -141,6 +141,22 @@ fn tokio_listener_from_prepared(
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
 }
 
+/// Scrubs expired plans of secret tables every `every`, for as long as the runtime runs.
+/// A sweep that panics is logged, and the next one still runs.
+async fn sweep_secret_plans(plans: PlanStore, every: std::time::Duration) {
+    let mut ticks = tokio::time::interval(every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let plans = plans.clone();
+        let swept =
+            tokio::task::spawn_blocking(move || plans.sweep_secret(crate::time::now_ms())).await;
+        if let Err(e) = swept {
+            tracing::error!(error = %e, "a sweep of plans of secret tables did not finish");
+        }
+    }
+}
+
 const DAEMON_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(unix)]
@@ -173,6 +189,10 @@ fn spawn_daemon_thread(
                 return;
             }
             let tokens_worker = api_state.tokens.clone();
+            tokio::spawn(sweep_secret_plans(
+                api_state.plans.clone(),
+                worker_ctx.config.plan_sweep_every,
+            ));
             let ((), serve_res) = tokio::join!(
                 worker::run_worker(job_rx, worker_ctx, q, tokens_worker),
                 api::serve(listener, api_state),
@@ -253,6 +273,10 @@ impl Daemon {
         )?;
 
         let plans = PlanStore::new(config.data_dir.join("plans"))?;
+        let swept = plans.sweep_secret(time::now_ms());
+        if swept > 0 {
+            tracing::info!(swept, "plans of secret tables scrubbed at start");
+        }
         let backups = BackupStore::for_daemon(&config)?;
         let goliath = GoliathQueue::new(config.goliath_target.clone())?;
         let transition = transition::TransitionBlockStore::new(&config.data_dir);
@@ -281,7 +305,7 @@ impl Daemon {
             config: config.clone(),
             port: Arc::clone(&port),
             profile: Arc::clone(&profile),
-            plans: PlanStore::new(config.data_dir.join("plans"))?,
+            plans: plans.clone(),
             backups: BackupStore::for_daemon(&config)?,
             journal: Journal::new(&config.data_dir),
             write_log: write_log::WriteLog::new(&config.data_dir),
@@ -470,8 +494,10 @@ impl Daemon {
         Self::start_test(config)
     }
 
+    /// The config [`Self::sim_for_tests_profile_peers`] starts a daemon on, and the path
+    /// of its socket, for a test that changes it first.
     #[cfg(feature = "test-util")]
-    fn sim_test_config(
+    pub fn sim_test_config(
         data_dir: &std::path::Path,
         peer_uid: u32,
         profile: kxprov_api::Profile,

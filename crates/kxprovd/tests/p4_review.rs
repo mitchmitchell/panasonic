@@ -164,7 +164,7 @@ async fn p4_r6_rotate_does_not_revive_queued_revoked_jobs() {
     let plan = |n: u16| PlanChangeParams {
         kind: FieldKindWire::CidName,
         index: n,
-        value: format!("Q-{n}"),
+        value: format!("Q-{n}").into(),
     };
 
     let path = tmp.path().join("tokens.json");

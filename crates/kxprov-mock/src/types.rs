@@ -43,10 +43,49 @@ pub struct ReadFieldsRequest {
     pub record: u16,
 }
 
+/// Whether `field` names a secret kind (a password or a code). A name that is no kind
+/// is not secret: it is refused elsewhere as no field.
+pub fn is_secret_field(field: &str) -> bool {
+    field
+        .trim()
+        .parse::<kxtd1232::FieldKind>()
+        .is_ok_and(kxtd1232::FieldKind::is_secret)
+}
+
+/// What a plan's old and new values show for a secret kind.
+pub const HIDDEN_CHANGE: &str = "changed (hidden)";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldValue {
     pub name: String,
-    pub value: String,
+    /// The value; `None` for a secret kind (a password or a code), which is never shown.
+    pub value: Option<String>,
+    /// Whether the value is withheld because the kind is secret.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted: bool,
+    /// For a redacted value: whether one is set. Nothing else is said of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<bool>,
+}
+
+impl FieldValue {
+    pub fn shown(name: impl Into<String>, value: String) -> Self {
+        Self {
+            name: name.into(),
+            value: Some(value),
+            redacted: false,
+            set: None,
+        }
+    }
+
+    pub fn redacted(name: impl Into<String>, set: bool) -> Self {
+        Self {
+            name: name.into(),
+            value: None,
+            redacted: true,
+            set: Some(set),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +98,9 @@ pub struct PlanChangeRequest {
     pub table: u8,
     pub record: u16,
     pub field: String,
-    pub new_value: String,
+    /// The new value: a [`kxprov_api::Secret`], which prints as `<redacted>` and is
+    /// refused, when of the wrong type, without being echoed.
+    pub new_value: kxprov_api::Secret,
     #[serde(default)]
     pub base_bytes: Vec<u8>,
     #[serde(default)]
@@ -74,7 +115,9 @@ pub struct PlanSummary {
     pub table: u8,
     pub record: u16,
     pub field: String,
+    /// The old value, or [`HIDDEN_CHANGE`] for a secret kind.
     pub old_value: String,
+    /// The new value, or [`HIDDEN_CHANGE`] for a secret kind.
     pub new_value: String,
     pub expires_at: String,
 }

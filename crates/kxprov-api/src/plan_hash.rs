@@ -19,6 +19,11 @@ pub struct CanonicalPlan<'a> {
     pub table: u8,
     pub record_size: usize,
     pub writes: Vec<CanonicalWrite<'a>>,
+    /// A random salt, kept with the plan, for a plan of a secret table: without it the
+    /// hash of a short password could be found by trying every one. Left out of the
+    /// hashed text when absent, so the hash of any other plan is as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub salt: Option<&'a str>,
 }
 
 pub fn diff_hash(plan: &CanonicalPlan<'_>) -> DiffHash {
@@ -43,9 +48,15 @@ mod tests {
                 base: &[0u8; 4],
                 new: &[1u8; 4],
             }],
+            salt: None,
         };
         let a = diff_hash(&plan);
         let b = diff_hash(&plan);
         assert_eq!(a, b);
+        let salted = CanonicalPlan {
+            salt: Some("00112233445566778899aabbccddeeff"),
+            ..plan
+        };
+        assert_ne!(diff_hash(&salted), a, "the salt is hashed");
     }
 }

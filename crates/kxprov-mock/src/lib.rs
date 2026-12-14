@@ -23,6 +23,7 @@ pub use route_table::{
 };
 pub use scope::{scopes_for_role, scopes_for_role_on, validate_scopes_for_profile, ScopeSet};
 pub use types::{
-    ApplyJob, BackupInfo, BackupList, BackupNowRequest, DaemonStatus, FieldValue, JobId, JobState,
-    PlanChangeRequest, PlanSummary, ReadFieldsRequest, ReadFieldsResponse,
+    is_secret_field, ApplyJob, BackupInfo, BackupList, BackupNowRequest, DaemonStatus, FieldValue,
+    JobId, JobState, PlanChangeRequest, PlanSummary, ReadFieldsRequest, ReadFieldsResponse,
+    HIDDEN_CHANGE,
 };

@@ -35,6 +35,7 @@ pub fn canonical_diff_hash(profile: Profile, request: &PlanChangeRequest) -> Dif
             base: request.base_bytes.as_slice(),
             new: request.new_bytes.as_slice(),
         }],
+        salt: None,
     };
     diff_hash(&plan)
 }

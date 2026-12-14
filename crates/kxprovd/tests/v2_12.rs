@@ -113,7 +113,7 @@ async fn per_token_queue_depth_rate_limit_integration() {
                         params: PlanChangeParams {
                             kind: kxprov_api::FieldKindWire::CidName,
                             index: 1,
-                            value: format!("RL-{i}"),
+                            value: format!("RL-{i}").into(),
                         },
                     },
                     Some(bearer_auth(WRITER_SECRET)),

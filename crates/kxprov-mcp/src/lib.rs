@@ -89,8 +89,16 @@ struct PlanChangeParams {
     table: u8,
     record: u16,
     field: String,
-    value: String,
+    /// A `Secret`, so that it prints as `<redacted>` and a value of the wrong type is
+    /// refused without being echoed.
+    #[schemars(with = "String")]
+    value: kxprov_api::Secret,
 }
+
+/// The answer to a change of a password or code asked through MCP. Those are changed
+/// only from the web page, typed twice into masked boxes.
+pub const SECRET_CHANGE_REFUSED: &str =
+    "passwords and codes cannot be changed through MCP; change them on the web page";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReadFieldsParams {
@@ -214,6 +222,13 @@ impl KxMcpServer {
         &self,
         Parameters(params): Parameters<PlanChangeParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        if kxprov_mock::is_secret_field(&params.field) {
+            return Err(ErrorData {
+                code: ErrorCode::INVALID_PARAMS,
+                message: Cow::Borrowed(SECRET_CHANGE_REFUSED),
+                data: None,
+            });
+        }
         let caller = Self::caller()?;
         let summary = self
             .backend

@@ -116,7 +116,9 @@ fn run(cli: &Cli) -> (Result<(), CliError>, Option<Error>) {
         return (Err(e), None);
     }
     let TransportKind::Sim = cli.transport;
-    let mut c = Client::new(SimTransport::new(SimPbx::default()));
+    let mut db = kxtd1232_sim::synthetic_db();
+    kxtd1232_sim::seed_synthetic_secrets(&mut db);
+    let mut c = Client::new(SimTransport::new(SimPbx::new(db, PLACEHOLDER_PASSWORD)));
     if let Err(e) = c.login(PLACEHOLDER_PASSWORD) {
         return (Err(e.into()), None);
     }
@@ -139,6 +141,41 @@ fn json_str(s: &str) -> String {
     out
 }
 
+/// The lines `read` prints: `index<TAB>value`, or for a password or code
+/// `index<TAB>set`/`not set`, never its digits.
+fn read_lines(
+    c: &mut Client<SimTransport>,
+    kind: kxtd1232::FieldKind,
+    first: u16,
+    count: u16,
+) -> Result<Vec<String>, CliError> {
+    let Some((rec_first, rec_count)) = kind.record_span(first, count) else {
+        return Err(CliError::Usage("no records to read".into()));
+    };
+    let raw = c.read_records(kind.table(), rec_first, rec_count)?;
+    let Some(slots) = kind.slots_of(&raw, first, count) else {
+        return Err(CliError::Runtime(Error::UnexpectedReply(
+            "the read came back shorter than asked".into(),
+        )));
+    };
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            let index = u32::from(first) + i as u32;
+            let shown = match kind.is_set(slot) {
+                Some(true) => "set".to_owned(),
+                Some(false) => "not set".to_owned(),
+                None => kind
+                    .decode(slot)
+                    .map_err(Error::Field)
+                    .map_err(CliError::Runtime)?,
+            };
+            Ok(format!("{index}\t{shown}"))
+        })
+        .collect()
+}
+
 fn command(c: &mut Client<SimTransport>, cmd: &Command) -> Result<(), CliError> {
     match cmd {
         Command::Version => {
@@ -147,14 +184,8 @@ fn command(c: &mut Client<SimTransport>, cmd: &Command) -> Result<(), CliError> 
             println!("build {}", env!("KXPROV_BUILD_HASH"));
         }
         Command::Read { kind, first, count } => {
-            let size = kind.record_size();
-            let raw = c.read_records(kind.table(), *first, *count)?;
-            for (i, rec) in raw.chunks(size).enumerate() {
-                let v = kind
-                    .decode(rec)
-                    .map_err(Error::Field)
-                    .map_err(CliError::Runtime)?;
-                println!("{}\t{v}", u32::from(*first) + i as u32);
+            for line in read_lines(c, *kind, *first, *count)? {
+                println!("{line}");
             }
         }
         Command::Plan { kind, index, value } => {

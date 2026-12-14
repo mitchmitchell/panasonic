@@ -139,3 +139,11 @@ required-features = ["test-util"]
 [[test]]
 name = "smdr_privacy_logs"
 required-features = ["test-util"]
+
+[[test]]
+name = "secret_leaks"
+required-features = ["test-util"]
+
+[[test]]
+name = "secret_plan_scrub"
+required-features = ["test-util"]
