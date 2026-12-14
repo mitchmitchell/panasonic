@@ -102,6 +102,13 @@ impl FieldKind {
         }
     }
 
+    /// Whether a plan may write the field, its table allowing. Not the system password:
+    /// it signs the daemon on, and changing it needs the sign-on swap the Reverse
+    /// Engineer set out, which does not exist yet.
+    pub const fn is_writable(self) -> bool {
+        !matches!(self, Self::PasswordSystem)
+    }
+
     /// The digits a secret kind takes. `None` for the kinds that are not secret.
     pub const fn digit_rule(self) -> Option<DigitRule> {
         match self {
@@ -114,7 +121,6 @@ impl FieldKind {
                 min: 1,
                 max: MAX_CODE_DIGITS,
             }),
-            // The system password signs the daemon on: 4 to 7 digits (Reverse Engineer).
             Self::PasswordSystem => Some(DigitRule {
                 min: MIN_SYSTEM_PASSWORD_DIGITS,
                 max: MAX_PASSWORD_DIGITS,
@@ -246,10 +252,7 @@ impl FieldKind {
             | Self::DisaCode
             | Self::PasswordSystem
             | Self::PasswordUser
-            | Self::PasswordCos => {
-                let rule = self.digit_rule().unwrap_or(DigitRule { min: 0, max: 0 });
-                encode_secret_digits(value, self.field_len(), rule)
-            }
+            | Self::PasswordCos => encode_secret_digits(self, value),
         }
     }
 
@@ -262,11 +265,16 @@ impl FieldKind {
             | Self::DisaCode
             | Self::PasswordSystem
             | Self::PasswordUser
-            | Self::PasswordCos => {
-                let rule = self.digit_rule().unwrap_or(DigitRule { min: 0, max: 0 });
-                decode_secret_digits(raw, self.field_len(), rule.max)
-            }
+            | Self::PasswordCos => decode_secret_digits(self, raw),
         }
+    }
+
+    /// For a secret kind, whether the stored field holds a value: its count nibble is
+    /// not 0. It decodes nothing else, so a field that would not decode still answers.
+    /// `None` for the kinds that are not secret.
+    pub fn is_set(self, raw: &[u8]) -> Option<bool> {
+        self.is_secret()
+            .then(|| raw.first().is_some_and(|b| b >> 4 != 0))
     }
 }
 
@@ -289,24 +297,23 @@ impl FromStr for FieldKind {
     }
 }
 
-/// A secret's digits, as the PBX keeps them: the high nibble of byte 0 is the count, the
-/// digits follow one per nibble with 0 stored as `A`, and the rest is `0`. An empty value
-/// is all `00`. Any value outside `rule` is refused with the rule alone.
-pub fn encode_secret_digits(
-    value: &str,
-    size: usize,
-    rule: DigitRule,
-) -> Result<Vec<u8>, FieldError> {
-    let refused = FieldError::SecretRule {
-        min: rule.min,
-        max: rule.max,
+/// A secret kind's digits, as the PBX keeps them: the high nibble of byte 0 is the count,
+/// the digits follow one per nibble with 0 stored as `A`, and the rest is `0`. An empty
+/// value is all `00`. Any value outside the kind's rule is refused with the rule alone.
+/// Every secret kind's rule fits its field and a nibble (`secret_rules_fit_their_fields`).
+fn encode_secret_digits(kind: FieldKind, value: &str) -> Result<Vec<u8>, FieldError> {
+    let (Some(rule), size) = (kind.digit_rule(), kind.field_len()) else {
+        return Err(FieldError::SecretRule { min: 0, max: 0 });
     };
     if !value.bytes().all(|b| b.is_ascii_digit())
         || value.len() < rule.min
         || value.len() > rule.max
         || value.len() > 2 * size - 1
     {
-        return Err(refused);
+        return Err(FieldError::SecretRule {
+            min: rule.min,
+            max: rule.max,
+        });
     }
     let mut nibbles = vec![value.len() as u8];
     nibbles.extend(value.bytes().map(|b| match b - b'0' {
@@ -317,10 +324,13 @@ pub fn encode_secret_digits(
     Ok(nibbles.chunks(2).map(|p| (p[0] << 4) | p[1]).collect())
 }
 
-/// Reads a secret's digits. Whatever is wrong with the stored bytes, the error is
+/// Reads a secret kind's digits. Whatever is wrong with the stored bytes, the error is
 /// [`FieldError::SecretUnreadable`], which holds nothing of them.
-pub fn decode_secret_digits(raw: &[u8], size: usize, max: usize) -> Result<String, FieldError> {
-    if raw.len() != size {
+fn decode_secret_digits(kind: FieldKind, raw: &[u8]) -> Result<String, FieldError> {
+    let Some(max) = kind.digit_rule().map(|r| r.max) else {
+        return Err(FieldError::SecretUnreadable);
+    };
+    if raw.is_empty() || raw.len() != kind.field_len() {
         return Err(FieldError::SecretUnreadable);
     }
     let nibbles: Vec<u8> = raw.iter().flat_map(|b| [b >> 4, b & 0xF]).collect();

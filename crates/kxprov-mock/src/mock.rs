@@ -242,7 +242,6 @@ impl MockDaemon {
             FieldKind::CidNumber => format!("555{:04}", u32::from(record) % 10_000),
             FieldKind::CidName => format!("Station {record}"),
             FieldKind::ExtName => format!("Ext {record}"),
-            // Synthetic secrets, never shown: a read of a secret kind is redacted.
             FieldKind::AccountCode | FieldKind::DisaCode => {
                 format!("90{:04}", u32::from(record) % 10_000)
             }

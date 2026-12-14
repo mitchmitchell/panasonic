@@ -212,7 +212,6 @@ async fn a_read_of_a_secret_says_only_whether_it_is_set() -> TestResult {
     .await?;
     let html = body_string(resp).await;
     assert!(html.contains(kxprov_web::SECRET_SET_LABEL), "{html}");
-    // The mock's synthetic account codes begin 90.
     assert!(
         !html.contains("900001") && !html.contains("900000"),
         "{html}"
@@ -233,5 +232,76 @@ async fn a_plan_is_made_only_by_post() -> TestResult {
     assert_ne!(resp.status(), StatusCode::OK);
     let html = body_string(resp).await;
     assert!(!holds_either(&html), "{html}");
+    Ok(())
+}
+
+async fn plan_page(
+    app: &axum::Router,
+    cookie: &str,
+    csrf: &str,
+    form: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let resp = post(
+        app,
+        "/plan",
+        cookie,
+        format!("{form}&_csrf={}", form_urlencoded(csrf)),
+    )
+    .await?;
+    Ok(body_string(resp).await)
+}
+
+#[tokio::test]
+async fn a_secret_in_the_plain_box_is_refused_and_not_echoed() -> TestResult {
+    let app = app_over(Arc::new(MockDaemon::new()));
+    let (cookie, csrf) = signed_in(&app).await?;
+    let html = plan_page(
+        &app,
+        &cookie,
+        &csrf,
+        &format!("table=12&record=1&field=account_code&new_value={FIRST}"),
+    )
+    .await?;
+    assert!(html.contains(kxprov_web::SECRET_IN_PLAIN_BOX), "{html}");
+    assert!(!holds_either(&html), "{html}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_masked_boxes_plan_nothing_unless_clearing_is_chosen() -> TestResult {
+    let app = app_over(Arc::new(MockDaemon::new()));
+    let (cookie, csrf) = signed_in(&app).await?;
+    let empty = plan_page(&app, &cookie, &csrf, "table=12&record=1&field=account_code").await?;
+    assert!(empty.contains(kxprov_web::SECRET_EMPTY), "{empty}");
+
+    let both = plan_page(
+        &app,
+        &cookie,
+        &csrf,
+        &format!(
+            "table=12&record=1&field=account_code&secret_clear=1&secret_value={FIRST}&secret_value_again={FIRST}"
+        ),
+    )
+    .await?;
+    assert!(both.contains(kxprov_web::SECRET_CLEAR_AND_VALUE), "{both}");
+    assert!(!holds_either(&both), "{both}");
+
+    let cleared = plan_page(
+        &app,
+        &cookie,
+        &csrf,
+        "table=12&record=1&field=account_code&secret_clear=1",
+    )
+    .await?;
+    assert!(!cleared.contains(kxprov_web::SECRET_EMPTY), "{cleared}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_system_password_is_not_offered() -> TestResult {
+    let app = app_over(Arc::new(MockDaemon::new()));
+    let (cookie, _csrf) = signed_in(&app).await?;
+    let html = body_string(get(&app, "/", &cookie).await?).await;
+    assert!(!html.contains("value=\"password_system\""), "{html}");
     Ok(())
 }

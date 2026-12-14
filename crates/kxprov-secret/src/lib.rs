@@ -82,11 +82,11 @@ mod wire {
         }
     }
 
+    /// Read with `deserialize_any`, so that a value of another type reaches the visitor,
+    /// which refuses it with fixed text. `deserialize_string` would let the
+    /// deserializer refuse it first, in words that echo the value.
     impl<'de> Deserialize<'de> for Secret {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            // `deserialize_any`, so that a value of another type reaches the visitor,
-            // which refuses it with fixed text. `deserialize_string` would let the
-            // deserializer refuse it first, in words that echo the value.
             deserializer.deserialize_any(SecretVisitor)
         }
     }
@@ -245,7 +245,10 @@ mod tests {
     #[test]
     fn a_field_of_the_wrong_type_is_refused_without_echoing_it() {
         #[derive(Debug, serde::Deserialize)]
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "the field is only deserialized, to see its refusal"
+        )]
         struct Params {
             value: Secret,
         }

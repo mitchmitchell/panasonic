@@ -237,21 +237,19 @@ async fn run_read(
     let mut out = Vec::new();
     for (i, rec) in slots.into_iter().enumerate() {
         let index = u32::from(first) + i as u32;
-        let v = match kind.decode(rec) {
-            Ok(v) => v,
+        if let Some(set) = kind.is_set(rec) {
+            out.push(FieldRow::redacted(index, set));
+            continue;
+        }
+        match kind.decode(rec) {
+            Ok(v) => out.push(FieldRow::shown(index, v)),
             Err(e) => {
                 return JobOutcome::Err {
                     code: kxprov_api::JobErrorCode::Field,
                     message: e.to_string(),
                 };
             }
-        };
-        out.push(if kind.is_secret() {
-            // Never sent: whether it is set, and nothing else.
-            FieldRow::redacted(index, !v.is_empty())
-        } else {
-            FieldRow::shown(index, v)
-        });
+        }
     }
     JobOutcome::ReadFields(kxprov_api::ReadFieldsResult { rows: out })
 }
@@ -341,8 +339,6 @@ async fn run_plan(
         }
     };
     if rec.is_secret() {
-        // The audit of a change to a password or code: who, the table, the fields by
-        // name, and the salted hash. No value, and no byte.
         tracing::info!(
             target: "kxprovd::audit",
             token = %token_id.0,
@@ -567,7 +563,11 @@ async fn run_apply_job(
         .map(|b0| b0.backup_id.clone());
     let ended = begun.and_then(|begun| finish_apply(ctx, job_id, profile, &request, begun));
     if was_begun {
-        if let Ok(rec) = ctx.plans.get(&request.plan_id) {
+        let got = ctx.plans.get(&request.plan_id);
+        if let Err(e) = &got {
+            tracing::warn!(error = %e, "the plan of an ended apply could not be read for its audit");
+        }
+        if let Ok(rec) = got {
             if rec.is_secret() {
                 tracing::info!(
                     target: "kxprovd::audit",
@@ -581,8 +581,6 @@ async fn run_apply_job(
                 );
             }
         }
-        // A plan of a secret table is used once: whatever the end of its apply, the
-        // bytes it held are zeroed now. Its stored copy stays, for its status.
         if let Err(e) = ctx.plans.scrub_secret(&request.plan_id) {
             tracing::warn!(error = %e, "a plan of a secret table could not be scrubbed after its apply");
         }

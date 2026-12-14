@@ -141,12 +141,25 @@ fn tokio_listener_from_prepared(
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
 }
 
+/// Scrubs expired plans of secret tables every `every`, for as long as the runtime runs.
+/// A sweep that panics is logged, and the next one still runs.
+async fn sweep_secret_plans(plans: PlanStore, every: std::time::Duration) {
+    let mut ticks = tokio::time::interval(every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let plans = plans.clone();
+        let swept =
+            tokio::task::spawn_blocking(move || plans.sweep_secret(crate::time::now_ms())).await;
+        if let Err(e) = swept {
+            tracing::error!(error = %e, "a sweep of plans of secret tables did not finish");
+        }
+    }
+}
+
 const DAEMON_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(unix)]
-/// How often plans of secret tables that expired are looked for and scrubbed.
-pub const PLAN_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-
 fn spawn_daemon_thread(
     prepared_socket: std::os::unix::net::UnixListener,
     job_rx: mpsc::Receiver<queue::JobRequest>,
@@ -176,19 +189,10 @@ fn spawn_daemon_thread(
                 return;
             }
             let tokens_worker = api_state.tokens.clone();
-            let sweeping = api_state.plans.clone();
-            tokio::spawn(async move {
-                let mut every = tokio::time::interval(PLAN_SWEEP_EVERY);
-                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    every.tick().await;
-                    let plans = sweeping.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        plans.sweep_secret(crate::time::now_ms())
-                    })
-                    .await;
-                }
-            });
+            tokio::spawn(sweep_secret_plans(
+                api_state.plans.clone(),
+                worker_ctx.config.plan_sweep_every,
+            ));
             let ((), serve_res) = tokio::join!(
                 worker::run_worker(job_rx, worker_ctx, q, tokens_worker),
                 api::serve(listener, api_state),
@@ -301,7 +305,7 @@ impl Daemon {
             config: config.clone(),
             port: Arc::clone(&port),
             profile: Arc::clone(&profile),
-            plans: PlanStore::new(config.data_dir.join("plans"))?,
+            plans: plans.clone(),
             backups: BackupStore::for_daemon(&config)?,
             journal: Journal::new(&config.data_dir),
             write_log: write_log::WriteLog::new(&config.data_dir),

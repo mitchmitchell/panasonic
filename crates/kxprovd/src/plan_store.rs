@@ -145,7 +145,13 @@ pub const PLANS_DIR_MODE: u32 = 0o700;
 #[derive(Clone)]
 pub struct PlanStore {
     dir: PathBuf,
+    /// Held across each read-modify-write of a plan file, so that the sweep, which runs
+    /// beside the worker, cannot write back a copy read before `mark_applied` wrote.
+    rewrite: std::sync::Arc<std::sync::Mutex<()>>,
 }
+
+/// How often the daemon looks for expired plans of secret tables to scrub.
+pub const PLAN_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl PlanStore {
     /// The store in `dir`, made if it is not there. The directory is set to
@@ -154,7 +160,10 @@ impl PlanStore {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&dir)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(PLANS_DIR_MODE))?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            rewrite: std::sync::Arc::default(),
+        })
     }
 
     fn path(&self, id: &PlanId) -> PathBuf {
@@ -187,7 +196,6 @@ impl PlanStore {
     ) -> Result<PlanRecord, PlanError> {
         let id = PlanId::new_random().map_err(|_| PlanError::Random)?;
         let salt = if kxtd1232::tables::is_secret_table(snap.table) {
-            // 128 random bits, as hex: the same draw a plan id is made of.
             Some(
                 PlanId::new_random()
                     .map_err(|_| PlanError::Random)?
@@ -265,7 +273,6 @@ impl PlanStore {
             return Err(PlanError::AlreadyApplied);
         }
         if rec.scrubbed {
-            // Its apply ended, or it expired, and its bytes are gone.
             return Err(PlanError::Expired);
         }
         let recomputed = compute_diff_hash(
@@ -280,6 +287,7 @@ impl PlanStore {
     }
 
     pub fn mark_applied(&self, id: &PlanId, now_ms: u64) -> Result<(), PlanError> {
+        let _held = self.hold();
         let mut rec = self.get(id)?;
         if rec.applied_at_ms.is_some() {
             return Err(PlanError::AlreadyApplied);
@@ -300,6 +308,7 @@ impl PlanStore {
     ///
     /// As [`PlanStore::get`], and the file's own failures.
     pub fn scrub_secret(&self, id: &PlanId) -> Result<bool, PlanError> {
+        let _held = self.hold();
         let mut rec = self.get(id)?;
         if !rec.is_secret() || rec.scrubbed {
             return Ok(false);
@@ -307,6 +316,12 @@ impl PlanStore {
         scrub(&mut rec);
         crate::atomic_write::write(&self.path(id), &serde_json::to_vec_pretty(&rec)?)?;
         Ok(true)
+    }
+
+    fn hold(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.rewrite
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Scrubs every plan of a secret table that is applied or expired at `now_ms` and
@@ -360,12 +375,14 @@ impl PlanStore {
     }
 }
 
-/// Zeroes the bytes a plan would write and the bytes it was made against.
+/// Zeroes the bytes a plan would write and the bytes it was made against, and drops its
+/// salt: without it, the hash kept beside it can no longer check a guess.
 fn scrub(rec: &mut PlanRecord) {
     for w in &mut rec.writes {
         w.base.iter_mut().for_each(|b| *b = 0);
         w.new.iter_mut().for_each(|b| *b = 0);
     }
+    rec.salt = None;
     rec.scrubbed = true;
 }
 
@@ -560,6 +577,7 @@ mod secret_plan_tests {
         store.mark_applied(&rec.id, 1).unwrap();
         let after = store.get(&rec.id).unwrap();
         assert!(after.scrubbed);
+        assert!(after.salt.is_none(), "the salt goes with the bytes");
         assert!(after.writes.iter().all(|w| w.new.iter().all(|b| *b == 0)));
         assert!(!holds_secret(&file_of(&store, &rec.id)));
 

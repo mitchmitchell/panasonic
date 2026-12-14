@@ -113,11 +113,7 @@ fn test_field_kind_enum() {
     assert_eq!(FieldKind::CidName.records(), 500);
     assert_eq!(FieldKind::ExtName.records(), 128);
     for k in FieldKind::ALL {
-        let value = if k.digit_rule().is_some_and(|r| r.min > 0) {
-            "1"
-        } else {
-            ""
-        };
-        assert_eq!(k.encode(value).unwrap().len(), k.record_size());
+        let value = "1".repeat(k.digit_rule().map_or(0, |r| r.min));
+        assert_eq!(k.encode(&value).unwrap().len(), k.record_size());
     }
 }

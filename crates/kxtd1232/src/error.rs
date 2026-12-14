@@ -55,6 +55,9 @@ pub enum NotAllowed {
     HalfTable(u8),
     /// Table not on the write allow-list (0x24/0x25 until G6/H8).
     NotEditable(u8),
+    /// A field that no plan may write, whatever its table: the system password, which
+    /// signs the daemon on, until changing it swaps the sign-on password too.
+    FieldNotWritable(crate::FieldKind),
     /// Record index outside the table (for 0x40 and up: >= first-cabinet Recs).
     RecordOutOfRange {
         table: u8,
@@ -85,6 +88,7 @@ impl fmt::Display for NotAllowed {
                 )
             }
             Self::NotEditable(t) => write!(f, "table {t:#04x} is not on the editable list"),
+            Self::FieldNotWritable(kind) => write!(f, "{kind} is not writable"),
             Self::RecordOutOfRange {
                 table,
                 record,

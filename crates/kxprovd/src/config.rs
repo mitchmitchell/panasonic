@@ -60,6 +60,9 @@ pub struct Config {
     /// Armed by `"signon_transcript": true`; the first serial session takes it.
     pub signon_transcript: crate::signon_transcript::TranscriptSwitch,
     pub sim_pbx: Option<Arc<Mutex<SimPbx>>>,
+    /// How often plans of secret tables that expired are looked for and scrubbed.
+    /// [`crate::plan_store::PLAN_SWEEP_EVERY`]; a test may shorten it.
+    pub plan_sweep_every: std::time::Duration,
     /// When set, the SMDR reader uses this transport instead of opening a new one (tests only).
     #[cfg(feature = "test-util")]
     pub sim_smdr_transport: Option<Arc<Mutex<SimTransport>>>,
@@ -712,6 +715,7 @@ impl Config {
                 file.signon_transcript,
             ),
             sim_pbx,
+            plan_sweep_every: crate::plan_store::PLAN_SWEEP_EVERY,
             #[cfg(feature = "test-util")]
             sim_smdr_transport: None,
             tokens_path: file.tokens_path,
@@ -746,6 +750,7 @@ impl Config {
             signon: SignOn::default(),
             signon_transcript: crate::signon_transcript::TranscriptSwitch::default(),
             sim_pbx: Some(Arc::new(Mutex::new(SimPbx::default()))),
+            plan_sweep_every: crate::plan_store::PLAN_SWEEP_EVERY,
             #[cfg(feature = "test-util")]
             sim_smdr_transport: None,
             tokens_path: data_dir.join("tokens.json"),
@@ -783,6 +788,7 @@ impl Config {
             signon: SignOn::default(),
             signon_transcript: crate::signon_transcript::TranscriptSwitch::default(),
             sim_pbx: Some(Arc::new(Mutex::new(SimPbx::default()))),
+            plan_sweep_every: crate::plan_store::PLAN_SWEEP_EVERY,
             #[cfg(feature = "test-util")]
             sim_smdr_transport: None,
             tokens_path: data_dir.join("tokens.json"),

@@ -243,12 +243,9 @@ fn field_value(
     kind: FieldKind,
     row: kxprov_api::FieldRow,
 ) -> Result<kxprov_mock::FieldValue, BackendError> {
-    match (kind.is_secret(), row.value, row.redacted) {
-        (true, None, true) => Ok(kxprov_mock::FieldValue::redacted(
-            kind.name(),
-            row.set.unwrap_or(false),
-        )),
-        (false, Some(value), false) => Ok(kxprov_mock::FieldValue::shown(kind.name(), value)),
+    match (kind.is_secret(), row.value, row.redacted, row.set) {
+        (true, None, true, Some(set)) => Ok(kxprov_mock::FieldValue::redacted(kind.name(), set)),
+        (false, Some(value), false, None) => Ok(kxprov_mock::FieldValue::shown(kind.name(), value)),
         _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
     }
 }
@@ -646,6 +643,14 @@ mod tests {
             "{passed:?}"
         );
         assert!(field_value(FieldKind::CidName, redacted).is_err());
+        let unsaid = kxprov_api::FieldRow {
+            set: None,
+            ..kxprov_api::FieldRow::redacted(0, true)
+        };
+        assert!(
+            field_value(FieldKind::AccountCode, unsaid).is_err(),
+            "set must be said"
+        );
         assert!(field_value(FieldKind::CidName, shown).is_ok());
     }
 
@@ -1607,5 +1612,43 @@ mod tests {
             .await;
         assert_eq!(planned.err(), Some(BackendError::UnexpectedReply));
         assert_eq!(answered(&served), 1);
+    }
+
+    /// A plan of a password or code is summed up as `changed (hidden)`, old and new,
+    /// whatever the daemon's answer holds.
+    #[tokio::test]
+    async fn a_plan_of_a_secret_hides_its_old_and_new_values() {
+        let (_dir, client, served) = a_daemon_that_answers_in_turn(vec![
+            ResponseResult::ReadFields(kxprov_api::ReadFieldsResult {
+                rows: vec![kxprov_api::FieldRow::redacted(0, true)],
+            }),
+            ResponseResult::PlanChange(kxprov_api::PlanChangeResult {
+                plan_id: "00112233445566778899aabbccddeeff".parse().unwrap(),
+                diff_hash: kxprov_api::DiffHash("ab".repeat(32)),
+                table: FieldKind::PasswordUser.table(),
+                writes: 1,
+                diff: vec!["user password: changed".into()],
+                expires_at_ms: 1,
+            }),
+        ])
+        .await;
+        let planned = client
+            .plan_change(
+                &a_caller(),
+                PlanChangeRequest {
+                    table: FieldKind::PasswordUser.table(),
+                    record: 0,
+                    field: FieldKind::PasswordUser.to_string(),
+                    new_value: "3602859".into(),
+                    base_bytes: vec![],
+                    new_bytes: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(planned.old_value, kxprov_mock::HIDDEN_CHANGE);
+        assert_eq!(planned.new_value, kxprov_mock::HIDDEN_CHANGE);
+        assert!(!format!("{planned:?}").contains("3602859"));
+        assert_eq!(answered(&served), 2);
     }
 }

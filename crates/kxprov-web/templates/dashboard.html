@@ -85,7 +85,6 @@
           <option value="disa_code" {% if field_value == "disa_code" %}selected{% endif %}>DISA code (disa_code)</option>
           <option value="password_user" {% if field_value == "password_user" %}selected{% endif %}>User password (password_user)</option>
           <option value="password_cos" {% if field_value == "password_cos" %}selected{% endif %}>Class-of-service password (password_cos)</option>
-          <option value="password_system" {% if field_value == "password_system" %}selected{% endif %}>System password (password_system)</option>
         </select>
       </label>
       <label>
@@ -102,6 +101,11 @@
         New password or code, again
         <span class="field-help">Type the same digits a second time.</span>
         <input name="secret_value_again" type="password" autocomplete="new-password" inputmode="numeric">
+      </label>
+      <label>
+        <input name="secret_clear" type="checkbox" value="1">
+        Clear it
+        <span class="field-help">Only for an account code: empties it. Leave both masked boxes empty.</span>
       </label>
       {% if show_plan_form_error %}
       <p class="inline-error" role="alert">{{ plan_form_error }}</p>

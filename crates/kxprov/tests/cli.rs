@@ -39,6 +39,28 @@ fn test_read() {
     assert_eq!(stdout(&o), "0\t123\n");
 }
 
+/// A password or code is read as set or not set, at its own slots, never as digits.
+#[test]
+fn test_read_secret_kinds_says_only_set() {
+    for (argv, want) in [
+        (&["read", "password_user", "--count", "1"][..], "0\tset\n"),
+        (&["read", "password_system", "--count", "1"], "0\tnot set\n"),
+        (&["read", "password_cos", "--count", "1"], "0\tset\n"),
+        (&["read", "disa_code", "--count", "8"], "0\tset\n1\tnot set\n2\tnot set\n3\tnot set\n4\tnot set\n5\tnot set\n6\tnot set\n7\tnot set\n"),
+        (&["read", "account_code", "--count", "2"], "0\tset\n1\tnot set\n"),
+    ] {
+        let o = run(argv);
+        assert_eq!(o.status.code(), Some(0), "{argv:?}: {}", stderr(&o));
+        assert_eq!(stdout(&o), want, "{argv:?}");
+        for (_, _, digits) in kxtd1232_sim::SYNTHETIC_SECRETS {
+            assert!(!stdout(&o).contains(&digits[..5]), "{argv:?}");
+            assert!(!stderr(&o).contains(&digits[..5]), "{argv:?}");
+        }
+    }
+    let o = run(&["read", "disa_code", "--first", "7", "--count", "2"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+}
+
 #[test]
 fn test_plan_dry_run() {
     let o = run(&["plan", "cid_name", "3", "HI"]);

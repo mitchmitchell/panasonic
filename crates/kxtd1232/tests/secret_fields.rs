@@ -97,7 +97,6 @@ fn a_refused_secret_names_only_the_rule() {
             if !said.contains(digit) {
                 continue;
             }
-            // The only digits said are the rule's bounds.
             let rule = k.digit_rule().expect("rule");
             assert!(
                 [rule.min, rule.max]
@@ -239,7 +238,6 @@ fn a_secret_tables_diff_names_fields_not_bytes() {
     );
     let shown = format!("{:?} {:?}", plan, plan.diff());
     assert!(!shown.contains("73") && !shown.contains("91"), "{shown}");
-    // A secret table is still not writable.
     assert!(build_plan(ACCOUNT_CODES, &[0; 768], &[], Granularity::Chunk).is_err());
 }
 
@@ -268,4 +266,43 @@ fn plan_types_print_lengths_not_bytes() {
     };
     let shown = format!("{unacked:?}");
     assert!(!shown.contains("81") && shown.contains("len: 6"), "{shown}");
+}
+
+#[test]
+fn secret_rules_fit_their_fields() {
+    for k in SECRET_KINDS {
+        let rule = k.digit_rule().expect("rule");
+        assert!(rule.min <= rule.max, "{k}");
+        assert!(rule.max < 2 * k.field_len(), "{k}");
+        assert!(rule.max <= 0xF, "{k}: the count is one nibble");
+    }
+}
+
+#[test]
+fn whether_a_secret_is_set_needs_only_its_count() {
+    assert_eq!(FieldKind::AccountCode.is_set(&[0; 6]), Some(false));
+    assert_eq!(
+        FieldKind::AccountCode.is_set(&[0x0F, 0xFF, 0, 0, 0, 0]),
+        Some(false)
+    );
+    let unreadable = [0xB1, 0x11, 0x11, 0x11, 0x11, 0x11];
+    assert!(FieldKind::AccountCode.decode(&unreadable).is_err());
+    assert_eq!(FieldKind::AccountCode.is_set(&unreadable), Some(true));
+    assert_eq!(FieldKind::CidNumber.is_set(&[0x31, 0x23]), None);
+}
+
+#[test]
+fn the_system_password_is_never_patched() {
+    assert!(!FieldKind::PasswordSystem.is_writable());
+    let refused = field_patch(FieldKind::PasswordSystem, 0, "4718").expect_err("refused");
+    assert_eq!(
+        refused.to_string(),
+        "not allowed: password_system is not writable"
+    );
+    for k in FieldKind::ALL
+        .into_iter()
+        .filter(|k| *k != FieldKind::PasswordSystem)
+    {
+        assert!(k.is_writable(), "{k}");
+    }
 }

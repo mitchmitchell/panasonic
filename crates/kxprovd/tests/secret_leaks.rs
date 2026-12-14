@@ -71,7 +71,6 @@ fn kind_of(wire: &FieldKindWire) -> FieldKind {
 /// with spaces; and the digits as a JSON string.
 fn forms(kind: FieldKind, digits: &str) -> Vec<String> {
     let raw = kind.encode(digits).expect("a synthetic secret encodes");
-    // The leading byte is mostly the count: look for the bytes that carry digits.
     let body = &raw[1..raw.len().min(4)];
     let lower = hex::encode(body);
     let upper = lower.to_uppercase();
@@ -161,14 +160,11 @@ async fn no_secret_leaves_the_daemon_but_into_its_backups() {
     tracing::trace!(canary = CANARY, "the capture sees TRACE");
     assert!(captured.text().contains(CANARY), "the capture is blind");
 
-    // The daemon starts under a permissive umask: what it keeps must be private anyway.
     let was = nix::sys::stat::umask(nix::sys::stat::Mode::empty());
     let tmp = tempfile::tempdir().unwrap();
     let uid = nix::unistd::getuid().as_raw();
     let (mut config, sock) =
         kxprovd::Daemon::sim_test_config(tmp.path(), uid, Profile::Sim, uid.wrapping_add(1), uid);
-    // The sign-on password (the system password the daemon keeps in `password_path`):
-    // a synthetic one, so that it too can be looked for.
     config.password = SIGN_ON.to_owned();
     let pbx = config.sim_pbx.clone().expect("a simulator");
     {
@@ -181,7 +177,6 @@ async fn no_secret_leaves_the_daemon_but_into_its_backups() {
     let writer = || Some(common::bearer_auth(common::WRITER_SECRET));
     let mut replies = String::new();
 
-    // Reads: every secret kind comes back redacted, saying only that it is set.
     let mut api = ApiClient::connect(&sock).await.unwrap();
     for (wire, _) in PLANNED {
         let read = api
@@ -211,8 +206,6 @@ async fn no_secret_leaves_the_daemon_but_into_its_backups() {
         assert_eq!(row.set, Some(stored), "{wire:?}");
     }
 
-    // Plans: each is refused, for no secret table is writable yet, and the refusal
-    // carries nothing of the value.
     for (wire, digits) in PLANNED {
         let planned = api
             .call_auth(
@@ -233,7 +226,6 @@ async fn no_secret_leaves_the_daemon_but_into_its_backups() {
         replies.push_str(&said);
     }
 
-    // A value that breaks the rule is refused with the rule alone.
     let refused = api
         .call_auth(
             RequestBody::PlanChange {
@@ -251,7 +243,6 @@ async fn no_secret_leaves_the_daemon_but_into_its_backups() {
     assert!(said.contains("1 to 7 digits"), "{said}");
     assert!(!said.contains("36028591"), "{said}");
 
-    // A value of the wrong type: the line is refused with fixed words.
     let line = serde_json::json!({
         "id": "wrong-typed",
         "auth": { "bearer": common::WRITER_SECRET },
@@ -286,7 +277,6 @@ async fn no_secret_leaves_the_daemon_but_into_its_backups() {
             &file.display().to_string(),
             &String::from_utf8_lossy(&bytes),
         );
-        // And as raw bytes, in case a file holds the encoding itself.
         for (kind, _, digits) in SYNTHETIC_SECRETS {
             let raw = kind.encode(digits).unwrap();
             assert!(

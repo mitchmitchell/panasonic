@@ -20,6 +20,9 @@ pub struct Patch {
 
 /// Typed edit compiled to a raw [`Patch`]. Validates the index and the value.
 pub fn field_patch(kind: FieldKind, index: u16, value: &str) -> Result<Patch, Error> {
+    if !kind.is_writable() {
+        return Err(crate::error::NotAllowed::FieldNotWritable(kind).into());
+    }
     if index >= kind.records() {
         return Err(crate::error::NotAllowed::RecordOutOfRange {
             table: kind.table(),
