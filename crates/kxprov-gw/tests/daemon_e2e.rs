@@ -112,27 +112,6 @@ async fn gateway_service_token_can_plan_not_apply_approve_or_set_mode() {
         }) if code == "forbidden"
     ));
 
-    let approve = api
-        .call_auth(
-            RequestBody::SubmitApproval {
-                params: kxprov_api::SubmitApprovalParams {
-                    plan_id: plan.plan_id.as_str().to_owned(),
-                    diff_hash: plan.diff_hash.clone(),
-                    profile: Profile::Sim,
-                    grant: None,
-                },
-            },
-            auth.clone(),
-        )
-        .await;
-    assert!(matches!(
-        approve,
-        Err(ApiError::Remote {
-            code,
-            ..
-        }) if code == "forbidden"
-    ));
-
     let set_mode = api
         .call_auth(
             RequestBody::SetMode {
@@ -177,10 +156,7 @@ async fn gateway_service_token_can_plan_not_apply_approve_or_set_mode() {
     };
     assert!(w.scopes.contains(&Scope::Read));
     assert!(w.scopes.contains(&Scope::Plan));
-    assert!(!w
-        .scopes
-        .iter()
-        .any(|s| *s == Scope::Write || *s == Scope::Approve));
+    assert!(!w.scopes.contains(&Scope::Write));
 }
 
 #[tokio::test]

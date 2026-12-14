@@ -1,7 +1,7 @@
 //! `apply_status`: where a plan stands and how its latest apply went.
 //!
-//! The answer is put together from what the daemon holds: the plan store, the queue, the backup directory, the write log and the apply audit. Nothing
-//! here opens the line, takes the port, queues a job, or writes, spends or prunes
+//! The answer is put together from what the daemon holds: the plan store, the queue,
+//! the backup directory, the write log and the apply audit. Nothing here opens the line, takes the port, queues a job, or writes, spends or prunes
 //! anything. Each gate is asked the way an apply asks it, by the same function, so the
 //! answer cannot come to differ from what an apply would meet.
 //!
@@ -33,9 +33,9 @@ fn refusal(code: kxprov_api::ApiErrorCode, message: &str) -> ApiErrorBody {
 /// # Errors
 ///
 /// `plan_not_found` where the daemon holds no such plan, and `internal` where it holds
-/// one that cannot be read. A name that is not a whole plan id never gets here: the request
-/// is refused as `invalid_plan_id` where it is read. `internal` where
-/// the write log or the apply audit cannot be read: a status that left out how the
+/// one that cannot be read. A name that is not a whole plan id never gets here: the
+/// request is refused as `invalid_plan_id` where it is read. `internal` where the write
+/// log or the apply audit cannot be read: a status that left out how the
 /// latest apply went would pass for one of a plan that was never applied. The cause of a failed read is logged and not sent.
 /// `apply_status_busy` where apply jobs of the plan kept changing while its records
 /// were read ([`the_latest_job`]): nothing is wrong, and the same request may be sent

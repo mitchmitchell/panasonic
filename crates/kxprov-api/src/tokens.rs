@@ -199,11 +199,25 @@ mod tests {
         Ok(())
     }
 
+    /// The refusal names the word and the line it is on, so that in a long file the
+    /// token it belongs to can be found.
     #[test]
-    fn a_scope_that_was_never_one_is_still_refused() {
-        let unknown =
-            r#"{"tokens":[{"id":"a","secret_hash":"00","scopes":["admin"],"expires_at_ms":1}]}"#;
-        assert!(serde_json::from_str::<TokensFile>(unknown).is_err());
+    fn a_scope_that_was_never_one_is_still_refused_by_its_word_and_line() {
+        let unknown = concat!(
+            r#"{"tokens":["#,
+            "\n",
+            r#"{"id":"a","secret_hash":"00","scopes":["read"],"expires_at_ms":1},"#,
+            "\n",
+            r#"{"id":"b","secret_hash":"00","scopes":["admin"],"expires_at_ms":1}"#,
+            "\n]}"
+        );
+        let refused = match serde_json::from_str::<TokensFile>(unknown) {
+            Err(refused) => refused,
+            Ok(read) => panic!("read: {read:?}"),
+        };
+        let said = refused.to_string();
+        assert!(said.contains("admin"), "{said}");
+        assert_eq!(refused.line(), 3, "{said}");
     }
 
     #[test]

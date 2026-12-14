@@ -21,5 +21,6 @@ pub const BUSY_LIMIT_DEFAULT_MS: u64 = 12_000;
 /// Verified `.DBH` backups retained on disk (v2.4 default).
 pub const DEFAULT_BACKUP_KEEP: usize = 20;
 
-/// Plan id prefix length for submit_approval (v2.7 F1).
+/// Plan id prefix length the daemon's plan store resolves. No request names a plan by
+/// a prefix since #224, which also tracks removing this.
 pub const PLAN_ID_PREFIX_LEN: usize = 8;

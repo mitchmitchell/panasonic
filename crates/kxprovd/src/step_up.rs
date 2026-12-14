@@ -8,8 +8,7 @@
 //!    revoked or gone, a step-up is [`kxprov_api::ApiErrorCode::StepUpUnavailable`].
 //! 2. The plan is held, has not expired, has not been applied, and has the hash and the
 //!    profile the request names, which is the daemon's profile. A grant to apply is
-//!    only for a plan the gateway's token made: a web apply is of web plans only. A
-//!    grant to approve has no such rule.
+//!    only for a plan the gateway's token made: a web apply is of web plans only.
 //! 3. The session may try ([`StepUpLimiter::may_try`]).
 //!
 //! The password is then checked in the [`PasswordGate`], one at a time, and the limiter

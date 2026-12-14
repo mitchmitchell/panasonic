@@ -47,6 +47,9 @@ const fn scope_bit(scope: Scope) -> u8 {
     }
 }
 
+/// The scopes a role gives. Approving a plan is gone since #224: a token file from
+/// before it may still name the role `approver`, and such a token reads and does
+/// nothing more.
 pub fn scopes_for_role(role: &str) -> ScopeSet {
     match role {
         "tester" => ScopeSet::empty().with(Scope::Read).with(Scope::Plan),
@@ -54,8 +57,6 @@ pub fn scopes_for_role(role: &str) -> ScopeSet {
             .with(Scope::Read)
             .with(Scope::Plan)
             .with(Scope::Write),
-        // Approving a plan is gone since #224. A token file from before it may still
-        // name this role: such a token reads, and does nothing more.
         "approver" => ScopeSet::empty().with(Scope::Read),
         "bots" => ScopeSet::empty().with(Scope::Read).with(Scope::CallLog),
         _ => ScopeSet::empty(),

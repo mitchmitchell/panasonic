@@ -1,8 +1,8 @@
 //! The end of every apply job, one line each, appended and never rewritten.
 //!
 //! The write log holds an apply from its intent on. A job that is refused before its
-//! intent (at a gate, at its approval, or because its token was revoked while it waited)
-//! leaves nothing there. This file holds the end of every apply job, those included, so
+//! intent (at a gate, or because its token was revoked while it waited) leaves nothing
+//! there. This file holds the end of every apply job, those included, so
 //! that `apply_status` can say how the latest apply of a plan went.
 //!
 //! An entry says which job, which plan, how it ended and the code it reported. It holds
