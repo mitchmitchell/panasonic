@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use kxprov_api::{
     ApplyApprovalRequiredResult, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus,
     ApplyPlanAwaitingStatus, ApplyStatusResult, Approval, ApprovalState, ApprovalStatus, B0Backup,
-    B0Expected, BackupLine, DiffHash, OperationalMode, PlanId, PlanStatus, PortModeView, Profile,
-    Scope, SmdrCallView, SmdrCounters, SmdrCursor, SmdrPage, SmdrQueryParams, SmdrStatus,
+    BackupLine, DiffHash, OperationalMode, PlanId, PlanStatus, PortModeView, Profile, Scope,
+    SmdrCallView, SmdrCounters, SmdrCursor, SmdrPage, SmdrQueryParams, SmdrStatus,
     TYPED_PREFIX_HEX_DIGITS,
 };
 use kxtd1232::dbh_header::Label;
@@ -48,8 +48,8 @@ pub struct StatusShownAs {
     pub diff_hash: Option<DiffHash>,
     /// The plan's profile.
     pub profile: Option<Profile>,
-    /// A refusal of the backup that would stand behind the write.
-    pub b0_refused: Option<kxprov_api::B0Refusal>,
+    /// The daemon could not list its backups.
+    pub b0_unlisted: bool,
     /// Every job's state, end and code.
     pub job: Option<(ApplyJobState, Option<ApplyEnd>, Option<String>)>,
     /// No job, where the plan was applied: only its `applied_at_ms`.
@@ -885,21 +885,21 @@ impl DaemonBackend for MockDaemon {
                 required: gated,
                 state: approval,
             },
-            b0_expected: match inner.status_as.b0_refused {
-                Some(refused) => Some(B0Expected::Refused { refused }),
-                None => inner.backups.last().map(|backup| {
-                    B0Expected::Backup(B0Backup {
-                        backup_id: backup.id.clone(),
-                        taken_at_ms: OffsetDateTime::parse(
-                            &backup.created_at,
-                            &time::format_description::well_known::Rfc3339,
-                        )
-                        .map(unix_ms)
-                        .unwrap_or_default(),
-                        label: backup.label.clone(),
-                    })
+            b0_unlisted: inner.status_as.b0_unlisted,
+            b0_expected: inner
+                .backups
+                .last()
+                .filter(|_| !inner.status_as.b0_unlisted)
+                .map(|backup| B0Backup {
+                    backup_id: backup.id.clone(),
+                    taken_at_ms: OffsetDateTime::parse(
+                        &backup.created_at,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .map(unix_ms)
+                    .unwrap_or_default(),
+                    label: backup.label.clone(),
                 }),
-            },
             job: applied
                 .filter(|_| !inner.status_as.no_job)
                 .map(|apply| ApplyJobStatus {

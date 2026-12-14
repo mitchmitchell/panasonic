@@ -3,8 +3,8 @@
 //! writes on the prod profile.
 
 use kxprov_api::{
-    ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApprovalState, ApprovalStatus, B0Expected,
-    BackupLine, PlanId, Profile, Scope, TokenId,
+    ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApprovalState, ApprovalStatus, BackupLine,
+    PlanId, Profile, Scope, TokenId,
 };
 use kxprov_mock::{
     BackendError, CallerIdentity, DaemonBackend, McpTokenIdentity, MockDaemon, PlanChangeRequest,
@@ -82,7 +82,7 @@ async fn off_prod_a_plan_is_told_before_its_apply_and_after_it() -> TestResult {
             state: ApprovalState::None,
         }
     );
-    let Some(B0Expected::Backup(behind_it)) = &untouched.b0_expected else {
+    let Some(behind_it) = &untouched.b0_expected else {
         return Err(format!("no backup: {:?}", untouched.b0_expected).into());
     };
     assert_eq!(behind_it.backup_id, "sim-initial");

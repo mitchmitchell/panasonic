@@ -571,15 +571,15 @@ async fn a_plan_the_daemon_holds_with_another_hash_or_profile_is_the_fixed_404()
 }
 
 #[tokio::test]
-async fn a_plan_a_gate_or_its_backup_refuses_gets_no_form_and_no_step_up() -> TestResult {
-    let no_backup = mock_on(Profile::Test);
-    no_backup
+async fn a_plan_whose_backups_could_not_be_listed_gets_no_form_and_no_step_up() -> TestResult {
+    let unlisted = mock_on(Profile::Test);
+    unlisted
         .test_status_as(kxprov_mock::StatusShownAs {
-            b0_refused: Some(kxprov_api::B0Refusal::NoBackup),
+            b0_unlisted: true,
             ..Default::default()
         })
         .await;
-    for (mock, says) in [(no_backup, "Take a backup first")] {
+    for (mock, says) in [(unlisted, "The backups could not be listed.")] {
         mock.test_set_web_password(Some(WEB_PASSWORD)).await;
         let app = app_over(mock.clone());
         let (cookie, csrf) = signed_in(&app).await?;

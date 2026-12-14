@@ -14,8 +14,8 @@ use axum::extract::{Form, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use kxprov_api::{
-    ApplyEnd, ApplyJobState, ApplyJobStatus, ApplyStatusResult, B0Expected, B0Refusal, GateRefusal,
-    PlanId, Profile, WebApply, WebApplyOff,
+    ApplyEnd, ApplyJobState, ApplyJobStatus, ApplyStatusResult, GateRefusal, PlanId, Profile,
+    WebApply, WebApplyOff,
 };
 use kxprov_mock::{BackendError, CallerIdentity, PlanSummary, WebSessionIdentity};
 use serde::{Deserialize, Serialize};
@@ -344,17 +344,8 @@ fn gate_refused_as(refused: GateRefusal) -> &'static str {
     }
 }
 
-fn b0_refused_as(refused: B0Refusal) -> &'static str {
-    match refused {
-        B0Refusal::NoBackup => "No backup stands behind a write. Take a backup first.",
-        B0Refusal::NoSerialBackup => "No backup taken over the serial line stands behind a write.",
-        B0Refusal::NoSimulatorBackup => "No backup taken on the simulator stands behind a write.",
-        B0Refusal::NoProdProfileBackup => {
-            "No backup taken under the prod profile stands behind a write."
-        }
-        B0Refusal::NotListed => "The backups could not be listed.",
-    }
-}
+/// What the page says when the daemon could not list its backups.
+const BACKUPS_UNLISTED: &str = "The backups could not be listed.";
 
 /// A value as the page shows it: a blank one as "(empty)", so that it does not read as
 /// missing.
@@ -550,16 +541,13 @@ fn refused_now(status: &ApplyStatusResult) -> Option<&'static str> {
     if let Some(gate) = status.gates.refused_by {
         return Some(gate_refused_as(gate));
     }
-    match &status.b0_expected {
-        Some(B0Expected::Refused { refused }) => Some(b0_refused_as(*refused)),
-        _ => None,
-    }
+    status.b0_unlisted.then_some(BACKUPS_UNLISTED)
 }
 
 fn b0_shown(status: &ApplyStatusResult) -> String {
     match &status.b0_expected {
-        Some(B0Expected::Backup(b)) => format!("backup {}", b.backup_id),
-        Some(B0Expected::Refused { refused }) => b0_refused_as(*refused).into(),
+        Some(b) => format!("backup {}", b.backup_id),
+        None if status.b0_unlisted => BACKUPS_UNLISTED.into(),
         None => "none needed".into(),
     }
 }
