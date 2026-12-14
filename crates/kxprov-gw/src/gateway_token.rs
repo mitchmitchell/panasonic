@@ -86,3 +86,58 @@ pub fn default_paths() -> (PathBuf, PathBuf) {
         PathBuf::from("/etc/kx-provision/secrets/gateway-daemon.bearer"),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::validate_gateway_scopes;
+    use kxprov_api::{Scope, TokenId, WhoamiResult};
+
+    fn holding(scopes: &[Scope]) -> WhoamiResult {
+        WhoamiResult {
+            token_id: TokenId("gateway".into()),
+            scopes: scopes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_gateway_s_token_reads_and_plans_and_may_see_the_call_log() {
+        for scopes in [
+            &[Scope::Read, Scope::Plan][..],
+            &[Scope::Read, Scope::Plan, Scope::CallLog][..],
+        ] {
+            assert!(
+                validate_gateway_scopes(&holding(scopes)).is_ok(),
+                "{scopes:?}"
+            );
+        }
+    }
+
+    /// A gateway whose own token may write would write on anything it is asked to, with no
+    /// step-up: it refuses to start on one, whatever else the token holds.
+    #[test]
+    fn the_gateway_refuses_a_token_that_may_write() {
+        for scopes in [
+            &[Scope::Read, Scope::Plan, Scope::Write][..],
+            &[Scope::Read, Scope::Plan, Scope::CallLog, Scope::Write][..],
+            &[Scope::Write][..],
+        ] {
+            let refused = validate_gateway_scopes(&holding(scopes));
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("must not include write")),
+                "{scopes:?}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_gateway_refuses_a_token_that_cannot_read_and_plan() {
+        for scopes in [&[Scope::Read][..], &[Scope::Plan][..], &[][..]] {
+            assert!(
+                validate_gateway_scopes(&holding(scopes)).is_err(),
+                "{scopes:?}"
+            );
+        }
+    }
+}
