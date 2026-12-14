@@ -101,7 +101,7 @@ async fn name_on_the_unit(api: &mut ApiClient) -> Result<String, TestError> {
         .await?;
     match answer {
         ResponseResult::ReadFields(read) => match read.rows.as_slice() {
-            [row] => Ok(row.value.clone()),
+            [row] => row.value.clone().ok_or_else(|| "a caller-ID row is shown".into()),
             rows => Err(format!("not one row: {rows:?}").into()),
         },
         other => Err(format!("not a read: {other:?}").into()),

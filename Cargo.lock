@@ -1357,6 +1357,7 @@ dependencies = [
  "hex",
  "kxprov",
  "kxprov-gw",
+ "kxprov-secret",
  "kxprovd",
  "nix",
  "serde",
@@ -1543,6 +1544,7 @@ name = "kxtd1232"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "kxprov-secret",
  "kxtd1232-sim",
  "serde_json",
  "sha2 0.10.9",

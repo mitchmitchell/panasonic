@@ -10,6 +10,7 @@ use kxprov_api::{
 };
 use kxtd1232::dbh_header::Label;
 use kxtd1232::FieldKind;
+use crate::types::HIDDEN_CHANGE;
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
@@ -241,6 +242,13 @@ impl MockDaemon {
             FieldKind::CidNumber => format!("555{:04}", u32::from(record) % 10_000),
             FieldKind::CidName => format!("Station {record}"),
             FieldKind::ExtName => format!("Ext {record}"),
+            // Synthetic secrets, never shown: a read of a secret kind is redacted.
+            FieldKind::AccountCode | FieldKind::DisaCode => {
+                format!("90{:04}", u32::from(record) % 10_000)
+            }
+            FieldKind::PasswordSystem | FieldKind::PasswordUser | FieldKind::PasswordCos => {
+                "9090".into()
+            }
         }
     }
 
@@ -405,9 +413,12 @@ impl DaemonBackend for MockDaemon {
         let fields = FieldKind::ALL
             .into_iter()
             .filter(|kind| kind.table() == req.table)
-            .map(|kind| FieldValue {
-                name: kind.name().into(),
-                value: Self::simulated_value(kind, req.record),
+            .map(|kind| {
+                if kind.is_secret() {
+                    FieldValue::redacted(kind.name(), true)
+                } else {
+                    FieldValue::shown(kind.name(), Self::simulated_value(kind, req.record))
+                }
             })
             .collect();
         Ok(ReadFieldsResponse { fields })
@@ -430,7 +441,11 @@ impl DaemonBackend for MockDaemon {
         let table = req.table;
         let record = req.record;
         let field = req.field.clone();
-        let new_value = req.new_value.clone();
+        let (old_value, new_value) = if kind.is_secret() {
+            (HIDDEN_CHANGE.to_owned(), HIDDEN_CHANGE.to_owned())
+        } else {
+            (old_value, req.new_value.expose_secret().to_owned())
+        };
         let plan = ImmutablePlan::from_request(profile, req)?;
         let label = kxtd1232::tables::spec(table).map_or(record, |s| s.index_to_label(record));
         let summary_text = format!(

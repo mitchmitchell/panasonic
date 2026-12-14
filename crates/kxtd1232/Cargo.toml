@@ -15,6 +15,7 @@ default = []
 test-transport-access = []
 
 [dependencies]
+kxprov-secret = { path = "../kxprov-secret" }
 
 [dev-dependencies]
 hex = "0.4"

@@ -212,18 +212,31 @@ async fn run_read(
     let pwd = ctx.config.password.clone();
     let first = params.first;
     let count = params.count;
-    let rows = match with_client(ctx, job_id, |c| {
+    let Some((rec_first, rec_count)) = kind.record_span(first, count) else {
+        return JobOutcome::Err {
+            code: kxprov_api::JobErrorCode::Range,
+            message: "record range out of bounds".into(),
+        };
+    };
+    let raw = match with_client(ctx, job_id, |c| {
         crate::transport::login(c, &pwd)?;
-        let raw = c.read_records(kind.table(), first, count)?;
+        let raw = c.read_records(kind.table(), rec_first, rec_count)?;
         crate::discard::end_kxtd_session_binary(c);
         Ok(raw)
     }) {
         Ok(r) => r,
         Err(e) => return e,
     };
-    let size = kind.record_size();
+    let Some(slots) = kind.slots_of(&raw, first, count) else {
+        tracing::error!(table = kind.table(), "a read came back shorter than asked");
+        return JobOutcome::Err {
+            code: kxprov_api::JobErrorCode::Internal,
+            message: "the read came back short".into(),
+        };
+    };
     let mut out = Vec::new();
-    for (i, rec) in rows.chunks(size).enumerate() {
+    for (i, rec) in slots.into_iter().enumerate() {
+        let index = u32::from(first) + i as u32;
         let v = match kind.decode(rec) {
             Ok(v) => v,
             Err(e) => {
@@ -233,9 +246,11 @@ async fn run_read(
                 };
             }
         };
-        out.push(FieldRow {
-            index: u32::from(first) + i as u32,
-            value: v,
+        out.push(if kind.is_secret() {
+            // Never sent: whether it is set, and nothing else.
+            FieldRow::redacted(index, !v.is_empty())
+        } else {
+            FieldRow::shown(index, v)
         });
     }
     JobOutcome::ReadFields(kxprov_api::ReadFieldsResult { rows: out })
@@ -274,7 +289,7 @@ async fn run_plan(
     #[cfg(feature = "test-util")]
     crate::test_util::plan_change_hold_if_armed().await;
     let kind = field_kind_wire(params.kind);
-    let patch = match field_patch(kind, params.index, &params.value) {
+    let patch = match field_patch(kind, params.index, params.value.expose_secret()) {
         Ok(p) => p,
         Err(e) => return plan_not_made(&e),
     };

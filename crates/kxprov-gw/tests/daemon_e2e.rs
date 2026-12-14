@@ -194,7 +194,7 @@ async fn daemon_client_plan_change_old_value_matches_daemon_read() {
     else {
         panic!("expected read_fields");
     };
-    let expected = read.rows[0].value.clone();
+    let expected = read.rows[0].value.clone().expect("a caller-ID row is shown");
     assert!(!expected.is_empty(), "sim record 0 must be non-empty");
 
     let summary = client

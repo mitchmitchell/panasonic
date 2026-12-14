@@ -7,6 +7,7 @@ use kxprov_api::{
     FieldKindWire, JobRef, PlanId, RequestAuth, RequestBody, ResponseResult, StatusResponse,
 };
 use kxprov_mock::{
+    HIDDEN_CHANGE,
     ApplyJob, BackendError, BackupInfo, BackupList, BackupNowRequest, CallerIdentity,
     DaemonBackend, DaemonStatus, JobId, JobState, PlanChangeRequest, PlanSummary,
     ReadFieldsRequest, ReadFieldsResponse,
@@ -236,11 +237,33 @@ fn map_code(code: kxprov_api::ApiErrorCode) -> BackendError {
     }
 }
 
+/// A row as the web and MCP are given it. A row of a secret kind must come redacted, and
+/// a row of any other kind with its value: anything else is a daemon that does not
+/// answer as this gateway expects, and is refused rather than shown.
+fn field_value(
+    kind: FieldKind,
+    row: kxprov_api::FieldRow,
+) -> Result<kxprov_mock::FieldValue, BackendError> {
+    match (kind.is_secret(), row.value, row.redacted) {
+        (true, None, true) => Ok(kxprov_mock::FieldValue::redacted(
+            kind.name(),
+            row.set.unwrap_or(false),
+        )),
+        (false, Some(value), false) => Ok(kxprov_mock::FieldValue::shown(kind.name(), value)),
+        _ => Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
+    }
+}
+
 fn field_kind_wire(kind: FieldKind) -> FieldKindWire {
     match kind {
         FieldKind::CidName => FieldKindWire::CidName,
         FieldKind::CidNumber => FieldKindWire::CidNumber,
         FieldKind::ExtName => FieldKindWire::ExtName,
+        FieldKind::AccountCode => FieldKindWire::AccountCode,
+        FieldKind::DisaCode => FieldKindWire::DisaCode,
+        FieldKind::PasswordSystem => FieldKindWire::PasswordSystem,
+        FieldKind::PasswordUser => FieldKindWire::PasswordUser,
+        FieldKind::PasswordCos => FieldKindWire::PasswordCos,
     }
 }
 
@@ -339,10 +362,7 @@ impl DaemonBackend for DaemonClient {
                 return Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind));
             };
             for row in r.rows {
-                fields.push(kxprov_mock::FieldValue {
-                    name: kind.name().into(),
-                    value: row.value,
-                });
+                fields.push(field_value(kind, row)?);
             }
         }
         Ok(ReadFieldsResponse { fields })
@@ -363,7 +383,7 @@ impl DaemonBackend for DaemonClient {
         let table = req.table;
         let record = req.record;
         let field = req.field.clone();
-        let new_value = req.new_value.clone();
+        let new_value = req.new_value;
         let old_value = match self
             .call(
                 caller,
@@ -381,8 +401,8 @@ impl DaemonBackend for DaemonClient {
                 .rows
                 .into_iter()
                 .find(|row| row.index == u32::from(record))
-                .map(|row| row.value)
-                .ok_or(BackendError::RecordNotFound { table, record })?,
+                .ok_or(BackendError::RecordNotFound { table, record })
+                .and_then(|row| field_value(kind, row))?,
             _ => return Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind)),
         };
         let result = self
@@ -397,6 +417,14 @@ impl DaemonBackend for DaemonClient {
                 },
             )
             .await?;
+        let (old_value, new_value) = if kind.is_secret() {
+            (HIDDEN_CHANGE.to_owned(), HIDDEN_CHANGE.to_owned())
+        } else {
+            (
+                old_value.value.unwrap_or_default(),
+                new_value.expose_secret().to_owned(),
+            )
+        };
         let ResponseResult::PlanChange(r) = result else {
             return Err(unexpected_daemon_reply(UnexpectedSource::WrongResultKind));
         };
@@ -1539,10 +1567,7 @@ mod tests {
     async fn a_result_of_another_kind_than_a_plan_asked_for_is_an_unexpected_reply() {
         let (_dir, client, served) = a_daemon_that_answers_in_turn(vec![
             ResponseResult::ReadFields(kxprov_api::ReadFieldsResult {
-                rows: vec![kxprov_api::FieldRow {
-                    index: 2,
-                    value: "BEFORE".into(),
-                }],
+                rows: vec![kxprov_api::FieldRow::shown(2, "BEFORE".into())],
             }),
             a_status_answer(),
         ])

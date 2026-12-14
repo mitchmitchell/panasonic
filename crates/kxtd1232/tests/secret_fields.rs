@@ -227,7 +227,7 @@ fn a_secret_tables_diff_names_fields_not_bytes() {
 fn plan_types_print_lengths_not_bytes() {
     let base = vec![0u8; tables::spec(tables::CID_NAMES).expect("spec").wire_bytes()];
     let patch = field_patch(FieldKind::CidName, 4, "QZQZQZ").expect("patch");
-    let plan = build_plan(tables::CID_NAMES, &base, &[patch.clone()], Granularity::Chunk)
+    let plan = build_plan(tables::CID_NAMES, &base, std::slice::from_ref(&patch), Granularity::Chunk)
         .expect("plan");
     let shown = format!("{patch:?} {plan:?} {plan:#?}");
     assert!(!shown.contains("81, 90"), "{shown}");

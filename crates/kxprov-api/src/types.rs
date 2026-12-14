@@ -1,3 +1,4 @@
+pub use kxprov_secret::Secret;
 use crate::ids::{DiffHash, PlanId, TokenId};
 use crate::ApiErrorCode;
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,11 @@ pub enum FieldKindWire {
     CidName,
     CidNumber,
     ExtName,
+    AccountCode,
+    DisaCode,
+    PasswordSystem,
+    PasswordUser,
+    PasswordCos,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +89,39 @@ pub struct ReadFieldsParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldRow {
     pub index: u32,
-    pub value: String,
+    /// The value. `None` for a secret kind (a password or a code), whose value is
+    /// never sent: the row is `redacted`. Always present on the wire, as `null` when
+    /// redacted, so a gateway that predates secret kinds refuses the row loudly.
+    pub value: Option<String>,
+    /// Whether the value is withheld because the kind is secret.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted: bool,
+    /// For a redacted row: whether a value is set (not empty). Nothing else is said of
+    /// it, not even its length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<bool>,
+}
+
+impl FieldRow {
+    /// A row whose value is shown.
+    pub fn shown(index: u32, value: String) -> Self {
+        Self {
+            index,
+            value: Some(value),
+            redacted: false,
+            set: None,
+        }
+    }
+
+    /// A row of a secret kind: whether a value is set, and nothing else.
+    pub fn redacted(index: u32, set: bool) -> Self {
+        Self {
+            index,
+            value: None,
+            redacted: true,
+            set: Some(set),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +133,9 @@ pub struct ReadFieldsResult {
 pub struct PlanChangeParams {
     pub kind: FieldKindWire,
     pub index: u16,
-    pub value: String,
+    /// The new value. A [`Secret`], whatever the kind: it prints as `<redacted>`, and a
+    /// value of the wrong type is refused with fixed words that do not echo it.
+    pub value: Secret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
