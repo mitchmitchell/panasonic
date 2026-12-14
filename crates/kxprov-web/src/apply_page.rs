@@ -119,7 +119,7 @@ const REPLY_LOST_LINE: &str = "The service stopped answering after the request w
 pub(crate) fn refusal(err: &BackendError) -> (StatusCode, Option<u64>, &'static str) {
     use BackendError as E;
     match err {
-        E::PlanNotFound | E::AmbiguousPlanPrefix => (
+        E::PlanNotFound => (
             StatusCode::NOT_FOUND,
             None,
             "This plan is no longer held. Plan the change again.",
@@ -405,7 +405,6 @@ pub(crate) fn plans_again(err: &BackendError) -> bool {
     use BackendError as E;
     match err {
         E::PlanNotFound
-        | E::AmbiguousPlanPrefix
         | E::PlanExpired
         | E::PlanAlreadyApplied
         | E::PlanOfAnotherToken
@@ -774,7 +773,6 @@ mod tests {
     fn apply_refusals() -> Vec<(E, StatusCode)> {
         vec![
             (E::PlanNotFound, StatusCode::NOT_FOUND),
-            (E::AmbiguousPlanPrefix, StatusCode::NOT_FOUND),
             (E::PlanExpired, StatusCode::GONE),
             (E::PlanAlreadyApplied, StatusCode::CONFLICT),
             (E::PlanOfAnotherToken, StatusCode::CONFLICT),
@@ -1098,7 +1096,6 @@ mod tests {
     fn a_refusal_of_the_plan_itself_offers_no_form() {
         for err in [
             E::PlanNotFound,
-            E::AmbiguousPlanPrefix,
             E::PlanExpired,
             E::PlanAlreadyApplied,
             E::PlanOfAnotherToken,

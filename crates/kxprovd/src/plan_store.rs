@@ -1,6 +1,6 @@
 //! Immutable server-side plans (v2.3 §5b F7): random PlanId, canonical DiffHash, token-bound.
 
-use kxprov_api::{diff_hash, CanonicalPlan, CanonicalWrite, PLAN_EXPIRY_SECS, PLAN_ID_PREFIX_LEN};
+use kxprov_api::{diff_hash, CanonicalPlan, CanonicalWrite, PLAN_EXPIRY_SECS};
 use kxprov_api::{DiffHash, PlanId, Profile, TokenId};
 use kxtd1232::plan::{ChunkWrite, WritePlan};
 use serde::{Deserialize, Serialize};
@@ -25,10 +25,6 @@ pub enum PlanError {
     TokenMismatch,
     #[error("random plan id")]
     Random,
-    #[error("ambiguous plan prefix")]
-    AmbiguousPrefix,
-    #[error("invalid plan ref")]
-    InvalidRef,
     #[error("plan already applied")]
     AlreadyApplied,
     /// The plan is of another profile than the one its apply runs under.
@@ -219,45 +215,6 @@ impl PlanStore {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
-
-    fn list_plan_ids(&self) -> Result<Vec<PlanId>, PlanError> {
-        let mut ids = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if let Some(Ok(id)) = name.strip_suffix(".json").map(str::parse) {
-                ids.push(id);
-            }
-        }
-        Ok(ids)
-    }
-
-    /// Resolve full plan id or 8-hex prefix (v2.7 F1).
-    pub fn resolve_plan_ref(&self, plan_ref: &str) -> Result<PlanId, PlanError> {
-        let plan_ref = plan_ref.trim();
-        if let Ok(id) = plan_ref.to_ascii_lowercase().parse::<PlanId>() {
-            self.get(&id)?;
-            return Ok(id);
-        }
-        if plan_ref.len() != PLAN_ID_PREFIX_LEN || !plan_ref.chars().all(|c| c.is_ascii_hexdigit())
-        {
-            return Err(PlanError::InvalidRef);
-        }
-        let prefix = plan_ref.to_ascii_lowercase();
-        let matches: Vec<PlanId> = self
-            .list_plan_ids()?
-            .into_iter()
-            .filter(|id| id.as_str().starts_with(&prefix))
-            .collect();
-        match matches.len() {
-            0 => Err(PlanError::NotFound),
-            1 => Ok(matches[0].clone()),
-            _ => Err(PlanError::AmbiguousPrefix),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,135 +297,4 @@ pub fn compute_diff_hash(profile: Profile, snap: &PlanSnapshot) -> DiffHash {
         record_size: snap.record_size,
         writes,
     })
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod resolve_tests {
-    use super::*;
-    use kxprov_api::TokenId;
-
-    fn a_stored_plan(store: &PlanStore) -> Result<PlanRecord, PlanError> {
-        let snap = PlanSnapshot {
-            table: 0x24,
-            record_size: 34,
-            writes: Vec::new(),
-            diff: Vec::new(),
-        };
-        store.put(Profile::Test, &TokenId("writer".into()), &snap, 1_000)
-    }
-
-    #[test]
-    fn a_reference_that_is_no_plan_id_and_no_prefix_of_one_is_refused(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let store = PlanStore::new(dir.path().join("plans"))?;
-        let stored = a_stored_plan(&store)?;
-        std::fs::write(
-            dir.path().join("outside.json"),
-            serde_json::to_vec_pretty(&stored)?,
-        )?;
-        let whole = stored.id.as_str();
-
-        for not_a_reference in [
-            "../outside",
-            "../nothing-there",
-            "",
-            &whole[..7],
-            &whole[..9],
-            &format!("{whole}/"),
-            &format!("./{whole}"),
-        ] {
-            let refused = store.resolve_plan_ref(not_a_reference);
-            assert!(
-                matches!(refused, Err(PlanError::InvalidRef)),
-                "{not_a_reference:?}: {refused:?}"
-            );
-        }
-        for a_reference in [
-            whole,
-            &whole.to_ascii_uppercase(),
-            &whole[..8],
-            &format!(" {whole}\n"),
-        ] {
-            assert_eq!(
-                store.resolve_plan_ref(a_reference)?,
-                stored.id,
-                "{a_reference:?}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_file_among_the_plans_that_no_plan_id_names_is_not_a_plan(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let plans = dir.path().join("plans");
-        let store = PlanStore::new(plans.clone())?;
-        let stored = a_stored_plan(&store)?;
-        let whole = stored.id.as_str();
-        let prefix = &whole[..8];
-        for not_named_by_an_id in [
-            format!("{prefix}.json"),
-            format!("{prefix}-copy.json"),
-            format!("{whole}-copy.json"),
-            format!("{whole}0.json"),
-            format!("{whole}.json.json"),
-            format!("{}.json", whole.to_ascii_uppercase()),
-        ] {
-            std::fs::write(
-                plans.join(not_named_by_an_id),
-                serde_json::to_vec_pretty(&stored)?,
-            )?;
-        }
-
-        assert_eq!(store.resolve_plan_ref(prefix)?, stored.id);
-
-        let of_no_plan = PlanId::from_bytes([0x5c; 16]);
-        std::fs::write(
-            plans.join(format!("{}.json.json", of_no_plan.as_str())),
-            serde_json::to_vec_pretty(&stored)?,
-        )?;
-        let by_its_start = store.resolve_plan_ref(&of_no_plan.as_str()[..8]);
-        assert!(
-            matches!(by_its_start, Err(PlanError::NotFound)),
-            "a file that ends in `.json` twice is no plan's file: {by_its_start:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn ambiguous_prefix_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = PlanStore::new(dir.path().to_path_buf()).unwrap();
-        for rest in [0x11, 0x22] {
-            let mut bytes = [rest; 16];
-            bytes[..4].fill(0xaa);
-            let id = PlanId::from_bytes(bytes);
-            let rec = PlanRecord {
-                id: id.clone(),
-                diff_hash: DiffHash("00".into()),
-                profile: Profile::Sim,
-                creator_token: TokenId("w".into()),
-                created_at_ms: 0,
-                expires_at_ms: 999_999,
-                table: 0x24,
-                record_size: 32,
-                writes: vec![],
-                diff: vec![],
-                applied_at_ms: None,
-                write_log_floor: None,
-            };
-            std::fs::write(
-                dir.path().join(format!("{id}.json")),
-                serde_json::to_vec(&rec).unwrap(),
-            )
-            .unwrap();
-        }
-        assert!(matches!(
-            store.resolve_plan_ref("aaaaaaaa"),
-            Err(PlanError::AmbiguousPrefix)
-        ));
-    }
 }

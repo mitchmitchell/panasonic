@@ -320,8 +320,6 @@ pub(crate) fn plan_refusal(
         PlanError::TokenMismatch => R::PlanOfAnotherToken,
         PlanError::DiffMismatch => R::PlanHashMismatch,
         PlanError::ProfileMismatch => R::PlanProfileMismatch,
-        PlanError::AmbiguousPrefix => R::AmbiguousPlanPrefix,
-        PlanError::InvalidRef => R::InvalidPlanId,
         PlanError::Io(_) | PlanError::Json(_) | PlanError::IdMismatch | PlanError::Random => {
             tracing::error!(fault = %refused, "plan store fault");
             return None;
@@ -2694,14 +2692,6 @@ mod plan_refused_tests {
             (
                 PlanError::ProfileMismatch,
                 kxprov_api::ApiErrorCode::PlanProfileMismatch.as_str(),
-            ),
-            (
-                PlanError::AmbiguousPrefix,
-                kxprov_api::ApiErrorCode::AmbiguousPlanPrefix.as_str(),
-            ),
-            (
-                PlanError::InvalidRef,
-                kxprov_api::ApiErrorCode::InvalidPlanId.as_str(),
             ),
         ] {
             let answer = plan_refused(&refused);

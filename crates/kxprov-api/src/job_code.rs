@@ -47,8 +47,6 @@ plan_refused_codes! {
     InvalidPlanId;
     /// No plan is held under the id.
     PlanNotFound;
-    /// More than one plan held has the prefix.
-    AmbiguousPlanPrefix;
     /// The plan's time has run out.
     PlanExpired;
     /// The plan was applied already.
@@ -280,7 +278,6 @@ mod tests {
                 "internal",
                 "invalid_plan_id",
                 "plan_not_found",
-                "ambiguous_prefix",
                 "plan_expired",
                 "plan_already_applied",
                 "plan_of_another_token",

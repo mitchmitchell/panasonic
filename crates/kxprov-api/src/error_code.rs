@@ -139,8 +139,6 @@ api_error_codes! {
     /// not be read is another code, so a caller tells the two apart by the code and
     /// never by the words of the message.
     PlanNotFound = "plan_not_found", Gateway;
-    /// A request names a plan by a prefix that more than one plan held has.
-    AmbiguousPlanPrefix = "ambiguous_prefix", Gateway;
     /// A request on a plan whose time has run out. Plan again.
     PlanExpired = "plan_expired", Gateway;
     /// An apply, or a step-up for one, on a plan that was applied already.
@@ -311,7 +309,6 @@ mod tests {
                 "internal",
                 "invalid_plan_id",
                 "plan_not_found",
-                "ambiguous_prefix",
                 "plan_expired",
                 "plan_already_applied",
                 "plan_of_another_token",

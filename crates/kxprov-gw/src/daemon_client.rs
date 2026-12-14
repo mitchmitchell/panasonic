@@ -214,7 +214,6 @@ fn map_code(code: kxprov_api::ApiErrorCode) -> BackendError {
         C::BadNote => BackendError::BadNote,
         C::InvalidPlanId => BackendError::BadRequest("plan_id"),
         C::PlanNotFound => BackendError::PlanNotFound,
-        C::AmbiguousPlanPrefix => BackendError::AmbiguousPlanPrefix,
         C::PlanExpired => BackendError::PlanExpired,
         C::PlanAlreadyApplied => BackendError::PlanAlreadyApplied,
         C::PlanOfAnotherToken => BackendError::PlanOfAnotherToken,
@@ -889,10 +888,6 @@ mod tests {
             (
                 kxprov_api::ApiErrorCode::LiveBaseChanged.as_str(),
                 BackendError::LiveBaseChanged,
-            ),
-            (
-                kxprov_api::ApiErrorCode::AmbiguousPlanPrefix.as_str(),
-                BackendError::AmbiguousPlanPrefix,
             ),
             (
                 kxprov_api::ApiErrorCode::Locked.as_str(),

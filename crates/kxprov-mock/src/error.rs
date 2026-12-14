@@ -10,8 +10,6 @@ pub enum BackendError {
     Unauthorized,
     #[error("invalid scope combination")]
     InvalidScopeSet,
-    #[error("ambiguous plan id prefix")]
-    AmbiguousPlanPrefix,
     #[error("plan not found")]
     PlanNotFound,
     #[error("plan expired")]
@@ -123,7 +121,6 @@ impl BackendError {
             | BackendError::ForbiddenAdmin
             | BackendError::Unauthorized
             | BackendError::InvalidScopeSet
-            | BackendError::AmbiguousPlanPrefix
             | BackendError::PlanNotFound
             | BackendError::PlanExpired
             | BackendError::RecordNotFound { .. }
@@ -166,7 +163,6 @@ impl BackendError {
             | BackendError::ForbiddenAdmin
             | BackendError::Unauthorized
             | BackendError::InvalidScopeSet
-            | BackendError::AmbiguousPlanPrefix
             | BackendError::PlanNotFound
             | BackendError::PlanExpired
             | BackendError::ApplyStatusBusy

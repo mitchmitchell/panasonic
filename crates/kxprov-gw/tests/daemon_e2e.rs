@@ -52,7 +52,7 @@ async fn daemon_client_status_uses_bearer_and_audit() {
 }
 
 #[tokio::test]
-async fn gateway_service_token_can_plan_not_apply_approve_or_set_mode() {
+async fn gateway_service_token_can_plan_not_apply_or_set_mode() {
     let tmp = TempDir::new().unwrap();
     let gateway_uid = nix::unistd::getuid().as_raw();
     let (_daemon, sock) =
