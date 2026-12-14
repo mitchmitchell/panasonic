@@ -27,6 +27,7 @@ pub const PASSWORD_RECORD_SIZE: usize = 16;
 pub const PASSWORD_SIZE: usize = 4;
 pub const MAX_CODE_DIGITS: usize = 10;
 pub const MAX_PASSWORD_DIGITS: usize = 7;
+pub const MIN_SYSTEM_PASSWORD_DIGITS: usize = 4;
 
 /// The typed fields the library knows.
 ///
@@ -49,7 +50,9 @@ pub enum FieldKind {
     AccountCode,
     /// Table 0x1F: the DISA code of user k at slot k-1. 1 to 10 digits.
     DisaCode,
-    /// Table 0x14 bytes 0-3: the system password. 1 to 7 digits.
+    /// Table 0x14 bytes 0-3: the system password, which signs the daemon on. 4 to 7
+    /// digits. Not writable: changing it needs the sign-on swap the Reverse Engineer set
+    /// out, in a PR of its own.
     PasswordSystem,
     /// Table 0x14 bytes 8-11: the user password. 1 to 7 digits.
     PasswordUser,
@@ -111,7 +114,12 @@ impl FieldKind {
                 min: 1,
                 max: MAX_CODE_DIGITS,
             }),
-            Self::PasswordSystem | Self::PasswordUser | Self::PasswordCos => Some(DigitRule {
+            // The system password signs the daemon on: 4 to 7 digits (Reverse Engineer).
+            Self::PasswordSystem => Some(DigitRule {
+                min: MIN_SYSTEM_PASSWORD_DIGITS,
+                max: MAX_PASSWORD_DIGITS,
+            }),
+            Self::PasswordUser | Self::PasswordCos => Some(DigitRule {
                 min: 1,
                 max: MAX_PASSWORD_DIGITS,
             }),

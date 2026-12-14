@@ -38,6 +38,9 @@ const PLANNED: [(FieldKindWire, &str); 5] = [
 /// A value sent with the wrong type, as a number.
 const WRONG_TYPED: u64 = 6203817459;
 
+/// The daemon's sign-on password in this test.
+const SIGN_ON: &str = "4719305";
+
 const CANARY: &str = "canary-1f3b-secret-leaks";
 
 #[derive(Clone, Default)]
@@ -100,6 +103,7 @@ fn all_forms() -> Vec<(String, String)> {
         }
     }
     out.push(("wrong-typed".into(), WRONG_TYPED.to_string()));
+    out.push(("sign-on".into(), SIGN_ON.to_owned()));
     out
 }
 
@@ -161,10 +165,17 @@ async fn no_secret_leaves_the_daemon_but_into_its_backups() {
     let was = nix::sys::stat::umask(nix::sys::stat::Mode::empty());
     let tmp = tempfile::tempdir().unwrap();
     let uid = nix::unistd::getuid().as_raw();
-    let (config, sock) =
+    let (mut config, sock) =
         kxprovd::Daemon::sim_test_config(tmp.path(), uid, Profile::Sim, uid.wrapping_add(1), uid);
+    // The sign-on password (the system password the daemon keeps in `password_path`):
+    // a synthetic one, so that it too can be looked for.
+    config.password = SIGN_ON.to_owned();
     let pbx = config.sim_pbx.clone().expect("a simulator");
-    kxtd1232_sim::seed_synthetic_secrets(&mut pbx.lock().unwrap().db);
+    {
+        let mut db = kxtd1232_sim::synthetic_db();
+        kxtd1232_sim::seed_synthetic_secrets(&mut db);
+        *pbx.lock().unwrap() = kxtd1232_sim::SimPbx::new(db, SIGN_ON);
+    }
     let _daemon = kxprovd::Daemon::try_for_tests_on(config).unwrap();
     common::wait_daemon_api_ready(&sock).await;
     let writer = || Some(common::bearer_auth(common::WRITER_SECRET));

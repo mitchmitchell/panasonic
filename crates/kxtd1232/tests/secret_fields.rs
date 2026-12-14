@@ -82,6 +82,7 @@ fn a_refused_secret_names_only_the_rule() {
         (FieldKind::DisaCode, "99999999999"),
         (FieldKind::PasswordSystem, "12345678"),
         (FieldKind::PasswordUser, ""),
+        (FieldKind::PasswordSystem, "123"),
         (FieldKind::PasswordCos, "٣٣"),
         (FieldKind::PasswordCos, "1 2"),
     ] {
