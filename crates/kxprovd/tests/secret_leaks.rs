@@ -161,7 +161,11 @@ async fn no_secret_leaves_the_daemon_but_into_its_backups() {
     let was = nix::sys::stat::umask(nix::sys::stat::Mode::empty());
     let tmp = tempfile::tempdir().unwrap();
     let uid = nix::unistd::getuid().as_raw();
-    let (_daemon, sock) = common::init_test_daemon(&tmp, uid, Profile::Sim);
+    let (config, sock) =
+        kxprovd::Daemon::sim_test_config(tmp.path(), uid, Profile::Sim, uid.wrapping_add(1), uid);
+    let pbx = config.sim_pbx.clone().expect("a simulator");
+    kxtd1232_sim::seed_synthetic_secrets(&mut pbx.lock().unwrap().db);
+    let _daemon = kxprovd::Daemon::try_for_tests_on(config).unwrap();
     common::wait_daemon_api_ready(&sock).await;
     let writer = || Some(common::bearer_auth(common::WRITER_SECRET));
     let mut replies = String::new();

@@ -490,8 +490,10 @@ impl Daemon {
         Self::start_test(config)
     }
 
+    /// The config [`Self::sim_for_tests_profile_peers`] starts a daemon on, and the path
+    /// of its socket, for a test that changes it first.
     #[cfg(feature = "test-util")]
-    fn sim_test_config(
+    pub fn sim_test_config(
         data_dir: &std::path::Path,
         peer_uid: u32,
         profile: kxprov_api::Profile,
