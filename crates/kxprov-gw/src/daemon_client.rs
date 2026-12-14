@@ -628,6 +628,27 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    /// A secret row must come redacted, and any other row with its value. A daemon that
+    /// sends a secret's value is refused, and the value goes no further.
+    #[test]
+    fn a_secret_row_is_passed_on_only_redacted() {
+        let shown = kxprov_api::FieldRow::shown(0, "7391528406".into());
+        let refused = field_value(FieldKind::AccountCode, shown.clone());
+        assert!(
+            matches!(refused, Err(BackendError::UnexpectedReply)),
+            "{refused:?}"
+        );
+
+        let redacted = kxprov_api::FieldRow::redacted(0, true);
+        let passed = field_value(FieldKind::AccountCode, redacted.clone());
+        assert!(
+            matches!(&passed, Ok(v) if v.value.is_none() && v.redacted && v.set == Some(true)),
+            "{passed:?}"
+        );
+        assert!(field_value(FieldKind::CidName, redacted).is_err());
+        assert!(field_value(FieldKind::CidName, shown).is_ok());
+    }
+
     #[test]
     fn a_daemon_that_does_not_say_whether_a_web_session_may_apply_is_read_as_not_saying() {
         let status = |web_apply| {
