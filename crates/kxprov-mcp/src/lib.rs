@@ -222,7 +222,6 @@ impl KxMcpServer {
         &self,
         Parameters(params): Parameters<PlanChangeParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let caller = Self::caller()?;
         if kxprov_mock::is_secret_field(&params.field) {
             return Err(ErrorData {
                 code: ErrorCode::INVALID_PARAMS,
@@ -230,6 +229,7 @@ impl KxMcpServer {
                 data: None,
             });
         }
+        let caller = Self::caller()?;
         let summary = self
             .backend
             .plan_change(

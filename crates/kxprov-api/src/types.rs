@@ -1,6 +1,6 @@
-pub use kxprov_secret::Secret;
 use crate::ids::{DiffHash, PlanId, TokenId};
 use crate::ApiErrorCode;
+pub use kxprov_secret::Secret;
 use serde::{Deserialize, Serialize};
 
 pub use crate::ids::Profile;

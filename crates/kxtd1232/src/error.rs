@@ -117,15 +117,25 @@ impl std::error::Error for NotAllowed {}
 #[non_exhaustive]
 pub enum FieldError {
     NotDigits,
-    TooManyDigits { max: usize },
+    TooManyDigits {
+        max: usize,
+    },
     NotPrintableAscii,
-    TooLong { max: usize },
-    BadRecordSize { expected: usize, got: usize },
+    TooLong {
+        max: usize,
+    },
+    BadRecordSize {
+        expected: usize,
+        got: usize,
+    },
     BadDigitCount(u8),
     BadDigitNibble(u8),
     MissingFfTerminator,
     /// A secret value that breaks its rule. Says only the rule, never the value.
-    SecretRule { min: usize, max: usize },
+    SecretRule {
+        min: usize,
+        max: usize,
+    },
     /// A stored secret that does not decode. Says nothing of the stored bytes.
     SecretUnreadable,
 }

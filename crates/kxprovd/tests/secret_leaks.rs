@@ -120,7 +120,9 @@ fn files_but_backups(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         if path.file_name().and_then(|n| n.to_str()) == Some("backups") {
             continue;
         }
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_dir() {
             files_but_backups(&path, out);
         } else if kind.is_file() {
@@ -258,7 +260,11 @@ async fn no_secret_leaves_the_daemon_but_into_its_backups() {
     );
     let mut files = Vec::new();
     files_but_backups(tmp.path(), &mut files);
-    assert!(!files.is_empty(), "nothing was looked at in {}", data_dir.display());
+    assert!(
+        !files.is_empty(),
+        "nothing was looked at in {}",
+        data_dir.display()
+    );
     for file in files {
         let bytes = std::fs::read(&file).unwrap();
         assert_holds_none(

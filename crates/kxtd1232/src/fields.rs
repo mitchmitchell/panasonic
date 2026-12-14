@@ -153,9 +153,7 @@ impl FieldKind {
             Self::ExtName => EXT_NAME_SIZE,
             Self::AccountCode => ACCOUNT_CODE_SIZE,
             Self::DisaCode => DISA_USER_SIZE,
-            Self::PasswordSystem | Self::PasswordUser | Self::PasswordCos => {
-                PASSWORD_RECORD_SIZE
-            }
+            Self::PasswordSystem | Self::PasswordUser | Self::PasswordCos => PASSWORD_RECORD_SIZE,
         }
     }
 
@@ -273,17 +271,24 @@ impl fmt::Display for FieldKind {
 impl FromStr for FieldKind {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::ALL.into_iter().find(|k| k.name() == s).ok_or_else(|| {
-            let names: Vec<&str> = Self::ALL.iter().map(|k| k.name()).collect();
-            format!("unknown field kind {s:?} ({})", names.join(", "))
-        })
+        Self::ALL
+            .into_iter()
+            .find(|k| k.name() == s)
+            .ok_or_else(|| {
+                let names: Vec<&str> = Self::ALL.iter().map(|k| k.name()).collect();
+                format!("unknown field kind {s:?} ({})", names.join(", "))
+            })
     }
 }
 
 /// A secret's digits, as the PBX keeps them: the high nibble of byte 0 is the count, the
 /// digits follow one per nibble with 0 stored as `A`, and the rest is `0`. An empty value
 /// is all `00`. Any value outside `rule` is refused with the rule alone.
-pub fn encode_secret_digits(value: &str, size: usize, rule: DigitRule) -> Result<Vec<u8>, FieldError> {
+pub fn encode_secret_digits(
+    value: &str,
+    size: usize,
+    rule: DigitRule,
+) -> Result<Vec<u8>, FieldError> {
     let refused = FieldError::SecretRule {
         min: rule.min,
         max: rule.max,

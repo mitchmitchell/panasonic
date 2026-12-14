@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
+use crate::types::HIDDEN_CHANGE;
 use async_trait::async_trait;
 use kxprov_api::{
     ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApplyStatusResult, B0Backup, BackupLine,
@@ -10,7 +11,6 @@ use kxprov_api::{
 };
 use kxtd1232::dbh_header::Label;
 use kxtd1232::FieldKind;
-use crate::types::HIDDEN_CHANGE;
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
 

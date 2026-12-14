@@ -457,7 +457,10 @@ pub fn compute_diff_hash(profile: Profile, snap: &PlanSnapshot, salt: Option<&st
 
 #[cfg(test)]
 mod secret_plan_tests {
-    #![allow(clippy::unwrap_used, reason = "test setup failures should abort the test")]
+    #![allow(
+        clippy::unwrap_used,
+        reason = "test setup failures should abort the test"
+    )]
 
     use super::{compute_diff_hash, PlanSnapshot, PlanStore, StoredWrite, PLANS_DIR_MODE};
     use kxprov_api::{PlanId, Profile, TokenId};
@@ -504,7 +507,9 @@ mod secret_plan_tests {
         let mut found = Vec::new();
         arrays(&serde_json::from_slice(bytes).unwrap(), &mut found);
         let want: Vec<u64> = SECRET.iter().map(|b| u64::from(*b)).collect();
-        found.iter().any(|a| a.windows(want.len()).any(|w| w == want.as_slice()))
+        found
+            .iter()
+            .any(|a| a.windows(want.len()).any(|w| w == want.as_slice()))
     }
 
     #[test]
@@ -529,7 +534,9 @@ mod secret_plan_tests {
             .put(Profile::Sim, &token(), &snapshot(0x14), 0)
             .unwrap();
         assert_ne!(again.diff_hash, secret.diff_hash, "each plan its own salt");
-        assert!(!format!("{secret:?}").contains(&salt), "{secret:?}");
+        let shown = format!("{secret:?} {:?}", snapshot(0x14));
+        assert!(!shown.contains(&salt), "{shown}");
+        assert!(!shown.contains("89, 55"), "Debug prints no bytes: {shown}");
 
         let public = store
             .put(Profile::Sim, &token(), &snapshot(0x25), 0)
@@ -560,7 +567,10 @@ mod secret_plan_tests {
             .put(Profile::Sim, &token(), &snapshot(0x25), 0)
             .unwrap();
         store.mark_applied(&public.id, 1).unwrap();
-        assert!(!store.get(&public.id).unwrap().scrubbed, "only secret plans");
+        assert!(
+            !store.get(&public.id).unwrap().scrubbed,
+            "only secret plans"
+        );
     }
 
     #[test]

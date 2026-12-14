@@ -38,7 +38,11 @@ fn the_layouts_are_the_reverse_engineers() {
     for k in SECRET_KINDS {
         let spec = tables::spec(k.table()).expect("spec");
         let last = k.image_offset(k.records() - 1) + k.field_len();
-        assert!(last <= spec.wire_bytes(), "{k}: {last} > {}", spec.wire_bytes());
+        assert!(
+            last <= spec.wire_bytes(),
+            "{k}: {last} > {}",
+            spec.wire_bytes()
+        );
     }
 }
 
@@ -82,7 +86,10 @@ fn a_refused_secret_names_only_the_rule() {
         (FieldKind::PasswordCos, "1 2"),
     ] {
         let refused = k.encode(value).expect_err(value);
-        assert!(matches!(refused, FieldError::SecretRule { .. }), "{k} {value}");
+        assert!(
+            matches!(refused, FieldError::SecretRule { .. }),
+            "{k} {value}"
+        );
         let said = refused.to_string();
         assert!(said.contains("digits"), "{said}");
         for digit in value.chars().filter(char::is_ascii_digit) {
@@ -92,17 +99,23 @@ fn a_refused_secret_names_only_the_rule() {
             // The only digits said are the rule's bounds.
             let rule = k.digit_rule().expect("rule");
             assert!(
-                [rule.min, rule.max].iter().any(|n| n.to_string().contains(digit)),
+                [rule.min, rule.max]
+                    .iter()
+                    .any(|n| n.to_string().contains(digit)),
                 "{k}: {said} echoes {value}"
             );
         }
     }
     assert_eq!(
-        FieldKind::PasswordUser.encode("").map_err(|e| e.to_string()),
+        FieldKind::PasswordUser
+            .encode("")
+            .map_err(|e| e.to_string()),
         Err("must be 1 to 7 digits".into())
     );
     assert_eq!(
-        FieldKind::AccountCode.encode("x").map_err(|e| e.to_string()),
+        FieldKind::AccountCode
+            .encode("x")
+            .map_err(|e| e.to_string()),
         Err("must be at most 10 digits".into())
     );
 }
@@ -118,7 +131,10 @@ fn a_stored_secret_that_does_not_decode_says_nothing_of_it() {
     ] {
         let refused = FieldKind::AccountCode.decode(&raw).expect_err("refused");
         assert_eq!(refused, FieldError::SecretUnreadable);
-        assert_eq!(refused.to_string(), "a stored secret value could not be read");
+        assert_eq!(
+            refused.to_string(),
+            "a stored secret value could not be read"
+        );
     }
     assert_eq!(
         FieldKind::PasswordSystem.decode(&[0x81, 0x11, 0x11, 0x11]),
@@ -146,7 +162,11 @@ fn a_field_change_keeps_the_bytes_around_it() {
     assert_eq!((patch.offset, patch.data.len()), (12, 4));
     let mut new = image.clone();
     new[12..16].copy_from_slice(&patch.data);
-    assert_eq!(new[..12], image[..12], "system/user passwords and SMDR kept");
+    assert_eq!(
+        new[..12],
+        image[..12],
+        "system/user passwords and SMDR kept"
+    );
 
     assert!(field_patch(FieldKind::DisaCode, 8, "1").is_err());
     assert!(field_patch(FieldKind::PasswordUser, 1, "1").is_err());
@@ -227,8 +247,13 @@ fn a_secret_tables_diff_names_fields_not_bytes() {
 fn plan_types_print_lengths_not_bytes() {
     let base = vec![0u8; tables::spec(tables::CID_NAMES).expect("spec").wire_bytes()];
     let patch = field_patch(FieldKind::CidName, 4, "QZQZQZ").expect("patch");
-    let plan = build_plan(tables::CID_NAMES, &base, std::slice::from_ref(&patch), Granularity::Chunk)
-        .expect("plan");
+    let plan = build_plan(
+        tables::CID_NAMES,
+        &base,
+        std::slice::from_ref(&patch),
+        Granularity::Chunk,
+    )
+    .expect("plan");
     let shown = format!("{patch:?} {plan:?} {plan:#?}");
     assert!(!shown.contains("81, 90"), "{shown}");
     assert!(!shown.contains("51"), "{shown}");

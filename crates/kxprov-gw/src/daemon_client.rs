@@ -7,10 +7,9 @@ use kxprov_api::{
     FieldKindWire, JobRef, PlanId, RequestAuth, RequestBody, ResponseResult, StatusResponse,
 };
 use kxprov_mock::{
-    HIDDEN_CHANGE,
     ApplyJob, BackendError, BackupInfo, BackupList, BackupNowRequest, CallerIdentity,
     DaemonBackend, DaemonStatus, JobId, JobState, PlanChangeRequest, PlanSummary,
-    ReadFieldsRequest, ReadFieldsResponse,
+    ReadFieldsRequest, ReadFieldsResponse, HIDDEN_CHANGE,
 };
 use kxtd1232::FieldKind;
 use time::OffsetDateTime;
