@@ -160,29 +160,6 @@ pub fn write_prod_mode_backup_meta(backups_dir: &Path, digest: &str) {
 
 use kxprov_api::{ApiClient, DiffHash, RequestBody};
 
-/// Satisfies prod apply gates; the approval RPC body is not part of fixture assertions.
-pub async fn submit_test_approval(
-    approver: &mut ApiClient,
-    plan_id: &str,
-    diff_hash: DiffHash,
-    profile: Profile,
-) {
-    approver
-        .call_auth(
-            RequestBody::SubmitApproval {
-                params: kxprov_api::SubmitApprovalParams {
-                    plan_id: plan_id.to_string(),
-                    diff_hash,
-                    profile,
-                    grant: None,
-                },
-            },
-            Some(bearer_auth(APPROVER_SECRET)),
-        )
-        .await
-        .expect("submit approval");
-}
-
 /// What the daemon at `sock` answers to `line`, sent as it is on a connection of its
 /// own. For a request the typed client cannot make, and for the id an answer comes
 /// under, which the typed client does not show.

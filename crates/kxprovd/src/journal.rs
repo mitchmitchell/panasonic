@@ -574,7 +574,6 @@ mod tests {
             plan_id: the_plan().as_str().to_owned(),
             diff_hash: "hash".into(),
             by: Some(the_writer()),
-            approved_by: None,
             b0: None,
         })?;
         if wrote {

@@ -142,8 +142,6 @@ job_error_codes! {
         Journal = "journal";
         /// The restore failed.
         Restore = "restore";
-        /// The apply's approval was not taken before the job ran.
-        Approval = "approval";
     }
     shared {
         /// The daemon is LOCKED.
@@ -267,7 +265,6 @@ mod tests {
                 "apply",
                 "journal",
                 "restore",
-                "approval",
                 "locked",
                 "transition_blocked",
                 "transport",
@@ -314,14 +311,7 @@ mod tests {
                 .filter(|code| code.is_the_job_s_own())
                 .map(JobErrorCode::as_str)
                 .collect::<Vec<_>>(),
-            [
-                "gate",
-                "write_log",
-                "apply",
-                "journal",
-                "restore",
-                "approval"
-            ]
+            ["gate", "write_log", "apply", "journal", "restore"]
         );
     }
 }

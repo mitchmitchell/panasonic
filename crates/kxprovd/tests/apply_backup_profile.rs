@@ -6,7 +6,7 @@ mod common;
 use kxprov_api::{
     resolve_profile_data_dir, ApiClient, ApiError, ApplyPlanParams, BackupInfo, BackupLine,
     FieldKindWire, OperationalMode, PlanChangeParams, PlanChangeResult, Profile, ReadFieldsParams,
-    RequestBody, ResponseResult, SetModeParams, SubmitApprovalParams,
+    RequestBody, ResponseResult, SetModeParams,
 };
 use kxprovd::config::Config;
 use kxprovd::transition::caller_id_wire_digest;
@@ -40,28 +40,6 @@ async fn planned(api: &mut ApiClient) -> Result<PlanChangeResult, TestError> {
     }
 }
 
-/// One approval of `plan` for the prod profile, from the approver's token.
-async fn approve(sock: &Path, plan: &PlanChangeResult) -> TestResult {
-    let mut approver = ApiClient::connect(sock).await?;
-    let submitted = approver
-        .call_auth(
-            RequestBody::SubmitApproval {
-                params: SubmitApprovalParams {
-                    plan_id: plan.plan_id.as_str().to_string(),
-                    diff_hash: plan.diff_hash.clone(),
-                    profile: Profile::Prod,
-                    grant: None,
-                },
-            },
-            Some(common::bearer_auth(common::APPROVER_SECRET)),
-        )
-        .await?;
-    match submitted {
-        ResponseResult::SubmitApproval(_) => Ok(()),
-        other => Err(format!("not an approval: {other:?}").into()),
-    }
-}
-
 async fn apply(api: &mut ApiClient, plan: &PlanChangeResult) -> Result<ResponseResult, ApiError> {
     api.call_auth(
         RequestBody::ApplyPlan {
@@ -76,13 +54,8 @@ async fn apply(api: &mut ApiClient, plan: &PlanChangeResult) -> Result<ResponseR
     .await
 }
 
-/// Asks for the apply until it is queued, and gives the id of the job. While the plan's
-/// one approval is spent, the answer is that an approval is required, so the apply is
-/// queued again only once that approval has come back.
-async fn queued_on_the_one_approval(
-    api: &mut ApiClient,
-    plan: &PlanChangeResult,
-) -> Result<String, TestError> {
+/// Asks for the apply until it is queued, and gives the id of the job.
+async fn queued(api: &mut ApiClient, plan: &PlanChangeResult) -> Result<String, TestError> {
     let deadline = Instant::now() + DEADLINE;
     loop {
         let answer = apply(api, plan).await;
@@ -214,14 +187,22 @@ async fn prod_daemon(
     Ok((daemon, sock, api))
 }
 
+/// The approval book an older daemon kept is left where it is and read by nothing:
+/// the daemon starts, and a prod apply is queued and written with no approval.
 #[tokio::test]
 async fn a_prod_apply_with_no_backup_writes_with_no_approval_and_takes_no_backup() -> TestResult {
     let tmp = tempfile::tempdir()?;
+    let prod_dir = resolve_profile_data_dir(tmp.path(), Profile::Prod);
+    std::fs::create_dir_all(&prod_dir)?;
+    std::fs::write(
+        prod_dir.join("approvals.json"),
+        br#"{"items":[{"plan_id":"00112233445566778899aabbccddeeff","consumed":false}]}"#,
+    )?;
     let (_daemon, _sock, mut api) = prod_daemon(&tmp).await?;
     assert!(listed(&mut api).await?.is_empty());
     let plan = planned(&mut api).await?;
 
-    queued_on_the_one_approval(&mut api, &plan).await?;
+    queued(&mut api, &plan).await?;
     written(&mut api).await?;
 
     assert!(
@@ -236,14 +217,13 @@ async fn a_backup_from_before_the_profile_was_recorded_stands_for_prod_in_the_pr
 ) -> TestResult {
     let tmp = tempfile::tempdir()?;
     an_older_backup_in(&backups_of(&tmp, Profile::Prod))?;
-    let (_daemon, sock, mut api) = prod_daemon(&tmp).await?;
+    let (_daemon, _sock, mut api) = prod_daemon(&tmp).await?;
     let [only] = <[BackupInfo; 1]>::try_from(listed(&mut api).await?)
         .map_err(|listed| format!("not one backup: {listed:?}"))?;
     assert_eq!(only.line, Some(BackupLine::Simulator));
     let plan = planned(&mut api).await?;
-    approve(&sock, &plan).await?;
 
-    queued_on_the_one_approval(&mut api, &plan).await?;
+    queued(&mut api, &plan).await?;
 
     written(&mut api).await?;
     assert_eq!(
@@ -285,7 +265,7 @@ async fn after_a_switch_to_prod_an_apply_writes_with_no_backup_taken_on_prod() -
         "{switched:?}"
     );
     let plan = planned(&mut api).await?;
-    queued_on_the_one_approval(&mut api, &plan).await?;
+    queued(&mut api, &plan).await?;
     written(&mut api).await?;
     assert_eq!(
         ids_listed(&mut api).await?,
@@ -341,8 +321,7 @@ async fn a_backup_taken_on_prod_and_again_on_test_still_stands_for_a_write_on_pr
     );
 
     let plan = planned(&mut api).await?;
-    approve(&sock, &plan).await?;
-    queued_on_the_one_approval(&mut api, &plan).await?;
+    queued(&mut api, &plan).await?;
     written(&mut api).await?;
     Ok(())
 }
@@ -391,8 +370,7 @@ async fn a_testing_backup_of_an_unchanged_unit_does_not_bar_the_way_back_to_prod
     );
 
     let plan = planned(&mut api).await?;
-    approve(&sock, &plan).await?;
-    queued_on_the_one_approval(&mut api, &plan).await?;
+    queued(&mut api, &plan).await?;
     written(&mut api).await?;
     Ok(())
 }

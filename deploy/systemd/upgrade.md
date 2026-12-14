@@ -5,11 +5,18 @@
 - An apply and a restore run on the serial line.
 - No write is refused because `gates.live_writes_approved` is false. The key still loads, so a config file that sets it needs no change, but since #224 nothing shows it: `status` and `apply_status` no longer carry it, and the refusal codes `live_writes_off` and `live_writes_not_approved` are gone. Deploy the daemon, the gateway and the web together.
 - No write is refused for want of a backup. An apply names the latest backup that counts as its B0 when there is one. With none, the rollback from the plan's base bytes is the only net, and the apply cannot be restored from the write log afterwards.
-- No apply waits for an approval on any profile. `submit_approval` still answers, but nothing needs it.
+- No apply waits for an approval on any profile, and since #224 there are no approvals at all:
+  - `submit_approval` is gone from the socket, the gateway and the MCP tools. A request for it is answered as any unknown method is, and `apply_status` no longer carries `approval`.
+  - The approval book (`approvals.json`) is left where it is and read by nothing. It may be deleted.
+  - `tokens.json` may still name `approver_token_id`, and its tokens may still give `approve`. Both are read and ignored, so the file loads as it is. The file is written back without them the next time `kxprov token` changes it.
+  - The gateway's MCP token file may still give a token the role `approver`. Such a token now only reads, and the file no longer needs exactly one approver.
+  - **Deploy the gateway and the daemon together, from the same build.** An older gateway cannot read the new `apply_status`, because it needs `approval`. With a daemon from #232 on, an older gateway may still offer the apply form, but the daemon refuses before any write. A newer gateway fails loudly on an older daemon's `b0_expected` refusal.
+  - **Rolling back past #224's approval removal needs the `tokens.json` from before the upgrade.** Once `kxprov token` has rewritten the file, it no longer names `approver_token_id`, which an older daemon requires. Keep a copy of the file before upgrading.
+  - The approval refusal codes (`approval_not_found`, `approval_consumed`, `approval_expired`, `approval_profile_mismatch`, `approver_must_differ`, `approval_rate_limited`, `typed_prefix`) and the job code `approval` are gone. An apply audit that recorded `approval` still reads.
 - The web apply page asks for nothing but the signed-in session: no second password, no typed hash and no approval box. The gateway's own token applies a plan the gateway made without a step-up grant. It still cannot apply a plan another token made.
 - What still stops a write: LOCKED, on prod a switch to Production that did not match, the plan's own checks, and the live diff check. Each write is still logged, read back and, after a failure past the first frame, rolled back. A failed rollback still locks the daemon.
 - Deploy the daemon, the gateway and the web together. The status answer no longer carries `gates.sim_only`.
-- Some lines further down still describe the old step-up and approval steps. #224 brings them in line when it removes the dead code.
+- Some lines further down still describe the old step-up and approval steps, as history. #224 tracks bringing them in line.
 
 ## Check the config before the restart
 

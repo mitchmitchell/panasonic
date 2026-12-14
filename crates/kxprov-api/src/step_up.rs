@@ -1,8 +1,7 @@
 //! The step-up: what the gateway sends to have one act of a web session allowed, and
 //! what it gets.
 //!
-//! A web session that is signed in may plan a change. To approve a plan, or to apply
-//! one, the password of the web login is checked again, by the daemon, for that one
+//! A web session that is signed in may plan a change. To apply one, the password of the web login is checked again, by the daemon, for that one
 //! act on that one plan. A right password gets a grant: a secret that is good for a
 //! short time and for one use. The request for the act then carries the grant.
 //!
@@ -15,16 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DiffHash, PlanId, Profile, SessionHash};
 
-/// How many hex digits of the plan's hash the admin types to approve it on the web.
-/// The page, the daemon and the mock all check against this one length.
-pub const TYPED_PREFIX_HEX_DIGITS: usize = 8;
-
 /// The act a grant is asked for. A grant is good for the one act it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepUpPurpose {
-    /// Approving the plan, where its profile asks for an approval.
-    Approve,
     /// Applying the plan.
     Apply,
 }
@@ -109,19 +102,6 @@ pub struct CarriedGrant {
     pub session: SessionHash,
 }
 
-/// A grant as a web approval carries it: the grant, its session, and what the approver
-/// typed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CarriedApprovalGrant {
-    pub token: GrantToken,
-    /// The whole hash of the web session that presents the grant.
-    pub session: SessionHash,
-    /// What the approver typed of the plan's diff hash: its first eight hex digits, in
-    /// either case. The daemon compares it with the hash of the plan it holds, so that
-    /// an approval from the web is of a diff somebody read.
-    pub typed_diff_prefix: String,
-}
-
 /// What the root reset of the step-up came to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepUpResetResult {
@@ -130,7 +110,7 @@ pub struct StepUpResetResult {
     pub was_latched: bool,
 }
 
-/// Whether a web session can have a plan approved or applied through this daemon.
+/// Whether a web session can have a plan applied through this daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum WebApply {

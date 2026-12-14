@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use kxprov_gw::{production_web_router, HostOriginConfig, RateLimiter};
 use kxprov_mcp::KxMcpServer;
-use kxprov_mock::{MCP_APPROVAL_TOOLS, MCP_TOOLS, WEB_APPROVAL_APPLY_HTTP_PATHS, WEB_ROUTES};
+use kxprov_mock::{MCP_TOOLS, WEB_APPROVAL_APPLY_HTTP_PATHS, WEB_ROUTES};
 use kxprov_web::LoginRateLimiter;
 use std::net::SocketAddr;
 use support::{apply_web_connect, test_web_state, TestVerifier};
@@ -173,12 +173,13 @@ async fn n1_approval_and_apply_http_paths_are_not_on_web_listener() {
 }
 
 #[test]
-fn n1_mcp_approval_tools_are_registered() {
+fn n1_mcp_tools_are_registered_and_submit_approval_is_not() {
     let server = KxMcpServer::new(Arc::new(kxprov_mock::MockDaemon::new()));
     let names = server.registered_tool_names();
-    for tool in MCP_APPROVAL_TOOLS {
-        assert!(names.iter().any(|n| n == tool), "missing MCP tool {tool}");
-    }
+    assert!(
+        !names.iter().any(|n| n == "submit_approval"),
+        "approvals are gone since #224"
+    );
     for tool in MCP_TOOLS {
         assert!(names.iter().any(|n| n == tool), "missing MCP tool {tool}");
     }

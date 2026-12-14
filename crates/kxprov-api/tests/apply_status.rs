@@ -4,8 +4,7 @@
 use std::collections::BTreeSet;
 
 use kxprov_api::{
-    ApplyApprovalRequiredResult, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus,
-    ApplyPlanAwaitingStatus, ApplyStatusParams, ApplyStatusResult, ApprovalState, ApprovalStatus,
+    ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApplyStatusParams, ApplyStatusResult,
     B0Backup, BackupLine, DiffHash, GateRefusal, JobRef, PlanId, PlanStatus, Profile, RequestBody,
     RequestEnvelope, Response, ResponseResult,
 };
@@ -54,10 +53,6 @@ fn untouched() -> ApplyStatusResult {
             profile: Profile::Test,
             refused_by: None,
         },
-        approval: ApprovalStatus {
-            required: false,
-            state: ApprovalState::None,
-        },
         b0_expected: None,
         b0_unlisted: false,
         job: None,
@@ -78,12 +73,6 @@ fn applied() -> ApplyStatusResult {
             profile: Profile::Prod,
             refused_by: Some(GateRefusal::Locked),
             ..least.gates
-        },
-        approval: ApprovalStatus {
-            required: true,
-            state: ApprovalState::Active {
-                expires_at_ms: 1_700_000_600_000,
-            },
         },
         b0_expected: Some(B0Backup {
             backup_id: "00112233aabbccdd".into(),
@@ -201,7 +190,6 @@ fn the_least_reply_is_sent_with_no_backup_and_no_job_and_comes_back_as_itself() 
                     "line": "simulator",
                     "profile": "test",
                 },
-                "approval": { "required": false, "state": "none" },
             },
         })
     );
@@ -214,7 +202,8 @@ fn the_least_reply_is_sent_with_no_backup_and_no_job_and_comes_back_as_itself() 
 }
 
 /// The least reply of a daemon from before #224, which still says
-/// `gates.live_writes_approved`, reads as the same reply: the field is ignored.
+/// `gates.live_writes_approved` and where the plan's `approval` stands, reads as the
+/// same reply: both are ignored.
 #[test]
 fn a_reply_that_still_says_live_writes_approved_reads_as_the_least_reply() -> TestResult {
     let from_before = json!({
@@ -267,10 +256,6 @@ fn the_fullest_reply_is_sent_under_these_names_and_comes_back_as_itself() -> Tes
                     "profile": "prod",
                     "refused_by": "locked",
                 },
-                "approval": {
-                    "required": true,
-                    "state": { "active": { "expires_at_ms": 1_700_000_600_000_u64 } },
-                },
                 "b0_expected": {
                     "backup_id": "00112233aabbccdd",
                     "taken_at_ms": 1_700_000_000_000_u64,
@@ -307,11 +292,6 @@ fn a_reply_carries_these_fields_and_no_others() -> TestResult {
         keys_of(&serde_json::to_value(status)?, "", &mut carried);
     }
     let allowed: BTreeSet<String> = [
-        "approval",
-        "approval.required",
-        "approval.state",
-        "approval.state.active",
-        "approval.state.active.expires_at_ms",
         "b0_expected",
         "b0_expected.backup_id",
         "b0_expected.label",
@@ -344,22 +324,6 @@ fn a_reply_carries_these_fields_and_no_others() -> TestResult {
         "a reply names no token, no session, no path, no frame and no byte of a field; a \
          field added to it is added here on purpose"
     );
-    Ok(())
-}
-
-#[test]
-fn where_the_approval_stands_is_sent_as_one_of_three() -> TestResult {
-    for (state, sent) in [
-        (ApprovalState::None, json!("none")),
-        (
-            ApprovalState::Active { expires_at_ms: 9 },
-            json!({ "active": { "expires_at_ms": 9 } }),
-        ),
-        (ApprovalState::Consumed, json!("consumed")),
-    ] {
-        assert_eq!(serde_json::to_value(state)?, sent);
-        assert_eq!(serde_json::from_value::<ApprovalState>(sent)?, state);
-    }
     Ok(())
 }
 
@@ -459,21 +423,7 @@ fn the_replies_an_apply_already_had_are_still_read_as_what_they_are() -> TestRes
         })),
         error: None,
     };
-    let awaits = Response {
-        id: "7".into(),
-        ok: true,
-        result: Some(ResponseResult::ApplyApprovalRequired(
-            ApplyApprovalRequiredResult {
-                plan_id: the_plan(),
-                diff_hash: DiffHash(DIFF.into()),
-                status: ApplyPlanAwaitingStatus::ApprovalRequired,
-            },
-        )),
-        error: None,
-    };
-    for reply in [queued, awaits] {
-        let sent = serde_json::to_string(&reply)?;
-        assert_eq!(serde_json::from_str::<Response>(&sent)?, reply, "{sent}");
-    }
+    let sent = serde_json::to_string(&queued)?;
+    assert_eq!(serde_json::from_str::<Response>(&sent)?, queued, "{sent}");
     Ok(())
 }

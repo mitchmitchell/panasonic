@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use kxprov_api::{
-    ApplyStatusResult, Approval, DiffHash, GrantToken, PlanId, Profile, SmdrPage, SmdrQueryParams,
+    ApplyStatusResult, DiffHash, GrantToken, PlanId, Profile, SmdrPage, SmdrQueryParams,
     SmdrStatus, SmdrStreamEvent, StepUpPassword, StepUpPurpose, StepUpResult,
 };
 
@@ -51,14 +51,6 @@ pub trait DaemonBackend: Send + Sync {
         req: PlanChangeRequest,
     ) -> Result<PlanSummary, BackendError>;
 
-    async fn submit_approval(
-        &self,
-        caller: &CallerIdentity,
-        plan_id_or_prefix: &str,
-        diff_hash: DiffHash,
-        profile: Profile,
-    ) -> Result<Approval, BackendError>;
-
     async fn apply_plan(
         &self,
         caller: &CallerIdentity,
@@ -80,19 +72,6 @@ pub trait DaemonBackend: Send + Sync {
         web: &WebSessionIdentity,
         req: StepUpRequest,
     ) -> Result<StepUpResult, BackendError>;
-
-    /// Approves the plan for the web session `web` on a grant its step-up for approving
-    /// gave, with the first eight hex digits of the plan's hash as the approver typed
-    /// them. The grant is spent only where the approval is recorded.
-    async fn submit_approval_on_grant(
-        &self,
-        web: &WebSessionIdentity,
-        plan_id: PlanId,
-        diff_hash: DiffHash,
-        profile: Profile,
-        grant: GrantToken,
-        typed_diff_prefix: String,
-    ) -> Result<Approval, BackendError>;
 
     /// Applies the plan for the web session `web` on a grant its step-up for applying
     /// gave. The grant is spent only where the apply is queued.

@@ -313,14 +313,14 @@ async fn only_the_gateway_token_may_step_up() -> TestResult {
     let plan = planned_by(&mut running.api, the_gateway()).await?;
     let by_the_writer = step_up(
         &mut running.api,
-        asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
         the_writer(),
     )
     .await;
     assert_eq!(refused(by_the_writer)?.0, "forbidden");
     let by_no_one = step_up(
         &mut running.api,
-        asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
         None,
     )
     .await;
@@ -411,9 +411,10 @@ async fn a_web_apply_of_a_plan_the_web_did_not_make_is_refused_before_the_passwo
         .await;
         assert_eq!(refused(answer)?.0, "forbidden", "{nth}");
     }
+    let the_web_s = planned_by(&mut running.api, the_gateway()).await?;
     step_up(
         &mut running.api,
-        asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        asked(&the_web_s, StepUpPurpose::Apply, PASSWORD, "s1"),
         the_gateway(),
     )
     .await?;
@@ -582,18 +583,6 @@ async fn a_grant_carried_from_another_session_or_for_another_act_is_refused_and_
         "a grant used for what it is not for is taken away"
     );
 
-    let to_approve = step_up(
-        &mut running.api,
-        asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-        the_gateway(),
-    )
-    .await?;
-    let applied_on_it = apply_on(&mut running.api, &plan, Some(carried(&to_approve, "s1"))).await;
-    assert_eq!(
-        code_of(applied_on_it)?,
-        kxprov_api::ApiErrorCode::GrantInvalid.as_str()
-    );
-
     let made_up = StepUpResult {
         grant: kxprov_api::GrantToken::new("0".repeat(64)),
         expires_in_secs: 120,
@@ -638,122 +627,6 @@ async fn a_writer_bearer_cannot_use_a_grant() -> TestResult {
         matches!(queued, ResponseResult::Job(_)),
         "a grant refused before it was looked at is still good: {queued:?}"
     );
-    Ok(())
-}
-
-async fn approve_on(
-    api: &mut ApiClient,
-    plan: &PlanChangeResult,
-    granted: &StepUpResult,
-    typed: &str,
-) -> Result<ResponseResult, ApiError> {
-    api.call_auth(
-        RequestBody::SubmitApproval {
-            params: kxprov_api::SubmitApprovalParams {
-                plan_id: plan.plan_id.as_str().to_owned(),
-                diff_hash: plan.diff_hash.clone(),
-                profile: Profile::Prod,
-                grant: Some(kxprov_api::CarriedApprovalGrant {
-                    token: granted.grant.clone(),
-                    session: SessionHash::of_session_id("s1"),
-                    typed_diff_prefix: typed.to_owned(),
-                }),
-            },
-        },
-        the_gateway(),
-    )
-    .await
-}
-
-#[tokio::test]
-async fn on_prod_the_web_admin_approves_with_the_typed_prefix_and_then_applies() -> TestResult {
-    let mut running = daemon(ON_PROD).await?;
-    let plan = planned_by(&mut running.api, the_gateway()).await?;
-    let to_approve = step_up(
-        &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-        the_gateway(),
-    )
-    .await?;
-
-    let head = plan.diff_hash.0[..8].to_owned();
-    let mut wrong = head.clone();
-    wrong.replace_range(..1, if head.starts_with('0') { "1" } else { "0" });
-    for typed in [
-        wrong.as_str(),
-        &head[..7],
-        &plan.diff_hash.0[..9],
-        "zzzzzzzz",
-    ] {
-        let refused = approve_on(&mut running.api, &plan, &to_approve, typed).await;
-        assert_eq!(code_of(refused)?, "typed_prefix", "{typed}");
-    }
-    let approved = approve_on(
-        &mut running.api,
-        &plan,
-        &to_approve,
-        &head.to_ascii_uppercase(),
-    )
-    .await?;
-    let ResponseResult::SubmitApproval(approved) = approved else {
-        return Err(format!("not an approval: {approved:?}").into());
-    };
-    let web = approved
-        .approval
-        .web_approver
-        .ok_or("the approval does not say it was given on the web")?;
-    assert_eq!(web.session, SessionHash::of_session_id("s1"));
-    assert_eq!(approved.approval.approver_token, TokenId("gateway".into()));
-    let again = approve_on(&mut running.api, &plan, &to_approve, &head).await;
-    assert_eq!(
-        code_of(again)?,
-        kxprov_api::ApiErrorCode::GrantInvalid.as_str()
-    );
-
-    let to_apply = step_up(
-        &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Apply, PASSWORD, "s1"),
-        the_gateway(),
-    )
-    .await?;
-    let queued = apply_on(&mut running.api, &plan, Some(carried(&to_apply, "s1"))).await?;
-    assert!(matches!(queued, ResponseResult::Job(_)), "{queued:?}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_web_approval_names_the_plan_by_its_whole_id() -> TestResult {
-    let mut running = daemon(ON_PROD).await?;
-    let plan = planned_by(&mut running.api, the_gateway()).await?;
-    let to_approve = step_up(
-        &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-        the_gateway(),
-    )
-    .await?;
-    let by_prefix = running
-        .api
-        .call_auth(
-            RequestBody::SubmitApproval {
-                params: kxprov_api::SubmitApprovalParams {
-                    plan_id: plan.plan_id.as_str()[..8].to_owned(),
-                    diff_hash: plan.diff_hash.clone(),
-                    profile: Profile::Prod,
-                    grant: Some(kxprov_api::CarriedApprovalGrant {
-                        token: to_approve.grant.clone(),
-                        session: SessionHash::of_session_id("s1"),
-                        typed_diff_prefix: plan.diff_hash.0[..8].to_owned(),
-                    }),
-                },
-            },
-            the_gateway(),
-        )
-        .await;
-    assert_eq!(
-        code_of(by_prefix)?,
-        kxprov_api::ApiErrorCode::InvalidPlanId.as_str()
-    );
-    approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await?;
     Ok(())
 }
 
@@ -823,38 +696,6 @@ fn rewrite_the_plan(
     Ok(())
 }
 
-/// A web approval of a plan whose record changed after its grant was given is told why
-/// by the plan's own code.
-#[tokio::test]
-async fn a_web_approval_of_a_plan_changed_since_its_grant_is_told_why_by_its_code() -> TestResult {
-    let mut running = daemon(ON_PROD).await?;
-    type Change = Box<dyn FnOnce(&mut serde_json::Value)>;
-    let changes: [(Change, &str); 2] = [
-        (
-            Box::new(|record| record["diff_hash"] = serde_json::json!("0".repeat(64))),
-            kxprov_api::ApiErrorCode::PlanHashMismatch.as_str(),
-        ),
-        (
-            Box::new(|record| record["profile"] = serde_json::json!("test")),
-            kxprov_api::ApiErrorCode::PlanProfileMismatch.as_str(),
-        ),
-    ];
-    for (change, code) in changes {
-        let plan = planned_by(&mut running.api, the_gateway()).await?;
-        let to_approve = step_up(
-            &mut running.api,
-            asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-            the_gateway(),
-        )
-        .await?;
-        rewrite_the_plan(&running.data_dir, &plan, change)?;
-        let refused =
-            approve_on(&mut running.api, &plan, &to_approve, &plan.diff_hash.0[..8]).await;
-        assert_eq!(code_of(refused)?, code);
-    }
-    Ok(())
-}
-
 #[tokio::test]
 async fn only_the_gateway_peer_may_step_up_even_with_the_gateway_token() -> TestResult {
     let mut root = daemon(Setup {
@@ -865,7 +706,7 @@ async fn only_the_gateway_peer_may_step_up_even_with_the_gateway_token() -> Test
     let plan = planned_by(&mut root.api, the_writer()).await?;
     let answer = step_up(
         &mut root.api,
-        asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
         the_gateway(),
     )
     .await;
@@ -884,7 +725,7 @@ async fn an_expired_plan_an_applied_plan_and_a_plan_of_another_profile_are_refus
     })?;
     let answer = step_up(
         &mut running.api,
-        asked(&expired, StepUpPurpose::Approve, WRONG, "s1"),
+        asked(&expired, StepUpPurpose::Apply, WRONG, "s1"),
         the_gateway(),
     )
     .await;
@@ -899,7 +740,7 @@ async fn an_expired_plan_an_applied_plan_and_a_plan_of_another_profile_are_refus
     })?;
     let answer = step_up(
         &mut running.api,
-        asked_on(Profile::Prod, &of_prod, StepUpPurpose::Approve, WRONG, "s1"),
+        asked_on(Profile::Prod, &of_prod, StepUpPurpose::Apply, WRONG, "s1"),
         the_gateway(),
     )
     .await;
@@ -942,7 +783,7 @@ async fn a_right_password_clears_its_sessions_count_of_wrong_ones() -> TestResul
         for nth in 0..4 {
             let answer = step_up(
                 &mut running.api,
-                asked(&plan, StepUpPurpose::Approve, WRONG, "s1"),
+                asked(&plan, StepUpPurpose::Apply, WRONG, "s1"),
                 the_gateway(),
             )
             .await;
@@ -954,163 +795,10 @@ async fn a_right_password_clears_its_sessions_count_of_wrong_ones() -> TestResul
         }
         step_up(
             &mut running.api,
-            asked(&plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+            asked(&plan, StepUpPurpose::Apply, PASSWORD, "s1"),
             the_gateway(),
         )
         .await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_web_approval_with_no_good_grant_is_refused_on_the_grant_before_anything_else(
-) -> TestResult {
-    let mut running = daemon(ON_PROD).await?;
-    let plan = planned_by(&mut running.api, the_gateway()).await?;
-    let made_up = StepUpResult {
-        grant: kxprov_api::GrantToken::new("0".repeat(64)),
-        expires_in_secs: 120,
-    };
-    let refused = approve_on(&mut running.api, &plan, &made_up, "not hex!").await;
-    assert_eq!(
-        code_of(refused)?,
-        kxprov_api::ApiErrorCode::GrantInvalid.as_str()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_grant_to_approve_is_given_back_when_the_approval_book_refuses() -> TestResult {
-    let mut running = daemon(ON_PROD).await?;
-    for nth in 0..5 {
-        let plan = planned_by(&mut running.api, the_gateway()).await?;
-        let granted = step_up(
-            &mut running.api,
-            asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-            the_gateway(),
-        )
-        .await?;
-        approve_on(&mut running.api, &plan, &granted, &plan.diff_hash.0[..8])
-            .await
-            .map_err(|e| format!("{nth}: {e}"))?;
-    }
-    let plan = planned_by(&mut running.api, the_gateway()).await?;
-    let granted = step_up(
-        &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-        the_gateway(),
-    )
-    .await?;
-    for nth in 0..2 {
-        let refused = approve_on(&mut running.api, &plan, &granted, &plan.diff_hash.0[..8]).await;
-        assert_eq!(
-            code_of(refused)?,
-            kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str(),
-            "{nth}: the book's hour is used up, and the grant is still good"
-        );
-    }
-    let audit = the_audit(&running.data_dir)?;
-    let refusal = format!(
-        "act=approve plan={} session={} reason={}",
-        plan.plan_id.as_str(),
-        SessionHash::of_session_id("s1").shown(),
-        kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str()
-    );
-    let entries = audit
-        .lines()
-        .map(serde_json::from_str::<serde_json::Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    let written: Vec<_> = entries
-        .iter()
-        .filter(|entry| {
-            entry["detail"]
-                .as_str()
-                .is_some_and(|d| d.contains(&refusal))
-        })
-        .collect();
-    assert_eq!(
-        written.len(),
-        1,
-        "the book's two refusals in a minute are written once: {audit}"
-    );
-    assert_eq!(
-        written[0]["kind"], "grant_refused",
-        "the book's refusal is a refusal after the grant: {audit}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_book_refusal_of_a_web_approval_is_a_grant_refused_entry_that_ends_at_its_code_and_holds_no_secret(
-) -> TestResult {
-    let mut running = daemon(ON_PROD).await?;
-    for nth in 0..5 {
-        let plan = planned_by(&mut running.api, the_gateway()).await?;
-        let granted = step_up(
-            &mut running.api,
-            asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-            the_gateway(),
-        )
-        .await?;
-        approve_on(&mut running.api, &plan, &granted, &plan.diff_hash.0[..8])
-            .await
-            .map_err(|e| format!("{nth}: {e}"))?;
-    }
-    let plan = planned_by(&mut running.api, the_gateway()).await?;
-    let granted = step_up(
-        &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-        the_gateway(),
-    )
-    .await?;
-    let typed = &plan.diff_hash.0[..8];
-    for _ in 0..2 {
-        let refused = approve_on(&mut running.api, &plan, &granted, typed).await;
-        assert_eq!(
-            code_of(refused)?,
-            kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str()
-        );
-    }
-
-    let audit = the_audit(&running.data_dir)?;
-    let head = format!("act=approve plan={}", plan.plan_id.as_str());
-    let mut entries = Vec::new();
-    for line in audit.lines() {
-        let entry: serde_json::Value = serde_json::from_str(line)?;
-        let detail = entry["detail"].as_str().unwrap_or_default();
-        if detail.starts_with(&head)
-            && detail.contains(kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str())
-        {
-            entries.push(entry);
-        }
-    }
-    assert_eq!(
-        entries.len(),
-        1,
-        "two refusals in a minute are one entry: {audit}"
-    );
-    assert_eq!(entries[0]["kind"], "grant_refused", "{audit}");
-    let detail = entries[0]["detail"].as_str().ok_or("no detail")?;
-    assert_eq!(
-        detail,
-        format!(
-            "{head} session={} reason={}",
-            SessionHash::of_session_id("s1").shown(),
-            kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str()
-        )
-    );
-    let hash = hash_of(PASSWORD)?;
-    let digest = hash.rsplit('$').next().ok_or("no digest in the hash")?;
-    for secret in [
-        WRONG,
-        PASSWORD,
-        hash.as_str(),
-        digest,
-        granted.grant.expose(),
-        typed,
-        "rate limit",
-    ] {
-        assert!(!detail.contains(secret), "the audit holds {secret:?}");
     }
     Ok(())
 }
@@ -1122,7 +810,7 @@ async fn the_grants_given_under_one_gateway_token_are_dropped_when_another_is_na
     let plan = planned_by(&mut running.api, the_gateway()).await?;
     let granted = step_up(
         &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
+        asked_on(Profile::Prod, &plan, StepUpPurpose::Apply, PASSWORD, "s1"),
         the_gateway(),
     )
     .await?;
@@ -1137,16 +825,11 @@ async fn the_grants_given_under_one_gateway_token_are_dropped_when_another_is_na
     let by_the_new_gateway = running
         .api
         .call_auth(
-            RequestBody::SubmitApproval {
-                params: kxprov_api::SubmitApprovalParams {
-                    plan_id: plan.plan_id.as_str().to_owned(),
+            RequestBody::ApplyPlan {
+                params: kxprov_api::ApplyPlanParams {
+                    plan_id: plan.plan_id.clone(),
                     diff_hash: plan.diff_hash.clone(),
-                    profile: Profile::Prod,
-                    grant: Some(kxprov_api::CarriedApprovalGrant {
-                        token: granted.grant.clone(),
-                        session: SessionHash::of_session_id("s1"),
-                        typed_diff_prefix: plan.diff_hash.0[..8].to_owned(),
-                    }),
+                    grant: Some(carried(&granted, "s1")),
                 },
             },
             Some(common::bearer_auth(kxprovd::test_util::READER_SECRET)),
@@ -1540,84 +1223,5 @@ async fn wrong_passwords_of_many_sessions_that_wait_their_turn_together_are_coun
         2,
         "{codes:?}"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn refusals_before_the_bearer_and_after_the_grant_of_a_web_approval_are_audited_with_no_secret(
-) -> TestResult {
-    let mut running = daemon(ON_PROD).await?;
-    let plan = planned_by(&mut running.api, the_gateway()).await?;
-    let by_the_writer = step_up(
-        &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-        the_writer(),
-    )
-    .await;
-    assert_eq!(refused(by_the_writer)?.0, "forbidden");
-
-    let to_approve = step_up(
-        &mut running.api,
-        asked_on(Profile::Prod, &plan, StepUpPurpose::Approve, PASSWORD, "s1"),
-        the_gateway(),
-    )
-    .await?;
-    let wrong_digits = approve_on(&mut running.api, &plan, &to_approve, "zzzzzzzz").await;
-    assert_eq!(
-        code_of(wrong_digits)?,
-        kxprov_api::ApiErrorCode::TypedPrefix.as_str()
-    );
-
-    let audit = the_audit(&running.data_dir)?;
-    let uid = nix::unistd::getuid().as_raw();
-    assert!(
-        audit.contains(&format!("peer_uid={uid} reason=forbidden")),
-        "a refusal before the bearer is counted by the peer's uid: {audit}"
-    );
-    assert!(
-        audit.contains(&format!(
-            "act=approve plan={} {} reason=typed_prefix",
-            plan.plan_id.as_str(),
-            format_args!("session={}", SessionHash::of_session_id("s1").shown())
-        )),
-        "{audit}"
-    );
-    for secret in [
-        PASSWORD,
-        to_approve.grant.expose(),
-        WRITER_SECRET,
-        GATEWAY_SECRET,
-    ] {
-        assert!(!audit.contains(secret), "the audit holds a secret");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_plan_id_that_does_not_parse_is_never_written_to_the_audit() -> TestResult {
-    let mut running = daemon(ON_PROD).await?;
-    let forged = "x session=0123456789abcdef reason=granted";
-    let refused = running
-        .api
-        .call_auth(
-            RequestBody::SubmitApproval {
-                params: kxprov_api::SubmitApprovalParams {
-                    plan_id: forged.to_owned(),
-                    diff_hash: DiffHash("0".repeat(64)),
-                    profile: Profile::Prod,
-                    grant: Some(kxprov_api::CarriedApprovalGrant {
-                        token: kxprov_api::GrantToken::new("0".repeat(64)),
-                        session: SessionHash::of_session_id("s1"),
-                        typed_diff_prefix: "00000000".to_owned(),
-                    }),
-                },
-            },
-            the_writer(),
-        )
-        .await;
-    assert_eq!(code_of(refused)?, "forbidden");
-    let audit = the_audit(&running.data_dir)?;
-    assert!(audit.contains("act=approve plan=? peer_uid="), "{audit}");
-    assert!(!audit.contains(forged), "{audit}");
     Ok(())
 }

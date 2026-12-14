@@ -145,109 +145,44 @@ async fn sim_profile_skips_approval() {
     assert!(job.job_id.starts_with('j'));
 }
 
+/// `submit_approval` is gone since #224. Asked for, it is answered as any method the
+/// daemon does not know is, and nothing else. The unknown name here is as long as
+/// `submit_approval`, so that the column the answer names is the same.
 #[tokio::test]
-async fn submit_approval_accepts_eight_hex_prefix() {
+async fn submit_approval_is_answered_as_a_method_the_daemon_does_not_know() {
     let tmp = tempfile::tempdir().unwrap();
-    let sim_root = resolve_profile_data_dir(tmp.path(), Profile::Sim);
-    std::fs::create_dir_all(&sim_root).unwrap();
-    write_mode(&sim_root, OperationalMode::Production);
     let uid = nix::unistd::getuid().as_raw();
     let (_d, sock) = common::init_test_daemon(&tmp, uid, Profile::Sim);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut gw = ApiClient::connect(&sock).await.unwrap();
-    let ResponseResult::PlanChange(plan) = gw
-        .call_auth(
-            RequestBody::PlanChange {
-                params: kxprov_api::PlanChangeParams {
-                    kind: FieldKindWire::CidName,
-                    index: 3,
-                    value: "P".into(),
-                },
-            },
-            Some(common::bearer_auth(common::WRITER_SECRET)),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("plan");
+    common::wait_daemon_api_ready(&sock).await;
+    let params = serde_json::json!({
+        "plan_id": "00112233",
+        "diff_hash": "0".repeat(64),
+        "profile": "sim",
+    });
+    let unknown = common::answer_to_the_line(
+        &sock,
+        &common::request_line(
+            "r1",
+            common::APPROVER_SECRET,
+            "no_such_method_",
+            params.clone(),
+        ),
+    )
+    .await
+    .unwrap();
+    let approval = common::answer_to_the_line(
+        &sock,
+        &common::request_line("r1", common::APPROVER_SECRET, "submit_approval", params),
+    )
+    .await
+    .unwrap();
+    assert!(!approval.ok, "{approval:?}");
+    assert_eq!(approval.result, None);
+    let (Some(unknown), Some(approval)) = (unknown.error, approval.error) else {
+        panic!("an unknown method is answered with an error");
     };
-    let prefix = plan.plan_id.as_str()[..8].to_string();
-    let mut approver = ApiClient::connect(&sock).await.unwrap();
-    let ResponseResult::SubmitApproval(_) = approver
-        .call_auth(
-            RequestBody::SubmitApproval {
-                params: kxprov_api::SubmitApprovalParams {
-                    plan_id: prefix,
-                    diff_hash: plan.diff_hash.clone(),
-                    profile: Profile::Sim,
-                    grant: None,
-                },
-            },
-            Some(common::bearer_auth(common::APPROVER_SECRET)),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("submit");
-    };
-}
-
-#[tokio::test]
-async fn the_approval_books_limit_reaches_a_token_approver_by_its_own_code() {
-    let tmp = tempfile::tempdir().unwrap();
-    let sim_root = resolve_profile_data_dir(tmp.path(), Profile::Sim);
-    std::fs::create_dir_all(&sim_root).unwrap();
-    write_mode(&sim_root, OperationalMode::Production);
-    let uid = nix::unistd::getuid().as_raw();
-    let (_d, sock) = common::init_test_daemon(&tmp, uid, Profile::Sim);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut gw = ApiClient::connect(&sock).await.unwrap();
-    let mut approver = ApiClient::connect(&sock).await.unwrap();
-    let mut answers = Vec::new();
-    for index in 3..10 {
-        let ResponseResult::PlanChange(plan) = gw
-            .call_auth(
-                RequestBody::PlanChange {
-                    params: kxprov_api::PlanChangeParams {
-                        kind: FieldKindWire::CidName,
-                        index,
-                        value: "P".into(),
-                    },
-                },
-                Some(common::bearer_auth(common::WRITER_SECRET)),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("plan");
-        };
-        answers.push(
-            approver
-                .call_auth(
-                    RequestBody::SubmitApproval {
-                        params: kxprov_api::SubmitApprovalParams {
-                            plan_id: plan.plan_id.as_str().to_owned(),
-                            diff_hash: plan.diff_hash.clone(),
-                            profile: Profile::Sim,
-                            grant: None,
-                        },
-                    },
-                    Some(common::bearer_auth(common::APPROVER_SECRET)),
-                )
-                .await,
-        );
-    }
-    let (taken, refused) = answers.split_at(kxprov_api::APPROVAL_SUBMIT_LIMIT_HOUR as usize);
-    assert!(taken.iter().all(|a| a.is_ok()), "{taken:?}");
-    assert!(!refused.is_empty());
-    for answer in refused {
-        match answer {
-            Err(kxprov_api::ApiError::Remote { code, .. }) => {
-                assert_eq!(code, kxprov_api::ApiErrorCode::ApprovalRateLimited.as_str());
-            }
-            other => panic!("not refused by the limit: {other:?}"),
-        }
-    }
+    assert_eq!(approval.code, unknown.code);
+    assert_eq!(approval.message, unknown.message);
 }
 
 #[test]

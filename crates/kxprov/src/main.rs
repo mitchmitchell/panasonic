@@ -495,15 +495,9 @@ fn write_tokens_file(
 
 fn why_the_tokens_file_is_refused(refused: &kxprov_api::TokenValidationError) -> String {
     match refused {
-        kxprov_api::TokenValidationError::ApproverMustNotHoldPlanOrWrite => {
-            "the approver token must not hold plan or write".into()
-        }
         kxprov_api::TokenValidationError::ReservedTokenId => "that token id is reserved".into(),
-        kxprov_api::TokenValidationError::GatewayIsTheApprover => {
-            "the gateway token must not be the approver token".into()
-        }
-        kxprov_api::TokenValidationError::GatewayMustNotHoldWriteOrApprove => {
-            "the gateway token must not hold write or approve".into()
+        kxprov_api::TokenValidationError::GatewayMustNotHoldWrite => {
+            "the gateway token must not hold write".into()
         }
     }
 }

@@ -1,14 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration as StdDuration, Instant};
+use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use kxprov_api::{
-    ApplyApprovalRequiredResult, ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus,
-    ApplyPlanAwaitingStatus, ApplyStatusResult, Approval, ApprovalState, ApprovalStatus, B0Backup,
-    BackupLine, DiffHash, OperationalMode, PlanId, PlanStatus, PortModeView, Profile, Scope,
-    SmdrCallView, SmdrCounters, SmdrCursor, SmdrPage, SmdrQueryParams, SmdrStatus,
-    TYPED_PREFIX_HEX_DIGITS,
+    ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApplyStatusResult, B0Backup, BackupLine,
+    DiffHash, OperationalMode, PlanId, PlanStatus, PortModeView, Profile, Scope, SmdrCallView,
+    SmdrCounters, SmdrCursor, SmdrPage, SmdrQueryParams, SmdrStatus,
 };
 use kxtd1232::dbh_header::Label;
 use kxtd1232::FieldKind;
@@ -18,19 +16,11 @@ use tokio::sync::RwLock;
 use crate::backend::{DaemonBackend, SmdrSubscription};
 use crate::error::BackendError;
 use crate::identity::CallerIdentity;
-use crate::plan::{approval_ttl, plan_id_from_hex, plan_storage_ttl, ImmutablePlan};
+use crate::plan::{plan_storage_ttl, ImmutablePlan};
 use crate::types::{
     ApplyJob, BackupInfo, BackupList, BackupNowRequest, DaemonStatus, FieldValue, JobId, JobState,
     PlanChangeRequest, PlanSummary, ReadFieldsRequest, ReadFieldsResponse,
 };
-use crate::write_gates::prod_profile_write_gates_active;
-
-pub const APPROVAL_SUBMIT_LIMIT_PER_HOUR: u32 = 5;
-pub const APPROVAL_SUBMIT_LIMIT_PER_DAY: u32 = 20;
-
-struct StoredApproval {
-    approval: Approval,
-}
 
 /// What the mock keeps of an apply, for `apply_status`.
 struct MockApply {
@@ -70,27 +60,16 @@ struct MockGrant {
 pub enum WebCall {
     /// A step-up, for the act named.
     StepUp(kxprov_api::StepUpPurpose),
-    /// An approval on a grant.
-    ApproveOnGrant,
     /// An apply on a grant.
     ApplyOnGrant,
     /// An apply by a signed-in web session, with no grant (#197).
     Apply,
 }
 
-struct SubmitRateState {
-    hour_window: Instant,
-    hour_count: u32,
-    day_window: Instant,
-    day_count: u32,
-}
-
 struct Inner {
     profile: Profile,
     operational_mode: OperationalMode,
     plans: HashMap<String, ImmutablePlan>,
-    plan_approvals: HashMap<String, StoredApproval>,
-    submit_rates: HashMap<String, SubmitRateState>,
     backups: Vec<BackupInfo>,
     /// The apply of each plan that has been applied, by plan id.
     applies: HashMap<String, MockApply>,
@@ -220,8 +199,6 @@ impl MockDaemon {
                 profile,
                 operational_mode,
                 plans: HashMap::new(),
-                plan_approvals: HashMap::new(),
-                submit_rates: HashMap::new(),
                 backups: vec![BackupInfo {
                     id: "sim-initial".into(),
                     created_at: "2026-01-01T00:00:00Z".into(),
@@ -278,151 +255,25 @@ impl MockDaemon {
         Ok(kind)
     }
 
-    fn resolve_plan_id(
-        plans: &HashMap<String, ImmutablePlan>,
-        plan_id_or_prefix: &str,
-    ) -> Result<PlanId, BackendError> {
-        let id = plan_id_or_prefix.trim();
-        if id.len() == 32 {
-            return plan_id_from_hex(id);
-        }
-        if id.len() == 8 {
-            let prefix = id.to_ascii_lowercase();
-            let matches: Vec<&String> = plans
-                .keys()
-                .filter(|k| k.starts_with(prefix.as_str()))
-                .collect();
-            return match matches.len() {
-                0 => Err(BackendError::PlanNotFound),
-                1 => plan_id_from_hex(matches[0]),
-                _ => Err(BackendError::AmbiguousPlanPrefix),
-            };
-        }
-        Err(BackendError::BadRequest("plan_id"))
-    }
-
-    fn validate_plan_approval(
-        stored: &StoredApproval,
-        plan_id: &PlanId,
-        diff_hash: &DiffHash,
-        profile: Profile,
-        now_ms: u64,
-    ) -> Result<(), BackendError> {
-        if stored.approval.consumed {
-            return Err(BackendError::InvalidApproval);
-        }
-        if !stored.approval.active(now_ms, profile) {
-            return Err(BackendError::InvalidApproval);
-        }
-        if !stored.approval.matches(plan_id, diff_hash, profile) {
-            return Err(BackendError::InvalidApproval);
-        }
-        Ok(())
-    }
-
-    /// Records an approval of the plan by `approver`, as the book would: the plan is
-    /// held, of that hash and profile and not expired, the approver did not make it,
-    /// and the approver has not used up its submits.
-    fn record_approval(
-        inner: &mut Inner,
-        plan_id_or_prefix: &str,
-        diff_hash: DiffHash,
-        profile: Profile,
-        approver: kxprov_api::TokenId,
-        web_approver: Option<kxprov_api::WebApprover>,
-    ) -> Result<Approval, BackendError> {
-        let plan_id = Self::resolve_plan_id(&inner.plans, plan_id_or_prefix)?;
-        let plan = inner
-            .plans
-            .get(&Self::plan_key(&plan_id))
-            .ok_or(BackendError::PlanNotFound)?;
-        if plan.diff_hash != diff_hash {
-            return Err(BackendError::InvalidApproval);
-        }
-        if plan.profile != profile {
-            return Err(BackendError::BadRequest("profile mismatch"));
-        }
-        if plan.is_expired(plan_storage_ttl()) {
-            return Err(BackendError::PlanExpired);
-        }
-        let requester = plan
-            .creator_token
-            .clone()
-            .ok_or(BackendError::BadRequest("plan has no requester token"))?;
-        if requester == approver {
-            return Err(BackendError::ApproverMustDiffer);
-        }
-        let rate = inner
-            .submit_rates
-            .entry(approver.0.clone())
-            .or_insert_with(|| SubmitRateState {
-                hour_window: Instant::now(),
-                hour_count: 0,
-                day_window: Instant::now(),
-                day_count: 0,
-            });
-        Self::check_submit_rate(rate)?;
-        let approval = Approval {
-            plan_id,
-            diff_hash,
-            profile: inner.profile,
-            approver_token: approver,
-            expires_at_ms: expires_at_ms_from_ttl(approval_ttl()),
-            consumed: false,
-            web_approver,
-        };
-        inner.plan_approvals.insert(
-            approval.plan_id.as_str().to_owned(),
-            StoredApproval {
-                approval: approval.clone(),
-            },
-        );
-        Ok(approval)
-    }
-
-    /// Applies the plan, as the daemon would once the caller may: the prod gate, the
-    /// plan held under that hash and not expired, and on prod an approval to use.
+    /// Applies the plan, as the daemon would once the caller may: the plan held under
+    /// that hash and not expired.
     fn apply_in(
         inner: &mut Inner,
         plan_id: PlanId,
         diff_hash: DiffHash,
     ) -> Result<ApplyJob, BackendError> {
-        let active_profile = inner.profile;
         {
             let plan = inner
                 .plans
                 .get(&Self::plan_key(&plan_id))
                 .ok_or(BackendError::PlanNotFound)?;
             if plan.diff_hash != diff_hash {
-                return Err(BackendError::InvalidApproval);
+                return Err(BackendError::PlanHashMismatch);
             }
             if plan.is_expired(plan_storage_ttl()) {
                 return Err(BackendError::PlanExpired);
             }
         }
-        if prod_profile_write_gates_active(active_profile) {
-            let now = now_ms();
-            let key = inner.plan_approvals.iter().find_map(|(id, stored)| {
-                Self::validate_plan_approval(stored, &plan_id, &diff_hash, active_profile, now)
-                    .ok()?;
-                Some(id.clone())
-            });
-            let Some(approval_key) = key else {
-                return Err(BackendError::ApprovalRequired(
-                    ApplyApprovalRequiredResult {
-                        plan_id,
-                        diff_hash,
-                        status: ApplyPlanAwaitingStatus::ApprovalRequired,
-                    },
-                ));
-            };
-            let stored = inner
-                .plan_approvals
-                .get_mut(&approval_key)
-                .ok_or(BackendError::InvalidApproval)?;
-            stored.approval.consumed = true;
-        }
-
         inner.next_job += 1;
         let job_id = format!("job-{}", inner.next_job);
         let b0 = inner.backups.last().map(|backup| backup.id.clone());
@@ -468,44 +319,6 @@ impl MockDaemon {
         }
     }
 
-    fn check_submit_rate(state: &mut SubmitRateState) -> Result<(), BackendError> {
-        let now = Instant::now();
-        if now.duration_since(state.hour_window) >= StdDuration::from_secs(3600) {
-            state.hour_window = now;
-            state.hour_count = 0;
-        }
-        if now.duration_since(state.day_window) >= StdDuration::from_secs(86_400) {
-            state.day_window = now;
-            state.day_count = 0;
-        }
-        let hour_left =
-            StdDuration::from_secs(3600).saturating_sub(now.duration_since(state.hour_window));
-        let day_left =
-            StdDuration::from_secs(86_400).saturating_sub(now.duration_since(state.day_window));
-        let hour_full = state.hour_count >= APPROVAL_SUBMIT_LIMIT_PER_HOUR;
-        let day_full = state.day_count >= APPROVAL_SUBMIT_LIMIT_PER_DAY;
-        let wait = match (hour_full, day_full) {
-            (true, true) => Some(hour_left.max(day_left)),
-            (true, false) => Some(hour_left),
-            (false, true) => Some(day_left),
-            (false, false) => None,
-        };
-        if let Some(wait) = wait {
-            return Err(BackendError::ApprovalRateLimited {
-                retry_after_secs: Some(
-                    wait.as_nanos()
-                        .div_ceil(1_000_000_000)
-                        .try_into()
-                        .unwrap_or(u64::MAX)
-                        .max(1),
-                ),
-            });
-        }
-        state.hour_count += 1;
-        state.day_count += 1;
-        Ok(())
-    }
-
     pub async fn test_backdate_plan(&self, plan_id: PlanId, by: time::Duration) {
         let mut inner = self.inner.write().await;
         if let Some(plan) = inner.plans.get_mut(&Self::plan_key(&plan_id)) {
@@ -529,10 +342,6 @@ fn unix_ms(at: OffsetDateTime) -> u64 {
     u64::try_from(at.unix_timestamp())
         .unwrap_or_default()
         .saturating_mul(1000)
-}
-
-fn expires_at_ms_from_ttl(ttl: time::Duration) -> u64 {
-    (OffsetDateTime::now_utc() + ttl).unix_timestamp() as u64 * 1000
 }
 
 #[async_trait]
@@ -618,12 +427,11 @@ impl DaemonBackend for MockDaemon {
         let inner = self.inner.read().await;
         let profile = inner.profile;
         drop(inner);
-        let creator = Some(caller.plan_requester_token());
         let table = req.table;
         let record = req.record;
         let field = req.field.clone();
         let new_value = req.new_value.clone();
-        let plan = ImmutablePlan::from_request(profile, req, creator)?;
+        let plan = ImmutablePlan::from_request(profile, req)?;
         let label = kxtd1232::tables::spec(table).map_or(record, |s| s.index_to_label(record));
         let summary_text = format!(
             "Table {table}, record {label}: {field} changes from \"{old_value}\" to \"{new_value}\""
@@ -647,29 +455,6 @@ impl DaemonBackend for MockDaemon {
         let mut inner = self.inner.write().await;
         inner.plans.insert(Self::plan_key(&plan_id), plan);
         Ok(summary)
-    }
-
-    async fn submit_approval(
-        &self,
-        caller: &CallerIdentity,
-        plan_id_or_prefix: &str,
-        diff_hash: DiffHash,
-        profile: Profile,
-    ) -> Result<Approval, BackendError> {
-        Self::require_scope(caller, Scope::Approve)?;
-        let approver = caller
-            .token_id()
-            .cloned()
-            .ok_or(BackendError::ForbiddenScope)?;
-        let mut inner = self.inner.write().await;
-        Self::record_approval(
-            &mut inner,
-            plan_id_or_prefix,
-            diff_hash,
-            profile,
-            approver,
-            None,
-        )
     }
 
     /// As the daemon: web apply must be on (a web password set), the plan held under
@@ -717,48 +502,6 @@ impl DaemonBackend for MockDaemon {
             grant: kxprov_api::GrantToken::new(grant),
             expires_in_secs: 120,
         })
-    }
-
-    async fn submit_approval_on_grant(
-        &self,
-        web: &crate::identity::WebSessionIdentity,
-        plan_id: PlanId,
-        diff_hash: DiffHash,
-        profile: Profile,
-        grant: kxprov_api::GrantToken,
-        typed_diff_prefix: String,
-    ) -> Result<Approval, BackendError> {
-        let mut inner = self.inner.write().await;
-        inner.web_calls.push(WebCall::ApproveOnGrant);
-        let key = Self::the_grant(
-            &inner,
-            web,
-            &grant,
-            &plan_id,
-            &diff_hash,
-            profile,
-            kxprov_api::StepUpPurpose::Approve,
-        )?;
-        let Some(wanted) = diff_hash.0.get(..TYPED_PREFIX_HEX_DIGITS) else {
-            return Err(BackendError::TypedPrefixWrong);
-        };
-        if !typed_diff_prefix.eq_ignore_ascii_case(wanted) {
-            return Err(BackendError::TypedPrefixWrong);
-        }
-        let approver = kxprov_api::TokenId(format!("web_admin:{}", web.session_hash().shown()));
-        let approval = Self::record_approval(
-            &mut inner,
-            plan_id.as_str(),
-            diff_hash,
-            profile,
-            approver,
-            Some(kxprov_api::WebApprover {
-                session: web.session_hash().clone(),
-                grant_id: key.clone(),
-            }),
-        )?;
-        inner.grants.remove(&key);
-        Ok(approval)
     }
 
     async fn apply_plan_on_grant(
@@ -841,26 +584,6 @@ impl DaemonBackend for MockDaemon {
             .get(&Self::plan_key(&plan_id))
             .ok_or(BackendError::PlanNotFound)?;
         let profile = inner.profile;
-        let gated = prod_profile_write_gates_active(profile);
-        let now = now_ms();
-        let approvals = || {
-            inner
-                .plan_approvals
-                .values()
-                .map(|stored| &stored.approval)
-                .filter(|approval| approval.matches(&plan.id, &plan.diff_hash, profile))
-        };
-        let approval = if approvals().any(|approval| approval.consumed) {
-            ApprovalState::Consumed
-        } else {
-            approvals()
-                .filter(|approval| approval.active(now, profile))
-                .map(|approval| approval.expires_at_ms)
-                .max()
-                .map_or(ApprovalState::None, |expires_at_ms| ApprovalState::Active {
-                    expires_at_ms,
-                })
-        };
         let applied = inner.applies.get(&Self::plan_key(&plan_id));
         Ok(ApplyStatusResult {
             plan: PlanStatus {
@@ -880,10 +603,6 @@ impl DaemonBackend for MockDaemon {
                 transition_blocked: false,
                 line: BackupLine::Simulator,
                 refused_by: None,
-            },
-            approval: ApprovalStatus {
-                required: gated,
-                state: approval,
             },
             b0_unlisted: inner.status_as.b0_unlisted,
             b0_expected: inner
@@ -1031,77 +750,5 @@ impl DaemonBackend for MockDaemon {
             next,
             gaps: Vec::new(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use kxprov_api::TokenId;
-
-    #[test]
-    fn ambiguous_plan_prefix_is_rejected() {
-        let mut plans = HashMap::new();
-        plans.insert(
-            "aabbccdd1111111111111111111111".into(),
-            ImmutablePlan::from_request(
-                Profile::Test,
-                PlanChangeRequest {
-                    table: 0x24,
-                    record: 1,
-                    field: "f".into(),
-                    new_value: "v".into(),
-                    base_bytes: vec![],
-                    new_bytes: vec![1],
-                },
-                Some(TokenId("r".into())),
-            )
-            .expect("plan"),
-        );
-        plans.insert(
-            "aabbccdd2222222222222222222222".into(),
-            ImmutablePlan::from_request(
-                Profile::Test,
-                PlanChangeRequest {
-                    table: 0x24,
-                    record: 2,
-                    field: "f".into(),
-                    new_value: "v".into(),
-                    base_bytes: vec![],
-                    new_bytes: vec![2],
-                },
-                Some(TokenId("r".into())),
-            )
-            .expect("plan"),
-        );
-        assert!(matches!(
-            MockDaemon::resolve_plan_id(&plans, "aabbccdd"),
-            Err(BackendError::AmbiguousPlanPrefix)
-        ));
-    }
-
-    #[test]
-    fn plan_prefix_match_is_case_insensitive() {
-        let mut plans = HashMap::new();
-        let key = "aabbccdd000000000000000000000000";
-        plans.insert(
-            key.into(),
-            ImmutablePlan::from_request(
-                Profile::Test,
-                PlanChangeRequest {
-                    table: 0x24,
-                    record: 1,
-                    field: "f".into(),
-                    new_value: "v".into(),
-                    base_bytes: vec![],
-                    new_bytes: vec![1],
-                },
-                Some(TokenId("r".into())),
-            )
-            .expect("plan"),
-        );
-        let resolved =
-            MockDaemon::resolve_plan_id(&plans, "AABBCCDD").expect("uppercase prefix resolves");
-        assert_eq!(resolved.as_str(), key);
     }
 }

@@ -1,6 +1,6 @@
 //! Unix-socket API types and client for [`kxprovd`](../../kxprovd/README.md).
 //!
-//! v2.3: per-plan [`Approval`] (no daemon-wide arm), immutable plans tied to [`TokenId`],
+//! Immutable plans tied to [`TokenId`],
 //! [`PlanId`] + [`DiffHash`] + [`Profile`]; daemon enforces scope from SO_PEERCRED.
 
 mod apply_status;
@@ -22,13 +22,13 @@ mod types;
 
 pub use apply_status::{
     ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApplyStatusParams, ApplyStatusResult,
-    ApprovalState, ApprovalStatus, B0Backup, GateRefusal, PlanStatus,
+    B0Backup, GateRefusal, PlanStatus,
 };
 pub use client::{ApiClient, ApiError, SmdrEventStream};
 pub use error_code::{ApiErrorCode, Audience};
 pub use ids::{
-    Approval, DiffHash, NotAPlanId, NotASessionHash, PlanId, Profile, SessionHash, TokenId,
-    WebApprover, PLAN_ID_HEX_DIGITS, SESSION_HASH_HEX_DIGITS, SESSION_HASH_SHOWN_HEX_DIGITS,
+    DiffHash, NotAPlanId, NotASessionHash, PlanId, Profile, SessionHash, TokenId,
+    PLAN_ID_HEX_DIGITS, SESSION_HASH_HEX_DIGITS, SESSION_HASH_SHOWN_HEX_DIGITS,
 };
 pub use job_code::{JobErrorCode, PlanRefused};
 pub use paths::{
@@ -49,8 +49,8 @@ pub use smdr::{
 };
 pub use smdr_relay::{spawn_smdr_relay, spawn_smdr_relay_with_alerts, SMDR_RELAY_BUFFER};
 pub use step_up::{
-    CarriedApprovalGrant, CarriedGrant, GrantToken, StepUpParams, StepUpPassword, StepUpPurpose,
-    StepUpResetResult, StepUpResult, WebApply, WebApplyOff, TYPED_PREFIX_HEX_DIGITS,
+    CarriedGrant, GrantToken, StepUpParams, StepUpPassword, StepUpPurpose, StepUpResetResult,
+    StepUpResult, WebApply, WebApplyOff,
 };
 pub use surface::*;
 pub use tokens::{

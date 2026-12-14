@@ -3,8 +3,8 @@
 //! writes on the prod profile.
 
 use kxprov_api::{
-    ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, ApprovalState, ApprovalStatus, BackupLine,
-    PlanId, Profile, Scope, TokenId,
+    ApplyEnd, ApplyGates, ApplyJobState, ApplyJobStatus, BackupLine, PlanId, Profile, Scope,
+    TokenId,
 };
 use kxprov_mock::{
     BackendError, CallerIdentity, DaemonBackend, McpTokenIdentity, MockDaemon, PlanChangeRequest,
@@ -75,13 +75,6 @@ async fn off_prod_a_plan_is_told_before_its_apply_and_after_it() -> TestResult {
             refused_by: None,
         }
     );
-    assert_eq!(
-        untouched.approval,
-        ApprovalStatus {
-            required: false,
-            state: ApprovalState::None,
-        }
-    );
     let Some(behind_it) = &untouched.b0_expected else {
         return Err(format!("no backup: {:?}", untouched.b0_expected).into());
     };
@@ -111,7 +104,7 @@ async fn off_prod_a_plan_is_told_before_its_apply_and_after_it() -> TestResult {
 }
 
 #[tokio::test]
-async fn on_prod_no_gate_and_no_approval_are_told_and_an_apply_goes() -> TestResult {
+async fn on_prod_no_gate_is_told_and_an_apply_goes() -> TestResult {
     let daemon = MockDaemon::with_profile(Profile::Prod);
     let plan = planned(&daemon, 1).await?;
     let reader = a_reader();
@@ -120,13 +113,6 @@ async fn on_prod_no_gate_and_no_approval_are_told_and_an_apply_goes() -> TestRes
     let before = asked().await?;
     assert_eq!(before.gates.profile, Profile::Prod);
     assert_eq!(before.gates.refused_by, None);
-    assert_eq!(
-        before.approval,
-        ApprovalStatus {
-            required: false,
-            state: ApprovalState::None,
-        }
-    );
 
     daemon
         .apply_plan(&a_writer(), plan.plan_id.clone(), plan.diff_hash.clone())

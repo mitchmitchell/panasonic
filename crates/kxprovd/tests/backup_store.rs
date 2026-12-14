@@ -1616,7 +1616,6 @@ fn a_logged_apply_that_recorded(log: &WriteLog, b0: RestorePoint) -> Result<Stri
         plan_id: "p".into(),
         diff_hash: "d".into(),
         by: None,
-        approved_by: None,
         b0: Some(b0),
     })?;
     let target = a_writable_frame()?;

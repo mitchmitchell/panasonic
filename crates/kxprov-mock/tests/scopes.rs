@@ -1,7 +1,7 @@
-use kxprov_api::{DiffHash, OperationalMode, Profile, Scope, TokenId};
+use kxprov_api::{OperationalMode, Profile, Scope, TokenId};
 use kxprov_mock::{
     BackendError, CallerIdentity, DaemonBackend, McpTokenIdentity, MockDaemon, PlanChangeRequest,
-    ScopeSet, WebSessionIdentity,
+    ScopeSet,
 };
 
 fn tester() -> CallerIdentity {
@@ -21,15 +21,6 @@ fn comms() -> CallerIdentity {
             .with(Scope::Read)
             .with(Scope::Plan)
             .with(Scope::Write),
-        bearer: String::new(),
-    })
-}
-
-fn approver() -> CallerIdentity {
-    CallerIdentity::Mcp(McpTokenIdentity {
-        token_id: TokenId("approver-token-id".into()),
-        agent_name: "Approver".into(),
-        scopes: ScopeSet::empty().with(Scope::Read).with(Scope::Approve),
         bearer: String::new(),
     })
 }
@@ -84,119 +75,6 @@ async fn prod_profile_apply_needs_no_approval_and_no_live_writes_switch() {
 }
 
 #[tokio::test]
-async fn submit_approval_accepts_eight_hex_prefix() {
-    let daemon = MockDaemon::with_profile(Profile::Prod);
-    let plan = sample_plan(&daemon).await;
-    let _ = daemon
-        .apply_plan(&comms(), plan.plan_id.clone(), plan.diff_hash.clone())
-        .await;
-    let prefix = &plan.plan_id.as_str()[..8];
-    daemon
-        .submit_approval(&approver(), prefix, plan.diff_hash.clone(), Profile::Prod)
-        .await
-        .expect("prefix submit");
-}
-
-#[tokio::test]
-async fn submit_rejects_diff_hash_mismatch() {
-    let daemon = MockDaemon::with_profile(Profile::Prod);
-    let plan = sample_plan(&daemon).await;
-    assert!(matches!(
-        daemon
-            .submit_approval(
-                &approver(),
-                plan.plan_id.as_str(),
-                DiffHash("0000000000000000000000000000000000000000000000000000000000000000".into()),
-                Profile::Prod,
-            )
-            .await,
-        Err(BackendError::InvalidApproval)
-    ));
-}
-
-#[tokio::test]
-async fn submit_rejects_profile_mismatch() {
-    let daemon = MockDaemon::with_profile(Profile::Prod);
-    let plan = sample_plan(&daemon).await;
-    assert!(matches!(
-        daemon
-            .submit_approval(
-                &approver(),
-                plan.plan_id.as_str(),
-                plan.diff_hash.clone(),
-                Profile::Test,
-            )
-            .await,
-        Err(BackendError::BadRequest("profile mismatch"))
-    ));
-}
-
-#[tokio::test]
-async fn approver_cannot_approve_own_plan() {
-    let daemon = MockDaemon::with_profile(Profile::Prod);
-    let solo = CallerIdentity::Mcp(McpTokenIdentity {
-        token_id: TokenId("solo-token".into()),
-        agent_name: "Solo".into(),
-        scopes: ScopeSet::empty()
-            .with(Scope::Read)
-            .with(Scope::Plan)
-            .with(Scope::Write),
-        bearer: String::new(),
-    });
-    let plan = daemon
-        .plan_change(
-            &solo,
-            PlanChangeRequest {
-                table: 0x24,
-                record: 1,
-                field: "cid_number".into(),
-                new_value: "5550101".into(),
-                base_bytes: vec![],
-                new_bytes: vec![1],
-            },
-        )
-        .await
-        .expect("plan");
-    let _ = daemon
-        .apply_plan(&solo, plan.plan_id.clone(), plan.diff_hash.clone())
-        .await;
-    let approver_same = CallerIdentity::Mcp(McpTokenIdentity {
-        token_id: TokenId("solo-token".into()),
-        agent_name: "SoloApprover".into(),
-        scopes: ScopeSet::empty().with(Scope::Read).with(Scope::Approve),
-        bearer: String::new(),
-    });
-    assert!(matches!(
-        daemon
-            .submit_approval(
-                &approver_same,
-                plan.plan_id.as_str(),
-                plan.diff_hash,
-                Profile::Prod,
-            )
-            .await,
-        Err(BackendError::ApproverMustDiffer)
-    ));
-}
-
-#[tokio::test]
-async fn write_scope_cannot_submit_approval() {
-    let daemon = MockDaemon::with_profile(Profile::Prod);
-    let plan = sample_plan(&daemon).await;
-    assert!(matches!(
-        daemon
-            .submit_approval(
-                &comms(),
-                plan.plan_id.as_str(),
-                plan.diff_hash.clone(),
-                Profile::Prod,
-            )
-            .await,
-        Err(BackendError::ForbiddenScope)
-    ));
-}
-
-#[tokio::test]
 async fn plan_change_rejects_non_writable_table() {
     let daemon = MockDaemon::new();
     assert!(matches!(
@@ -214,81 +92,5 @@ async fn plan_change_rejects_non_writable_table() {
             )
             .await,
         Err(BackendError::BadRequest("table not writable"))
-    ));
-}
-
-#[tokio::test]
-async fn web_created_plan_can_receive_mcp_approval() {
-    let daemon = MockDaemon::with_profile(Profile::Prod);
-    let web = CallerIdentity::Web(WebSessionIdentity::of_session_id("sess-abc"));
-    let plan = daemon
-        .plan_change(
-            &web,
-            PlanChangeRequest {
-                table: 0x24,
-                record: 1,
-                field: "cid_number".into(),
-                new_value: "5550199".into(),
-                base_bytes: vec![],
-                new_bytes: vec![9],
-            },
-        )
-        .await
-        .expect("plan");
-    daemon
-        .submit_approval(
-            &approver(),
-            plan.plan_id.as_str(),
-            plan.diff_hash,
-            Profile::Prod,
-        )
-        .await
-        .expect("web plan approvable");
-}
-
-#[tokio::test]
-async fn submit_approval_rate_limit() {
-    let daemon = MockDaemon::with_profile(Profile::Prod);
-    for i in 0..kxprov_mock::APPROVAL_SUBMIT_LIMIT_PER_HOUR {
-        let plan = daemon
-            .plan_change(
-                &comms(),
-                PlanChangeRequest {
-                    table: 0x24,
-                    record: i as u16 + 1,
-                    field: "cid_number".into(),
-                    new_value: format!("55501{i:02}"),
-                    base_bytes: vec![],
-                    new_bytes: vec![i as u8],
-                },
-            )
-            .await
-            .expect("plan");
-        let _ = daemon
-            .apply_plan(&comms(), plan.plan_id.clone(), plan.diff_hash.clone())
-            .await;
-        daemon
-            .submit_approval(
-                &approver(),
-                plan.plan_id.as_str(),
-                plan.diff_hash,
-                Profile::Prod,
-            )
-            .await
-            .expect("submit");
-    }
-    let plan = sample_plan(&daemon).await;
-    assert!(matches!(
-        daemon
-            .submit_approval(
-                &approver(),
-                plan.plan_id.as_str(),
-                plan.diff_hash,
-                Profile::Prod,
-            )
-            .await,
-        Err(BackendError::ApprovalRateLimited {
-            retry_after_secs: Some(3_600)
-        })
     ));
 }

@@ -1,6 +1,6 @@
 //! Step-up grants: what the web login password, checked once more, buys.
 //!
-//! A grant is for one act. It names the act (an approval or an apply), the web session
+//! A grant is for one act. It names the act (an apply), the web session
 //! it was given to, the plan, the plan's diff hash and the profile, and it is good for
 //! [`GRANT_LIFETIME`]. A request that carries a grant is let through on it only if the
 //! request is that act, from that session, for that plan, hash and profile.
@@ -26,8 +26,6 @@ pub const GRANTS_OUTSTANDING_MAX: usize = 8;
 /// The act a grant is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Purpose {
-    /// Approving a plan for a prod apply.
-    Approve,
     /// Applying a plan.
     Apply,
 }
@@ -72,7 +70,7 @@ impl std::fmt::Debug for Grant {
     }
 }
 
-/// A name for a grant that may be written down, in the audit and in an approval. It is
+/// A name for a grant that may be written down, in the audit. It is
 /// random and is no part of the grant or of its hash, so whoever reads it learns
 /// nothing that helps to use the grant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -81,11 +79,6 @@ pub struct GrantId(String);
 impl GrantId {
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// The id as a record names it.
-    pub(crate) fn as_recorded(id: &str) -> Self {
-        Self(id.to_owned())
     }
 
     #[cfg(test)]
@@ -333,13 +326,6 @@ mod tests {
                 },
             ),
             (
-                "the purpose",
-                Binding {
-                    purpose: Purpose::Approve,
-                    ..bound()
-                },
-            ),
-            (
                 "the session",
                 Binding {
                     session: SessionHash::of_session_id("another session"),
@@ -525,15 +511,6 @@ mod tests {
         let store = GrantStore::new();
         let now = Instant::now();
         let (old, _) = store.grant(bound(), now).map_err(|e| format!("{e:?}"))?;
-        let (for_an_approval, approval_id) = store
-            .grant(
-                Binding {
-                    purpose: Purpose::Approve,
-                    ..bound()
-                },
-                now,
-            )
-            .map_err(|e| format!("{e:?}"))?;
         let of_another_session = Binding {
             session: SessionHash::of_session_id("another session"),
             ..bound()
@@ -560,23 +537,11 @@ mod tests {
             Ok(new_id)
         );
         assert_eq!(
-            store.check(
-                for_an_approval.expose(),
-                &Binding {
-                    purpose: Purpose::Approve,
-                    ..bound()
-                },
-                now
-            ),
-            Ok(approval_id),
-            "a grant for the other act on the same plan is another grant"
-        );
-        assert_eq!(
             store.check(anothers.expose(), &of_another_session, now),
             Ok(anothers_id),
             "and so is a grant another session holds for the same act on the same plan"
         );
-        assert_eq!(store.outstanding(now), 3);
+        assert_eq!(store.outstanding(now), 2);
 
         let lease = store
             .spend(new.expose(), &with_another_hash, now)

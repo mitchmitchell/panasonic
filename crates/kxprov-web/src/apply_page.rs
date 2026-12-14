@@ -159,36 +159,6 @@ pub(crate) fn refusal(err: &BackendError) -> (StatusCode, Option<u64>, &'static 
             None,
             "Writes are blocked until the move to production is verified, so nothing was written.",
         ),
-        E::ApprovalRequired(_) | E::ApprovalNotFound => (
-            StatusCode::CONFLICT,
-            None,
-            "This plan needs an approval first. Approve it below.",
-        ),
-        E::ApprovalConsumed => (
-            StatusCode::CONFLICT,
-            None,
-            "The plan's approval was used by another apply.",
-        ),
-        E::ApprovalExpired => (
-            StatusCode::CONFLICT,
-            None,
-            "The plan's approval has run out. Approve it again.",
-        ),
-        E::ApprovalProfileMismatch | E::InvalidApproval => (
-            StatusCode::CONFLICT,
-            None,
-            "The approval held is not for this plan as it is now.",
-        ),
-        E::ApproverMustDiffer => (
-            StatusCode::CONFLICT,
-            None,
-            "The one who made a plan cannot approve it.",
-        ),
-        E::ApprovalRateLimited { retry_after_secs } => (
-            StatusCode::TOO_MANY_REQUESTS,
-            Some(retry_after_secs.unwrap_or(RETRY_AFTER_UNTOLD_SECS)),
-            "Too many approvals for now. Wait, then try again.",
-        ),
         E::StepUpRateLimited { retry_after_secs } => (
             StatusCode::TOO_MANY_REQUESTS,
             Some(retry_after_secs.unwrap_or(RETRY_AFTER_UNTOLD_SECS)),
@@ -197,17 +167,12 @@ pub(crate) fn refusal(err: &BackendError) -> (StatusCode, Option<u64>, &'static 
         E::WrongPassword => (
             StatusCode::FORBIDDEN,
             None,
-            "That is not the web login password. Nothing was approved or applied.",
+            "That is not the web login password. Nothing was applied.",
         ),
         E::GrantInvalid => (
             StatusCode::CONFLICT,
             None,
             "The password check ran out before it was used. Enter the password again.",
-        ),
-        E::TypedPrefixWrong => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            None,
-            "The digits typed are not the first 8 of the plan's hash shown on this page.",
         ),
         E::StepUpUnavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -322,7 +287,6 @@ pub(crate) fn job_code_shown(job: &ApplyJobStatus) -> Option<&'static str> {
         | C::Apply
         | C::Journal
         | C::Restore
-        | C::Approval
         | C::Field
         | C::NotAllowed
         | C::Range
@@ -450,18 +414,9 @@ pub(crate) fn plans_again(err: &BackendError) -> bool {
         | E::LiveBaseChanged => true,
         E::Locked
         | E::TransitionBlocked
-        | E::ApprovalRequired(_)
-        | E::ApprovalNotFound
-        | E::ApprovalConsumed
-        | E::ApprovalExpired
-        | E::ApprovalProfileMismatch
-        | E::InvalidApproval
-        | E::ApproverMustDiffer
-        | E::ApprovalRateLimited { .. }
         | E::StepUpRateLimited { .. }
         | E::WrongPassword
         | E::GrantInvalid
-        | E::TypedPrefixWrong
         | E::StepUpUnavailable
         | E::StepUpBusy
         | E::ApplyStatusBusy
@@ -646,7 +601,7 @@ pub(crate) async fn submit(
         return no_store(crate::error_page(
             StatusCode::BAD_REQUEST,
             "The form could not be read",
-            "Nothing was approved or applied.",
+            "Nothing was applied.",
             "Go back to the plan and try again.",
         ));
     };
@@ -814,7 +769,7 @@ mod tests {
     use super::*;
     use kxprov_mock::BackendError as E;
 
-    /// Every refusal an approval, a step-up or an apply can meet, with the status the
+    /// Every refusal a step-up or an apply can meet, with the status the
     /// page answers it with.
     fn apply_refusals() -> Vec<(E, StatusCode)> {
         vec![
@@ -828,14 +783,8 @@ mod tests {
             (E::LiveBaseChanged, StatusCode::CONFLICT),
             (E::Locked, StatusCode::CONFLICT),
             (E::TransitionBlocked, StatusCode::CONFLICT),
-            (E::ApprovalNotFound, StatusCode::CONFLICT),
-            (E::ApprovalConsumed, StatusCode::CONFLICT),
-            (E::ApprovalExpired, StatusCode::CONFLICT),
-            (E::ApprovalProfileMismatch, StatusCode::CONFLICT),
-            (E::InvalidApproval, StatusCode::CONFLICT),
-            (E::ApproverMustDiffer, StatusCode::CONFLICT),
             (
-                E::ApprovalRateLimited {
+                E::StepUpRateLimited {
                     retry_after_secs: Some(7),
                 },
                 StatusCode::TOO_MANY_REQUESTS,
@@ -848,7 +797,6 @@ mod tests {
             ),
             (E::WrongPassword, StatusCode::FORBIDDEN),
             (E::GrantInvalid, StatusCode::CONFLICT),
-            (E::TypedPrefixWrong, StatusCode::UNPROCESSABLE_ENTITY),
             (E::StepUpUnavailable, StatusCode::SERVICE_UNAVAILABLE),
             (E::StepUpBusy, StatusCode::SERVICE_UNAVAILABLE),
             (E::ApplyStatusBusy, StatusCode::SERVICE_UNAVAILABLE),
@@ -924,7 +872,7 @@ mod tests {
             }
         }
         assert_eq!(
-            refusal(&E::ApprovalRateLimited {
+            refusal(&E::StepUpRateLimited {
                 retry_after_secs: Some(7)
             })
             .1,
@@ -1048,7 +996,7 @@ mod tests {
         for (code, line) in known {
             assert_eq!(shown(code), Some(line), "{code}");
         }
-        for code in [C::WriteLog, C::Apply, C::Journal, C::Restore, C::Approval] {
+        for code in [C::WriteLog, C::Apply, C::Journal, C::Restore] {
             assert_eq!(shown(code.as_str()), Some(JOB_CODE_GENERIC), "{code:?}");
         }
         for code in C::every() {
@@ -1164,7 +1112,6 @@ mod tests {
             E::WrongPassword,
             E::PbxTransport,
             E::Locked,
-            E::ApprovalExpired,
             E::GrantInvalid,
         ] {
             assert!(!plans_again(&err), "{err:?}");

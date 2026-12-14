@@ -64,39 +64,28 @@ fn rolled_back_profile_json_fails_closed_to_prod_profile() {
         .any(|e| e.kind == AuditKind::ModeCounterRollback));
 }
 
+/// A tokens file from before #224 names an approver, and its tokens may give
+/// `approve`. The daemon loads it, drops the scope, and the tokens still verify.
 #[test]
-fn approver_with_plan_scope_rejected_at_load() {
+fn a_tokens_file_that_still_names_an_approver_loads() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("tokens.json");
-    let mut file = kxprovd::test_util::default_tokens_file();
-    for t in &mut file.tokens {
-        if t.id.as_str() == "approver" {
-            t.scopes.push(Scope::Plan);
+    let file = kxprovd::test_util::default_tokens_file();
+    let mut older = serde_json::to_value(&file).unwrap();
+    older["approver_token_id"] = serde_json::json!("approver");
+    for token in older["tokens"].as_array_mut().unwrap() {
+        if token["id"] == "approver" {
+            token["scopes"] = serde_json::json!(["read", "approve"]);
         }
     }
-    TokenStore::write_test_file(&path, &file).unwrap();
-    let err = match TokenStore::load_insecure(path) {
-        Err(e) => e,
-        Ok(_) => panic!("expected load to fail"),
+    std::fs::write(&path, serde_json::to_vec(&older).unwrap()).unwrap();
+    let store = match TokenStore::load_insecure(path) {
+        Ok(store) => store,
+        Err(e) => panic!("a file from before #224 did not load: {e}"),
     };
-    assert!(
-        err.to_string().contains("approver") || err.to_string().contains("Plan"),
-        "{err}"
-    );
-}
-
-#[test]
-fn approver_with_plan_scope_rejected_at_mint() {
-    let mut file = kxprovd::test_util::default_tokens_file();
-    for t in &mut file.tokens {
-        if t.id.as_str() == "approver" {
-            t.scopes.push(Scope::Write);
-        }
-    }
-    assert_eq!(
-        kxprov_api::validate_tokens_file(&file),
-        Err(kxprov_api::TokenValidationError::ApproverMustNotHoldPlanOrWrite)
-    );
+    assert!(store
+        .verify_bearer(kxprovd::test_util::APPROVER_SECRET, 0, Scope::Read)
+        .is_ok());
 }
 
 #[tokio::test]

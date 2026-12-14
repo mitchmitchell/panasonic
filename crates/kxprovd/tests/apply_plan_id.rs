@@ -7,7 +7,7 @@ mod common;
 use kxprov_api::{
     resolve_profile_data_dir, ApiClient, ApiError, ApplyPlanParams, ApplyStatusParams, DiffHash,
     FieldKindWire, PlanChangeParams, PlanChangeResult, PlanId, Profile, ReadFieldsParams,
-    RequestBody, ResponseResult, SubmitApprovalParams,
+    RequestBody, ResponseResult,
 };
 use serde_json::json;
 use std::path::Path;
@@ -243,32 +243,6 @@ async fn a_plan_the_daemon_does_not_hold_is_told_by_a_code_of_its_own() -> TestR
         )
         .await;
     assert_eq!(refused_as(&asked), not_found, "{asked:?}");
-
-    let no_prefix_of_it = if plan.plan_id.as_str().starts_with("00000000") {
-        "11111111"
-    } else {
-        "00000000"
-    };
-    for reference in [not_held.as_str(), no_prefix_of_it] {
-        let approved = api
-            .call_auth(
-                RequestBody::SubmitApproval {
-                    params: SubmitApprovalParams {
-                        plan_id: reference.to_owned(),
-                        diff_hash: plan.diff_hash.clone(),
-                        profile: Profile::Test,
-                        grant: None,
-                    },
-                },
-                Some(common::bearer_auth(common::APPROVER_SECRET)),
-            )
-            .await;
-        assert_eq!(
-            refused_as(&approved),
-            not_found,
-            "{reference}: {approved:?}"
-        );
-    }
 
     let held = apply(&mut api, &plan.plan_id, &DiffHash("0".repeat(64))).await;
     assert_eq!(

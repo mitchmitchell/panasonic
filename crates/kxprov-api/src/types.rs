@@ -1,4 +1,4 @@
-use crate::ids::{Approval, DiffHash, PlanId, TokenId};
+use crate::ids::{DiffHash, PlanId, TokenId};
 use crate::ApiErrorCode;
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +28,6 @@ pub enum Scope {
     Read,
     Plan,
     Write,
-    Approve,
     /// Read stored SMDR call records; separate from [`Scope::Read`] (S6).
     CallLog,
 }
@@ -60,7 +59,7 @@ pub struct StatusResponse {
     pub locked_alert: Option<LockedAlertStatus>,
     pub queue_depth: u32,
     pub active_job: Option<String>,
-    /// Whether a web session can have a plan approved or applied here. A daemon from
+    /// Whether a web session can have a plan applied here. A daemon from
     /// before there was a step-up does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_apply: Option<crate::WebApply>,
@@ -113,23 +112,6 @@ pub struct PlanChangeResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestAuth {
     pub bearer: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubmitApprovalParams {
-    /// Full 32-hex plan id or exactly 8-hex prefix (v2.11).
-    pub plan_id: String,
-    pub diff_hash: DiffHash,
-    pub profile: Profile,
-    /// The grant of a web session's step-up for this approval. With one, the request
-    /// is allowed by the grant and by nothing else; without one, by its token's scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant: Option<crate::CarriedApprovalGrant>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubmitApprovalResult {
-    pub approval: Approval,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,9 +291,6 @@ pub enum RequestBody {
     PlanChange {
         params: PlanChangeParams,
     },
-    SubmitApproval {
-        params: SubmitApprovalParams,
-    },
     SetMode {
         params: SetModeParams,
     },
@@ -383,7 +362,6 @@ impl RequestBody {
             | RequestBody::SmdrStatus
             | RequestBody::SmdrSubscribe { .. } => false,
             RequestBody::PlanChange { .. }
-            | RequestBody::SubmitApproval { .. }
             | RequestBody::SetMode { .. }
             | RequestBody::BackupNow { .. }
             | RequestBody::ApplyPlan { .. }
@@ -433,12 +411,10 @@ pub enum ResponseResult {
     Status(StatusResponse),
     ReadFields(ReadFieldsResult),
     PlanChange(PlanChangeResult),
-    SubmitApproval(SubmitApprovalResult),
     SetMode(SetModeResult),
     ListBackups(ListBackupsResult),
     BackupNow(BackupNowResult),
     Job(JobRef),
-    ApplyApprovalRequired(ApplyApprovalRequiredResult),
     ApplyStatus(crate::ApplyStatusResult),
     Unlock(UnlockResult),
     Restore(RestoreResult),
@@ -455,20 +431,6 @@ pub enum ResponseResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobRef {
     pub job_id: String,
-}
-
-/// Returned when apply is blocked pending approval (v2.11).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApplyApprovalRequiredResult {
-    pub plan_id: PlanId,
-    pub diff_hash: DiffHash,
-    pub status: ApplyPlanAwaitingStatus,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApplyPlanAwaitingStatus {
-    ApprovalRequired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -3,32 +3,28 @@ use kxprov_mcp::KxMcpServer;
 use kxprov_mock::{scopes_for_role, ScopeSet};
 
 #[test]
-fn tester_list_excludes_write_and_approve_tools() {
+fn tester_list_excludes_write_tools() {
     let scopes = scopes_for_role("tester");
     assert!(KxMcpServer::tool_visible_for_scopes("status", &scopes));
     assert!(KxMcpServer::tool_visible_for_scopes("plan_change", &scopes));
     assert!(!KxMcpServer::tool_visible_for_scopes("apply_plan", &scopes));
     assert!(!KxMcpServer::tool_visible_for_scopes("rollback", &scopes));
-    assert!(!KxMcpServer::tool_visible_for_scopes(
-        "submit_approval",
-        &scopes
-    ));
 }
 
 #[test]
-fn communications_list_includes_write_not_approve() {
+fn communications_list_includes_write() {
     let scopes = scopes_for_role("communications");
     assert!(KxMcpServer::tool_visible_for_scopes("apply_plan", &scopes));
-    assert!(!KxMcpServer::tool_visible_for_scopes(
-        "submit_approval",
-        &scopes
-    ));
 }
 
 #[test]
-fn approver_list_includes_approve_only_among_mutators() {
+/// A token file from before #224 may still give the role `approver`: such a token now
+/// sees the tools that read, and no tool that changes anything, and no tool is called
+/// `submit_approval` for anyone.
+fn an_approver_from_before_224_only_reads() {
     let scopes = scopes_for_role("approver");
-    assert!(KxMcpServer::tool_visible_for_scopes(
+    assert!(KxMcpServer::tool_visible_for_scopes("status", &scopes));
+    assert!(!KxMcpServer::tool_visible_for_scopes(
         "submit_approval",
         &scopes
     ));

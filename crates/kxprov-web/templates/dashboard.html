@@ -113,8 +113,7 @@
       {% endif %}
       {% if show_production_plan_hint %}
       <p class="production-hint">
-        <strong>Production:</strong> use plan id prefix <code class="hash-code">{{ plan_id_prefix }}</code> when submitting approval in chat (with full diff hash).
-        Approval window expires <time datetime="{{ plan_expires_at_iso }}">{{ plan_expires_at_chicago }}</time>
+        <strong>Production:</strong> the plan expires <time datetime="{{ plan_expires_at_iso }}">{{ plan_expires_at_chicago }}</time>
         (<span class="plan-expiry-countdown" data-expires-ms="{{ plan_expires_at_ms }}">…</span>).
       </p>
       <script src="/static/plan-expiry.js" defer></script>

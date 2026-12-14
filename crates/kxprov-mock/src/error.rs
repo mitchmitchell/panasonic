@@ -1,4 +1,3 @@
-use kxprov_api::ApplyApprovalRequiredResult;
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -9,23 +8,13 @@ pub enum BackendError {
     ForbiddenAdmin,
     #[error("unauthorized")]
     Unauthorized,
-    #[error("approval required")]
-    ApprovalRequired(ApplyApprovalRequiredResult),
-    #[error("approval invalid or expired")]
-    InvalidApproval,
-    #[error("approver must differ from plan requester")]
-    ApproverMustDiffer,
-    /// The approver has submitted as many approvals as the approval book takes in an
-    /// hour or a day. It says how long until the book takes another, where it said.
-    #[error("approval submit rate limit exceeded")]
-    ApprovalRateLimited { retry_after_secs: Option<u64> },
     #[error("invalid scope combination")]
     InvalidScopeSet,
     #[error("ambiguous plan id prefix")]
     AmbiguousPlanPrefix,
     #[error("plan not found")]
     PlanNotFound,
-    #[error("plan or approval window expired")]
+    #[error("plan expired")]
     PlanExpired,
     /// The daemon could not tell the plan's apply status because apply jobs of the plan
     /// kept changing while it read (`apply_status_busy`). Nothing is wrong with the
@@ -80,10 +69,6 @@ pub enum BackendError {
     /// grants as it will. The same request may be sent again.
     #[error("the daemon is busy checking passwords; ask again")]
     StepUpBusy,
-    /// The digits typed to approve a plan on the web are not the first 8 of its hash.
-    /// The grant was not spent.
-    #[error("the typed digits are not the first 8 of the plan's hash")]
-    TypedPrefixWrong,
     /// The daemon is LOCKED, and writes nothing until a root admin unlocks it.
     #[error("the daemon is LOCKED: nothing was written")]
     Locked,
@@ -105,18 +90,6 @@ pub enum BackendError {
     /// The records the plan was made against have changed since. Plan again.
     #[error("the phone system's records changed since the plan was made: plan again")]
     LiveBaseChanged,
-    /// The plan needs an approval, and the book holds none for it.
-    #[error("no approval of this plan is held")]
-    ApprovalNotFound,
-    /// The plan's approval was used by another apply already.
-    #[error("the plan's approval was used already")]
-    ApprovalConsumed,
-    /// The plan's approval's time has run out.
-    #[error("the plan's approval has expired")]
-    ApprovalExpired,
-    /// The approval is for another profile than the plan's.
-    #[error("the approval is for another profile")]
-    ApprovalProfileMismatch,
     /// The daemon's queue holds as many jobs as it takes.
     #[error("the daemon has as many jobs as it takes: try again later")]
     QueueFull,
@@ -149,10 +122,6 @@ impl BackendError {
             BackendError::ForbiddenScope
             | BackendError::ForbiddenAdmin
             | BackendError::Unauthorized
-            | BackendError::ApprovalRequired(_)
-            | BackendError::InvalidApproval
-            | BackendError::ApproverMustDiffer
-            | BackendError::ApprovalRateLimited { .. }
             | BackendError::InvalidScopeSet
             | BackendError::AmbiguousPlanPrefix
             | BackendError::PlanNotFound
@@ -171,7 +140,6 @@ impl BackendError {
             | BackendError::WrongPassword
             | BackendError::GrantInvalid
             | BackendError::StepUpUnavailable
-            | BackendError::TypedPrefixWrong
             | BackendError::Locked
             | BackendError::TransitionBlocked
             | BackendError::PlanAlreadyApplied
@@ -179,10 +147,6 @@ impl BackendError {
             | BackendError::PlanHashMismatch
             | BackendError::PlanProfileMismatch
             | BackendError::LiveBaseChanged
-            | BackendError::ApprovalNotFound
-            | BackendError::ApprovalConsumed
-            | BackendError::ApprovalExpired
-            | BackendError::ApprovalProfileMismatch
             | BackendError::QueueFull
             | BackendError::Internal => None,
         }
@@ -191,20 +155,16 @@ impl BackendError {
 
 impl BackendError {
     /// The wait a rate limit told, in whole seconds, where it told one: the step-up's
-    /// limit of wrong passwords and the approval book's limit. Such a refusal passes in
+    /// limit of wrong passwords. Such a refusal passes in
     /// that time, so a caller may send the same request again after it. `None` for every
     /// other error, and for a limit that told no wait. Every variant is named, so that a
     /// new one has to be placed.
     pub fn told_wait_secs(&self) -> Option<u64> {
         match self {
-            BackendError::StepUpRateLimited { retry_after_secs }
-            | BackendError::ApprovalRateLimited { retry_after_secs } => *retry_after_secs,
+            BackendError::StepUpRateLimited { retry_after_secs } => *retry_after_secs,
             BackendError::ForbiddenScope
             | BackendError::ForbiddenAdmin
             | BackendError::Unauthorized
-            | BackendError::ApprovalRequired(_)
-            | BackendError::InvalidApproval
-            | BackendError::ApproverMustDiffer
             | BackendError::InvalidScopeSet
             | BackendError::AmbiguousPlanPrefix
             | BackendError::PlanNotFound
@@ -224,7 +184,6 @@ impl BackendError {
             | BackendError::GrantInvalid
             | BackendError::StepUpUnavailable
             | BackendError::StepUpBusy
-            | BackendError::TypedPrefixWrong
             | BackendError::Locked
             | BackendError::TransitionBlocked
             | BackendError::PlanAlreadyApplied
@@ -232,10 +191,6 @@ impl BackendError {
             | BackendError::PlanHashMismatch
             | BackendError::PlanProfileMismatch
             | BackendError::LiveBaseChanged
-            | BackendError::ApprovalNotFound
-            | BackendError::ApprovalConsumed
-            | BackendError::ApprovalExpired
-            | BackendError::ApprovalProfileMismatch
             | BackendError::QueueFull
             | BackendError::Internal => None,
         }
@@ -247,14 +202,8 @@ mod tests {
     use super::{BackendError, ASK_AGAIN_AFTER};
 
     #[test]
-    fn only_a_rate_limit_tells_a_wait_of_its_own_and_only_the_wait_it_was_told() {
+    fn only_the_rate_limit_tells_a_wait_of_its_own_and_only_the_wait_it_was_told() {
         for (limit, told) in [
-            (
-                BackendError::ApprovalRateLimited {
-                    retry_after_secs: Some(1_234),
-                },
-                Some(1_234),
-            ),
             (
                 BackendError::StepUpRateLimited {
                     retry_after_secs: Some(60),
@@ -262,7 +211,7 @@ mod tests {
                 Some(60),
             ),
             (
-                BackendError::ApprovalRateLimited {
+                BackendError::StepUpRateLimited {
                     retry_after_secs: None,
                 },
                 None,
@@ -275,7 +224,6 @@ mod tests {
             BackendError::ReplyLost,
             BackendError::ApplyStatusBusy,
             BackendError::StepUpBusy,
-            BackendError::InvalidApproval,
             BackendError::UnexpectedReply,
         ] {
             assert_eq!(none.told_wait_secs(), None, "{none:?}");
@@ -334,11 +282,7 @@ mod tests {
             BackendError::ReplyLost,
             BackendError::ForbiddenScope,
             BackendError::PlanExpired,
-            BackendError::ApprovalRateLimited {
-                retry_after_secs: Some(60),
-            },
             BackendError::PbxTransport,
-            BackendError::TypedPrefixWrong,
             BackendError::StepUpRateLimited {
                 retry_after_secs: Some(60),
             },

@@ -133,8 +133,7 @@ api_error_codes! {
     /// written, or a task of it ended. The message is fixed and says nothing of the
     /// fault, which the daemon logs. Nothing about the request was wrong.
     Internal = "internal", Gateway;
-    /// A request names a plan by something that is not a plan id, or, for an
-    /// approval, by something that is neither a plan id nor a prefix of one.
+    /// A request names a plan by something that is not a plan id.
     InvalidPlanId = "invalid_plan_id", Gateway;
     /// A request names a plan the daemon does not hold. A plan that is held and could
     /// not be read is another code, so a caller tells the two apart by the code and
@@ -163,22 +162,6 @@ api_error_codes! {
     /// A write refused because the move from testing to production did not verify, and
     /// writes are blocked until it does. Nothing was written.
     TransitionBlocked = "transition_blocked", Gateway;
-    /// An apply that needs an approval, where the book holds none for the plan, its
-    /// hash and its profile.
-    ApprovalNotFound = "approval_not_found", Gateway;
-    /// An apply whose approval was used by another apply already.
-    ApprovalConsumed = "approval_consumed", Gateway;
-    /// An apply whose approval's time has run out.
-    ApprovalExpired = "approval_expired", Gateway;
-    /// An approval, or an apply on one, for another profile than the plan's.
-    ApprovalProfileMismatch = "approval_profile_mismatch", Gateway;
-    /// An approval by the token that made the plan. The one who approves a plan is
-    /// never the one who made it.
-    ApproverMustDiffer = "approver_must_differ", Gateway;
-    /// An approval refused because its approver has submitted as many approvals as
-    /// the approval book takes in an hour or in a day. No approval was recorded. It is
-    /// not the code of a step-up's wrong passwords, which is [`Self::RateLimited`].
-    ApprovalRateLimited = "approval_rate_limited", Gateway;
     /// An `apply_status` that got no answer because apply jobs of the plan kept
     /// coming, beginning or ending while the plan's records were read. Nothing is wrong
     /// with the records, and the same request may be sent again.
@@ -202,9 +185,6 @@ api_error_codes! {
     /// may be sent again. It is also the admin CLI's code of a mode change refused while
     /// a job runs.
     Busy = "busy", Gateway;
-    /// A web approval whose typed digits are not the first 8 of the plan's hash. The
-    /// grant is not spent, and may be used again with the right digits.
-    TypedPrefix = "typed_prefix", Gateway;
     /// A mode change the daemon would not make.
     Mode = "mode", Admin;
     /// A move to production refused for a reason other than its two below.
@@ -340,19 +320,12 @@ mod tests {
                 "live_base_changed",
                 "locked",
                 "transition_blocked",
-                "approval_not_found",
-                "approval_consumed",
-                "approval_expired",
-                "approval_profile_mismatch",
-                "approver_must_differ",
-                "approval_rate_limited",
                 "apply_status_busy",
                 "rate_limited",
                 "wrong_password",
                 "grant_invalid",
                 "step_up_unavailable",
                 "busy",
-                "typed_prefix",
                 "mode",
                 "transition",
                 "transition_mismatch",

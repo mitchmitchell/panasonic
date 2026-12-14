@@ -240,10 +240,6 @@ fn load_by_hash_from_file(
 
 fn load_by_hash_from_raw(raw: &str) -> anyhow::Result<HashMap<[u8; 32], McpTokenRecord>> {
     let entries = load_token_entries(raw)?;
-    let approver_count = entries.iter().filter(|e| e.role == "approver").count();
-    if approver_count != 1 {
-        anyhow::bail!("token file must contain exactly one approver (found {approver_count})");
-    }
     let now_ms = OffsetDateTime::now_utc().unix_timestamp() as u64 * 1000;
     let mut by_hash = HashMap::new();
     for entry in entries {
@@ -254,7 +250,6 @@ fn load_by_hash_from_raw(raw: &str) -> anyhow::Result<HashMap<[u8; 32], McpToken
         }
         let hash = decode_sha256_hex(&entry.token_sha256_hex)?;
         let scopes = scopes_for_role(&entry.role);
-        scopes.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
         by_hash.insert(
             hash,
             McpTokenRecord {
@@ -489,7 +484,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_multiple_approvers() {
+    /// A token file from before #224 may give the role `approver` to any number of
+    /// tokens, or to none: it loads, and each such token only reads.
+    fn a_file_with_approvers_from_before_224_loads_and_they_only_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tokens.toml");
         write_tokens(
@@ -509,8 +506,14 @@ token_sha256_hex = "020202020202020202020202020202020202020202020202020202020202
         );
         crate::secret_file::set_skip_secret_file_checks(true);
         let result = McpTokenStore::from_file(&path);
-        let err = result.err().expect("load should fail");
-        assert!(err.to_string().contains("exactly one approver"));
+        assert!(
+            result.is_ok(),
+            "a file from before #224 loads: {:?}",
+            result.err()
+        );
+        assert!(scopes_for_role("approver").allows_read());
+        assert!(!scopes_for_role("approver").allows_write());
+        assert!(!scopes_for_role("approver").allows_plan());
     }
 
     #[test]

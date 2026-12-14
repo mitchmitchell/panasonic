@@ -1,14 +1,11 @@
 use crate::apply::{lock_on_apply_failure, run_apply, ApplyError, ApplyFailure};
 use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
-use crate::approval::{ApprovalBook, ConsumedApproval};
 use crate::backup::{image_from_wire, BackupForWrite, BackupStore, Saved, Taken};
 use crate::config::Config;
 use crate::gates::{prod_write_gate, restore_write_gate};
 use crate::journal::{Journal, JournalEntry};
 use crate::locked::LockedStore;
-use crate::mode::write_approval_required;
 use crate::plan_store::{PlanSnapshot, PlanStore};
-use crate::principal::RecordedPrincipal;
 use crate::queue::{field_kind_wire, ApplyRequest, JobKind, JobOutcome, JobRequest};
 use crate::restore::{plan_restore, RestoreDone, RestoreRequest};
 use crate::time::now_ms;
@@ -37,7 +34,6 @@ pub struct WorkerCtx {
     pub goliath: crate::goliath::GoliathQueue,
     pub locked: LockedStore,
     pub transition: TransitionBlockStore,
-    pub approvals: ApprovalBook,
     /// Waits between the attempts of a backup read, in milliseconds.
     pub read_backoff: fn(u64),
 }
@@ -480,27 +476,6 @@ fn commit_backup(
     saved.map_err(|e| (kxprov_api::JobErrorCode::Backup, e.to_string()))
 }
 
-fn apply_job_approval_gate(
-    ctx: &WorkerCtx,
-    profile: Profile,
-    plan_id: &kxprov_api::PlanId,
-    diff_hash: &kxprov_api::DiffHash,
-) -> Option<Refusal> {
-    if !write_approval_required(profile, OperationalMode::Production) {
-        return None;
-    }
-    if ctx
-        .approvals
-        .is_consumed_for_apply(plan_id, diff_hash, profile)
-    {
-        return None;
-    }
-    Some(Refusal::because(
-        kxprov_api::JobErrorCode::Approval,
-        "apply approval was not consumed before job ran",
-    ))
-}
-
 fn apply_job_prod_gate(ctx: &WorkerCtx, profile: Profile) -> Option<Refusal> {
     let locked = ctx.locked.in_force().locked;
     let gate = prod_write_gate(profile, locked, ctx.transition.writes_blocked())?;
@@ -533,8 +508,7 @@ impl From<Refusal> for JobOutcome {
     }
 }
 
-/// An apply job that ended before its first write frame, with what it reports. The
-/// approval it ran on goes back, because nothing it approved was sent.
+/// An apply job that ended before its first write frame, with what it reports.
 #[derive(Debug, PartialEq, Eq)]
 struct NothingSent(Refusal);
 
@@ -583,7 +557,7 @@ async fn run_apply_job(
             audited.end = end;
             outcome
         }
-        Err(NothingSent(refusal)) => give_approval_back(&ctx.approvals, request.approval, refusal),
+        Err(NothingSent(refusal)) => refusal.into(),
     };
     if let JobOutcome::Err { code, .. } = &outcome {
         audited.code = Some(code.as_str().to_owned());
@@ -718,30 +692,6 @@ fn restore_job(
     })
 }
 
-/// Gives back the approval of an apply that sent nothing, so that the same plan does not
-/// have to be approved again. If it cannot be given back, the job's message says so.
-fn give_approval_back(
-    approvals: &ApprovalBook,
-    approval: Option<ConsumedApproval>,
-    refusal: Refusal,
-) -> JobOutcome {
-    let Some(approval) = approval else {
-        return refusal.into();
-    };
-    let Err(e) = approvals.release_consumed(approval) else {
-        return refusal.into();
-    };
-    tracing::error!(error = %e, "the approval of an apply that sent nothing was not given back");
-    Refusal {
-        code: refusal.code,
-        message: format!(
-            "{}; its approval could not be given back: {e}",
-            refusal.message
-        ),
-    }
-    .into()
-}
-
 /// An apply whose intent is in the write log.
 struct BegunApply<'a> {
     log: JobWriteLog<'a>,
@@ -768,11 +718,6 @@ fn begin_apply<'a>(
     if let Some(refused) = apply_job_prod_gate(ctx, profile) {
         return Err(NothingSent(refused));
     }
-    if let Some(refused) =
-        apply_job_approval_gate(ctx, profile, &request.plan_id, &request.diff_hash)
-    {
-        return Err(NothingSent(refused));
-    }
     let backup = backup_gate(ctx, profile)?;
     let b0 = backup
         .backup()
@@ -792,7 +737,6 @@ fn begin_apply<'a>(
         diff_hash: request.diff_hash.0.clone(),
         b0: b0.clone(),
         by: Some((&request.by()).into()),
-        approved_by: request.approved_by().map(RecordedPrincipal::from),
     })
     .map_err(|e| {
         NothingSent::because(
@@ -1087,7 +1031,6 @@ mod prod_gate_tests {
             goliath: GoliathQueue::new(data.join("goliath")).expect("goliath"),
             locked: locked_store,
             transition: TransitionBlockStore::new(&data),
-            approvals: ApprovalBook::new(&data),
             read_backoff: |_ms| {},
         }
     }
@@ -1183,18 +1126,6 @@ mod prod_gate_tests {
             .unwrap();
         assert!(!ctx.locked.in_force().locked);
         assert!(ctx.write_log.load().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_apply_job_on_prod_needs_no_approval() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = test_worker_ctx(&tmp, false);
-        let plan_id = kxprov_api::PlanId::from_bytes([1; 16]);
-        let diff = kxprov_api::DiffHash("d".into());
-        assert_eq!(
-            apply_job_approval_gate(&ctx, Profile::Prod, &plan_id, &diff),
-            None
-        );
     }
 
     #[tokio::test]
@@ -1360,11 +1291,10 @@ mod log_redaction_tests {
 mod apply_outcome_tests {
     use super::prod_gate_tests::test_worker_ctx;
     use super::{
-        build_plan, field_kind_wire, field_patch, give_approval_back, run_apply_job, run_backup,
-        run_plan, run_restore_job, Granularity, JobOutcome, Refusal, WorkerCtx,
+        build_plan, field_kind_wire, field_patch, run_apply_job, run_backup, run_plan,
+        run_restore_job, Granularity, JobOutcome, WorkerCtx,
     };
     use crate::apply_audit::{ApplyAudit, ApplyJobEnded};
-    use crate::approval::ConsumedApproval;
     use crate::backup::{image_from_wire, BackupImage, BackupLine, BackupMeta, Taken};
     use crate::config::TransportKind;
     use crate::journal::JournalEntry;
@@ -1484,33 +1414,12 @@ mod apply_outcome_tests {
         }
     }
 
-    /// Lets an apply of `plan` past the approval that the prod profile asks for, and
-    /// gives what the request then carries: the approval it was let through on.
-    async fn approved(ctx: &WorkerCtx, plan: &Plan) -> Result<Option<ConsumedApproval>, TestError> {
-        let profile = *ctx.profile.read().await;
-        if profile != Profile::Prod {
-            return Ok(None);
-        }
-        let now = crate::time::now_ms();
-        let approver = TokenId("approver".into());
-        ctx.approvals.submit(
-            plan.0.clone(),
-            plan.1.clone(),
-            profile,
-            &writer(),
-            approver,
-            now,
-        )?;
-        Ok(Some(ctx.approvals.consume(&plan.0, &plan.1, profile, now)?))
-    }
-
-    async fn apply(ctx: &WorkerCtx, plan: &Plan, approval: Option<ConsumedApproval>) -> JobOutcome {
+    async fn apply(ctx: &WorkerCtx, plan: &Plan) -> JobOutcome {
         let request = ApplyRequest {
             plan_id: plan.0.clone(),
             diff_hash: plan.1.clone(),
             token_id: writer(),
             web: None,
-            approval,
         };
         run_apply_job(ctx, APPLY_JOB, request).await.0
     }
@@ -1611,22 +1520,14 @@ mod apply_outcome_tests {
         Ok(unlocked_now && !ctx.locked.in_force().locked)
     }
 
-    /// Whether the approval `plan` was applied on can let an apply through again.
-    fn approval_is_back(ctx: &WorkerCtx, plan: &Plan) -> bool {
-        ctx.approvals
-            .has_active(&plan.0, &plan.1, Profile::Prod, crate::time::now_ms())
-            .is_ok_and(|active| active)
-    }
-
     #[tokio::test]
     async fn an_apply_refused_at_the_plan_check_does_not_lock_on_any_profile() -> TestResult {
         for profile in EVERY_PROFILE {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let no_such_plan = (PlanId::from_bytes([0; 16]), DiffHash("0".repeat(64)));
-            let approval = approved(&ctx, &no_such_plan).await?;
 
-            let outcome = apply(&ctx, &no_such_plan, approval).await;
+            let outcome = apply(&ctx, &no_such_plan).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "plan"),
@@ -1635,11 +1536,6 @@ mod apply_outcome_tests {
             assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
             assert!(left_unlocked(&ctx)?, "{profile:?}");
             assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
-            assert_eq!(
-                approval_is_back(&ctx, &no_such_plan),
-                profile == Profile::Prod,
-                "{profile:?}: only the prod profile has an approval to give back"
-            );
         }
         Ok(())
     }
@@ -1656,10 +1552,9 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let mut ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             ctx.config.password = "not-the-password".into();
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "protocol"),
@@ -1669,11 +1564,6 @@ mod apply_outcome_tests {
             );
             assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
             assert!(left_unlocked(&ctx)?, "{profile:?}");
-            assert_eq!(
-                approval_is_back(&ctx, &plan),
-                profile == Profile::Prod,
-                "{profile:?}"
-            );
         }
         Ok(())
     }
@@ -1687,10 +1577,9 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             inject(&ctx, Fault::ReadRefused)?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "protocol"),
@@ -1700,11 +1589,6 @@ mod apply_outcome_tests {
             assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
             assert!(left_unlocked(&ctx)?, "{profile:?}");
             assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
-            assert_eq!(
-                approval_is_back(&ctx, &plan),
-                profile == Profile::Prod,
-                "{profile:?}"
-            );
         }
         Ok(())
     }
@@ -1744,7 +1628,7 @@ mod apply_outcome_tests {
         let ctx = worker_on(&tmp, Profile::Prod, false).await?;
         let plan = planned(&ctx).await?;
 
-        let outcome = apply(&ctx, &plan, None).await;
+        let outcome = apply(&ctx, &plan).await;
 
         assert!(
             matches!(outcome, JobOutcome::ApplyPlan { .. }),
@@ -1764,7 +1648,7 @@ mod apply_outcome_tests {
             *ctx.profile.write().await = Profile::Prod;
             let plan = planned(&ctx).await?;
 
-            let outcome = apply(&ctx, &plan, None).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 matches!(outcome, JobOutcome::ApplyPlan { .. }),
@@ -1780,59 +1664,23 @@ mod apply_outcome_tests {
         Ok(())
     }
 
-    /// An apply whose start cannot be journaled sends nothing and gives its approval back.
+    /// An apply whose start cannot be journaled sends nothing.
     #[tokio::test]
-    async fn an_apply_whose_start_cannot_be_journaled_sends_nothing_and_keeps_its_approval(
-    ) -> TestResult {
+    async fn an_apply_whose_start_cannot_be_journaled_sends_nothing() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, Profile::Prod, true).await?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
         let journal = tmp.path().join("journal.jsonl");
         std::fs::remove_file(&journal)?;
         std::fs::create_dir(&journal)?;
 
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
 
         assert!(
             failed_as(&outcome, "journal", "ApplyStart not persisted"),
             "{outcome:?}"
         );
         assert_eq!(write_frames_received(&ctx)?, 0);
-        assert!(approval_is_back(&ctx, &plan));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_refusal_says_so_when_its_approval_cannot_be_given_back() -> TestResult {
-        let tmp = tempfile::tempdir()?;
-        let ctx = worker_on(&tmp, Profile::Prod, false).await?;
-        let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?.ok_or("no approval")?;
-        let why = || Refusal::because(kxprov_api::JobErrorCode::Backup, "why");
-        let says_only_why = |outcome: &JobOutcome| matches!(outcome, JobOutcome::Err { code, message } if *code == kxprov_api::JobErrorCode::Backup && message == "why");
-
-        let with_none = give_approval_back(&ctx.approvals, None, why());
-        assert!(says_only_why(&with_none), "{with_none:?}");
-        assert!(!approval_is_back(&ctx, &plan));
-
-        let given_back = give_approval_back(&ctx.approvals, Some(approval), why());
-        assert!(says_only_why(&given_back), "{given_back:?}");
-        assert!(approval_is_back(&ctx, &plan));
-
-        let spent_again =
-            ctx.approvals
-                .consume(&plan.0, &plan.1, Profile::Prod, crate::time::now_ms())?;
-        std::fs::write(tmp.path().join("approvals.json"), br#"{"items":[]}"#)?;
-        let with_its_row_gone = give_approval_back(&ctx.approvals, Some(spent_again), why());
-        assert!(
-            failed_as(
-                &with_its_row_gone,
-                "backup",
-                "why; its approval could not be given back"
-            ),
-            "the book no longer holds the row the lease names: {with_its_row_gone:?}"
-        );
         Ok(())
     }
 
@@ -1842,11 +1690,10 @@ mod apply_outcome_tests {
         let tmp = tempfile::tempdir()?;
         let mut ctx = worker_on(&tmp, Profile::Prod, true).await?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
         let before = commands_received(&ctx)?.len();
         ctx.config.transport = TransportKind::Serial;
 
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
 
         assert!(failed_as_an_apply(&outcome, "transport:"), "{outcome:?}");
         assert!(left_unlocked(&ctx)?);
@@ -1874,12 +1721,11 @@ mod apply_outcome_tests {
                 let tmp = tempfile::tempdir()?;
                 let ctx = worker_on(&tmp, profile, true).await?;
                 let plan = planned(&ctx).await?;
-                let approval = approved(&ctx, &plan).await?;
                 for fault in *sequence {
                     inject(&ctx, fault.clone())?;
                 }
 
-                let outcome = apply(&ctx, &plan, approval).await;
+                let outcome = apply(&ctx, &plan).await;
 
                 let lock = ctx.locked.in_force();
                 for saying in *sayings {
@@ -1899,11 +1745,6 @@ mod apply_outcome_tests {
                     "{profile:?} {sequence:?}"
                 );
                 assert!(closed_in_the_journal(&ctx)?, "{profile:?} {sequence:?}");
-                assert!(
-                    !approval_is_back(&ctx, &plan),
-                    "{profile:?} {sequence:?}: an apply that may have written keeps its \
-                     approval spent"
-                );
                 ctx.journal.replay(
                     &ctx.locked,
                     &ctx.write_log,
@@ -1954,10 +1795,9 @@ mod apply_outcome_tests {
             "two backups are newer than the one that stands behind the write"
         );
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
         inject(&ctx, Fault::SilentWrite)?;
 
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
 
         assert!(
             failed_as_an_apply(&outcome, "read-back mismatch"),
@@ -1988,10 +1828,9 @@ mod apply_outcome_tests {
         let [accepted] = <[BackupMeta; 1]>::try_from(ctx.backups.list()?)
             .map_err(|listed| format!("not one backup: {listed:?}"))?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
         inject(&ctx, Fault::SilentWrite)?;
 
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
 
         assert!(
             failed_as_an_apply(&outcome, "read-back mismatch"),
@@ -2047,10 +1886,9 @@ mod apply_outcome_tests {
             "the reply names both, the later first"
         );
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
         inject(&ctx, Fault::SilentWrite)?;
 
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
 
         assert!(
             failed_as_an_apply(&outcome, "read-back mismatch"),
@@ -2102,10 +1940,9 @@ mod apply_outcome_tests {
             "its fields now say the other line"
         );
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
         inject(&ctx, Fault::SilentWrite)?;
 
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
 
         assert!(
             failed_as_an_apply(&outcome, "read-back mismatch"),
@@ -2141,7 +1978,7 @@ mod apply_outcome_tests {
                 let plan = planned(&ctx).await?;
                 inject(&ctx, Fault::SilentWrite)?;
 
-                let outcome = apply(&ctx, &plan, None).await;
+                let outcome = apply(&ctx, &plan).await;
 
                 assert!(
                     failed_as_an_apply(&outcome, "read-back mismatch"),
@@ -2164,9 +2001,8 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 matches!(outcome, JobOutcome::ApplyPlan { .. }),
@@ -2186,13 +2022,12 @@ mod apply_outcome_tests {
                 1,
                 "{profile:?}: an apply takes no backup"
             );
-            assert!(!approval_is_back(&ctx, &plan), "{profile:?}");
         }
         Ok(())
     }
 
     /// Tester drop-in (D55 #163 @ 5bd55e6): kills X1 (the call site in `run_apply_job`
-    /// skipped). The lock lands after the plan is made and approved, as if set between
+    /// skipped). The lock lands after the plan is made, as if set between
     /// the API's accept and the worker's turn. The job itself must refuse, write nothing
     /// to the journal, and leave the lock as it was.
     #[tokio::test]
@@ -2202,12 +2037,11 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             ctx.locked
                 .set_locked("set after accept", None, crate::time::now_ms())?;
             let journal_before = ctx.journal.load()?.len();
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Locked),
@@ -2218,11 +2052,6 @@ mod apply_outcome_tests {
             assert!(
                 lock.locked && lock.reason == "set after accept",
                 "{profile:?}: {lock:?}"
-            );
-            assert_eq!(
-                approval_is_back(&ctx, &plan),
-                profile == Profile::Prod,
-                "{profile:?}: the job sent nothing, so its approval is not spent"
             );
         }
         Ok(())
@@ -2261,14 +2090,12 @@ mod apply_outcome_tests {
         RecordedPrincipal::from(&Principal::Token(TokenId(token.into())))
     }
 
-    /// The intent of an apply of `plan` by the writer, which on prod the approver
-    /// approved ([`approved`]), and which no one had to approve on another profile.
-    fn intent_of(plan: &Plan, profile: Profile, b0: Option<RestorePoint>) -> WriteEvent {
+    /// The intent of an apply of `plan` by the writer.
+    fn intent_of(plan: &Plan, b0: Option<RestorePoint>) -> WriteEvent {
         WriteEvent::ApplyIntent {
             plan_id: plan.0.as_str().to_string(),
             diff_hash: plan.1 .0.clone(),
             by: Some(recorded("writer")),
-            approved_by: (profile == Profile::Prod).then(|| recorded("approver")),
             b0,
         }
     }
@@ -2300,11 +2127,10 @@ mod apply_outcome_tests {
                 of_another_profile,
             )?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             let targets = targets_of(&ctx, &plan)?;
             assert!(!targets.is_empty());
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 matches!(outcome, JobOutcome::ApplyPlan { .. }),
@@ -2317,7 +2143,7 @@ mod apply_outcome_tests {
                 profile,
                 line: BackupLine::Simulator,
             };
-            let mut expected = vec![intent_of(&plan, profile, Some(b0))];
+            let mut expected = vec![intent_of(&plan, Some(b0))];
             for target in &targets {
                 expected.push(WriteEvent::WriteIntent { target: *target });
                 expected.push(WriteEvent::WriteVerified { target: *target });
@@ -2339,8 +2165,7 @@ mod apply_outcome_tests {
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, Profile::Prod, true).await?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
-        let applied = apply(&ctx, &plan, approval).await;
+        let applied = apply(&ctx, &plan).await;
         assert!(
             matches!(applied, JobOutcome::ApplyPlan { .. }),
             "{applied:?}"
@@ -2376,8 +2201,7 @@ mod apply_outcome_tests {
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, Profile::Prod, true).await?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
-        let applied = apply(&ctx, &plan, approval).await;
+        let applied = apply(&ctx, &plan).await;
         assert!(
             matches!(applied, JobOutcome::ApplyPlan { .. }),
             "{applied:?}"
@@ -2405,11 +2229,10 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             let journal_before = ctx.journal.load()?;
 
             let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), 0);
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
             drop(refused_appends);
 
             assert!(
@@ -2420,11 +2243,6 @@ mod apply_outcome_tests {
             assert_eq!(ctx.journal.load()?, journal_before, "{profile:?}");
             assert!(logged_for_the_apply(&ctx)?.is_empty(), "{profile:?}");
             assert!(left_unlocked(&ctx)?, "{profile:?}");
-            assert_eq!(
-                approval_is_back(&ctx, &plan),
-                profile == Profile::Prod,
-                "{profile:?}: nothing was sent, so the approval is not spent"
-            );
         }
         Ok(())
     }
@@ -2435,10 +2253,9 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
 
             let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), 1);
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
             drop(refused_appends);
 
             assert!(
@@ -2447,11 +2264,6 @@ mod apply_outcome_tests {
             );
             assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
             assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
-            assert_eq!(
-                approval_is_back(&ctx, &plan),
-                profile == Profile::Prod,
-                "{profile:?}"
-            );
             let logged = logged_for_the_apply(&ctx)?;
             assert!(
                 matches!(logged.first(), Some(WriteEvent::ApplyIntent { .. })),
@@ -2479,10 +2291,9 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
 
             let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), 2);
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
             drop(refused_appends);
 
             assert!(
@@ -2492,7 +2303,6 @@ mod apply_outcome_tests {
             assert_eq!(write_frames_received(&ctx)?, 1, "{profile:?}");
             assert!(ctx.locked.in_force().locked, "{profile:?}");
             assert!(closed_in_the_journal(&ctx)?, "{profile:?}");
-            assert!(!approval_is_back(&ctx, &plan), "{profile:?}");
         }
         Ok(())
     }
@@ -2503,12 +2313,11 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             let first = *targets_of(&ctx, &plan)?.first().ok_or("no write")?;
             let b0_id = ctx.backups.list()?.first().map(|meta| meta.id.clone());
             inject(&ctx, Fault::SilentWrite)?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "read-back mismatch"),
@@ -2544,13 +2353,12 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             let first = *targets_of(&ctx, &plan)?.first().ok_or("no write")?;
             let b0_id = ctx.backups.list()?.first().map(|meta| meta.id.clone());
             inject(&ctx, Fault::NoAckApplied)?;
             inject(&ctx, Fault::SilentWrite)?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "read-back mismatch"),
@@ -2582,7 +2390,6 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let no_such_plan = (PlanId::from_bytes([0; 16]), DiffHash("0".repeat(64)));
-            let approval = approved(&ctx, &no_such_plan).await?;
             let b0 = ctx.backups.list()?.first().map(|meta| RestorePoint {
                 backup_id: meta.id.clone(),
                 sha256: meta.sha256.clone(),
@@ -2591,7 +2398,7 @@ mod apply_outcome_tests {
                 line: BackupLine::Simulator,
             });
 
-            let outcome = apply(&ctx, &no_such_plan, approval).await;
+            let outcome = apply(&ctx, &no_such_plan).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "plan"),
@@ -2600,7 +2407,7 @@ mod apply_outcome_tests {
             assert_eq!(
                 logged_for_the_apply(&ctx)?,
                 [
-                    intent_of(&no_such_plan, profile, b0),
+                    intent_of(&no_such_plan, b0),
                     ended(ApplyEnd::NothingSent, Some("apply")),
                 ],
                 "{profile:?}"
@@ -2615,8 +2422,7 @@ mod apply_outcome_tests {
         let counted = tempfile::tempdir()?;
         let ctx = worker_on(&counted, Profile::Prod, true).await?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
-        let applied = apply(&ctx, &plan, approval).await;
+        let applied = apply(&ctx, &plan).await;
         assert!(
             matches!(applied, JobOutcome::ApplyPlan { .. }),
             "{applied:?}"
@@ -2626,9 +2432,8 @@ mod apply_outcome_tests {
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, Profile::Prod, true).await?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
         let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), before_the_end);
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
         drop(refused_appends);
 
         assert!(
@@ -2744,14 +2549,13 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             assert_eq!(
                 audited(&ctx)?,
                 Vec::new(),
                 "{profile:?}: a plan is no apply"
             );
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 matches!(outcome, JobOutcome::ApplyPlan { .. }),
@@ -2780,12 +2584,11 @@ mod apply_outcome_tests {
                 let tmp = tempfile::tempdir()?;
                 let ctx = worker_on(&tmp, profile, true).await?;
                 let plan = planned(&ctx).await?;
-                let approval = approved(&ctx, &plan).await?;
                 for fault in faults {
                     inject(&ctx, fault.clone())?;
                 }
 
-                let outcome = apply(&ctx, &plan, approval).await;
+                let outcome = apply(&ctx, &plan).await;
 
                 assert!(
                     failed_as_an_apply(&outcome, "read-back mismatch"),
@@ -2813,11 +2616,10 @@ mod apply_outcome_tests {
             ctx.locked = crate::locked::LockedStore::new(&lock_dir);
             let refused_syncs = crate::atomic_write::observed::refuse_syncs_of(&lock_dir);
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             inject(&ctx, Fault::NoAckApplied)?;
             inject(&ctx, Fault::SilentWrite)?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
             drop(refused_syncs);
 
             assert!(
@@ -2846,9 +2648,8 @@ mod apply_outcome_tests {
                 .join(crate::apply_audit::APPLY_AUDIT_FILE);
             std::fs::create_dir(&in_the_audits_place)?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 matches!(outcome, JobOutcome::ApplyPlan { .. }),
@@ -2874,7 +2675,7 @@ mod apply_outcome_tests {
         blocked
             .transition
             .set_blocked("a test blocks the move to production")?;
-        let outcome = apply(&blocked, &plan, None).await;
+        let outcome = apply(&blocked, &plan).await;
         assert!(
             failed_as(&outcome, "transition_blocked", "mismatch"),
             "{outcome:?}"
@@ -2895,10 +2696,9 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             ctx.locked.set_locked("a rollback failed", Some("j1"), 1)?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 failed_as(&outcome, "locked", "LOCKED"),
@@ -2921,9 +2721,8 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let no_such_plan = (PlanId::from_bytes([0; 16]), DiffHash("0".repeat(64)));
-            let approval = approved(&ctx, &no_such_plan).await?;
 
-            let outcome = apply(&ctx, &no_such_plan, approval).await;
+            let outcome = apply(&ctx, &no_such_plan).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "plan"),
@@ -2951,16 +2750,14 @@ mod apply_outcome_tests {
         let counted = tempfile::tempdir()?;
         let ctx = worker_on(&counted, Profile::Prod, true).await?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
-        apply(&ctx, &plan, approval).await;
+        apply(&ctx, &plan).await;
         let before_the_end = logged_for_the_apply(&ctx)?.len() - 1;
 
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, Profile::Prod, true).await?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
         let refused_appends = refused::refuse_appends_after(ctx.write_log.path(), before_the_end);
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
         drop(refused_appends);
 
         assert!(
@@ -3059,7 +2856,6 @@ mod apply_outcome_tests {
             diff_hash: plan.1.clone(),
             token_id: writer(),
             web: None,
-            approval: None,
         });
         let (apply_job, told_the_apply) = queued_as_the_writer(&queue, an_apply).await?;
         Ok(Queued {
@@ -3334,18 +3130,12 @@ mod apply_outcome_tests {
         Ok(())
     }
 
-    async fn apply_as(
-        ctx: &WorkerCtx,
-        job_id: &str,
-        plan: &Plan,
-        approval: Option<ConsumedApproval>,
-    ) -> JobOutcome {
+    async fn apply_as(ctx: &WorkerCtx, job_id: &str, plan: &Plan) -> JobOutcome {
         let request = ApplyRequest {
             plan_id: plan.0.clone(),
             diff_hash: plan.1.clone(),
             token_id: writer(),
             web: None,
-            approval,
         };
         run_apply_job(ctx, job_id, request).await.0
     }
@@ -3365,8 +3155,7 @@ mod apply_outcome_tests {
                 backup_from_an_earlier_job(&ctx).await?;
             }
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
-            let outcome = apply_as(&ctx, "j1", &plan, approval).await;
+            let outcome = apply_as(&ctx, "j1", &plan).await;
             assert!(
                 matches!(outcome, JobOutcome::ApplyPlan { .. }),
                 "start {start}: {outcome:?}"
@@ -3416,13 +3205,11 @@ mod apply_outcome_tests {
             plan_id: "earlier".into(),
             diff_hash: "earlier".into(),
             by: None,
-            approved_by: None,
             b0: None,
         })?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
 
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
 
         assert!(
             matches!(outcome, JobOutcome::ApplyPlan { .. }),
@@ -3460,7 +3247,6 @@ mod apply_outcome_tests {
                 plan_id: "earlier".into(),
                 diff_hash: "earlier".into(),
                 by: None,
-                approved_by: None,
                 b0: None,
             })?;
             earlier.record(WriteEvent::WriteIntent {
@@ -3472,9 +3258,8 @@ mod apply_outcome_tests {
                 },
             })?;
             let plan = planned(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 failed_as(&outcome, "locked", "an earlier apply logged a write"),
@@ -3483,11 +3268,6 @@ mod apply_outcome_tests {
             assert!(ctx.locked.in_force().locked, "{profile:?}");
             assert_eq!(write_frames_received(&ctx)?, 0, "{profile:?}");
             assert!(logged_for_the_apply(&ctx)?.is_empty(), "{profile:?}");
-            assert_eq!(
-                approval_is_back(&ctx, &plan),
-                profile == Profile::Prod,
-                "{profile:?}"
-            );
             assert!(ctx.write_log.open_applies()?.is_empty(), "{profile:?}");
         }
         Ok(())
@@ -3507,7 +3287,7 @@ mod apply_outcome_tests {
         let earlier = ctx
             .write_log
             .start_apply(EARLIER_JOB, profile, BackupLine::Simulator)?;
-        earlier.record(intent_of(plan, profile, None))?;
+        earlier.record(intent_of(plan, None))?;
         if wrote {
             earlier.record(WriteEvent::WriteIntent {
                 target: WriteTarget {
@@ -3617,25 +3397,17 @@ mod apply_outcome_tests {
             }
         };
 
-        applied(apply(&ctx, &plan, None).await)?;
+        applied(apply(&ctx, &plan).await)?;
         let plan = planned(&ctx).await?;
         refused_as_locked(&ctx)?;
-        assert!(failed_as(
-            &apply(&ctx, &plan, None).await,
-            "locked",
-            "LOCKED"
-        ));
+        assert!(failed_as(&apply(&ctx, &plan).await, "locked", "LOCKED"));
         ctx.locked.clear()?;
 
         cut_off_earlier(&ctx, &plan, profile, false)?;
         refused_as_locked(&ctx)?;
-        assert!(failed_as(
-            &apply(&ctx, &plan, None).await,
-            "locked",
-            "LOCKED"
-        ));
+        assert!(failed_as(&apply(&ctx, &plan).await, "locked", "LOCKED"));
         ctx.locked.clear()?;
-        applied(apply(&ctx, &plan, None).await)?;
+        applied(apply(&ctx, &plan).await)?;
         let plan = planned(&ctx).await?;
 
         cut_off_earlier(&ctx, &plan, profile, false)?;
@@ -3650,14 +3422,11 @@ mod apply_outcome_tests {
         std::fs::rename(&log_path, &aside)?;
         std::fs::create_dir(&log_path)?;
         refused_as_locked(&ctx)?;
-        assert!(matches!(
-            apply(&ctx, &plan, None).await,
-            JobOutcome::Err { .. }
-        ));
+        assert!(matches!(apply(&ctx, &plan).await, JobOutcome::Err { .. }));
         ctx.locked.clear()?;
         std::fs::remove_dir(&log_path)?;
         std::fs::rename(&aside, &log_path)?;
-        applied(apply(&ctx, &plan, None).await)?;
+        applied(apply(&ctx, &plan).await)?;
 
         let applies = ctx.write_log.logged_applies()?;
         let position = |id: Option<&str>| {
@@ -3690,9 +3459,8 @@ mod apply_outcome_tests {
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
             let cut_off = cut_off_earlier(&ctx, &plan, profile, false)?;
-            let approval = approved(&ctx, &plan).await?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 matches!(outcome, JobOutcome::ApplyPlan { .. }),
@@ -3731,9 +3499,8 @@ mod apply_outcome_tests {
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = planned(&ctx).await?;
             let cut_off = cut_off_earlier(&ctx, &plan, profile, true)?;
-            let approval = approved(&ctx, &plan).await?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 failed_as(&outcome, "locked", "an earlier apply logged a write"),
@@ -3790,9 +3557,8 @@ mod apply_outcome_tests {
                 std::fs::create_dir(&in_the_audits_place)?;
                 let plan = planned(&ctx).await?;
                 let cut_off = cut_off_earlier(&ctx, &plan, profile, wrote)?;
-                let approval = approved(&ctx, &plan).await?;
 
-                let outcome = apply(&ctx, &plan, approval).await;
+                let outcome = apply(&ctx, &plan).await;
 
                 let closed_as = ctx
                     .write_log
@@ -3814,11 +3580,6 @@ mod apply_outcome_tests {
                     assert_eq!(closed_as, Some(ApplyEnd::CutShort), "{profile:?}");
                     assert!(ctx.locked.in_force().locked, "{profile:?}");
                     assert_eq!(logged_as(&ctx)?, None, "{profile:?}");
-                    assert_eq!(
-                        approval_is_back(&ctx, &plan),
-                        profile == Profile::Prod,
-                        "{profile:?}"
-                    );
                     assert_eq!(
                         told_as_ended_last(&ctx, &plan)?.map(|job| (job.job_id, job.end)),
                         Some((EARLIER_JOB.to_owned(), Some(ApplyEnd::CutShort))),
@@ -3915,12 +3676,11 @@ mod apply_outcome_tests {
                 let tmp = tempfile::tempdir()?;
                 let ctx = worker_on(&tmp, profile, true).await?;
                 let plan = a_plan_of_one_write(&ctx, bytes).await?;
-                let approval = approved(&ctx, &plan).await?;
                 let before = commands_received(&ctx)?;
                 let signed_on = sign_ons(&ctx)?;
                 let cycles = dtr_cycles(&ctx)?;
 
-                let outcome = apply(&ctx, &plan, approval).await;
+                let outcome = apply(&ctx, &plan).await;
 
                 assert!(
                     failed_as_an_apply(&outcome, saying),
@@ -3948,11 +3708,6 @@ mod apply_outcome_tests {
                         .all(|e| !matches!(e, WriteEvent::WriteIntent { .. })),
                     "{profile:?} {saying}: no write intent of an unframeable write"
                 );
-                assert_eq!(
-                    approval_is_back(&ctx, &plan),
-                    profile == Profile::Prod,
-                    "{profile:?} {saying}"
-                );
                 assert!(left_unlocked(&ctx)?, "{profile:?} {saying}");
             }
         }
@@ -3960,12 +3715,11 @@ mod apply_outcome_tests {
     }
 
     async fn refused_before_any_session(ctx: &WorkerCtx, plan: &Plan, saying: &str) -> TestResult {
-        let approval = approved(ctx, plan).await?;
         let before = commands_received(ctx)?;
         let signed_on = sign_ons(ctx)?;
         let cycles = dtr_cycles(ctx)?;
 
-        let outcome = apply(ctx, plan, approval).await;
+        let outcome = apply(ctx, plan).await;
 
         assert!(
             failed_as_an_apply(&outcome, saying),
@@ -4005,11 +3759,6 @@ mod apply_outcome_tests {
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = a_stored_write(&ctx, 0x01, 0, 0, 70, 14).await?;
             refused_before_any_session(&ctx, &plan, "not on the editable list").await?;
-            assert_eq!(
-                approval_is_back(&ctx, &plan),
-                profile == Profile::Prod,
-                "{profile:?}"
-            );
         }
         Ok(())
     }
@@ -4021,11 +3770,6 @@ mod apply_outcome_tests {
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = a_stored_write(&ctx, 0x25, 0, 6, 4, 16).await?;
             refused_before_any_session(&ctx, &plan, "not a frame of that table").await?;
-            assert_eq!(
-                approval_is_back(&ctx, &plan),
-                profile == Profile::Prod,
-                "{profile:?}"
-            );
         }
         Ok(())
     }
@@ -4167,7 +3911,7 @@ mod apply_outcome_tests {
         let cut = ctx
             .write_log
             .start_apply(EARLIER_JOB, Profile::Prod, BackupLine::Simulator)?;
-        cut.record(intent_of(&of_another_plan, Profile::Prod, None))?;
+        cut.record(intent_of(&of_another_plan, None))?;
         cut.record(WriteEvent::WriteIntent { target: targets[0] })?;
         assert!(!ctx.locked.in_force().locked);
 
@@ -4217,7 +3961,7 @@ mod apply_outcome_tests {
         let cut = ctx
             .write_log
             .start_apply(EARLIER_JOB, Profile::Prod, BackupLine::Simulator)?;
-        cut.record(intent_of(&of_another_plan, Profile::Prod, None))?;
+        cut.record(intent_of(&of_another_plan, None))?;
         cut.record(WriteEvent::WriteIntent { target: targets[0] })?;
         let lock_file = tmp.path().join("locked.json");
         std::fs::create_dir_all(lock_file.join("in-the-way"))?;
@@ -4299,7 +4043,7 @@ mod apply_outcome_tests {
     }
 
     /// How many binary frames an apply of a plan of two frames sends before its second
-    /// write, counted from once the plan is approved.
+    /// write, counted from once the plan is made.
     async fn frames_before_the_second_write(profile: Profile) -> Result<usize, TestError> {
         frames_before_write(profile, 1).await
     }
@@ -4309,9 +4053,8 @@ mod apply_outcome_tests {
         let tmp = tempfile::tempdir()?;
         let ctx = worker_on(&tmp, profile, true).await?;
         let plan = a_plan_of_two_frames(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
         let before = commands_received(&ctx)?.len();
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
         assert!(
             matches!(outcome, JobOutcome::ApplyPlan { .. }),
             "{profile:?}: {outcome:?}"
@@ -4341,14 +4084,13 @@ mod apply_outcome_tests {
                 let tmp = tempfile::tempdir()?;
                 let ctx = worker_on(&tmp, profile, true).await?;
                 let plan = a_plan_of_two_frames(&ctx).await?;
-                let approval = approved(&ctx, &plan).await?;
                 let base = unit_table(&ctx, 0x25)?;
                 let [first, second] = <[WriteTarget; 2]>::try_from(targets_of(&ctx, &plan)?)
                     .map_err(|_| "not two targets")?;
                 let b0_id = ctx.backups.list()?.first().map(|meta| meta.id.clone());
                 inject_at(&ctx, offset, fault.clone())?;
 
-                let outcome = apply(&ctx, &plan, approval).await;
+                let outcome = apply(&ctx, &plan).await;
 
                 assert!(
                     matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Apply),
@@ -4389,10 +4131,6 @@ mod apply_outcome_tests {
                     "{profile:?} {fault:?}"
                 );
                 assert!(closed_in_the_journal(&ctx)?, "{profile:?} {fault:?}");
-                assert!(
-                    !approval_is_back(&ctx, &plan),
-                    "{profile:?} {fault:?}: frames were sent, so the approval stays spent"
-                );
             }
         }
         Ok(())
@@ -4406,7 +4144,6 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = a_plan_of_two_frames(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             let base = unit_table(&ctx, 0x25)?;
             let [first, second] = <[WriteTarget; 2]>::try_from(targets_of(&ctx, &plan)?)
                 .map_err(|_| "not two targets")?;
@@ -4415,7 +4152,7 @@ mod apply_outcome_tests {
                 inject_at(&ctx, offset, Fault::SilentWrite)?;
             }
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "read-back mismatch"),
@@ -4460,7 +4197,6 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = a_plan_of_two_frames(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             let base = unit_table(&ctx, 0x25)?;
             inject_at(&ctx, offset, Fault::SilentWrite)?;
             let apply_intent_first_write_second_write_intent = 4;
@@ -4469,7 +4205,7 @@ mod apply_outcome_tests {
                 apply_intent_first_write_second_write_intent,
             );
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
             drop(refused_appends);
 
             assert!(
@@ -4501,14 +4237,13 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = a_plan_of_two_frames(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             let base = unit_table(&ctx, 0x25)?;
             let [_, second] = <[WriteTarget; 2]>::try_from(targets_of(&ctx, &plan)?)
                 .map_err(|_| "not two targets")?;
             inject_at(&ctx, offset, Fault::SilentWrite)?;
             inject_at(&ctx, offset, Fault::NoAckApplied)?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Apply),
@@ -4539,8 +4274,7 @@ mod apply_outcome_tests {
         let b0 = b0.ok_or("no B0")?;
         let base = unit_table(&ctx, 0x25)?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
-        let outcome = apply(&ctx, &plan, approval).await;
+        let outcome = apply(&ctx, &plan).await;
         assert!(
             matches!(outcome, JobOutcome::ApplyPlan { .. }),
             "{profile:?}: {outcome:?}"
@@ -4687,8 +4421,7 @@ mod apply_outcome_tests {
             ctx.locked
                 .set_locked("a test failed", Some("job-x"), now_ms())?;
             let next = planned(&ctx).await?;
-            let approval = approved(&ctx, &next).await?;
-            let refused = apply(&ctx, &next, approval).await;
+            let refused = apply(&ctx, &next).await;
             assert!(
                 matches!(&refused, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Locked),
                 "{profile:?}: an ordinary apply is refused while LOCKED: {refused:?}"
@@ -4966,8 +4699,7 @@ mod apply_outcome_tests {
         );
         let base = unit_table(&ctx, 0x25)?;
         let plan = planned(&ctx).await?;
-        let approval = approved(&ctx, &plan).await?;
-        let written = apply(&ctx, &plan, approval).await;
+        let written = apply(&ctx, &plan).await;
         assert!(
             matches!(written, JobOutcome::ApplyPlan { .. }),
             "{written:?}"
@@ -5004,7 +4736,6 @@ mod apply_outcome_tests {
             plan_id: "p".into(),
             diff_hash: "d".into(),
             by: None,
-            approved_by: None,
             b0,
         })?;
         apply.record(WriteEvent::WriteIntent { target })?;
@@ -5323,7 +5054,6 @@ mod apply_outcome_tests {
                 plan_id: "p".into(),
                 diff_hash: "d".into(),
                 by: None,
-                approved_by: None,
                 b0: Some(RestorePoint::of(&b0, Profile::Prod, the_line_of(&b0)?)),
             })?;
             if !open {
@@ -5404,14 +5134,13 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = a_plan_of_two_frames(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             let base = unit_table(&ctx, 0x25)?;
             let [first, _] = <[WriteTarget; 2]>::try_from(targets_of(&ctx, &plan)?)
                 .map_err(|_| "not two targets")?;
             let b0_id = ctx.backups.list()?.first().map(|meta| meta.id.clone());
             inject_at(&ctx, offset, Fault::SilentWrite)?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 matches!(&outcome, JobOutcome::Err { code, .. } if *code == kxprov_api::JobErrorCode::Apply),
@@ -5450,13 +5179,12 @@ mod apply_outcome_tests {
             let tmp = tempfile::tempdir()?;
             let ctx = worker_on(&tmp, profile, true).await?;
             let plan = a_plan_of_two_frames(&ctx).await?;
-            let approval = approved(&ctx, &plan).await?;
             let base = unit_table(&ctx, 0x25)?;
             inject_at(&ctx, offset, Fault::SilentWrite)?;
             inject_at(&ctx, offset, Fault::SilentWrite)?;
             inject_at(&ctx, offset, Fault::NoAckDropped)?;
 
-            let outcome = apply(&ctx, &plan, approval).await;
+            let outcome = apply(&ctx, &plan).await;
 
             assert!(
                 failed_as_an_apply(&outcome, "was not acked and the unit does not hold it"),

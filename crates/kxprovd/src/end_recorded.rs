@@ -118,7 +118,6 @@ mod tests {
             diff_hash: DiffHash("d".repeat(64)),
             token_id: TokenId("writer".into()),
             web: None,
-            approval: None,
         });
         assert!(
             matches!(

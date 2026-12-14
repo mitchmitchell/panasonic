@@ -1,5 +1,5 @@
 use kxprov_api::{diff_hash, CanonicalPlan, CanonicalWrite};
-use kxprov_api::{DiffHash, PlanId, Profile, TokenId};
+use kxprov_api::{DiffHash, PlanId, Profile};
 use time::OffsetDateTime;
 
 use crate::error::BackendError;
@@ -43,10 +43,6 @@ pub fn plan_storage_ttl() -> time::Duration {
     time::Duration::minutes(30)
 }
 
-pub fn approval_ttl() -> time::Duration {
-    time::Duration::minutes(10)
-}
-
 #[derive(Debug, Clone)]
 pub struct ImmutablePlan {
     pub id: PlanId,
@@ -54,7 +50,6 @@ pub struct ImmutablePlan {
     pub profile: Profile,
     #[allow(dead_code)]
     pub request: PlanChangeRequest,
-    pub creator_token: Option<TokenId>,
     pub stored_at: OffsetDateTime,
 }
 
@@ -62,7 +57,6 @@ impl ImmutablePlan {
     pub fn from_request(
         profile: Profile,
         request: PlanChangeRequest,
-        creator_token: Option<TokenId>,
     ) -> Result<Self, BackendError> {
         let diff_hash = canonical_diff_hash(profile, &request);
         let id = PlanId::new_random().map_err(|_| BackendError::BadRequest("plan_id"))?;
@@ -71,7 +65,6 @@ impl ImmutablePlan {
             diff_hash,
             profile,
             request,
-            creator_token,
             stored_at: OffsetDateTime::now_utc(),
         })
     }

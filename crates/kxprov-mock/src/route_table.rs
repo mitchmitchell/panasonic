@@ -75,9 +75,6 @@ pub fn concrete_uri(path: &str) -> String {
 /// does not serve them.
 pub const WEB_APPROVAL_APPLY_HTTP_PATHS: &[&str] = kxprov_api::HTTP_APPROVAL_APPLY_PATHS;
 
-/// MCP tools on the approval/apply path (N1 surface).
-pub const MCP_APPROVAL_TOOLS: &[&str] = &["submit_approval", "apply_plan"];
-
 pub const FORBIDDEN_MODE_PROFILE_PATHS: &[&str] = &[
     "/mode",
     "/profile",
@@ -111,7 +108,6 @@ pub const MCP_TOOLS: &[&str] = &[
     "read_fields",
     "plan_change",
     "apply_plan",
-    "submit_approval",
     "rollback",
     "smdr_query",
     "smdr_status",

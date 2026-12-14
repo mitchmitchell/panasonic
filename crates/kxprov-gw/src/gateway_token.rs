@@ -62,13 +62,9 @@ impl GatewayDaemonToken {
 }
 
 fn validate_gateway_scopes(whoami: &kxprov_api::WhoamiResult) -> Result<(), GatewayTokenError> {
-    if whoami
-        .scopes
-        .iter()
-        .any(|s| *s == Scope::Write || *s == Scope::Approve)
-    {
+    if whoami.scopes.contains(&Scope::Write) {
         return Err(GatewayTokenError::Invalid(
-            "gateway service token must not include write or approve scope".into(),
+            "gateway service token must not include write scope".into(),
         ));
     }
     if !whoami.scopes.contains(&Scope::Read) || !whoami.scopes.contains(&Scope::Plan) {

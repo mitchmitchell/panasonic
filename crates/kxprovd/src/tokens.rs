@@ -44,7 +44,6 @@ pub struct VerifiedToken {
 
 struct TokenState {
     path: PathBuf,
-    approver_token_id: TokenId,
     /// The gateway's token as the file names it, which may be a token that is revoked
     /// or gone. What that comes to is [`TokenState::gateway_token`].
     gateway_token_id: Option<TokenId>,
@@ -893,11 +892,7 @@ impl TokenStore {
     fn load_unchecked(path: PathBuf) -> Result<Self, TokenError> {
         let mut state = Self::read_state(&path)?;
         state.enforce_secure_reload = true;
-        Self::validate_file(
-            &state.entries,
-            &state.approver_token_id,
-            state.gateway_token_id.as_ref(),
-        )?;
+        Self::validate_file(&state.entries, state.gateway_token_id.as_ref())?;
         say_where_the_gateway_token_stands(&state.gateway_token());
         Ok(Self::wrap_state(state))
     }
@@ -906,11 +901,7 @@ impl TokenStore {
     fn load_unchecked_insecure(path: PathBuf) -> Result<Self, TokenError> {
         let mut state = Self::read_state(&path)?;
         state.enforce_secure_reload = false;
-        Self::validate_file(
-            &state.entries,
-            &state.approver_token_id,
-            state.gateway_token_id.as_ref(),
-        )?;
+        Self::validate_file(&state.entries, state.gateway_token_id.as_ref())?;
         say_where_the_gateway_token_stands(&state.gateway_token());
         Ok(Self::wrap_state(state))
     }
@@ -1453,7 +1444,6 @@ impl TokenStore {
         let file: TokensFile = serde_json::from_slice(&raw)?;
         Ok(TokenState {
             path: path.to_path_buf(),
-            approver_token_id: file.approver_token_id,
             gateway_token_id: file.gateway_token_id,
             entries: file.tokens,
             loaded_digest: Some(loaded_digest),
@@ -1473,7 +1463,6 @@ impl TokenStore {
         let file: TokensFile = serde_json::from_slice(raw)?;
         Ok(TokenState {
             path: path.to_path_buf(),
-            approver_token_id: file.approver_token_id,
             gateway_token_id: file.gateway_token_id,
             entries: file.tokens,
             loaded_digest: Some(Self::digest_bytes(raw)),
@@ -1491,36 +1480,18 @@ impl TokenStore {
 
     fn validate_file(
         entries: &[TokenEntry],
-        approver_token_id: &TokenId,
         gateway_token_id: Option<&TokenId>,
     ) -> Result<(), TokenError> {
         if entries.is_empty() {
             return Err(TokenError::Invalid("no tokens".into()));
         }
-        let approve_ids: Vec<_> = entries
-            .iter()
-            .filter(|t| !t.revoked && t.scopes.contains(&Scope::Approve))
-            .map(|t| t.id.clone())
-            .collect();
-        if approve_ids.len() != 1 || approve_ids[0] != *approver_token_id {
-            return Err(TokenError::Invalid(
-                "exactly one approver token must match approver_token_id".into(),
-            ));
-        }
         validate_tokens_file(&TokensFile {
-            approver_token_id: approver_token_id.clone(),
             gateway_token_id: gateway_token_id.cloned(),
             tokens: entries.to_vec(),
         })
         .map_err(|e| match e {
-            TokenValidationError::GatewayIsTheApprover => {
-                TokenError::Invalid("gateway_token_id must not name the approver token".into())
-            }
-            TokenValidationError::GatewayMustNotHoldWriteOrApprove => TokenError::Invalid(
-                "the gateway token must not include Write or Approve scope".into(),
-            ),
-            TokenValidationError::ApproverMustNotHoldPlanOrWrite => {
-                TokenError::Invalid("approver token must not include Plan or Write scope".into())
+            TokenValidationError::GatewayMustNotHoldWrite => {
+                TokenError::Invalid("the gateway token must not include Write scope".into())
             }
             TokenValidationError::ReservedTokenId => {
                 TokenError::Invalid("token id is reserved for synthetic Unix principals".into())
@@ -1752,11 +1723,7 @@ impl TokenStore {
             .map(|t| (t.id.as_str().to_string(), t.secret_hash.clone()))
             .collect();
         let fresh = Self::read_state_from_raw(&state.path, &raw)?;
-        Self::validate_file(
-            &fresh.entries,
-            &fresh.approver_token_id,
-            fresh.gateway_token_id.as_ref(),
-        )?;
+        Self::validate_file(&fresh.entries, fresh.gateway_token_id.as_ref())?;
         let gateway_token = fresh.gateway_token();
         if gateway_token != state.gateway_token() {
             say_where_the_gateway_token_stands(&gateway_token);
@@ -1847,14 +1814,6 @@ impl TokenStore {
         Ok(state.gateway_token())
     }
 
-    pub fn approver_token_id(&self) -> TokenId {
-        self.inner
-            .lock()
-            .expect("token store lock")
-            .approver_token_id
-            .clone()
-    }
-
     pub fn verify_bearer(
         &self,
         bearer: &str,
@@ -1877,9 +1836,6 @@ impl TokenStore {
         }
         if now_ms >= entry.expires_at_ms {
             return Err(TokenError::Expired);
-        }
-        if need == Scope::Approve && entry.id != state.approver_token_id {
-            return Err(TokenError::ScopeDenied);
         }
         if !entry.scopes.contains(&need) {
             return Err(TokenError::ScopeDenied);
@@ -1923,7 +1879,6 @@ impl TokenStore {
     pub fn from_entries_insecure(path: PathBuf, file: TokensFile) -> Self {
         let state = TokenState {
             path,
-            approver_token_id: file.approver_token_id,
             gateway_token_id: file.gateway_token_id,
             entries: file.tokens,
             loaded_digest: None,
@@ -2265,36 +2220,6 @@ mod tests {
             slices += 1;
         }
         assert!(slices <= 5, "a budget waited in full took {slices} slices");
-    }
-
-    #[test]
-    fn approve_scope_requires_configured_cos_token_id() {
-        let file = TokensFile {
-            approver_token_id: TokenId("approver".into()),
-            gateway_token_id: None,
-            tokens: vec![
-                TokenEntry {
-                    id: TokenId("approver".into()),
-                    secret_hash: hash_bearer_secret("good"),
-                    scopes: vec![Scope::Approve],
-                    expires_at_ms: u64::MAX / 2,
-                    revoked: false,
-                },
-                TokenEntry {
-                    id: TokenId("evil".into()),
-                    secret_hash: hash_bearer_secret("evil"),
-                    scopes: vec![Scope::Approve],
-                    expires_at_ms: u64::MAX / 2,
-                    revoked: false,
-                },
-            ],
-        };
-        let store = TokenStore::from_entries_insecure(PathBuf::from("/dev/null"), file);
-        assert!(matches!(
-            store.verify_bearer("evil", 0, Scope::Approve),
-            Err(TokenError::ScopeDenied)
-        ));
-        assert!(store.verify_bearer("good", 0, Scope::Approve).is_ok());
     }
 
     fn write_tokens_revoking_writer(path: &Path, revoke: bool) {
@@ -4003,8 +3928,7 @@ mod gateway_token_tests {
     #[test]
     fn a_file_that_names_a_token_the_gateway_must_not_be_does_not_load() -> TestResult {
         for (named, why) in [
-            ("writer", "must not include Write or Approve"),
-            ("approver", "must not name the approver"),
+            ("writer", "must not include Write scope"),
             ("root", "reserved"),
             ("local:1000", "reserved"),
         ] {

@@ -16,5 +16,4 @@ fn the_job_codes_are_the_words_the_daemon_has_always_written() {
     ] {
         assert_eq!(code, word);
     }
-    assert_eq!(kxprov_api::TYPED_PREFIX_HEX_DIGITS, 8);
 }

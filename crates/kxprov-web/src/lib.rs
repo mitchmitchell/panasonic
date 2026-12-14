@@ -151,7 +151,6 @@ fn empty_dashboard(csrf: &str) -> DashboardTemplate {
         show_plan: false,
         plan_id_hex: String::new(),
         diff_hash_hex: String::new(),
-        plan_id_prefix: String::new(),
         plan_summary: String::new(),
         plan_table: 0,
         plan_record: 0,
@@ -224,7 +223,6 @@ fn apply_plan_result(
     tpl.plan_old_value = display_value(&summary.old_value);
     tpl.plan_new_value = display_value(&summary.new_value);
     if shows_production_plan_hint(profile, mode) {
-        tpl.plan_id_prefix = summary.plan_id.as_str().chars().take(8).collect();
         tpl.plan_expires_at_iso = summary.expires_at.clone();
         tpl.plan_expires_at_chicago = expiry::format_expiry_chicago(&summary.expires_at);
         tpl.plan_expires_at_ms = expiry::expiry_unix_ms(&summary.expires_at)
@@ -800,10 +798,6 @@ mod pbx_error_message_tests {
             BackendError::PlanHashMismatch,
             BackendError::PlanProfileMismatch,
             BackendError::LiveBaseChanged,
-            BackendError::ApprovalNotFound,
-            BackendError::ApprovalConsumed,
-            BackendError::ApprovalExpired,
-            BackendError::ApprovalProfileMismatch,
             BackendError::QueueFull,
             BackendError::Internal,
             BackendError::BadRequest("value"),
