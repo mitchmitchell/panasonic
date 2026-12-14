@@ -454,3 +454,163 @@ pub fn compute_diff_hash(profile: Profile, snap: &PlanSnapshot, salt: Option<&st
         salt,
     })
 }
+
+#[cfg(test)]
+mod secret_plan_tests {
+    #![allow(clippy::unwrap_used, reason = "test setup failures should abort the test")]
+
+    use super::{compute_diff_hash, PlanSnapshot, PlanStore, StoredWrite, PLANS_DIR_MODE};
+    use kxprov_api::{PlanId, Profile, TokenId};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A synthetic secret's encoding, to look for.
+    const SECRET: [u8; 4] = [0x59, 0x37, 0x18, 0x40];
+
+    fn snapshot(table: u8) -> PlanSnapshot {
+        PlanSnapshot {
+            table,
+            record_size: 16,
+            writes: vec![StoredWrite {
+                table,
+                record: 0,
+                word: 4,
+                base: vec![0; 4],
+                new: SECRET.to_vec(),
+            }],
+            diff: vec!["user password: changed".into()],
+        }
+    }
+
+    fn token() -> TokenId {
+        TokenId("writer".into())
+    }
+
+    fn file_of(store: &PlanStore, id: &PlanId) -> Vec<u8> {
+        std::fs::read(store.dir().join(format!("{}.json", id.as_str()))).unwrap()
+    }
+
+    /// Whether any array of numbers in the plan file holds the secret's bytes in a row.
+    fn holds_secret(bytes: &[u8]) -> bool {
+        fn arrays(v: &serde_json::Value, out: &mut Vec<Vec<u64>>) {
+            match v {
+                serde_json::Value::Array(items) => {
+                    out.push(items.iter().filter_map(serde_json::Value::as_u64).collect());
+                    items.iter().for_each(|i| arrays(i, out));
+                }
+                serde_json::Value::Object(map) => map.values().for_each(|i| arrays(i, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        arrays(&serde_json::from_slice(bytes).unwrap(), &mut found);
+        let want: Vec<u64> = SECRET.iter().map(|b| u64::from(*b)).collect();
+        found.iter().any(|a| a.windows(want.len()).any(|w| w == want.as_slice()))
+    }
+
+    #[test]
+    fn a_secret_plan_is_salted_and_no_other_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PlanStore::new(tmp.path().join("plans")).unwrap();
+        let secret = store
+            .put(Profile::Sim, &token(), &snapshot(0x14), 0)
+            .unwrap();
+        let salt = secret.salt.clone().unwrap();
+        assert_eq!(salt.len(), 32);
+        assert_ne!(
+            secret.diff_hash,
+            compute_diff_hash(Profile::Sim, &snapshot(0x14), None),
+            "the salt is in the hash"
+        );
+        assert_eq!(
+            secret.diff_hash,
+            compute_diff_hash(Profile::Sim, &snapshot(0x14), Some(&salt))
+        );
+        let again = store
+            .put(Profile::Sim, &token(), &snapshot(0x14), 0)
+            .unwrap();
+        assert_ne!(again.diff_hash, secret.diff_hash, "each plan its own salt");
+        assert!(!format!("{secret:?}").contains(&salt), "{secret:?}");
+
+        let public = store
+            .put(Profile::Sim, &token(), &snapshot(0x25), 0)
+            .unwrap();
+        assert!(public.salt.is_none());
+        assert_eq!(
+            public.diff_hash,
+            compute_diff_hash(Profile::Sim, &snapshot(0x25), None),
+            "the hash of a plan of any other table is as it was"
+        );
+    }
+
+    #[test]
+    fn a_secret_plan_is_scrubbed_once_applied_and_never_applied_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PlanStore::new(tmp.path().join("plans")).unwrap();
+        let rec = store
+            .put(Profile::Sim, &token(), &snapshot(0x14), 0)
+            .unwrap();
+        assert!(holds_secret(&file_of(&store, &rec.id)), "the test finds it");
+        store.mark_applied(&rec.id, 1).unwrap();
+        let after = store.get(&rec.id).unwrap();
+        assert!(after.scrubbed);
+        assert!(after.writes.iter().all(|w| w.new.iter().all(|b| *b == 0)));
+        assert!(!holds_secret(&file_of(&store, &rec.id)));
+
+        let public = store
+            .put(Profile::Sim, &token(), &snapshot(0x25), 0)
+            .unwrap();
+        store.mark_applied(&public.id, 1).unwrap();
+        assert!(!store.get(&public.id).unwrap().scrubbed, "only secret plans");
+    }
+
+    #[test]
+    fn a_scrubbed_plan_is_refused_for_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PlanStore::new(tmp.path().join("plans")).unwrap();
+        let rec = store
+            .put(Profile::Sim, &token(), &snapshot(0x14), 0)
+            .unwrap();
+        assert!(store.scrub_secret(&rec.id).unwrap());
+        assert!(!store.scrub_secret(&rec.id).unwrap(), "once");
+        assert!(matches!(
+            store.verify_for_apply(&rec.id, &rec.diff_hash, Profile::Sim, &token(), 1),
+            Err(super::PlanError::Expired)
+        ));
+    }
+
+    #[test]
+    fn the_sweep_scrubs_expired_and_applied_secret_plans_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PlanStore::new(tmp.path().join("plans")).unwrap();
+        let live = store
+            .put(Profile::Sim, &token(), &snapshot(0x14), 1_000_000)
+            .unwrap();
+        let old = store
+            .put(Profile::Sim, &token(), &snapshot(0x14), 0)
+            .unwrap();
+        let public_old = store
+            .put(Profile::Sim, &token(), &snapshot(0x25), 0)
+            .unwrap();
+        let now = old.expires_at_ms;
+        assert_eq!(store.sweep_secret(now), 1);
+        assert!(store.get(&old.id).unwrap().scrubbed);
+        assert!(!store.get(&live.id).unwrap().scrubbed);
+        assert!(!store.get(&public_old.id).unwrap().scrubbed);
+        assert!(!holds_secret(&file_of(&store, &old.id)));
+        assert_eq!(store.sweep_secret(now), 0, "nothing left to do");
+    }
+
+    /// The umask is the process's, so the test under a permissive umask is in the
+    /// `secret_leaks` test binary, which runs alone. Here: a directory that was open is
+    /// made private.
+    #[test]
+    fn the_plans_directory_is_made_private_whatever_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plans");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        PlanStore::new(dir.clone()).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, PLANS_DIR_MODE);
+    }
+}

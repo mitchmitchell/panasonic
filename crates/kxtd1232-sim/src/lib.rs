@@ -160,8 +160,23 @@ pub fn synthetic_db() -> HashMap<u8, Vec<u8>> {
     db.insert(tables::CID_NUMBERS, nums);
     db.insert(tables::CID_NAMES, names);
     db.insert(tables::EXT_NAMES, exts);
+    for (kind, slot, value) in SYNTHETIC_SECRETS {
+        if let (Some(image), Ok(raw)) = (db.get_mut(&kind.table()), kind.encode(value)) {
+            let at = kind.image_offset(slot);
+            image[at..at + raw.len()].copy_from_slice(&raw);
+        }
+    }
     db
 }
+
+/// The synthetic passwords and codes [`synthetic_db`] holds: made up, and long enough
+/// that a test can look for them, in any form, where they must never be.
+pub const SYNTHETIC_SECRETS: [(kxtd1232::FieldKind, u16, &str); 4] = [
+    (kxtd1232::FieldKind::AccountCode, 0, "7391528406"),
+    (kxtd1232::FieldKind::DisaCode, 0, "8064193725"),
+    (kxtd1232::FieldKind::PasswordUser, 0, "5937184"),
+    (kxtd1232::FieldKind::PasswordCos, 0, "6148295"),
+];
 
 /// One stored write: `(table, record, word, payload)`.
 pub type WriteRecord = (u8, u16, u16, Vec<u8>);
