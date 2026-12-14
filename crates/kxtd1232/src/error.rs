@@ -124,6 +124,10 @@ pub enum FieldError {
     BadDigitCount(u8),
     BadDigitNibble(u8),
     MissingFfTerminator,
+    /// A secret value that breaks its rule. Says only the rule, never the value.
+    SecretRule { min: usize, max: usize },
+    /// A stored secret that does not decode. Says nothing of the stored bytes.
+    SecretUnreadable,
 }
 
 impl fmt::Display for FieldError {
@@ -141,6 +145,10 @@ impl fmt::Display for FieldError {
             Self::MissingFfTerminator => {
                 write!(f, "caller-ID name record must be 16 bytes ending in 0xFF")
             }
+            Self::SecretRule { min, max } if min == max => write!(f, "must be {max} digits"),
+            Self::SecretRule { min: 0, max } => write!(f, "must be at most {max} digits"),
+            Self::SecretRule { min, max } => write!(f, "must be {min} to {max} digits"),
+            Self::SecretUnreadable => write!(f, "a stored secret value could not be read"),
         }
     }
 }
@@ -228,13 +236,27 @@ impl fmt::Display for LoginFailure {
 }
 
 /// Details of a write that was not positively acked. Never resent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` prints the payload's length, never its bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct UnackedWrite {
     pub table: u8,
     pub record: u16,
     pub word: u16,
     pub payload: Vec<u8>,
     pub reason: UnackedReason,
+}
+
+impl fmt::Debug for UnackedWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnackedWrite")
+            .field("table", &self.table)
+            .field("record", &self.record)
+            .field("word", &self.word)
+            .field("len", &self.payload.len())
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why a write counts as unacked.
